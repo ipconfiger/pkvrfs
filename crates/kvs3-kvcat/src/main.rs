@@ -13,7 +13,7 @@ mod state;
 use std::sync::Arc;
 use std::time::Duration;
 
-use kvs3_common::s3::http1::S3Store;
+use kvs3_common::s3::http1::{HttpConfig, S3Store};
 use kvs3_common::s3::sigv4::Credentials;
 use kvs3_common::s3::ObjectStore;
 
@@ -90,42 +90,192 @@ async fn async_main() {
         secret_access_key: secret_key,
         session_token,
     };
-    let s3: Arc<dyn ObjectStore> = Arc::new(S3Store::new(
+    let timeout = Duration::from_millis(cfg.s3_timeout_ms.max(1));
+    let http_cfg = HttpConfig {
+        connect_timeout: timeout
+            .min(Duration::from_secs(10))
+            .max(Duration::from_millis(200)),
+        read_timeout: timeout,
+        write_timeout: timeout,
+        total_timeout: Some(timeout),
+        max_idle_per_host: cfg.s3_max_idle_conns,
+        max_hosts: 32,
+        max_conn_age: Duration::from_secs(cfg.s3_max_conn_age_s.max(1)),
+        keepalive: cfg.s3_keepalive,
+        ..HttpConfig::default()
+    };
+    let s3: Arc<dyn ObjectStore> = Arc::new(S3Store::with_http_config(
         vec![cfg.s3_endpoint.trim_end_matches('/').to_string()],
         &cfg.s3_bucket,
         &cfg.region,
         creds,
+        http_cfg,
     ));
     let state = Arc::new(KvcatState::new(cfg.clone(), Some(s3)));
-    let loaded = snapshot::load_all_persisted(&state).await;
+    let mut loaded = 0usize;
+    let mut load_err = String::new();
+    let mut backoff = 1u64;
+    for attempt in 0..12 {
+        match snapshot::load_all_persisted_checked(&state).await {
+            Ok(n) => {
+                loaded = n;
+                load_err.clear();
+                break;
+            }
+            Err(e) => {
+                eprintln!("kvcat state load attempt {} failed: {e}", attempt + 1);
+                load_err = e;
+                if load_err.contains("403") || attempt == 11 {
+                    eprintln!("kvcat state load failed permanently: {load_err}");
+                    std::process::exit(2);
+                }
+                tokio::time::sleep(Duration::from_secs(backoff)).await;
+                backoff = (backoff * 2).min(30);
+            }
+        }
+    }
     println!("kvcat loaded {loaded} persisted namespace(s)");
-    match state.load_epoch().await {
-        Ok(e) => println!("kvcat epoch {e}"),
-        Err(e) => {
-            eprintln!("epoch load failed: {e}");
-            std::process::exit(2);
+    let mut epoch_backoff = 1u64;
+    for attempt in 0..12 {
+        match state.load_epoch().await {
+            Ok(e) => {
+                let (_, gen) = state.epoch_info();
+                println!("kvcat epoch {e} generation {gen}");
+                break;
+            }
+            Err(e) => {
+                eprintln!("epoch load attempt {} failed: {e}", attempt + 1);
+                if e.contains("403") || e.contains("belongs to bucket") || attempt == 11 {
+                    eprintln!("epoch load failed: {e}");
+                    std::process::exit(2);
+                }
+                tokio::time::sleep(Duration::from_secs(epoch_backoff)).await;
+                epoch_backoff = (epoch_backoff * 2).min(30);
+            }
         }
     }
 
+    // Isolate any foreign bucket partitions found in a shared meta bucket.
+    if let Some(store) = state.store.clone() {
+        match snapshot::foreign_partition_buckets(
+            &store,
+            &cfg.kvcat_meta_bucket,
+            &cfg.s3_bucket,
+            cfg.s3_timeout_ms,
+        )
+        .await
+        {
+            Ok(foreign) if !foreign.is_empty() => {
+                eprintln!(
+                    "kvs3-kvcat warning: isolating {} foreign bucket namespace partition(s) in {}: {:?}",
+                    foreign.len(),
+                    cfg.kvcat_meta_bucket,
+                    foreign
+                );
+                state
+                    .metrics
+                    .foreign_partitions_detected
+                    .store(foreign.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            Ok(_) => {}
+            Err(e) => eprintln!("kvs3-kvcat warning: foreign partition scan failed: {e}"),
+        }
+    }
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     // GC loop.
     {
         let st = state.clone();
+        let mut rx = shutdown_rx.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(5));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
-                interval.tick().await;
+                tokio::select! {
+                    _ = interval.tick() => {}
+                    _ = rx.changed() => {
+                        if *rx.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                }
                 let _ = gc::gc_tick(&st, real_now_ms()).await;
+            }
+        });
+    }
+    // Background independent verify worker (HEAD-first, bounded concurrency).
+    {
+        let st = state.clone();
+        let mut rx = shutdown_rx.clone();
+        let interval_ms = cfg.verify_interval_ms.max(50);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(interval_ms));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = interval.tick() => {}
+                    _ = rx.changed() => {
+                        if *rx.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+                let _ = gc::verify_pending_tombstones(&st, real_now_ms()).await;
+            }
+        });
+    }
+    // Background snapshot builder/cache warm loop.
+    {
+        let st = state.clone();
+        let mut rx = shutdown_rx.clone();
+        let interval_ms = cfg.snapshot_build_interval_ms.max(50);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(interval_ms));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = interval.tick() => {}
+                    _ = st.snapshot_notify.notified() => {}
+                    _ = rx.changed() => {
+                        if *rx.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+                let namespaces: Vec<String> =
+                    st.namespaces.read().unwrap().keys().cloned().collect();
+                for ns in namespaces {
+                    if st.ns_persist_failed(&ns) {
+                        continue;
+                    }
+                    if let Err(e) = st.refresh_snapshot_cache(&ns, real_now_ms()).await {
+                        eprintln!("snapshot build error for {ns}: {e}");
+                    }
+                }
             }
         });
     }
     // Persistence loop (5 min).
     {
         let st = state.clone();
+        let mut rx = shutdown_rx.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(300));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             interval.tick().await;
             loop {
-                interval.tick().await;
+                tokio::select! {
+                    _ = interval.tick() => {}
+                    _ = rx.changed() => {
+                        if *rx.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                }
                 let errs = snapshot::persist_all(&st, real_now_ms()).await;
                 for e in errs {
                     eprintln!("persist error: {e}");
@@ -136,10 +286,20 @@ async fn async_main() {
     // Write meter / DWPD calibration loop (60 s).
     {
         let st = state.clone();
+        let mut rx = shutdown_rx.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(60));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
-                interval.tick().await;
+                tokio::select! {
+                    _ = interval.tick() => {}
+                    _ = rx.changed() => {
+                        if *rx.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                }
                 let now = real_now_ms();
                 match dwpd::read_write_meter(&st.cfg).await {
                     Ok(total) => {
@@ -173,11 +333,21 @@ async fn async_main() {
     // Hourly reconcile loop.
     {
         let st = state.clone();
+        let mut rx = shutdown_rx.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(3600));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             interval.tick().await;
             loop {
-                interval.tick().await;
+                tokio::select! {
+                    _ = interval.tick() => {}
+                    _ = rx.changed() => {
+                        if *rx.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                }
                 let _ = reconcile::reconcile_all(&st, real_now_ms()).await;
             }
         });
@@ -200,5 +370,52 @@ async fn async_main() {
             println!("kvcat startup reconcile: {} namespace(s)", reconciled.len());
         });
     }
-    axum::serve(listener, app).await.expect("serve kvcat");
+    let shutdown = async {
+        #[cfg(unix)]
+        {
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(mut term) => {
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {}
+                        _ = term.recv() => {}
+                    }
+                }
+                Err(_) => {
+                    let _ = tokio::signal::ctrl_c().await;
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    };
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown)
+        .await
+        .expect("serve kvcat");
+    let _ = shutdown_tx.send(true);
+    let persist_timeout = Duration::from_secs(30);
+    match tokio::time::timeout(
+        persist_timeout,
+        snapshot::persist_all(&state, real_now_ms()),
+    )
+    .await
+    {
+        Ok(errs) => {
+            for e in errs {
+                eprintln!("shutdown persist error: {e}");
+            }
+        }
+        Err(_) => eprintln!(
+            "shutdown persist timed out after {}s",
+            persist_timeout.as_secs()
+        ),
+    }
+    let epoch_timeout = Duration::from_millis(cfg.s3_timeout_ms.max(1000) * 2);
+    match tokio::time::timeout(epoch_timeout, state.persist_epoch()).await {
+        Ok(Ok(epoch)) => println!("kvcat shutdown persisted epoch {epoch}"),
+        Ok(Err(e)) => eprintln!("shutdown epoch persist error: {e}"),
+        Err(_) => eprintln!("shutdown epoch persist timed out"),
+    }
 }

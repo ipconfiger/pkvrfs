@@ -175,7 +175,7 @@ cp -a deploy/docker/fixtures/. "$CTX/rootfs/opt/kvs3/fixtures/"
 cp deploy/docker/scripts/*.py "$CTX/scripts/"
 cp deploy/docker/Dockerfile "$CTX/Dockerfile"
 cp Cargo.toml Cargo.lock pyproject.toml "$CTX/src/"
-tar -C "$ROOT" --exclude='__pycache__' --exclude='*.pyc' -cf - crates python | tar -C "$CTX/src" -xf -
+tar -C "$ROOT" --exclude='__pycache__' --exclude='*.pyc' --exclude='*.so' --exclude='dist' --exclude='target' -cf - crates python | tar -C "$CTX/src" -xf -
 find "$CTX" -type d -name __pycache__ -prune -exec rm -rf {} +
 find "$CTX" -name '*.pyc' -delete
 

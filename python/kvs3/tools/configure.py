@@ -642,7 +642,7 @@ def derive_policy(layout: dict, fit: Optional[dict], *, calibration: Optional[di
         _warn(warnings, "WRITE_RATE_UNMEASURED", "write_policy.static_rate_bytes_s",
               "static write rate not measured; preserving base/default")
     max_pending = _nonneg_int(wp.get("max_pending_bytes", DEFAULT_MAX_PENDING), "write_policy.max_pending_bytes")
-    if max_pending < layout["row_bytes"]:
+    if 0 < max_pending < layout["row_bytes"]:
         _warn(warnings, "MAX_PENDING_BELOW_ROW", "write_policy.max_pending_bytes",
               "max_pending_bytes is smaller than one row")
     base_puts = _positive_int(io.get("max_inflight_puts", 3), "io.max_inflight_puts")
@@ -725,6 +725,14 @@ def _apply_infra_overrides(cfg: dict, tier: dict, ns: argparse.Namespace) -> Non
         tier["catalog_url"] = ns.catalog_url
     if ns.credentials_file is not None:
         tier["credentials_file"] = ns.credentials_file
+    if getattr(ns, "catalog_token_file", None) is not None:
+        tier["catalog_token_file"] = ns.catalog_token_file
+    if getattr(ns, "catalog_meta_bucket", None) is not None:
+        tier["catalog_meta_bucket"] = ns.catalog_meta_bucket
+    if getattr(ns, "weights_version_file", None) is not None:
+        tier.setdefault("namespace", {})["weights_version_file"] = ns.weights_version_file
+    if getattr(ns, "allow_unclaimed_writes", None) is not None:
+        tier.setdefault("write_policy", {})["allow_unclaimed_writes"] = bool(ns.allow_unclaimed_writes)
     io = tier.setdefault("io", {})
     if ns.fleet_size is not None:
         io["fleet_size"] = _positive_int(ns.fleet_size, "--fleet-size")
@@ -892,6 +900,7 @@ def apply_plan_to_config(cfg: dict, tier: dict, result: dict) -> dict:
     wp["min_store_prompt_tokens"] = policy["min_store_prompt_tokens"]
     wp["static_rate_bytes_s"] = policy["static_rate_bytes_s"]
     wp["max_pending_bytes"] = policy["max_pending_bytes"]
+    wp.setdefault("allow_unclaimed_writes", False)
     io = out_tier.setdefault("io", {})
     io["max_inflight_puts"] = policy["max_inflight_puts"]
     if _benchmark_signature(tier):
@@ -1238,6 +1247,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_plan.add_argument("--bucket", default=None)
     p_plan.add_argument("--endpoint", action="append", default=None)
     p_plan.add_argument("--catalog-url", default=None)
+    p_plan.add_argument("--catalog-token-file", default=None)
+    p_plan.add_argument("--catalog-meta-bucket", default=None)
+    p_plan.add_argument("--weights-version-file", default=None)
+    p_plan.add_argument("--allow-unclaimed-writes", action="store_true", default=None)
     p_plan.add_argument("--credentials-file", default=None)
     p_plan.add_argument("--cpu-list", default=None)
     p_plan.add_argument("--json", action="store_true")
@@ -1248,6 +1261,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_gen.add_argument("--bucket", default=None)
     p_gen.add_argument("--endpoint", action="append", default=None)
     p_gen.add_argument("--catalog-url", default=None)
+    p_gen.add_argument("--catalog-token-file", default=None)
+    p_gen.add_argument("--catalog-meta-bucket", default=None)
+    p_gen.add_argument("--weights-version-file", default=None)
+    p_gen.add_argument("--allow-unclaimed-writes", action="store_true", default=None)
     p_gen.add_argument("--credentials-file", default=None)
     p_gen.add_argument("--cpu-list", default=None)
     p_gen.add_argument("--out", required=True)

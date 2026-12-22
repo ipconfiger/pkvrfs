@@ -1,16 +1,18 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use kvs3_common::fuse16::Fuse16;
 use kvs3_common::ns::Descriptor;
 use kvs3_common::proto::*;
-use kvs3_common::s3::ObjectStore;
+use kvs3_common::s3::{ObjectStore, PutObjectResult, StoreError};
+use kvs3_common::snapfmt::encode_snapshot_binary;
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
 use crate::dwpd::{DwpdTracker, TokenBucket};
-use crate::shares::{jain, weighted_max_min};
+use crate::shares::{jain, read_demand_shares, weighted_max_min};
 
 pub const SHARE_TTL_MS: u64 = 5000;
 pub const HEARTBEAT_ACTIVE_MS: u64 = 5000;
@@ -84,6 +86,15 @@ pub struct Frontier {
     pub last_ms: u64,
 }
 
+#[derive(Debug, Clone)]
+pub struct SnapshotCache {
+    pub seq: u64,
+    pub snapshot: Arc<Snapshot>,
+    pub binary: Arc<Vec<u8>>,
+}
+
+pub type LeafKey = (u8, u64, String);
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NsState {
     pub objs: HashMap<String, Obj>,
@@ -101,6 +112,27 @@ pub struct NsState {
     pub read_enabled: bool,
     #[serde(default = "d_true")]
     pub write_enabled: bool,
+    // Incrementally maintained derived state (rebuilt on load, never persisted).
+    #[serde(skip)]
+    pub present_keys: BTreeSet<String>,
+    #[serde(skip)]
+    pub leaf_index: BTreeSet<LeafKey>,
+    #[serde(skip)]
+    pub due_index: BTreeSet<(u64, String)>,
+    #[serde(skip)]
+    pub present_count: u64,
+    #[serde(skip)]
+    pub tomb_count: u64,
+    /// Logical sum of len over Present objects.
+    #[serde(skip)]
+    pub present_bytes: u64,
+    /// Logical sum of len over Tomb objects.
+    #[serde(skip)]
+    pub tomb_bytes: u64,
+    #[serde(skip)]
+    pub log_capacity: usize,
+    #[serde(default)]
+    pub last_active_ms: u64,
 }
 
 impl Default for NsState {
@@ -118,31 +150,43 @@ impl Default for NsState {
             last_snapshot_adds: 0,
             read_enabled: true,
             write_enabled: true,
+            present_keys: BTreeSet::new(),
+            leaf_index: BTreeSet::new(),
+            due_index: BTreeSet::new(),
+            present_count: 0,
+            tomb_count: 0,
+            present_bytes: 0,
+            tomb_bytes: 0,
+            log_capacity: 8000,
+            last_active_ms: 0,
         }
     }
 }
 
 impl NsState {
+    pub fn touch(&mut self, now_ms: u64) {
+        if now_ms > self.last_active_ms {
+            self.last_active_ms = now_ms;
+        }
+    }
+
+    pub fn set_log_capacity(&mut self, cap: usize) {
+        self.log_capacity = cap.max(1);
+        while self.log.len() > self.log_capacity {
+            self.log.pop_front();
+        }
+    }
+
     pub fn present_keys(&self) -> Vec<String> {
-        self.objs
-            .iter()
-            .filter(|(_, o)| matches!(o.state, ObjState::Present))
-            .map(|(k, _)| k.clone())
-            .collect()
+        self.present_keys.iter().cloned().collect()
     }
 
     pub fn present_count(&self) -> u64 {
-        self.objs
-            .values()
-            .filter(|o| matches!(o.state, ObjState::Present))
-            .count() as u64
+        self.present_count
     }
 
     pub fn tombstone_count(&self) -> u64 {
-        self.objs
-            .values()
-            .filter(|o| matches!(o.state, ObjState::Tomb { .. }))
-            .count() as u64
+        self.tomb_count
     }
 
     pub fn ensure_filter(&mut self) {
@@ -155,11 +199,49 @@ impl NsState {
         }
     }
 
+    /// Recompute every derived counter/index from `objs` (startup/load path).
+    pub fn rebuild_indexes(&mut self) {
+        self.present_keys.clear();
+        self.leaf_index.clear();
+        self.due_index.clear();
+        self.present_count = 0;
+        self.tomb_count = 0;
+        self.present_bytes = 0;
+        self.tomb_bytes = 0;
+        let mut cc: HashMap<String, u32> = HashMap::new();
+        for (k, o) in &self.objs {
+            match o.state {
+                ObjState::Present => {
+                    self.present_count += 1;
+                    self.present_bytes = self.present_bytes.saturating_add(o.len as u64);
+                    self.present_keys.insert(k.clone());
+                    if !o.parent.is_empty() && o.parent != "-" {
+                        *cc.entry(o.parent.clone()).or_insert(0) += 1;
+                    }
+                }
+                ObjState::Tomb { at_ms } => {
+                    self.tomb_count += 1;
+                    self.tomb_bytes = self.tomb_bytes.saturating_add(o.len as u64);
+                    self.due_index.insert((at_ms, k.clone()));
+                }
+            }
+        }
+        self.child_count = cc;
+        for (k, o) in &self.objs {
+            if matches!(o.state, ObjState::Present)
+                && self.child_count.get(k).copied().unwrap_or(0) == 0
+            {
+                self.leaf_index
+                    .insert((o.class.order(), o.t_access, k.clone()));
+            }
+        }
+    }
+
     pub fn rebuild_snapshot(&mut self, ns: &str, now_ms: u64) -> Result<Snapshot, String> {
         let mut keys: Vec<Vec<u8>> = self
-            .present_keys()
-            .into_iter()
-            .map(|k| k.into_bytes())
+            .present_keys
+            .iter()
+            .map(|k| k.as_bytes().to_vec())
             .collect();
         keys.sort();
         let filter = Fuse16::build(&keys).map_err(|e| e.to_string())?;
@@ -180,17 +262,9 @@ impl NsState {
         self.seq += 1;
         let seq = self.seq;
         let added = adds.len() as u64;
-        if !adds.is_empty() || !removes.is_empty() {
-            self.log.push_back(Delta { seq, adds, removes });
-        } else {
-            // Still advance seq but store a marker delta so delta since works.
-            self.log.push_back(Delta {
-                seq,
-                adds: vec![],
-                removes: vec![],
-            });
-        }
-        while self.log.len() > 8000 {
+        self.log.push_back(Delta { seq, adds, removes });
+        let cap = self.log_capacity.max(1);
+        while self.log.len() > cap {
             self.log.pop_front();
         }
         self.last_snapshot_adds = self.last_snapshot_adds.saturating_add(added);
@@ -207,40 +281,171 @@ impl NsState {
         }
     }
 
-    pub fn tombstone(&mut self, key: &str, now_ms: u64) -> bool {
-        let Some(obj) = self.objs.get_mut(key) else {
-            return false;
-        };
-        if !matches!(obj.state, ObjState::Present) {
-            return false;
-        }
-        let parent = obj.parent.clone();
-        obj.state = ObjState::Tomb { at_ms: now_ms };
-        if !parent.is_empty() && parent != "-" {
-            let mut remove = false;
-            if let Some(c) = self.child_count.get_mut(&parent) {
-                if *c > 0 {
-                    *c -= 1;
-                }
-                remove = *c == 0;
-            }
-            if remove {
-                self.child_count.remove(&parent);
+    fn remove_leaf_for(&mut self, key: &str) {
+        if let Some(o) = self.objs.get(key) {
+            if matches!(o.state, ObjState::Present) {
+                self.leaf_index
+                    .remove(&(o.class.order(), o.t_access, key.to_string()));
             }
         }
-        self.append_delta(vec![], vec![key.to_string()]);
-        true
     }
 
-    pub fn purge(&mut self, key: &str) -> bool {
-        if self.objs.remove(key).is_some() {
-            self.child_count.remove(key);
-            self.claims.remove(key);
+    fn maybe_add_leaf_for(&mut self, key: &str) {
+        let is_leaf = self.child_count.get(key).copied().unwrap_or(0) == 0;
+        if !is_leaf {
+            return;
+        }
+        if let Some(o) = self.objs.get(key) {
+            if matches!(o.state, ObjState::Present) {
+                self.leaf_index
+                    .insert((o.class.order(), o.t_access, key.to_string()));
+            }
+        }
+    }
+
+    fn parent_inc(&mut self, parent: &str) {
+        if parent.is_empty() || parent == "-" {
+            return;
+        }
+        let prev = self.child_count.get(parent).copied().unwrap_or(0);
+        if prev == 0 {
+            if let Some(p) = self.objs.get(parent) {
+                if matches!(p.state, ObjState::Present) {
+                    self.leaf_index
+                        .remove(&(p.class.order(), p.t_access, parent.to_string()));
+                }
+            }
+        }
+        let entry = self.child_count.entry(parent.to_string()).or_insert(0);
+        *entry = entry.saturating_add(1);
+    }
+
+    fn parent_dec(&mut self, parent: &str) {
+        if parent.is_empty() || parent == "-" {
+            return;
+        }
+        let mut now_zero = false;
+        if let Some(c) = self.child_count.get_mut(parent) {
+            if *c > 0 {
+                *c -= 1;
+            }
+            now_zero = *c == 0;
+        }
+        if now_zero {
+            self.child_count.remove(parent);
+            if let Some(p) = self.objs.get(parent) {
+                if matches!(p.state, ObjState::Present) {
+                    self.leaf_index
+                        .insert((p.class.order(), p.t_access, parent.to_string()));
+                }
+            }
+        }
+    }
+
+    /// Apply a tombstone without emitting a delta; returns the object length.
+    pub fn apply_tombstone(&mut self, key: &str, now_ms: u64) -> Option<u32> {
+        let (parent, len) = {
+            let obj = self.objs.get(key)?;
+            if !matches!(obj.state, ObjState::Present) {
+                return None;
+            }
+            (obj.parent.clone(), obj.len)
+        };
+        self.remove_leaf_for(key);
+        if let Some(obj) = self.objs.get_mut(key) {
+            obj.state = ObjState::Tomb { at_ms: now_ms };
+        }
+        self.present_count = self.present_count.saturating_sub(1);
+        self.present_bytes = self.present_bytes.saturating_sub(len as u64);
+        self.tomb_count += 1;
+        self.tomb_bytes = self.tomb_bytes.saturating_add(len as u64);
+        self.present_keys.remove(key);
+        self.due_index.insert((now_ms, key.to_string()));
+        self.parent_dec(&parent);
+        self.touch(now_ms);
+        Some(len)
+    }
+
+    pub fn tombstone(&mut self, key: &str, now_ms: u64) -> bool {
+        if self.apply_tombstone(key, now_ms).is_some() {
             self.append_delta(vec![], vec![key.to_string()]);
             true
         } else {
             false
         }
+    }
+
+    /// Tombstone a batch and emit a single delta with all removals.
+    pub fn tombstone_batch(&mut self, keys: &[String], now_ms: u64) -> Vec<String> {
+        let mut removed = Vec::new();
+        for key in keys {
+            if self.apply_tombstone(key, now_ms).is_some() {
+                removed.push(key.clone());
+            }
+        }
+        if !removed.is_empty() {
+            self.append_delta(vec![], removed.clone());
+        }
+        removed
+    }
+
+    pub fn purge(&mut self, key: &str) -> bool {
+        let Some(obj) = self.objs.remove(key) else {
+            return false;
+        };
+        match obj.state {
+            ObjState::Present => {
+                self.remove_leaf_for_existing(key, &obj);
+                self.present_keys.remove(key);
+                self.present_count = self.present_count.saturating_sub(1);
+                self.present_bytes = self.present_bytes.saturating_sub(obj.len as u64);
+                self.parent_dec(&obj.parent);
+            }
+            ObjState::Tomb { at_ms } => {
+                self.due_index.remove(&(at_ms, key.to_string()));
+                self.tomb_count = self.tomb_count.saturating_sub(1);
+                self.tomb_bytes = self.tomb_bytes.saturating_sub(obj.len as u64);
+            }
+        }
+        // Keep child_count[key] if present children still point at this key;
+        // leaf semantics depend on present children regardless of parent state.
+        if self.child_count.get(key).copied().unwrap_or(0) == 0 {
+            self.child_count.remove(key);
+        }
+        self.claims.remove(key);
+        // Deliberately no delta append: tombstone already broadcast the remove.
+        true
+    }
+
+    fn remove_leaf_for_existing(&mut self, key: &str, obj: &Obj) {
+        self.leaf_index
+            .remove(&(obj.class.order(), obj.t_access, key.to_string()));
+    }
+
+    /// Insert a synthetic tombstone (reconcile invalid orphan) without a parent.
+    pub fn insert_orphan_tomb(&mut self, key: &str, now_ms: u64) -> bool {
+        if self.objs.contains_key(key) {
+            return false;
+        }
+        self.objs.insert(
+            key.to_string(),
+            Obj {
+                len: 0,
+                pos: 0,
+                parent: "-".into(),
+                class: Class::Auto,
+                xxh3: String::new(),
+                t_store: now_ms,
+                t_access: now_ms,
+                hits: 0,
+                state: ObjState::Tomb { at_ms: now_ms },
+            },
+        );
+        self.tomb_count += 1;
+        self.due_index.insert((now_ms, key.to_string()));
+        self.touch(now_ms);
+        self.append_delta(vec![], vec![key.to_string()]);
+        true
     }
 
     pub fn insert_present(&mut self, key: &str, meta: &ObjMeta, now_ms: u64, t_store: u64) -> bool {
@@ -262,36 +467,73 @@ impl NsState {
             hits: 0,
             state: ObjState::Present,
         };
-        if let Some(old) = existing {
-            if matches!(old.state, ObjState::Present) {
-                if old.xxh3 == new_obj.xxh3 && old.len == new_obj.len {
-                    return false;
-                }
-                if old.parent != new_obj.parent {
-                    if !old.parent.is_empty() && old.parent != "-" {
-                        if let Some(c) = self.child_count.get_mut(&old.parent) {
-                            if *c > 0 {
-                                *c -= 1;
-                            }
-                        }
+        match existing {
+            Some(old) => {
+                if matches!(old.state, ObjState::Present) {
+                    if old.xxh3 == new_obj.xxh3 && old.len == new_obj.len {
+                        return false;
                     }
-                    if !parent.is_empty() && parent != "-" {
-                        *self.child_count.entry(parent.clone()).or_insert(0) += 1;
+                    self.leaf_index
+                        .remove(&(old.class.order(), old.t_access, key.to_string()));
+                    self.present_bytes = self
+                        .present_bytes
+                        .saturating_sub(old.len as u64)
+                        .saturating_add(new_obj.len as u64);
+                    if old.parent != new_obj.parent {
+                        self.parent_dec(&old.parent);
+                        self.parent_inc(&new_obj.parent);
                     }
-                }
-            } else {
-                // Re-publishing over a tombstone (re-write after GC).
-                if !parent.is_empty() && parent != "-" {
-                    *self.child_count.entry(parent.clone()).or_insert(0) += 1;
+                    self.objs.insert(key.to_string(), new_obj.clone());
+                    self.sync_leaf_for(key, now_ms);
+                    let meta_out = Self::add_obj_meta(&new_obj, key);
+                    self.append_delta(vec![meta_out], vec![]);
+                    true
+                } else {
+                    // Re-publishing over a tombstone (re-write after GC).
+                    if let ObjState::Tomb { at_ms } = old.state {
+                        self.due_index.remove(&(at_ms, key.to_string()));
+                        self.tomb_count = self.tomb_count.saturating_sub(1);
+                        self.tomb_bytes = self.tomb_bytes.saturating_sub(old.len as u64);
+                    }
+                    self.present_count += 1;
+                    self.present_bytes = self.present_bytes.saturating_add(new_obj.len as u64);
+                    self.present_keys.insert(key.to_string());
+                    self.parent_inc(&new_obj.parent);
+                    self.objs.insert(key.to_string(), new_obj.clone());
+                    self.sync_leaf_for(key, now_ms);
+                    let meta_out = Self::add_obj_meta(&new_obj, key);
+                    self.append_delta(vec![meta_out], vec![]);
+                    true
                 }
             }
-        } else if !parent.is_empty() && parent != "-" {
-            *self.child_count.entry(parent.clone()).or_insert(0) += 1;
+            None => {
+                self.present_count += 1;
+                self.present_bytes = self.present_bytes.saturating_add(new_obj.len as u64);
+                self.present_keys.insert(key.to_string());
+                self.parent_inc(&new_obj.parent);
+                self.objs.insert(key.to_string(), new_obj.clone());
+                self.sync_leaf_for(key, now_ms);
+                let meta_out = Self::add_obj_meta(&new_obj, key);
+                self.append_delta(vec![meta_out], vec![]);
+                true
+            }
         }
-        self.objs.insert(key.to_string(), new_obj.clone());
-        let meta_out = Self::add_obj_meta(&new_obj, key);
-        self.append_delta(vec![meta_out], vec![]);
-        true
+    }
+
+    fn sync_leaf_for(&mut self, key: &str, now_ms: u64) {
+        self.touch(now_ms);
+        if let Some(o) = self.objs.get(key) {
+            if !matches!(o.state, ObjState::Present) {
+                return;
+            }
+            if self.child_count.get(key).copied().unwrap_or(0) == 0 {
+                self.leaf_index
+                    .insert((o.class.order(), o.t_access, key.to_string()));
+            } else {
+                self.leaf_index
+                    .remove(&(o.class.order(), o.t_access, key.to_string()));
+            }
+        }
     }
 }
 
@@ -302,6 +544,8 @@ pub struct Instance {
     pub epoch: Option<u64>,
     pub last_heartbeat_ms: u64,
     pub read_demand: f64,
+    #[serde(default)]
+    pub read_demand_ema: f64,
     pub write_demand: f64,
     pub read_weight: f64,
     pub write_weight: f64,
@@ -321,6 +565,7 @@ impl Instance {
             epoch: None,
             last_heartbeat_ms: 0,
             read_demand: 0.0,
+            read_demand_ema: 0.0,
             write_demand: 0.0,
             read_weight: 1.0,
             write_weight: 1.0,
@@ -353,9 +598,22 @@ pub struct Metrics {
     pub verify_rejected_total: AtomicU64,
     pub verify_errors_total: AtomicU64,
     pub verify_queue_dropped_total: AtomicU64,
+    pub persisted_load_errors_total: AtomicU64,
+    pub namespaces_reclaimed_total: AtomicU64,
+    pub namespaces: AtomicU64,
+    pub foreign_partitions_detected: AtomicU64,
+    pub usage_drop_stall_total: AtomicU64,
 }
 
 impl Metrics {
+    pub fn record_window(v: &mut Vec<f64>, val: f64) {
+        v.push(val);
+        if v.len() > 1024 {
+            let excess = v.len() - 1024;
+            v.drain(0..excess);
+        }
+    }
+
     pub fn prometheus(&self) -> String {
         let mut out = String::new();
         let add = |out: &mut String, name: &str, kind: &str, val: f64| {
@@ -452,6 +710,36 @@ impl Metrics {
             "counter",
             self.verify_queue_dropped_total.load(Ordering::Relaxed) as f64,
         );
+        add(
+            &mut out,
+            "persisted_load_errors_total",
+            "counter",
+            self.persisted_load_errors_total.load(Ordering::Relaxed) as f64,
+        );
+        add(
+            &mut out,
+            "namespaces_reclaimed_total",
+            "counter",
+            self.namespaces_reclaimed_total.load(Ordering::Relaxed) as f64,
+        );
+        add(
+            &mut out,
+            "namespaces",
+            "gauge",
+            self.namespaces.load(Ordering::Relaxed) as f64,
+        );
+        add(
+            &mut out,
+            "foreign_partitions_detected",
+            "gauge",
+            self.foreign_partitions_detected.load(Ordering::Relaxed) as f64,
+        );
+        add(
+            &mut out,
+            "usage_drop_stall_total",
+            "counter",
+            self.usage_drop_stall_total.load(Ordering::Relaxed) as f64,
+        );
         {
             let v = self.snapshot_build_seconds.lock().unwrap();
             out.push_str("# TYPE kvs3_kvcat_snapshot_build_seconds histogram\n");
@@ -488,11 +776,18 @@ pub struct PendingVerify {
     pub attempts: u32,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct TrashEntry {
+    pub purge_at_ms: u64,
+    pub phys_bytes: f64,
+}
+
 pub struct KvcatState {
     pub cfg: Config,
     pub namespaces: RwLock<HashMap<String, NsState>>,
     pub instances: RwLock<HashMap<String, Instance>>,
     pub epoch: AtomicU64,
+    pub epoch_generation: Mutex<String>,
     pub epoch_bump_lock: tokio::sync::Mutex<()>,
     pub pending_verify: Mutex<HashMap<(String, String), PendingVerify>>,
     pub metrics: Metrics,
@@ -501,6 +796,12 @@ pub struct KvcatState {
     pub write_bucket: Mutex<TokenBucket>,
     pub mock_usage_override: Mutex<Option<f64>>,
     pub mock_write_override: Mutex<Option<u64>>,
+    pub failed_namespaces: Mutex<HashMap<String, String>>,
+    pub snapshot_caches: Mutex<HashMap<String, SnapshotCache>>,
+    pub snapshot_notify: tokio::sync::Notify,
+    pub gc_evicting: std::sync::atomic::AtomicBool,
+    pub trash_pending: Mutex<VecDeque<TrashEntry>>,
+    pub last_usage: Mutex<Option<f64>>,
 }
 
 pub fn real_now_ms() -> u64 {
@@ -514,11 +815,17 @@ impl KvcatState {
     pub fn new(cfg: Config, store: Option<Arc<dyn ObjectStore>>) -> Self {
         let now = real_now_ms();
         let bucket = TokenBucket::new(cfg.w_avg(), cfg.write_burst_bytes as f64, now);
+        let gen = format!(
+            "{:016x}{:08x}",
+            now ^ ((std::process::id() as u64) << 32) ^ (&cfg as *const _ as u64),
+            (now as u32).rotate_left(7)
+        );
         Self {
             cfg,
             namespaces: RwLock::new(HashMap::new()),
             instances: RwLock::new(HashMap::new()),
             epoch: AtomicU64::new(0),
+            epoch_generation: Mutex::new(gen),
             epoch_bump_lock: tokio::sync::Mutex::new(()),
             pending_verify: Mutex::new(HashMap::new()),
             metrics: Metrics::default(),
@@ -527,6 +834,12 @@ impl KvcatState {
             write_bucket: Mutex::new(bucket),
             mock_usage_override: Mutex::new(None),
             mock_write_override: Mutex::new(None),
+            failed_namespaces: Mutex::new(HashMap::new()),
+            snapshot_caches: Mutex::new(HashMap::new()),
+            snapshot_notify: tokio::sync::Notify::new(),
+            gc_evicting: std::sync::atomic::AtomicBool::new(false),
+            trash_pending: Mutex::new(VecDeque::new()),
+            last_usage: Mutex::new(None),
         }
     }
 
@@ -535,57 +848,217 @@ impl KvcatState {
             return;
         }
         let mut map = self.namespaces.write().unwrap();
-        map.entry(ns.to_string()).or_default();
+        let cap = self.cfg.delta_log_capacity.max(1);
+        map.entry(ns.to_string()).or_insert_with(|| {
+            let mut st = NsState::default();
+            st.set_log_capacity(cap);
+            st
+        });
+        self.metrics
+            .namespaces
+            .store(map.len() as u64, Ordering::Relaxed);
     }
 
-    pub fn snapshot(&self, ns: &str, now_ms: u64) -> Snapshot {
-        self.ensure_ns(ns);
+    pub async fn s3_timeout<F, T>(&self, fut: F) -> Result<T, StoreError>
+    where
+        F: std::future::Future<Output = Result<T, StoreError>>,
+    {
+        let ms = self.cfg.s3_timeout_ms.max(1);
+        match tokio::time::timeout(std::time::Duration::from_millis(ms), fut).await {
+            Ok(r) => r,
+            Err(_) => Err(StoreError::Timeout(format!(
+                "kvcat s3 timeout after {ms}ms"
+            ))),
+        }
+    }
+
+    pub fn mark_ns_failed(&self, ns: &str, reason: &str) {
+        self.failed_namespaces
+            .lock()
+            .unwrap()
+            .insert(ns.to_string(), reason.to_string());
+        self.metrics
+            .persisted_load_errors_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn clear_ns_failed(&self, ns: &str) {
+        self.failed_namespaces.lock().unwrap().remove(ns);
+    }
+
+    pub fn ns_persist_failed(&self, ns: &str) -> bool {
+        self.failed_namespaces.lock().unwrap().contains_key(ns)
+    }
+
+    /// Snapshot cache for a namespace (fast path clones an Arc under a short lock).
+    pub fn snapshot_cache_hit(&self, ns: &str) -> Option<SnapshotCache> {
+        let seq = {
+            let map = self.namespaces.read().unwrap();
+            map.get(ns).map(|st| st.seq)?
+        };
+        let caches = self.snapshot_caches.lock().unwrap();
+        let c = caches.get(ns)?;
+        if c.seq == seq {
+            Some(c.clone())
+        } else {
+            None
+        }
+    }
+
+    async fn gather_present_keys(&self, ns: &str, seq: u64) -> Result<Vec<Vec<u8>>, String> {
+        const BATCH: usize = 4096;
+        let mut keys: Vec<Vec<u8>> = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let (batch, more) = {
+                let map = self.namespaces.read().unwrap();
+                let Some(st) = map.get(ns) else {
+                    return Err("changed".into());
+                };
+                if st.seq != seq {
+                    return Err("changed".into());
+                }
+                let mut batch: Vec<(String, Vec<u8>)> = Vec::with_capacity(BATCH);
+                let mut last: Option<String> = None;
+                let mut count = 0usize;
+                if let Some(cur) = cursor.clone() {
+                    for k in st
+                        .present_keys
+                        .range((Bound::Excluded(cur), Bound::Unbounded))
+                    {
+                        batch.push((k.clone(), k.as_bytes().to_vec()));
+                        last = Some(k.clone());
+                        count += 1;
+                        if count >= BATCH {
+                            break;
+                        }
+                    }
+                } else {
+                    for k in st.present_keys.iter() {
+                        batch.push((k.clone(), k.as_bytes().to_vec()));
+                        last = Some(k.clone());
+                        count += 1;
+                        if count >= BATCH {
+                            break;
+                        }
+                    }
+                }
+                (batch, (last, count == BATCH))
+            };
+            let (last, more) = more;
+            for (_, bytes) in batch {
+                keys.push(bytes);
+            }
+            if !more {
+                break;
+            }
+            cursor = last;
+            tokio::task::yield_now().await;
+        }
         {
             let map = self.namespaces.read().unwrap();
-            if let Some(st) = map.get(ns) {
-                if let Some(s) = &st.snapshot {
-                    if s.seq == st.seq {
-                        return s.clone();
+            if map.get(ns).map(|st| st.seq) != Some(seq) {
+                return Err("changed".into());
+            }
+        }
+        Ok(keys)
+    }
+
+    /// Build and cache the binary snapshot for `ns`. Building happens outside
+    /// the namespaces lock (keys are copied in short batches), so writers are
+    /// never blocked for an O(N) scan.
+    pub async fn build_snapshot_cached(
+        &self,
+        ns: &str,
+        now_ms: u64,
+    ) -> Result<SnapshotCache, String> {
+        self.ensure_ns(ns);
+        for _ in 0..4 {
+            if let Some(c) = self.snapshot_cache_hit(ns) {
+                return Ok(c);
+            }
+            let seq = {
+                let map = self.namespaces.read().unwrap();
+                let st = map.get(ns).ok_or_else(|| format!("unknown ns {ns}"))?;
+                st.seq
+            };
+            let keys = match self.gather_present_keys(ns, seq).await {
+                Ok(k) => k,
+                Err(e) if e == "changed" => continue,
+                Err(e) => return Err(e),
+            };
+            let t0 = std::time::Instant::now();
+            let filter = Fuse16::build(&keys).ok();
+            let snap = Snapshot {
+                ns: ns.to_string(),
+                seq,
+                keys: keys.len() as u64,
+                filter: filter.as_ref().map(|f| f.to_snapshot()),
+                built_at_ms: now_ms,
+            };
+            let binary = Arc::new(encode_snapshot_binary(&snap)?);
+            let snapshot = Arc::new(snap);
+            let current_seq = {
+                let map = self.namespaces.read().unwrap();
+                map.get(ns).map(|st| st.seq)
+            };
+            if current_seq != Some(seq) {
+                continue;
+            }
+            let cache = SnapshotCache {
+                seq,
+                snapshot: snapshot.clone(),
+                binary,
+            };
+            {
+                let mut caches = self.snapshot_caches.lock().unwrap();
+                caches.insert(ns.to_string(), cache.clone());
+            }
+            {
+                let mut map = self.namespaces.write().unwrap();
+                if let Some(st) = map.get_mut(ns) {
+                    if st.seq == seq {
+                        // Only move the filter handle; cloning the full Snapshot
+                        // (base64 fingerprints) here would hold the write lock O(N).
+                        st.filter = filter;
+                        st.last_snapshot_adds = 0;
                     }
                 }
             }
+            Self::record_snapshot_metric(&self.metrics, t0.elapsed().as_secs_f64());
+            return Ok(cache);
         }
-        let (seq, keys) = {
-            let map = self.namespaces.read().unwrap();
-            let st = map.get(ns).unwrap();
-            let mut keys: Vec<Vec<u8>> = st
-                .present_keys()
-                .into_iter()
-                .map(|k| k.into_bytes())
-                .collect();
-            keys.sort();
-            (st.seq, keys)
-        };
-        let t0 = std::time::Instant::now();
-        let filter = Fuse16::build(&keys).ok();
-        let snap = Snapshot {
-            ns: ns.to_string(),
-            seq,
-            keys: keys.len() as u64,
-            filter: filter.as_ref().map(|f| f.to_snapshot()),
-            built_at_ms: now_ms,
-        };
-        {
-            let mut map = self.namespaces.write().unwrap();
-            if let Some(st) = map.get_mut(ns) {
-                if st.seq == seq {
-                    st.snapshot = Some(snap.clone());
-                    st.filter = filter;
-                    st.last_snapshot_adds = 0;
-                }
-            }
+        Err(format!("snapshot build for {ns} kept racing with writes"))
+    }
+
+    fn record_snapshot_metric(metrics: &Metrics, secs: f64) {
+        let mut v = metrics.snapshot_build_seconds.lock().unwrap();
+        Metrics::record_window(&mut v, secs);
+    }
+
+    pub async fn refresh_snapshot_cache(&self, ns: &str, now_ms: u64) -> Result<u64, String> {
+        if let Some(c) = self.snapshot_cache_hit(ns) {
+            return Ok(c.seq);
         }
-        self.metrics
-            .snapshot_build_seconds
-            .lock()
-            .unwrap()
-            .push(t0.elapsed().as_secs_f64());
-        snap
+        Ok(self.build_snapshot_cached(ns, now_ms).await?.seq)
+    }
+
+    pub async fn snapshot_binary(&self, ns: &str, now_ms: u64) -> Result<Arc<Vec<u8>>, String> {
+        self.ensure_ns(ns);
+        if let Some(c) = self.snapshot_cache_hit(ns) {
+            return Ok(c.binary);
+        }
+        Ok(self.build_snapshot_cached(ns, now_ms).await?.binary)
+    }
+
+    pub async fn snapshot_json(&self, ns: &str, now_ms: u64) -> Result<Vec<u8>, String> {
+        self.ensure_ns(ns);
+        let cache = if let Some(c) = self.snapshot_cache_hit(ns) {
+            c
+        } else {
+            self.build_snapshot_cached(ns, now_ms).await?
+        };
+        serde_json::to_vec(&*cache.snapshot).map_err(|e| e.to_string())
     }
 
     pub fn delta(&self, ns: &str, since: u64) -> Result<Delta, TooFarBehind> {
@@ -639,6 +1112,7 @@ impl KvcatState {
         let mut map = self.namespaces.write().unwrap();
         let st = map.get_mut(ns).unwrap();
         let ttl_ms = ttl_s.max(1) * 1000;
+        st.touch(now_ms);
         let mut results = Vec::with_capacity(keys.len());
         for key in keys {
             let state_verdict = st.objs.get(key).map(|o| match o.state {
@@ -693,6 +1167,10 @@ impl KvcatState {
                 skipped += 1;
             }
         }
+        st.touch(now_ms);
+        if published > 0 {
+            self.snapshot_notify.notify_waiters();
+        }
         (published, skipped)
     }
 
@@ -704,16 +1182,35 @@ impl KvcatState {
         {
             let mut map = self.namespaces.write().unwrap();
             let st = map.get_mut(ns).unwrap();
+            let grace_ms = self.cfg.grace_s.saturating_mul(1000);
             for key in &req.access {
+                let mut old_leaf: Option<LeafKey> = None;
+                let mut tomb_update: Option<(u64, u64)> = None;
                 if let Some(o) = st.objs.get_mut(key) {
+                    if matches!(o.state, ObjState::Present) {
+                        old_leaf = Some((o.class.order(), o.t_access, key.clone()));
+                    }
                     o.t_access = now_ms;
                     o.hits = o.hits.saturating_add(1);
                     if let ObjState::Tomb { at_ms } = o.state {
                         // An access during the grace period postpones deletion.
-                        if now_ms >= at_ms && now_ms - at_ms < self.cfg.grace_s * 1000 {
+                        if now_ms >= at_ms && now_ms - at_ms < grace_ms {
                             o.state = ObjState::Tomb { at_ms: now_ms };
+                            tomb_update = Some((at_ms, now_ms));
                         }
                     }
+                }
+                if let Some(old) = old_leaf {
+                    if st.child_count.get(key).copied().unwrap_or(0) == 0 {
+                        st.leaf_index.remove(&old);
+                        if let Some(o) = st.objs.get(key) {
+                            st.leaf_index.insert((o.class.order(), now_ms, key.clone()));
+                        }
+                    }
+                }
+                if let Some((old_at, new_at)) = tomb_update {
+                    st.due_index.remove(&(old_at, key.clone()));
+                    st.due_index.insert((new_at, key.clone()));
                 }
             }
             let mut to_remove: Vec<String> = Vec::new();
@@ -733,6 +1230,7 @@ impl KvcatState {
             for k in to_remove {
                 st.tombstone(&k, now_ms);
             }
+            st.touch(now_ms);
             // Prune expired frontier entries.
             st.frontier
                 .retain(|_, f| now_ms.saturating_sub(f.last_ms) <= FRONTIER_TTL_MS);
@@ -748,6 +1246,7 @@ impl KvcatState {
                 });
             }
         }
+        self.snapshot_notify.notify_waiters();
         if verify && !to_verify.is_empty() {
             let mut q = self.pending_verify.lock().unwrap();
             for (key, corrupt, reason) in to_verify {
@@ -797,6 +1296,19 @@ impl KvcatState {
                 fields: vec!["ns_id".into()],
             };
         }
+        if let Some(bucket) = descriptor
+            .fields
+            .get("bucket")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            if bucket != self.cfg.s3_bucket {
+                return RegisterResponse {
+                    status: "mismatch".into(),
+                    fields: vec!["bucket".into()],
+                };
+            }
+        }
         match &mut st.descriptor {
             None => {
                 st.descriptor = Some(descriptor.clone());
@@ -808,6 +1320,11 @@ impl KvcatState {
             Some(existing) => {
                 let diff = existing.diff_fields(descriptor);
                 if !diff.is_empty() {
+                    if diff.iter().any(|f| f == "none_hash_fp") {
+                        eprintln!(
+                            "kvs3-kvcat warning: none_hash_fp mismatch for ns {ns} (instance {_instance}); rejecting registration and marking unexpected miss_only"
+                        );
+                    }
                     return RegisterResponse {
                         status: "mismatch".into(),
                         fields: diff,
@@ -846,9 +1363,12 @@ impl KvcatState {
         let link = self.cfg.link_bytes_per_s as f64;
         let static_cap = self.cfg.write_static_rate_bytes_s as f64;
         let ns_flags = {
-            let map = self.namespaces.read().unwrap();
-            map.get(&ns)
-                .map(|s| (s.read_enabled, s.write_enabled))
+            let mut map = self.namespaces.write().unwrap();
+            map.get_mut(&ns)
+                .map(|s| {
+                    s.touch(now_ms);
+                    (s.read_enabled, s.write_enabled)
+                })
                 .unwrap_or((true, true))
         };
         let mut inst_map = self.instances.write().unwrap();
@@ -860,7 +1380,13 @@ impl KvcatState {
         inst.ns = ns.clone();
         inst.epoch = req.epoch;
         inst.last_heartbeat_ms = now_ms;
-        inst.read_demand = req.read_demand_bytes_per_s.max(0.0);
+        let demand = req.read_demand_bytes_per_s.max(0.0);
+        inst.read_demand = demand;
+        inst.read_demand_ema = if inst.read_demand_ema <= 0.0 {
+            demand
+        } else {
+            0.3 * demand + 0.7 * inst.read_demand_ema
+        };
         inst.write_demand = req.write_demand_bytes_per_s.max(0.0);
         inst.read_weight = req.read_weight.max(0.0);
         inst.write_weight = req.write_weight.max(0.0);
@@ -880,6 +1406,10 @@ impl KvcatState {
             .store(active_ids.len() as u64, Ordering::Relaxed);
 
         let read_demands: Vec<f64> = active_ids.iter().map(|i| inst_map[i].read_demand).collect();
+        let read_emas: Vec<f64> = active_ids
+            .iter()
+            .map(|i| inst_map[i].read_demand_ema)
+            .collect();
         let read_weights: Vec<f64> = active_ids.iter().map(|i| inst_map[i].read_weight).collect();
         let write_demands: Vec<f64> = active_ids
             .iter()
@@ -889,7 +1419,7 @@ impl KvcatState {
             .iter()
             .map(|i| inst_map[i].write_weight)
             .collect();
-        let read_grants = weighted_max_min(&read_demands, &read_weights, link);
+        let read_grants = read_demand_shares(&read_demands, &read_emas, &read_weights, link, 0.1);
         let write_grants = weighted_max_min(&write_demands, &write_weights, write_rate);
         *self.metrics.jain_fairness.lock().unwrap() = jain(&read_grants);
         let expiry = now_ms + SHARE_TTL_MS;
@@ -905,6 +1435,10 @@ impl KvcatState {
             }
         }
         let inst = inst_map.get(id).unwrap().clone();
+        // Number of active instances in this ns (used by an idle engine to
+        // bootstrap its read admission before it has reported demand).
+        let active_readers = active_ids.len().max(1) as u64;
+        let generation = self.epoch_generation.lock().unwrap().clone();
         HeartbeatResponse {
             read_grant_bytes_per_s: inst.read_grant,
             write_grant_bytes_per_s: inst.write_grant,
@@ -913,6 +1447,9 @@ impl KvcatState {
             epoch: global_epoch,
             epoch_ok,
             share_ttl_s: 5,
+            generation,
+            read_link_bytes_per_s: link,
+            read_active_instances: active_readers,
         }
     }
 
@@ -944,81 +1481,226 @@ impl KvcatState {
         released
     }
 
+    pub fn epoch_key(&self) -> String {
+        format!("_epoch/{}.json", self.cfg.s3_bucket)
+    }
+
+    pub fn epoch_info(&self) -> (u64, String) {
+        (
+            self.epoch.load(Ordering::SeqCst),
+            self.epoch_generation.lock().unwrap().clone(),
+        )
+    }
+
+    pub fn descriptor_max_epoch(&self) -> u64 {
+        let map = self.namespaces.read().unwrap();
+        let mut max_epoch = 0u64;
+        for st in map.values() {
+            if let Some(d) = &st.descriptor {
+                if let Some(e) = d
+                    .fields
+                    .get("weights_epoch")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| s.strip_prefix("fenced:"))
+                    .and_then(|s| s.split(':').next())
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    max_epoch = max_epoch.max(e);
+                }
+            }
+        }
+        max_epoch
+    }
+
+    fn parse_epoch_doc(
+        &self,
+        body: &[u8],
+    ) -> Result<(u64, Option<String>, Option<String>), String> {
+        let v: serde_json::Value =
+            serde_json::from_slice(body).map_err(|e| format!("epoch json: {e}"))?;
+        if let Some(b) = v.get("bucket").and_then(|x| x.as_str()) {
+            if !b.is_empty() && b != self.cfg.s3_bucket {
+                return Err(format!(
+                    "epoch file belongs to bucket {b}, expected {}",
+                    self.cfg.s3_bucket
+                ));
+            }
+        }
+        let epoch = v.get("epoch").and_then(|x| x.as_u64()).unwrap_or(0);
+        let generation = v
+            .get("generation")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        let model_fp = v
+            .get("model_fp")
+            .and_then(|x| x.as_str())
+            .map(|s| s.to_string());
+        Ok((epoch, generation, model_fp))
+    }
+
+    async fn read_epoch_doc(
+        &self,
+    ) -> Result<(Option<(u64, Option<String>)>, Option<String>, bool), String> {
+        // Returns (parsed epoch+etag, generation, used_legacy_root)
+        let Some(store) = self.store.clone() else {
+            return Ok((None, None, false));
+        };
+        let key = self.epoch_key();
+        let resp = self
+            .s3_timeout(store.get(&self.cfg.kvcat_meta_bucket, &key))
+            .await
+            .map_err(|e| e.to_string())?;
+        let (resp, used_legacy) = if resp.status == 404 {
+            let legacy = self
+                .s3_timeout(store.get(&self.cfg.kvcat_meta_bucket, "_epoch.json"))
+                .await
+                .map_err(|e| e.to_string())?;
+            if legacy.status == 200 {
+                (legacy, true)
+            } else if legacy.status == 404 {
+                (legacy, false)
+            } else {
+                return Err(format!("epoch load status {}", legacy.status));
+            }
+        } else {
+            (resp, false)
+        };
+        if resp.status == 404 {
+            return Ok((None, None, used_legacy));
+        }
+        if resp.status != 200 {
+            return Err(format!("epoch load status {}", resp.status));
+        }
+        let etag = resp.headers.get("etag").cloned();
+        let (epoch, generation, _) = self.parse_epoch_doc(&resp.body)?;
+        if let Some(g) = generation {
+            *self.epoch_generation.lock().unwrap() = g.clone();
+        }
+        Ok((Some((epoch, etag)), None, used_legacy))
+    }
+
+    async fn conditional_put_epoch(
+        &self,
+        store: &Arc<dyn ObjectStore>,
+        epoch: u64,
+        if_match: Option<&str>,
+    ) -> Result<PutObjectResult, String> {
+        let generation = self.epoch_generation.lock().unwrap().clone();
+        let body = serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "epoch": epoch,
+            "generation": generation,
+            "bucket": self.cfg.s3_bucket,
+        }))
+        .map_err(|e| e.to_string())?;
+        self.s3_timeout(store.put_conditional(
+            &self.cfg.kvcat_meta_bucket,
+            &self.epoch_key(),
+            &body,
+            &Default::default(),
+            if_match,
+        ))
+        .await
+        .map_err(|e| e.to_string())
+    }
+
+    pub async fn persist_epoch(&self) -> Result<u64, String> {
+        let Some(store) = self.store.clone() else {
+            return Ok(self.epoch.load(Ordering::SeqCst));
+        };
+        for _ in 0..3 {
+            let (file, _, used_legacy) = self.read_epoch_doc().await?;
+            let current = self.epoch.load(Ordering::SeqCst);
+            let file_epoch = file.as_ref().map(|(e, _)| *e).unwrap_or(0);
+            let epoch = current.max(file_epoch);
+            self.epoch.store(epoch, Ordering::SeqCst);
+            let if_match = if used_legacy {
+                None
+            } else {
+                file.as_ref().and_then(|(_, et)| et.clone())
+            };
+            let put = self
+                .conditional_put_epoch(&store, epoch, if_match.as_deref())
+                .await?;
+            if put.status == 200 {
+                return Ok(epoch);
+            }
+            if put.status == 412 {
+                continue;
+            }
+            return Err(format!("epoch persist status {}", put.status));
+        }
+        Err("epoch persist conditional conflict".into())
+    }
+
     pub async fn load_epoch(&self) -> Result<u64, String> {
         let Some(store) = self.store.clone() else {
             return Ok(self.epoch.load(Ordering::SeqCst));
         };
-        let resp = store
-            .get(&self.cfg.kvcat_meta_bucket, "_epoch.json")
-            .await
-            .map_err(|e| e.to_string())?;
-        if resp.status == 200 {
-            let v: serde_json::Value =
-                serde_json::from_slice(&resp.body).map_err(|e| e.to_string())?;
-            let e = v.get("epoch").and_then(|x| x.as_u64()).unwrap_or(0);
-            self.epoch.store(e, Ordering::SeqCst);
-            return Ok(e);
-        }
-        if resp.status != 404 {
-            return Err(format!("epoch load status {}", resp.status));
-        }
-        // Old deployment without persisted epoch: derive from loaded fenced namespaces.
-        let mut max_epoch = 0u64;
-        {
-            let map = self.namespaces.read().unwrap();
-            for st in map.values() {
-                if let Some(d) = &st.descriptor {
-                    if let Some(e) = d
-                        .fields
-                        .get("weights_epoch")
-                        .and_then(|v| v.as_str())
-                        .and_then(|s| s.strip_prefix("fenced:"))
-                        .and_then(|s| s.parse::<u64>().ok())
-                    {
-                        max_epoch = max_epoch.max(e);
-                    }
+        for _ in 0..3 {
+            let (file, _, used_legacy) = self.read_epoch_doc().await?;
+            let descriptor_max = self.descriptor_max_epoch();
+            let current = self.epoch.load(Ordering::SeqCst);
+            let file_epoch = file.as_ref().map(|(e, _)| *e).unwrap_or(0);
+            // Strictly monotonic: never lower the in-memory epoch due to a
+            // rolled-back/old file.
+            let epoch = file_epoch.max(descriptor_max).max(current);
+            self.epoch.store(epoch, Ordering::SeqCst);
+            let need_write = used_legacy || file.is_none() || file_epoch < epoch;
+            if need_write {
+                let if_match = if used_legacy {
+                    None
+                } else {
+                    file.as_ref().and_then(|(_, et)| et.clone())
+                };
+                let put = self
+                    .conditional_put_epoch(&store, epoch, if_match.as_deref())
+                    .await?;
+                if put.status == 412 {
+                    continue;
+                }
+                if put.status != 200 {
+                    return Err(format!("epoch init put status {}", put.status));
                 }
             }
+            return Ok(epoch);
         }
-        self.epoch.store(max_epoch, Ordering::SeqCst);
-        let body = serde_json::to_vec(&serde_json::json!({"epoch": max_epoch}))
-            .map_err(|e| e.to_string())?;
-        let put = store
-            .put(
-                &self.cfg.kvcat_meta_bucket,
-                "_epoch.json",
-                &body,
-                &Default::default(),
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-        if put.status != 200 {
-            return Err(format!("epoch init put status {}", put.status));
-        }
-        Ok(max_epoch)
+        Err("epoch load conditional conflict".into())
     }
 
     pub async fn bump_epoch_persisted(&self) -> Result<u64, String> {
         let _g = self.epoch_bump_lock.lock().await;
-        let new = self.epoch.load(Ordering::SeqCst) + 1;
-        if let Some(store) = self.store.clone() {
-            let body = serde_json::to_vec(&serde_json::json!({"epoch": new}))
-                .map_err(|e| e.to_string())?;
-            let put = store
-                .put(
-                    &self.cfg.kvcat_meta_bucket,
-                    "_epoch.json",
-                    &body,
-                    &Default::default(),
-                )
-                .await
-                .map_err(|e| e.to_string())?;
-            if put.status != 200 {
-                return Err(format!("epoch persist status {}", put.status));
+        let Some(store) = self.store.clone() else {
+            let new = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+            return Ok(new);
+        };
+        for _ in 0..3 {
+            let (file, _, used_legacy) = self.read_epoch_doc().await?;
+            let current = self.epoch.load(Ordering::SeqCst);
+            let file_epoch = file.as_ref().map(|(e, _)| *e).unwrap_or(0);
+            let base = current.max(file_epoch);
+            let new = base + 1;
+            // Never write an epoch smaller than the file or in-memory value.
+            let if_match = if used_legacy {
+                None
+            } else {
+                file.as_ref().and_then(|(_, et)| et.clone())
+            };
+            let put = self
+                .conditional_put_epoch(&store, new, if_match.as_deref())
+                .await?;
+            if put.status == 200 {
+                self.epoch.store(new, Ordering::SeqCst);
+                return Ok(new);
             }
+            if put.status == 412 {
+                self.epoch.store(base, Ordering::SeqCst);
+                continue;
+            }
+            return Err(format!("epoch persist status {}", put.status));
         }
-        self.epoch.store(new, Ordering::SeqCst);
-        Ok(new)
+        Err("epoch bump conditional conflict".into())
     }
 
     pub fn bump_epoch_in_memory(&self) -> u64 {
@@ -1031,11 +1713,10 @@ impl KvcatState {
             return 0;
         };
         let keys = st.present_keys();
-        let mut n = 0;
-        for k in keys {
-            if st.tombstone(&k, now_ms) {
-                n += 1;
-            }
+        let n = st.tombstone_batch(&keys, now_ms).len() as u64;
+        drop(map);
+        if n > 0 {
+            self.snapshot_notify.notify_waiters();
         }
         n
     }
@@ -1391,25 +2072,34 @@ mod tests {
         );
     }
 
-    #[test]
-    fn snapshot_and_filter() {
+    #[tokio::test]
+    async fn snapshot_and_filter() {
         let s = state();
-        let empty = s.snapshot("n", 10);
-        assert_eq!(empty.seq, 0);
-        assert_eq!(empty.keys, 0);
-        assert!(empty.filter.is_some());
+        let empty = s.build_snapshot_cached("n", 10).await.unwrap();
+        assert_eq!(empty.snapshot.seq, 0);
+        assert_eq!(empty.snapshot.keys, 0);
+        assert!(empty.snapshot.filter.is_some());
         s.claim("n", "i", 60, &["k1".into(), "k2".into()], 0);
         s.publish("n", "i", &[meta("k1", "-"), meta("k2", "-")], 20);
-        let snap = s.snapshot("n", 30);
+        let cached = s.build_snapshot_cached("n", 30).await.unwrap();
+        let snap = &*cached.snapshot;
         assert_eq!(snap.keys, 2);
         assert_eq!(snap.seq, 2);
         let f = Fuse16::from_snapshot(snap.filter.as_ref().unwrap()).unwrap();
         assert!(f.contains(b"k1"));
         assert!(f.contains(b"k2"));
+        // Binary encoding decodes to the same snapshot.
+        let decoded = kvs3_common::snapfmt::decode_snapshot_bytes(&cached.binary).unwrap();
+        assert_eq!(decoded.seq, 2);
+        assert_eq!(decoded.keys, 2);
+        assert!(Arc::ptr_eq(
+            &cached.binary,
+            &s.snapshot_binary("n", 35).await.unwrap()
+        ));
         // Unchanged seq returns cached snapshot.
-        let snap2 = s.snapshot("n", 40);
-        assert_eq!(snap.built_at_ms, snap2.built_at_ms);
-        // Tombstone reduces next snapshot count.
+        let snap2 = s.build_snapshot_cached("n", 40).await.unwrap();
+        assert_eq!(snap.built_at_ms, snap2.snapshot.built_at_ms);
+        // Tombstone invalidates (new seq) and reduces next snapshot count.
         s.report(
             "n",
             &ReportRequest {
@@ -1421,14 +2111,19 @@ mod tests {
             },
             50,
         );
-        let snap3 = s.snapshot("n", 60);
-        assert_eq!(snap3.keys, 1);
-        assert!(Fuse16::from_snapshot(snap3.filter.as_ref().unwrap())
-            .unwrap()
-            .contains(b"k2"));
-        // Filter lazily restored from snapshot during delta-only state (ensure_filter).
+        let snap3 = s.build_snapshot_cached("n", 60).await.unwrap();
+        assert_eq!(snap3.snapshot.keys, 1);
+        assert_eq!(snap3.snapshot.seq, 3);
+        assert!(
+            Fuse16::from_snapshot(snap3.snapshot.filter.as_ref().unwrap())
+                .unwrap()
+                .contains(b"k2")
+        );
+        // Filter lazily restored from a persisted snapshot (ensure_filter).
         let mut map = s.namespaces.write().unwrap();
         let ns = map.get_mut("n").unwrap();
+        assert!(ns.filter.is_some());
+        ns.snapshot = Some((*snap3.snapshot).clone());
         ns.filter = None;
         ns.ensure_filter();
         assert!(ns.filter.is_some());
@@ -1448,10 +2143,25 @@ mod tests {
         // Second instance competing for 11.5 GB/s read.
         let r2 = heartbeat("n", 20e9, 6e7, 1.0, 1.0);
         let hb2 = s.heartbeat("i2", &r2, 2000);
-        // i1 last heartbeat 1000 within active window; demand 10, i2 demand 20e9
+        // i1 demand 10, i2 demand 20e9: granting follows demand proportionally
+        // rather than a constant link/N split.
         let hb1b = s.heartbeat("i1", &heartbeat("n", 10.0, 10.0, 1.0, 1.0), 2000);
-        assert!(hb1b.read_grant_bytes_per_s >= 10.0 - 1e-6);
+        assert!(hb1b.read_grant_bytes_per_s > 0.0);
         assert!(hb2.read_grant_bytes_per_s <= 11.5e9 + 1.0);
+        assert!(hb2.read_grant_bytes_per_s > hb1b.read_grant_bytes_per_s);
+        // Two saturated, equal-demand instances split link fairly.
+        let s_eq = state();
+        let _a0 = s_eq.heartbeat("s1", &heartbeat("n", 50e9, 0.0, 1.0, 1.0), 2100);
+        let b = s_eq.heartbeat("s2", &heartbeat("n", 50e9, 0.0, 1.0, 1.0), 2100);
+        let a = s_eq.heartbeat("s1", &heartbeat("n", 50e9, 0.0, 1.0, 1.0), 2100);
+        assert!((a.read_grant_bytes_per_s - 5.75e9).abs() < 1.0);
+        assert!((b.read_grant_bytes_per_s - 5.75e9).abs() < 1.0);
+        // Skewed saturated demands share proportionally to demand.
+        let s_skew = state();
+        let _c0 = s_skew.heartbeat("s1", &heartbeat("n", 30e9, 0.0, 1.0, 1.0), 2100);
+        let d = s_skew.heartbeat("s2", &heartbeat("n", 10e9, 0.0, 1.0, 1.0), 2100);
+        let c = s_skew.heartbeat("s1", &heartbeat("n", 30e9, 0.0, 1.0, 1.0), 2100);
+        assert!((c.read_grant_bytes_per_s / d.read_grant_bytes_per_s - 3.0).abs() < 0.2);
         let j = *s.metrics.jain_fairness.lock().unwrap();
         assert!(j > 0.0 && j <= 1.0);
         assert_eq!(s.metrics.instances_active.load(Ordering::Relaxed), 2);
@@ -1546,6 +2256,10 @@ mod tests {
             "instances_active",
             "snapshot_build_seconds",
             "reconcile_seconds",
+            "persisted_load_errors_total",
+            "namespaces_reclaimed_total",
+            "namespaces",
+            "foreign_partitions_detected",
         ] {
             assert!(
                 text.contains(&format!("kvs3_kvcat_{name}")),
@@ -1583,5 +2297,149 @@ mod tests {
         let s2 = KvcatState::new(cfg, Some(store));
         assert_eq!(s2.load_epoch().await.unwrap(), 1);
         assert_eq!(s2.bump_epoch_persisted().await.unwrap(), 2);
+    }
+    #[tokio::test]
+    async fn epoch_monotonic_and_legacy_migration() {
+        use kvs3_common::s3::memory::MemoryStore;
+        let store = Arc::new(MemoryStore::new());
+        let cfg = Config {
+            s3_endpoint: "http://127.0.0.1:9100".into(),
+            s3_bucket: "kv".into(),
+            kvcat_meta_bucket: "meta".into(),
+            ..Default::default()
+        };
+        // New partitioned key already contains epoch 5.
+        let doc =
+            serde_json::to_vec(&json!({"epoch":5,"generation":"gen1","bucket":"kv"})).unwrap();
+        store.put_sync("meta", "_epoch/kv.json", doc, Default::default());
+        let s = KvcatState::new(cfg.clone(), Some(store.clone()));
+        assert_eq!(s.load_epoch().await.unwrap(), 5);
+        assert_eq!(s.epoch_info().1, "gen1");
+        // Roll the file back to epoch 2: load must not lower in-memory epoch and
+        // must repair the file monotonically.
+        let old =
+            serde_json::to_vec(&json!({"epoch":2,"generation":"gen1","bucket":"kv"})).unwrap();
+        store.put_sync("meta", "_epoch/kv.json", old, Default::default());
+        assert_eq!(s.load_epoch().await.unwrap(), 5);
+        assert_eq!(s.epoch_info().0, 5);
+        let repaired = store.get_sync("meta", "_epoch/kv.json").unwrap().body;
+        let v: serde_json::Value = serde_json::from_slice(&repaired).unwrap();
+        assert_eq!(v["epoch"], json!(5));
+        // Bump reads the file first and never writes an epoch smaller than either
+        // the file or the in-memory value.
+        let s2 = KvcatState::new(cfg.clone(), Some(store.clone()));
+        store.put_sync(
+            "meta",
+            "_epoch/kv.json",
+            serde_json::to_vec(&json!({"epoch":9,"generation":"gen1","bucket":"kv"})).unwrap(),
+            Default::default(),
+        );
+        assert_eq!(s2.bump_epoch_persisted().await.unwrap(), 10);
+        let last = store.get_sync("meta", "_epoch/kv.json").unwrap().body;
+        let lv: serde_json::Value = serde_json::from_slice(&last).unwrap();
+        assert_eq!(lv["epoch"], json!(10));
+        // Old root _epoch.json is read once and migrated to the partition key.
+        let store2 = Arc::new(MemoryStore::new());
+        store2.put_sync(
+            "meta",
+            "_epoch.json",
+            serde_json::to_vec(&json!({"epoch":7})).unwrap(),
+            Default::default(),
+        );
+        let s3 = KvcatState::new(cfg.clone(), Some(store2.clone()));
+        assert_eq!(s3.load_epoch().await.unwrap(), 7);
+        let migrated = store2.get_sync("meta", "_epoch/kv.json").unwrap().body;
+        let mv: serde_json::Value = serde_json::from_slice(&migrated).unwrap();
+        assert_eq!(mv["epoch"], json!(7));
+        assert_eq!(mv["bucket"], json!("kv"));
+        // Bucket mismatch in epoch doc is rejected.
+        store2.put_sync(
+            "meta",
+            "_epoch/kv.json",
+            serde_json::to_vec(&json!({"epoch":8,"bucket":"other"})).unwrap(),
+            Default::default(),
+        );
+        let s4 = KvcatState::new(cfg, Some(store2));
+        assert!(s4
+            .load_epoch()
+            .await
+            .unwrap_err()
+            .contains("belongs to bucket"));
+    }
+
+    #[test]
+    fn register_bucket_mismatch_rejected() {
+        let s = state();
+        let d = Descriptor::new(
+            "n",
+            "i1",
+            "t1",
+            json!({"model_fp":"a","tokens_per_hash":128,"bucket":"other"}),
+        )
+        .unwrap();
+        let r = s.register("n", "i1", &d);
+        assert_eq!(r.status, "mismatch");
+        assert_eq!(r.fields, vec!["bucket".to_string()]);
+        let ok = Descriptor::new(
+            "n",
+            "i1",
+            "t1",
+            json!({"model_fp":"a","tokens_per_hash":128,"bucket":"kv"}),
+        )
+        .unwrap();
+        assert_eq!(s.register("n", "i1", &ok).status, "ok");
+    }
+
+    #[tokio::test]
+    async fn purge_does_not_append_delta_and_republish_over_tombstone() {
+        let s = state();
+        s.claim("n", "i", 60, &["k".into()], 0);
+        s.publish("n", "i", &[meta("k", "-")], 10);
+        let seq0 = s.namespaces.read().unwrap()["n"].seq;
+        s.report(
+            "n",
+            &ReportRequest {
+                absent: vec![AbsentReport {
+                    key: "k".into(),
+                    reason: "404".into(),
+                }],
+                ..Default::default()
+            },
+            20,
+        );
+        let seq1 = s.namespaces.read().unwrap()["n"].seq;
+        assert_eq!(seq1, seq0 + 1);
+        {
+            let mut map = s.namespaces.write().unwrap();
+            let st = map.get_mut("n").unwrap();
+            assert!(st.purge("k"));
+            assert_eq!(st.seq, seq1);
+            assert_eq!(st.present_count(), 0);
+            assert_eq!(st.tombstone_count(), 0);
+        }
+        // Republishing over a tombstone restores counters and removes due entry.
+        s.claim("n", "i", 60, &["j".into()], 0);
+        s.publish("n", "i", &[meta("j", "-")], 30);
+        s.report(
+            "n",
+            &ReportRequest {
+                absent: vec![AbsentReport {
+                    key: "j".into(),
+                    reason: "404".into(),
+                }],
+                ..Default::default()
+            },
+            40,
+        );
+        let mut m = meta("j", "-");
+        m.xxh3 = "bb".into();
+        let (p, _) = s.publish("n", "i", &[m], 50);
+        assert_eq!(p, 1);
+        let map = s.namespaces.read().unwrap();
+        let st = map.get("n").unwrap();
+        assert_eq!(st.present_count(), 1);
+        assert_eq!(st.tombstone_count(), 0);
+        assert!(st.due_index.is_empty());
+        assert!(st.leaf_index.contains(&(0, 50, "j".to_string())));
     }
 }

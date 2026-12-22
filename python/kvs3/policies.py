@@ -8,9 +8,8 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
-from . import compat
+from . import packed
 from .config import TierConfig
-from .namespace import group_parent_map, key_to_kid
 from .request_state import ReqState
 
 
@@ -36,7 +35,7 @@ class ReadPolicy:
         self.gamma = float(cfg.read_policy.gamma)
         self.last_reason = "hit"
         self._clock = clock or time.monotonic
-        self._samples: deque[tuple[float, float, float]] = deque()
+        self._samples: deque[tuple[float, float, bool]] = deque()
         self._last_check = self._clock()
 
     def t_rec(self, L: int, c: int, a: Optional[float] = None, b: Optional[float] = None) -> float:
@@ -60,12 +59,9 @@ class ReadPolicy:
         if st.admitted is not None:
             self.last_reason = st.admit_reason or ("hit" if st.admitted else "admission")
             return st.admitted
-        keys = sorted(compat.prefix_keys(ctx), key=lambda k: ctx.get_offload_key_position(k) or 0)
-        try:
-            idx = keys.index(key)
-        except ValueError:
-            idx = 0
-        n = int(self.engine.contiguous_present(keys, idx))
+        ordered, pos_map, _prev, index_map = st.prefix_info(ctx, self.cfg)
+        idx = index_map.get(key, 0)
+        n = int(packed.contiguous_present(self.engine, list(ordered), idx))
         tpc = self.cfg.tokens_per_chunk
         L = n * tpc
         if L < self.cfg.read_policy.min_load_tokens:
@@ -75,7 +71,7 @@ class ReadPolicy:
             return False
         row_bytes = self.cfg.row_bytes
         s_hit = n * row_bytes
-        pos = ctx.get_offload_key_position(key) or 0
+        pos = pos_map.get(key, 0)
         c = max(0, pos - tpc)
         q = float(self.engine.inflight_read_bytes())
         b_share = float(self.engine.b_share_bytes_per_s())
@@ -97,8 +93,14 @@ class ReadPolicy:
         self.last_reason = st.admit_reason
         return ok
 
-    def observe_load(self, seconds: float, t_rec: float) -> None:
-        self._samples.append((self._clock(), seconds, t_rec))
+    def observe_load(self, seconds: float, t_rec: float, truncated: bool = False) -> None:
+        if t_rec > 0:
+            ratio = seconds / t_rec
+        else:
+            ratio = 0.0
+        if truncated:
+            ratio = max(ratio, 10.0)
+        self._samples.append((self._clock(), ratio, truncated))
 
     def maybe_adjust_gamma(self, now: Optional[float] = None) -> float:
         t = self._clock() if now is None else now
@@ -108,11 +110,13 @@ class ReadPolicy:
         if len(self._samples) < 50:
             self._samples.clear()
             return self.gamma
-        actual = _p99([s[1] for s in self._samples])
-        trec = _p99([s[2] for s in self._samples])
+        p = _p99([s[1] for s in self._samples])
         self._samples.clear()
-        if trec > 0 and actual > 1.1 * trec:
+        if p > 1.1:
             self.gamma = max(0.8, self.gamma * 0.9)
+        elif p <= 1.0:
+            configured = float(self.cfg.read_policy.gamma)
+            self.gamma = min(configured, self.gamma * 1.05)
         return self.gamma
 
 
@@ -134,7 +138,7 @@ class WritePolicy:
     def note_frontier(self, st: ReqState, key: bytes, pos: int) -> None:
         if st.frontier_key is None:
             st.frontier_key = key
-            self.engine.note_frontier([key], st.req_id)
+            packed.note_frontier(self.engine, [key], st.req_id)
         st.frontier_admitted = self.engine.frontier_count(st.frontier_key) >= 2
 
     def _empty(self, level: str) -> Plan:
@@ -148,30 +152,41 @@ class WritePolicy:
         # L1: request-level (set in on_new_request).
         if not st.store_enabled:
             return self._empty("L1")
-        # L3 precondition: once a block was dropped the chain is closed.
-        if not st.store_frontier_ok:
-            return self._empty("L3")
         cfg = self.cfg
         wp = cfg.write_policy
         row_bytes = cfg.row_bytes
         tpc = cfg.tokens_per_chunk
         job_bytes = len(job.keys) * row_bytes
-        # L5 pending bytes budget.
-        inflight = float(self.engine.inflight_write_bytes())
-        if inflight + job_bytes > wp.max_pending_bytes:
-            return self._empty("L5")
+        # L5 pending bytes budget (0 means unlimited).
+        if wp.max_pending_bytes:
+            inflight = float(self.engine.inflight_write_bytes())
+            if inflight + job_bytes > wp.max_pending_bytes:
+                return self._empty("L5")
 
         ctx = job.req_context
-        prefix = sorted(compat.prefix_keys(ctx), key=lambda k: ctx.get_offload_key_position(k) or 0)
-        pos_map = {k: (ctx.get_offload_key_position(k) or 0) for k in prefix}
-        prev_map = group_parent_map(prefix, self.cfg.sliding_groups)
+        ordered, pos_map, prev_map, _index = st.prefix_info(ctx, cfg)
 
-        items: list[tuple[int, bytes, int]] = []  # (pos, key, chunk_id)
+        items: list[tuple[int, bytes, int]] = []
         for idx, key in enumerate(job.keys):
-            pos = pos_map.get(key, ctx.get_offload_key_position(key) or 0)
+            pos = pos_map.get(key)
+            if pos is None:
+                pos = ctx.get_offload_key_position(key) or 0
             chunk_id = int(job.chunk_ids[idx])
             items.append((pos, key, chunk_id))
         items.sort(key=lambda t: (t[0], t[2]))
+
+        query: list[bytes] = []
+        seen: set[bytes] = set()
+        for _pos, key, _chunk in items:
+            if key not in seen:
+                seen.add(key)
+                query.append(key)
+            parent_key = prev_map.get(key)
+            if parent_key is not None and parent_key not in seen:
+                seen.add(parent_key)
+                query.append(parent_key)
+        flags = packed.maybe_present_for_write(self.engine, query)
+        present = dict(zip(query, flags))
 
         reserved: set[bytes] = set()
         out = Plan()
@@ -183,33 +198,25 @@ class WritePolicy:
                 _record(self.metrics, "L1", "drop")
                 break
             # L2: class and frontier rules.
-            if not self._l2_allowed(st, ctx, key, pos, prefix, prev_map, tpc):
+            if not self._l2_allowed(st, ctx, key, pos, ordered, prev_map, tpc):
                 _record(self.metrics, "L2", "drop")
                 continue
-            # L3: prefix closure.
+            # L3: prefix closure. Missing parent rejects only this job; the
+            # request chain is never permanently closed across jobs.
             parent_key = prev_map.get(key)
             if parent_key is not None:
-                prev_present = (
-                    self.engine.maybe_present_for_write(parent_key)
-                    or parent_key in reserved
-                )
+                prev_present = present.get(parent_key, False) or parent_key in reserved
                 if not prev_present:
-                    st.store_frontier_ok = False
-                    _record(self.metrics, "L3", "drop")
-                    break
+                    return self._empty("L3")
             # L4: local dedup pre-check.
-            if self.engine.maybe_present_for_write(key):
+            if present.get(key, False):
                 _record(self.metrics, "L4", "drop")
                 continue
-            # L5: token bucket. Truncate only this job; later jobs may continue.
-            if not self.engine.try_take_write_bytes(row_bytes):
-                _record(self.metrics, "L5", "drop")
-                break
             aid = parent_key
             meta = {
-                "key": key_to_kid(key),
+                "key": st.kid(key),
                 "pos": pos,
-                "parent": key_to_kid(aid) if aid is not None else "-",
+                "parent": st.kid(aid) if aid is not None else "-",
                 "class": st.cls,
             }
             out.keys.append(key)
@@ -220,7 +227,7 @@ class WritePolicy:
         out.meta = json.dumps(meta_items)
         return out
 
-    def _l2_allowed(self, st: ReqState, ctx: Any, key: bytes, pos: int, prefix: list[bytes],
+    def _l2_allowed(self, st: ReqState, ctx: Any, key: bytes, pos: int, prefix: tuple,
                     prev_map: dict[bytes, Optional[bytes]], tpc: int) -> bool:
         class_name = st.cls
         if class_name in ("never", "prefetch"):

@@ -1,13 +1,18 @@
-"""Gateway rewrite plugin: strip client fields, inject salt and kvs3 hints."""
+"""Gateway rewrite plugin: strip client fields, inject salt and signed kvs3 hints."""
 from __future__ import annotations
 
 import hashlib
 import hmac
+import os
+import secrets
+import time
 from typing import Any, Callable, Optional
 
-from .classify import PrefixRegistry, _classify_full, _session_header, tokenize_text
+from .. import hints
+from .classify import PrefixRegistry, _body_text, _classify_full, _session_header
 
 TENANT_KEY: dict[str, bytes] = {}
+VALID_CLASSES = {"auto", "session", "shared", "never", "prefetch"}
 
 
 def _salt_for(tenant: str, tenant_keys: Optional[dict[str, bytes]]) -> str:
@@ -17,21 +22,75 @@ def _salt_for(tenant: str, tenant_keys: Optional[dict[str, bytes]]) -> str:
     return hmac.new(keys[tenant], b"kvs3/v1", hashlib.sha256).hexdigest()
 
 
+def _resolve_hmac_key(hmac_key: Optional[bytes]) -> Optional[bytes]:
+    if hmac_key is not None:
+        return hmac_key or None
+    env = os.environ.get("KVS3_GATEWAY_HMAC_KEY")
+    if env:
+        return env.encode("utf-8")
+    return None
+
+
+def _accept_client_hints(body: dict, tenant: str, hmac_key: Optional[bytes],
+                         trusted_source: bool, now: Optional[float] = None) -> Optional[dict]:
+    params = body.get("kv_transfer_params")
+    if not isinstance(params, dict):
+        return None
+    raw = params.get("kvs3")
+    if not isinstance(raw, dict):
+        return None
+    raw_tenant = raw.get("tenant")
+    if raw_tenant is not None and raw_tenant != tenant:
+        return None
+    if trusted_source:
+        return raw
+    if hmac_key is None:
+        return None
+    ok, _reason = hints.verify_hint(raw, hmac_key, now=now)
+    return raw if ok else None
+
+
 def rewrite(body: dict, tenant: str, *, headers: Optional[dict] = None,
             registry: Optional[PrefixRegistry] = None,
-            tokenizer: Callable[[str], list[int]] = tokenize_text,
+            tokenizer: Optional[Callable[[str], list[int]]] = None,
             min_load_tokens: int = 2048,
-            tenant_keys: Optional[dict[str, bytes]] = None) -> dict:
+            tenant_keys: Optional[dict[str, bytes]] = None,
+            hmac_key: Optional[bytes] = None,
+            trusted_source: bool = False,
+            now: Optional[float] = None,
+            nonce: Optional[str] = None) -> dict:
+    key = _resolve_hmac_key(hmac_key)
+    client = _accept_client_hints(body, tenant, key, trusted_source, now)
     body.pop("cache_salt", None)
     body.pop("kv_transfer_params", None)
     body["cache_salt"] = _salt_for(tenant, tenant_keys)
     session_id = _session_header(headers)
     cls, shared_len, persist = _classify_full(body, registry, tokenizer, min_load_tokens, session_id)
+    max_off: Optional[int] = None
+    if client is not None and client.get("class") in VALID_CLASSES:
+        cls = client["class"]
+        persist = bool(client.get("persist", False))
+        cand = client.get("max_offload_tokens")
+        if isinstance(cand, int) and not isinstance(cand, bool) and cand >= 0:
+            max_off = cand
+    elif cls == "shared" and shared_len:
+        max_off = shared_len
     kvp: dict[str, Any] = {
         "kvs3": {"class": cls, "tenant": tenant, "persist": persist},
     }
-    if cls == "shared" and shared_len:
-        kvp["max_offload_tokens"] = shared_len
+    if max_off is not None:
+        kvp["max_offload_tokens"] = max_off
+    if key is not None:
+        signed = {
+            "class": cls,
+            "tenant": tenant,
+            "persist": persist,
+            "max_offload_tokens": max_off,
+            "ts": int(time.time() if now is None else now),
+            "nonce": nonce if nonce is not None else secrets.token_hex(8),
+            "digest": hints.request_digest(tenant, _body_text(body)),
+        }
+        kvp["kvs3"] = hints.sign_hint(signed, key)
     body["kv_transfer_params"] = kvp
     return body
 

@@ -40,6 +40,23 @@ def build_metric_definitions() -> list[MetricDef]:
         MetricDef("write_share_bytes_per_s", "gauge", (), "kvcat write share"),
         MetricDef("absent_keys", "gauge", (), "Absent keys in local set"),
         MetricDef("gamma", "gauge", (), "Read admission gamma"),
+        MetricDef("queue_seconds", "histogram", ("op",), "Tier request queue latency"),
+        MetricDef("service_seconds", "histogram", ("op",), "Tier request service latency"),
+        MetricDef("breaker_write_state", "gauge", (), "Write breaker state 0 closed 1 open 2 half-open"),
+        MetricDef("fenced", "gauge", (), "Instance is fenced / miss-only"),
+        MetricDef("miss_only", "gauge", (), "Instance is miss-only"),
+        MetricDef("ready", "gauge", (), "Engine ready flag"),
+        MetricDef("read_enabled", "gauge", (), "Catalog read enabled flag"),
+        MetricDef("write_enabled", "gauge", (), "Catalog write enabled flag"),
+        # NOTE: do not define a gauge named "verify_fail": prometheus_client
+        # registers Counter("..._verify_fail_total") under the base name
+        # "..._verify_fail", which collides with a gauge of that name and
+        # raises DuplicateTimeseries in real vLLM.
+        MetricDef("load_failure_total", "counter", ("reason",), "Load key failures by reason"),
+        MetricDef("store_jobs_total", "counter", ("result",), "Store job results"),
+        MetricDef("hints_rejected_total", "counter", ("reason",), "Rejected client hint payloads"),
+        MetricDef("zero_copy_objects", "gauge", (), "GET objects written directly into slots"),
+        MetricDef("zero_copy_bytes", "gauge", (), "Bytes written directly into slots"),
     ]
 
 

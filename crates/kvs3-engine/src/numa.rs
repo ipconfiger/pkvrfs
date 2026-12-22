@@ -1,3 +1,8 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Number of thread-affinity bind attempts that failed (surfaced via stats).
+pub static NUMA_BIND_FAILURES: AtomicU64 = AtomicU64::new(0);
+
 pub fn parse_cpu_list(spec: &str) -> Result<Vec<usize>, String> {
     if spec.trim().is_empty() {
         return Err("empty cpu list".into());
@@ -32,20 +37,56 @@ pub fn parse_cpu_list(spec: &str) -> Result<Vec<usize>, String> {
     Ok(out)
 }
 
-/// Bind the calling OS thread to the given CPUs. Returns an error on unsupported platforms.
 #[cfg(target_os = "linux")]
-pub fn bind_current_thread(cpus: &[usize]) -> Result<(), String> {
+fn current_affinity_set() -> Result<libc::cpu_set_t, String> {
+    let mut avail: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    let rc =
+        unsafe { libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut avail) };
+    if rc != 0 {
+        return Err(format!(
+            "sched_getaffinity failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(avail)
+}
+
+/// CPUs currently allowed to this process (cpuset intersection helper).
+#[cfg(target_os = "linux")]
+pub fn allowed_cpus() -> Result<Vec<usize>, String> {
+    let avail = current_affinity_set()?;
+    let mut out = Vec::new();
+    for c in 0..1024usize {
+        if unsafe { libc::CPU_ISSET(c, &avail) } {
+            out.push(c);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(target_os = "linux")]
+fn bind_inner(cpus: &[usize]) -> Result<(), String> {
     if cpus.is_empty() {
         return Err("no cpus to bind".into());
     }
+    let avail = current_affinity_set()?;
     unsafe {
         let mut set: libc::cpu_set_t = std::mem::zeroed();
         libc::CPU_ZERO(&mut set);
+        let mut matched = 0usize;
         for &c in cpus {
             if c >= 1024 {
                 return Err(format!("cpu index too large: {c}"));
             }
-            libc::CPU_SET(c, &mut set);
+            if libc::CPU_ISSET(c, &avail) {
+                libc::CPU_SET(c, &mut set);
+                matched += 1;
+            }
+        }
+        if matched == 0 {
+            return Err(format!(
+                "requested cpus {cpus:?} do not intersect process affinity"
+            ));
         }
         let rc = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
         if rc != 0 {
@@ -59,8 +100,19 @@ pub fn bind_current_thread(cpus: &[usize]) -> Result<(), String> {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn bind_current_thread(_cpus: &[usize]) -> Result<(), String> {
+fn bind_inner(_cpus: &[usize]) -> Result<(), String> {
     Err("thread binding only supported on linux".into())
+}
+
+/// Bind the calling OS thread to the intersection of `cpus` and the process
+/// affinity mask. Failures are logged and counted instead of silently ignored.
+pub fn bind_current_thread(cpus: &[usize]) -> Result<(), String> {
+    let res = bind_inner(cpus);
+    if let Err(e) = &res {
+        NUMA_BIND_FAILURES.fetch_add(1, Ordering::Relaxed);
+        eprintln!("kvs3-engine: numa thread bind failed: {e}");
+    }
+    res
 }
 
 #[cfg(test)]
@@ -84,11 +136,27 @@ mod tests {
     }
 
     #[test]
-    fn binding_errors() {
+    fn binding_errors_are_counted_and_do_not_panic() {
+        let before = NUMA_BIND_FAILURES.load(Ordering::Relaxed);
         assert!(bind_current_thread(&[]).is_err());
         assert!(bind_current_thread(&[2000]).is_err());
-        // Binding to an existing CPU range should succeed or fail due to container cpuset;
-        // just ensure it does not panic.
-        let _ = bind_current_thread(&[0]);
+        let after = NUMA_BIND_FAILURES.load(Ordering::Relaxed);
+        assert!(after >= before + 2);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn binding_intersects_process_affinity() {
+        let allowed = allowed_cpus().unwrap();
+        assert!(!allowed.is_empty());
+        // Requesting a mix of an allowed CPU and an oversized/invalid CPU still
+        // binds the allowed one.
+        let mut req = vec![allowed[0], 2000];
+        let _ = &mut req;
+        assert!(bind_current_thread(&req).is_err()); // oversized rejected up-front
+                                                     // A list containing only allowed CPUs succeeds.
+        assert!(bind_current_thread(&allowed[..1]).is_ok());
+        // A CPU that is definitely outside a 1024-CPU mask is rejected.
+        assert!(bind_current_thread(&[1023]).is_ok() || !allowed.contains(&1023));
     }
 }

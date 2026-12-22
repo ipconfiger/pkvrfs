@@ -32,18 +32,22 @@ class SimpleEnv:
 
     def tier(self, instance_id="inst-a", **overrides):
         spec = make_spec(instance_id=instance_id)
+        overrides.setdefault("catalog_token_file", self.kv.token_file)
         return make_real_tier(self.creds, self.s3.url, self.kv.url, spec, **overrides)
 
 
 def fill_row(view, slot, byte, row_bytes=ROW_BYTES):
-    start = slot * row_bytes
     for i in range(row_bytes):
-        view[start + i] = byte
+        view[slot, i] = byte
 
 
 def row_bytes(view, slot, n=ROW_BYTES):
-    start = slot * n
-    return bytes(view[start:start + n])
+    return bytes(int(view[slot, i]) for i in range(n))
+
+
+def zero_rows(view, slots, n=ROW_BYTES):
+    for slot in slots:
+        assert row_bytes(view, slot, n) == bytes(n)
 
 
 def test_e2e_01_write_read_same_bytes(env):
@@ -81,8 +85,7 @@ def test_e2e_01_write_read_same_bytes(env):
             break
         time.sleep(0.25)
     assert got is not None, "instance B never observed HIT after delta propagation"
-    for i in range(2 * ROW_BYTES):
-        assert view_b[i] == 0
+    zero_rows(view_b, [0, 1])
     res_b = mgr_b.load(got.ctx, [k1, k2], slots=[0, 1])
     assert res_b.success is True, res_b
     assert res_b.transfer_bytes == 2 * ROW_BYTES
@@ -123,12 +126,13 @@ def test_e2e_03_namespace_isolation(env):
     probe = mgr_c.new_request("c1", [k1], kv_transfer_params={"kvs3": {"class": "shared"}},
                               num_prompt_tokens=16)
     assert mgr_c.lookup_prefix(probe.ctx, [k1]) == [False]
-    snap = json.loads(urllib.request.urlopen(f"{env.kv.url}/v1/ns/{tier_c.ns_id}/snapshot").read())
+    snap = env.kv.get_json(f"/v1/ns/{tier_c.ns_id}/snapshot?format=json")
     assert snap["keys"] == 0
     # Same ns but TP=8 differs in ns fields -> still isolated.
     tier_tp, _, _ = env.tier("inst-tp", cfg_overrides={"io": {"threads": 2}})
     spec_tp = make_spec(instance_id="inst-tp", tp_size=8)
-    tier_tp2, _, _ = make_real_tier(env.creds, env.s3.url, env.kv.url, spec_tp)
+    tier_tp2, _, _ = make_real_tier(env.creds, env.s3.url, env.kv.url, spec_tp,
+                                      catalog_token_file=env.kv.token_file)
     assert wait_ready(tier_tp2)
     assert tier_tp2.ns_id != tier_a.ns_id
     tier_a.shutdown(); tier_c.shutdown(); tier_tp.shutdown(); tier_tp2.shutdown()
@@ -162,8 +166,9 @@ def test_e2e_04_corruption_detected_as_miss(env):
     assert res.success is False
     assert res.successful_keys is None
     assert res.transfer_bytes == 0
-    for i in range(2 * ROW_BYTES):
-        assert view_b[i] == 0
+    # Header mismatch (wrong parent) never touches its slot; a body-corrupt
+    # zero-copy target slot may hold discarded bytes but is not reported ok.
+    zero_rows(view_b, [1])
     time.sleep(0.3)
     st = tier_b._eng.stats()
     # Corrupt body is marked absent; parent-chain mismatch is a local miss only.
@@ -239,13 +244,12 @@ def test_e2e_09_crash_visibility_and_recovery(env):
     res = mgr_b.load(got.ctx, [k1], slots=[0])
     assert res.success is False
     assert mgr_b.failed_requests == 0
-    for i in range(ROW_BYTES):
-        assert view_b[i] == 0
+    zero_rows(view_b, [0])
     # kvcat learns about the 404 and tombstones the stale key.
     deadline = time.time() + 5.0
     snap = None
     while time.time() < deadline:
-        snap = json.loads(urllib.request.urlopen(f"{env.kv.url}/v1/ns/{tier_a.ns_id}/snapshot").read())
+        snap = env.kv.get_json(f"/v1/ns/{tier_a.ns_id}/snapshot?format=json")
         if snap["keys"] == 0:
             break
         time.sleep(0.2)

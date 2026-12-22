@@ -3,6 +3,7 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import secrets
 import shutil
 import socket
 import subprocess
@@ -10,6 +11,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import warnings
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -17,8 +19,86 @@ ROOT = Path(__file__).resolve().parents[2]
 BIN_DIR = ROOT / "target" / "debug"
 MOCKS3 = BIN_DIR / "mocks3"
 KVCAT = BIN_DIR / "kvcat"
+NATIVE_SO = ROOT / "python" / "kvs3" / "_native.abi3.so"
 TEST_AK = "kvs3tier1"
 TEST_SK = "kvs3tier1secret"
+
+
+def _newest_rust_source_mtime() -> float:
+    newest = 0.0
+    for p in (ROOT / "crates").rglob("*.rs"):
+        try:
+            newest = max(newest, p.stat().st_mtime)
+        except OSError:
+            pass
+    return newest
+
+
+def native_build_status() -> dict:
+    """Check that the loaded native extension exists and matches current sources."""
+    status = {
+        "exists": NATIVE_SO.exists(), "path": str(NATIVE_SO), "build_id": None,
+        "expected": None, "stale": False, "reason": "",
+    }
+    if not status["exists"]:
+        status["stale"] = True
+        status["reason"] = f"missing {NATIVE_SO}"
+        return status
+    expected = os.environ.get("KVS3_BUILD_ID")
+    if not expected:
+        try:
+            out = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"],
+                                          stderr=subprocess.DEVNULL)
+            expected = out.decode().strip()
+        except Exception:  # noqa: BLE001
+            expected = None
+    status["expected"] = expected
+    try:
+        import kvs3._native as native_mod
+        bid = getattr(native_mod, "__build_id__", None)
+        if callable(bid):
+            bid = bid()
+        status["build_id"] = bid
+    except Exception as exc:  # noqa: BLE001
+        status["stale"] = True
+        status["reason"] = f"cannot import kvs3._native: {exc}"
+        return status
+    newest = _newest_rust_source_mtime()
+    source_newer = newest > NATIVE_SO.stat().st_mtime
+    if status["build_id"]:
+        bid = str(status["build_id"])
+        if expected and not (bid == expected or bid.startswith(expected)):
+            status["stale"] = True
+            status["reason"] = f"__build_id__={bid} does not match expected {expected}"
+        elif source_newer:
+            status["stale"] = True
+            status["reason"] = (
+                "__build_id__ matches git commit but Rust sources are newer than the extension; "
+                "rebuild with maturin develop/build"
+            )
+    elif source_newer:
+        status["stale"] = True
+        status["reason"] = (
+            "native extension has no __build_id__ and is older than Rust sources; "
+            "rebuild with maturin develop/build"
+        )
+    return status
+
+
+def assert_native_build(strict: bool = True) -> dict:
+    status = native_build_status()
+    if not status["exists"]:
+        msg = f"kvs3 native extension missing at {NATIVE_SO}; build it with maturin develop --release"
+        if strict:
+            raise RuntimeError(msg)
+        warnings.warn(msg)
+        return status
+    if status["stale"]:
+        msg = f"kvs3 native extension is stale: {status['reason']} (path={status['path']})"
+        if strict:
+            raise RuntimeError(msg)
+        warnings.warn(msg)
+    return status
 
 
 def free_port() -> int:
@@ -29,25 +109,29 @@ def free_port() -> int:
     return port
 
 
-def http_get_json(url: str, timeout: float = 1.0):
-    with urllib.request.urlopen(url, timeout=timeout) as r:
+def http_get_json(url: str, timeout: float = 1.0, headers: dict | None = None):
+    req = urllib.request.Request(url, headers=dict(headers or {}))
+    with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read().decode())
 
 
-def http_post_json(url: str, body: dict, timeout: float = 2.0):
+def http_post_json(url: str, body: dict, timeout: float = 2.0, headers: dict | None = None):
     data = json.dumps(body).encode()
-    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
+    h = {"Content-Type": "application/json"}
+    if headers:
+        h.update(headers)
+    req = urllib.request.Request(url, data=data, headers=h, method="POST")
     with urllib.request.urlopen(req, timeout=timeout) as r:
         raw = r.read().decode()
         return r.status, (json.loads(raw) if raw else {})
 
 
-def wait_http(url: str, timeout: float = 10.0):
+def wait_http(url: str, timeout: float = 10.0, headers: dict | None = None):
     deadline = time.time() + timeout
     last = None
     while time.time() < deadline:
         try:
-            return http_get_json(url, timeout=0.5)
+            return http_get_json(url, timeout=0.5, headers=headers)
         except Exception as exc:  # noqa: BLE001
             last = exc
             time.sleep(0.05)
@@ -101,23 +185,39 @@ class KVCat:
         self.dir = config_dir or "/tmp/opencode"
         os.makedirs(self.dir, exist_ok=True)
         self.config_path = os.path.join(self.dir, f"kvcat-{self.port}.toml")
-        with open(self.config_path, "w") as fh:
-            fh.write(
-                f'listen = "127.0.0.1:{self.port}"\n'
-                f's3_endpoint = "{mocks3_url}"\n'
-                f's3_bucket = "{bucket}"\n'
-                f'kvcat_meta_bucket = "{meta_bucket}"\n'
-                f'usage_source = "mock"\n'
-                f'write_meter_source = "mock"\n'
-                f'access_key = "{TEST_AK}"\n'
-                f'secret_key = "{TEST_SK}"\n'
-                f'total_bytes = 1000000000000\n'
-                + ('' if 'insecure' in extra_toml or 'auth_token' in extra_toml else 'insecure = true\n')
-                + f'{extra_toml}\n'
-            )
+        self.token_file = os.path.join(self.dir, f"kvcat-{self.port}.token")
+        self.admin_token_file = os.path.join(self.dir, f"kvcat-{self.port}-admin.token")
+        self.token = secrets.token_hex(16)
+        self.admin_token = secrets.token_hex(16)
+        for path, tok in ((self.token_file, self.token), (self.admin_token_file, self.admin_token)):
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(tok + "\n")
+            os.chmod(path, 0o600)
+        self.data_headers = {"Authorization": f"Bearer {self.token}"}
+        self.admin_headers = {"Authorization": f"Bearer {self.admin_token}"}
+        config = (
+            f'listen = "127.0.0.1:{self.port}"\n'
+            f's3_endpoint = "{mocks3_url}"\n'
+            f's3_bucket = "{bucket}"\n'
+            f'kvcat_meta_bucket = "{meta_bucket}"\n'
+            f'usage_source = "mock"\n'
+            f'write_meter_source = "mock"\n'
+            f'auth_token_file = "{self.token_file}"\n'
+            f'admin_token_file = "{self.admin_token_file}"\n'
+            f'access_key = "{TEST_AK}"\n'
+            f'secret_key = "{TEST_SK}"\n'
+            f'total_bytes = 1000000000000\n'
+            + (extra_toml + "\n" if extra_toml else "")
+        )
+        with open(self.config_path, "w", encoding="utf-8") as fh:
+            fh.write(config)
+        os.chmod(self.config_path, 0o600)
         self.proc = subprocess.Popen([str(KVCAT), "--config", self.config_path],
                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         wait_http(self.url + "/v1/healthz")
+
+    def get_json(self, path: str):
+        return http_get_json(self.url + path, headers=self.data_headers)
 
     def stop(self):
         if self.proc and self.proc.poll() is None:
@@ -141,12 +241,16 @@ def tier_kwargs(cfg_dict: dict) -> dict:
             if k not in ("type", "module_path", "locality", "access_mode", "enable_kv_events", "backpressure")}
 
 
+def make_view(rows: int, row_bytes: int):
+    return memoryview(bytearray(rows * row_bytes)).cast("B", shape=(rows, row_bytes))
+
+
 def make_real_tier(creds_path: str, mocks3_url: str, kvcat_url: str, spec,
                    bucket: str = "kv-tier1", view_rows: int = 64, cfg_overrides: dict | None = None,
-                   access_mode: str = "readwrite", enable_kv_events: bool = False):
+                   access_mode: str = "readwrite", enable_kv_events: bool = False,
+                   catalog_token_file: str | None = None):
     from conftest import ROW_BYTES, make_spec, tier_cfg_dict
     from kvs3.vllm_tier import RustFSKVTier
-    from kvs3.config import TierConfig
 
     over = {
         "endpoints": [mocks3_url],
@@ -157,7 +261,10 @@ def make_real_tier(creds_path: str, mocks3_url: str, kvcat_url: str, spec,
         "read_policy": {"min_load_tokens": 4,
                         "prefill_cost": {"a_s_per_tok": 0.02, "b_s_per_tok2": 1e-8}},
         "write_policy": {"min_store_prompt_tokens": 8, "frontier_window_tokens": 64},
+        "trust_client_hints": "all",
     }
+    if catalog_token_file is not None:
+        over["catalog_token_file"] = catalog_token_file
     if cfg_overrides:
         for k, v in cfg_overrides.items():
             if isinstance(v, dict) and isinstance(over.get(k), dict):
@@ -167,9 +274,11 @@ def make_real_tier(creds_path: str, mocks3_url: str, kvcat_url: str, spec,
     d = tier_cfg_dict(creds_path, **over)
     kw = tier_kwargs(d)
     spec = spec or make_spec(block_size_bytes=ROW_BYTES, tokens_per_chunk=4, instance_id="inst-a")
-    view = bytearray(view_rows * spec.block_size_bytes)
+    row_bytes = spec.config.worker_kv_bytes_per_block
+    view = make_view(view_rows, row_bytes)
+    bp = SimpleNamespace(high_water_s=0.05, low_water_s=0.025, failure_threshold=3)
     tier = RustFSKVTier(spec, "RustFSKVTier", primary_kv_view=view,
-                        backpressure_detector=SimpleNamespace(high_water_s=0.004, low_water_s=0.002, failure_threshold=3),
+                        backpressure_detector=bp,
                         access_mode=access_mode, locality="REMOTE", enable_kv_events=enable_kv_events, **kw)
     return tier, view, spec
 
@@ -192,12 +301,11 @@ class MockManager:
         self._next_job = 1
         self.failed_requests = 0
 
-    def new_request(self, req_id: str, keys: list[bytes], kv_transfer_params=None, num_prompt_tokens=None,
-                    max_load_tokens=None):
+    def new_request(self, req_id: str, keys: list[bytes], kv_transfer_params=None, num_prompt_tokens=None):
         from vllm.v1.kv_offload.tiering.base import ReqContext
         pos = {k: (i + 1) * 4 for i, k in enumerate(keys)}
         ctx = ReqContext(req_id, positions=pos, kv_transfer_params=kv_transfer_params,
-                         num_prompt_tokens=num_prompt_tokens, max_load_tokens=max_load_tokens)
+                         num_prompt_tokens=num_prompt_tokens)
         rc = self.tier.on_new_request(ctx)
         return SimpleNamespace(ctx=ctx, rc=rc)
 

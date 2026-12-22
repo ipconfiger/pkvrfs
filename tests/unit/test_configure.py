@@ -1154,7 +1154,10 @@ def test_lint_config_credentials_toggle_and_entrypoint(tmp_path, capsys, creds_f
     cfg3 = json.loads(json.dumps(cfg))
     cfg3["kv_connector_extra_config"]["secondary_tiers"][0]["namespace"] = {
         "model_fp": "aaaaaaaaaaaaaaaa", "hash_algo": "sha256_cbor", "weights_epoch": "fenced", "tenant_partition": None}
-    assert lint.lint_config(cfg3, require_credentials_file=False, check_credentials_file=False) == []
+    fenced_errors = lint.lint_config(cfg3, require_credentials_file=False, check_credentials_file=False)
+    assert any("allow-fenced" in e for e in fenced_errors)
+    assert lint.lint_config(cfg3, require_credentials_file=False, check_credentials_file=False,
+                            allow_fenced=True) == []
     # entrypoint runpy
     m8 = mkd(tmp_path, CFG8B)
     monkeypatch.setattr(sys, "argv", ["kvs3-configure", "plan", "--model-dir", m8,

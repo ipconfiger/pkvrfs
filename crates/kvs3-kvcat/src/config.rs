@@ -51,9 +51,36 @@ fn d_verify_max_attempts() -> u32 {
 fn d_true() -> bool {
     true
 }
+fn d_s3_max_idle() -> usize {
+    16
+}
+fn d_s3_max_conn_age_s() -> u64 {
+    55
+}
+fn d_trash_grace_s() -> u64 {
+    300
+}
+fn d_ns_reclaim_idle_s() -> u64 {
+    3600
+}
+fn d_verify_concurrency() -> usize {
+    4
+}
+fn d_verify_interval_ms() -> u64 {
+    1000
+}
+fn d_verify_timeout_ms() -> u64 {
+    5000
+}
+fn d_snapshot_build_interval_ms() -> u64 {
+    500
+}
+fn d_gc_max_tombstones() -> usize {
+    2000
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub listen: String,
     pub s3_endpoint: String,
@@ -79,6 +106,8 @@ pub struct Config {
     pub w_avg_bytes_per_s: Option<f64>,
     pub write_burst_bytes: u64,
     pub total_bytes: Option<u64>,
+    #[serde(default)]
+    pub bucket_quota_bytes: Option<u64>,
     pub write_static_rate_bytes_s: u64,
     pub dwpd_budget: f64,
     #[serde(default)]
@@ -93,6 +122,26 @@ pub struct Config {
     pub verify_max_queue: usize,
     #[serde(default = "d_verify_max_attempts")]
     pub verify_max_attempts: u32,
+    #[serde(default = "d_verify_concurrency")]
+    pub verify_concurrency: usize,
+    #[serde(default = "d_verify_interval_ms")]
+    pub verify_interval_ms: u64,
+    #[serde(default = "d_verify_timeout_ms")]
+    pub verify_timeout_ms: u64,
+    #[serde(default = "d_snapshot_build_interval_ms")]
+    pub snapshot_build_interval_ms: u64,
+    #[serde(default = "d_gc_max_tombstones")]
+    pub gc_max_tombstones_per_tick: usize,
+    #[serde(default = "d_trash_grace_s")]
+    pub trash_grace_s: u64,
+    #[serde(default = "d_ns_reclaim_idle_s")]
+    pub ns_reclaim_idle_s: u64,
+    #[serde(default = "d_s3_max_idle")]
+    pub s3_max_idle_conns: usize,
+    #[serde(default = "d_true")]
+    pub s3_keepalive: bool,
+    #[serde(default = "d_s3_max_conn_age_s")]
+    pub s3_max_conn_age_s: u64,
 }
 
 impl Default for Config {
@@ -121,6 +170,7 @@ impl Default for Config {
             w_avg_bytes_per_s: None,
             write_burst_bytes: d_burst(),
             total_bytes: None,
+            bucket_quota_bytes: None,
             write_static_rate_bytes_s: d_static_write(),
             dwpd_budget: d_dwpd_budget(),
             ec_factor: None,
@@ -129,6 +179,16 @@ impl Default for Config {
             verify_enabled: true,
             verify_max_queue: d_verify_max_queue(),
             verify_max_attempts: d_verify_max_attempts(),
+            verify_concurrency: d_verify_concurrency(),
+            verify_interval_ms: d_verify_interval_ms(),
+            verify_timeout_ms: d_verify_timeout_ms(),
+            snapshot_build_interval_ms: d_snapshot_build_interval_ms(),
+            gc_max_tombstones_per_tick: d_gc_max_tombstones(),
+            trash_grace_s: d_trash_grace_s(),
+            ns_reclaim_idle_s: d_ns_reclaim_idle_s(),
+            s3_max_idle_conns: d_s3_max_idle(),
+            s3_keepalive: true,
+            s3_max_conn_age_s: d_s3_max_conn_age_s(),
         }
     }
 }
@@ -165,18 +225,34 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if !self.insecure
-            && self
+        if !self.insecure {
+            let data_tok = self
                 .auth_token
                 .as_deref()
-                .map(|s| s.trim().is_empty())
-                .unwrap_or(true)
-            && self.auth_token_file.is_none()
-        {
-            return Err(
-                "auth_token or auth_token_file is required (use insecure=true only for tests)"
-                    .into(),
-            );
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let admin_tok = self
+                .admin_token
+                .as_deref()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            if data_tok.is_none() && self.auth_token_file.is_none() {
+                return Err(
+                    "auth_token or auth_token_file is required (use insecure=true only for tests)"
+                        .into(),
+                );
+            }
+            if admin_tok.is_none() && self.admin_token_file.is_none() {
+                return Err(
+                    "admin_token or admin_token_file is required and must differ from data token"
+                        .into(),
+                );
+            }
+            if let (Some(d), Some(a)) = (data_tok.as_ref(), admin_tok.as_ref()) {
+                if d == a {
+                    return Err("admin token must differ from data token".into());
+                }
+            }
         }
         if self.s3_endpoint.is_empty() {
             return Err("s3_endpoint is required".into());
@@ -198,6 +274,18 @@ impl Config {
         }
         if self.link_bytes_per_s == 0 {
             return Err("link_bytes_per_s must be > 0".into());
+        }
+        if self.s3_timeout_ms == 0 {
+            return Err("s3_timeout_ms must be > 0".into());
+        }
+        if self.delta_log_capacity == 0 {
+            return Err("delta_log_capacity must be > 0".into());
+        }
+        if self.verify_concurrency == 0 {
+            return Err("verify_concurrency must be > 0".into());
+        }
+        if !matches!(self.usage_source.as_str(), "statvfs" | "accounted" | "mock") {
+            return Err("usage_source must be statvfs, accounted or mock".into());
         }
         Ok(())
     }
@@ -239,9 +327,20 @@ mod tests {
             s3_bucket: "kv".into(),
             kvcat_meta_bucket: "meta".into(),
             auth_token: Some("tok".into()),
+            admin_token: Some("admin".into()),
             ..Default::default()
         };
         assert!(c2.validate().is_ok());
+        let missing_admin = Config {
+            admin_token: None,
+            ..c2.clone()
+        };
+        assert!(missing_admin.validate().is_err());
+        let same_tokens = Config {
+            admin_token: Some("tok".into()),
+            ..c2.clone()
+        };
+        assert!(same_tokens.validate().unwrap_err().contains("differ"));
         let insecure = Config {
             insecure: true,
             ..c2.clone()
@@ -275,6 +374,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(parsed.s3_endpoint, "http://x");
+        assert_eq!(parsed.s3_timeout_ms, 10_000);
+        assert_eq!(parsed.delta_log_capacity, 8_000);
+        assert_eq!(parsed.s3_max_idle_conns, 16);
+        let custom = Config::from_toml_str(
+            "s3_endpoint=\"http://x\"\ns3_bucket=\"b\"\nkvcat_meta_bucket=\"m\"\ns3_timeout_ms=2500\ndelta_log_capacity=17\ns3_max_idle_conns=4\n",
+        )
+        .unwrap();
+        assert_eq!(custom.s3_timeout_ms, 2500);
+        assert_eq!(custom.delta_log_capacity, 17);
+        assert_eq!(custom.s3_max_idle_conns, 4);
+        // Unknown keys are rejected (deny_unknown_fields).
+        assert!(Config::from_toml_str(
+            "s3_endpoint=\"http://x\"\ns3_bucket=\"b\"\nkvcat_meta_bucket=\"m\"\nunknown_key=1\n"
+        )
+        .is_err());
         assert!(Config::from_toml_str("bad = [").is_err());
     }
 }

@@ -1,28 +1,72 @@
+use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::Duration;
 
-use kvs3_common::s3::ObjectStore;
+use kvs3_common::s3::{GetObject, ListResult, ObjectStore, StoreError};
 
-use crate::state::{KvcatState, NsState};
+use crate::state::{real_now_ms, KvcatState, NsState};
 
-pub fn snap_key(ns: &str) -> String {
+pub fn snap_key(bucket: &str, ns: &str) -> String {
+    format!("kvcat-meta/{bucket}/{ns}/snap-latest")
+}
+
+pub fn state_key(bucket: &str, ns: &str) -> String {
+    format!("kvcat-meta/{bucket}/{ns}/state-latest.zst")
+}
+
+pub fn legacy_snap_key(ns: &str) -> String {
     format!("kvcat-meta/{ns}/snap-latest")
 }
 
-pub fn state_key(ns: &str) -> String {
+pub fn legacy_state_key(ns: &str) -> String {
     format!("kvcat-meta/{ns}/state-latest.zst")
 }
 
+async fn timed_get(
+    state: &KvcatState,
+    store: &Arc<dyn ObjectStore>,
+    bucket: &str,
+    key: &str,
+) -> Result<GetObject, StoreError> {
+    state.s3_timeout(store.get(bucket, key)).await
+}
+
+async fn timed_list(
+    store: &Arc<dyn ObjectStore>,
+    meta_bucket: &str,
+    prefix: &str,
+    token: Option<&str>,
+    timeout_ms: u64,
+) -> Result<ListResult, StoreError> {
+    let ms = timeout_ms.max(1);
+    match tokio::time::timeout(
+        Duration::from_millis(ms),
+        store.list(meta_bucket, Some(prefix), Some(1000), token),
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(_) => Err(StoreError::Timeout(format!(
+            "kvcat list timeout after {ms}ms"
+        ))),
+    }
+}
+
 pub async fn persist_snapshot(state: &KvcatState, ns: &str, now_ms: u64) -> Result<(), String> {
+    if state.ns_persist_failed(ns) {
+        return Err(format!(
+            "ns {ns} failed to load; refusing to overwrite persisted state"
+        ));
+    }
     let store = state.store.clone().ok_or("no object store")?;
-    let snap = state.snapshot(ns, now_ms);
-    let body = serde_json::to_vec(&snap).map_err(|e| e.to_string())?;
-    let resp = store
-        .put(
+    let body = state.snapshot_binary(ns, now_ms).await?;
+    let resp = state
+        .s3_timeout(store.put(
             &state.cfg.kvcat_meta_bucket,
-            &snap_key(ns),
+            &snap_key(&state.cfg.s3_bucket, ns),
             &body,
             &Default::default(),
-        )
+        ))
         .await
         .map_err(|e| e.to_string())?;
     if resp.status != 200 {
@@ -32,22 +76,30 @@ pub async fn persist_snapshot(state: &KvcatState, ns: &str, now_ms: u64) -> Resu
 }
 
 pub async fn persist_state(state: &KvcatState, ns: &str) -> Result<(), String> {
+    if state.ns_persist_failed(ns) {
+        return Err(format!(
+            "ns {ns} failed to load; refusing to overwrite persisted state"
+        ));
+    }
     let store = state.store.clone().ok_or("no object store")?;
-    let ns_state = {
+    let mut ns_state = {
         let map = state.namespaces.read().unwrap();
         map.get(ns)
             .cloned()
             .ok_or_else(|| format!("unknown ns {ns}"))?
     };
+    if let Some(cache) = state.snapshot_cache_hit(ns) {
+        ns_state.snapshot = Some((*cache.snapshot).clone());
+    }
     let raw = serde_json::to_vec(&ns_state).map_err(|e| e.to_string())?;
     let compressed = zstd::stream::encode_all(raw.as_slice(), 3).map_err(|e| e.to_string())?;
-    let resp = store
-        .put(
+    let resp = state
+        .s3_timeout(store.put(
             &state.cfg.kvcat_meta_bucket,
-            &state_key(ns),
+            &state_key(&state.cfg.s3_bucket, ns),
             &compressed,
             &Default::default(),
-        )
+        ))
         .await
         .map_err(|e| e.to_string())?;
     if resp.status != 200 {
@@ -59,7 +111,18 @@ pub async fn persist_state(state: &KvcatState, ns: &str) -> Result<(), String> {
 pub async fn persist_all(state: &KvcatState, now_ms: u64) -> Vec<String> {
     let namespaces: Vec<String> = state.namespaces.read().unwrap().keys().cloned().collect();
     let mut errors = Vec::new();
+    let failed: Vec<String> = state
+        .failed_namespaces
+        .lock()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
     for ns in namespaces {
+        if state.ns_persist_failed(&ns) {
+            errors.push(format!("skipping failed-load ns {ns}"));
+            continue;
+        }
         if let Err(e) = persist_snapshot(state, &ns, now_ms).await {
             errors.push(format!("snapshot {ns}: {e}"));
         }
@@ -67,47 +130,75 @@ pub async fn persist_all(state: &KvcatState, now_ms: u64) -> Vec<String> {
             errors.push(format!("state {ns}: {e}"));
         }
     }
+    for ns in failed {
+        let msg = format!("skipping failed-load ns {ns}");
+        if !errors.iter().any(|e| e == &msg) {
+            errors.push(msg);
+        }
+    }
     errors
 }
 
-pub async fn load_state(
+pub async fn load_state_at(
     store: &Arc<dyn ObjectStore>,
     meta_bucket: &str,
-    ns: &str,
+    key: &str,
 ) -> Option<NsState> {
-    let resp = store.get(meta_bucket, &state_key(ns)).await.ok()?;
+    let resp = tokio::time::timeout(Duration::from_secs(10), store.get(meta_bucket, key))
+        .await
+        .ok()?
+        .ok()?;
     if resp.status != 200 {
         return None;
     }
     let raw = zstd::stream::decode_all(resp.body.as_slice()).ok()?;
     let mut ns_state: NsState = serde_json::from_slice(&raw).ok()?;
     ns_state.ensure_filter();
+    ns_state.rebuild_indexes();
     Some(ns_state)
 }
 
-pub async fn list_persisted_namespaces(
+pub async fn load_state(
     store: &Arc<dyn ObjectStore>,
     meta_bucket: &str,
-) -> Vec<String> {
-    let mut out = Vec::new();
+    bucket: &str,
+    ns: &str,
+) -> Option<NsState> {
+    let primary = load_state_at(store, meta_bucket, &state_key(bucket, ns)).await;
+    if primary.is_some() {
+        return primary;
+    }
+    load_state_at(store, meta_bucket, &legacy_state_key(ns)).await
+}
+
+/// List namespaces persisted for `bucket`. Any LIST error is returned as Err so
+/// startup can retry rather than silently treating the state as empty.
+pub async fn list_persisted_namespaces_checked(
+    store: &Arc<dyn ObjectStore>,
+    meta_bucket: &str,
+    bucket: &str,
+    timeout_ms: u64,
+) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    let new_prefix = format!("kvcat-meta/{bucket}/");
     let mut token: Option<String> = None;
     loop {
-        let res = match store
-            .list(
-                meta_bucket,
-                Some("kvcat-meta/"),
-                Some(1000),
-                token.as_deref(),
-            )
-            .await
-        {
-            Ok(r) if r.status == 200 => r,
-            _ => break,
-        };
+        let res = timed_list(
+            store,
+            meta_bucket,
+            &new_prefix,
+            token.as_deref(),
+            timeout_ms,
+        )
+        .await
+        .map_err(|e| format!("list {new_prefix}: {e}"))?;
+        if res.status != 200 {
+            return Err(format!("list {new_prefix} status {}", res.status));
+        }
         for e in res.keys {
-            if let Some(rest) = e.key.strip_prefix("kvcat-meta/") {
+            if let Some(rest) = e.key.strip_prefix(&new_prefix) {
                 if let Some(ns) = rest.strip_suffix("/state-latest.zst") {
-                    if !ns.is_empty() && !out.contains(&ns.to_string()) {
+                    if !ns.is_empty() && !ns.contains('/') && !out.contains(&ns.to_string()) {
                         out.push(ns.to_string());
                     }
                 }
@@ -118,24 +209,193 @@ pub async fn list_persisted_namespaces(
             None => break,
         }
     }
-    out.sort();
-    out
-}
-
-/// Load persisted state into the live state for every namespace found in kvcat-meta.
-pub async fn load_all_persisted(state: &Arc<KvcatState>) -> usize {
-    let Some(store) = state.store.clone() else {
-        return 0;
-    };
-    let namespaces = list_persisted_namespaces(&store, &state.cfg.kvcat_meta_bucket).await;
-    let mut loaded = 0;
-    for ns in namespaces {
-        if let Some(ns_state) = load_state(&store, &state.cfg.kvcat_meta_bucket, &ns).await {
-            state.namespaces.write().unwrap().insert(ns, ns_state);
-            loaded += 1;
+    if out.is_empty() {
+        let mut token: Option<String> = None;
+        loop {
+            let res = timed_list(
+                store,
+                meta_bucket,
+                "kvcat-meta/",
+                token.as_deref(),
+                timeout_ms,
+            )
+            .await
+            .map_err(|e| format!("legacy list kvcat-meta/: {e}"))?;
+            if res.status != 200 {
+                return Err(format!("legacy list status {}", res.status));
+            }
+            for e in res.keys {
+                if let Some(rest) = e.key.strip_prefix("kvcat-meta/") {
+                    if let Some(ns) = rest.strip_suffix("/state-latest.zst") {
+                        if !ns.is_empty() && !ns.contains('/') && !out.contains(&ns.to_string()) {
+                            out.push(ns.to_string());
+                        }
+                    }
+                }
+            }
+            match res.next_token {
+                Some(t) => token = Some(t),
+                None => break,
+            }
         }
     }
-    loaded
+    out.sort();
+    Ok(out)
+}
+
+pub async fn list_persisted_namespaces(
+    store: &Arc<dyn ObjectStore>,
+    meta_bucket: &str,
+    bucket: &str,
+) -> Vec<String> {
+    list_persisted_namespaces_checked(store, meta_bucket, bucket, 10_000)
+        .await
+        .unwrap_or_default()
+}
+
+/// Find top-level bucket partitions under kvcat-meta that do not belong to this
+/// kvcat instance. They are isolated (never loaded/GC'd) and reported so the
+/// operator can warn about a shared meta bucket serving another model bucket.
+pub async fn foreign_partition_buckets(
+    store: &Arc<dyn ObjectStore>,
+    meta_bucket: &str,
+    current_bucket: &str,
+    timeout_ms: u64,
+) -> Result<Vec<String>, String> {
+    let mut found: BTreeSet<String> = BTreeSet::new();
+    let mut token: Option<String> = None;
+    loop {
+        let res = timed_list(
+            store,
+            meta_bucket,
+            "kvcat-meta/",
+            token.as_deref(),
+            timeout_ms,
+        )
+        .await
+        .map_err(|e| format!("foreign partition list: {e}"))?;
+        if res.status != 200 {
+            return Err(format!("foreign partition list status {}", res.status));
+        }
+        for e in res.keys {
+            let Some(rest) = e.key.strip_prefix("kvcat-meta/") else {
+                continue;
+            };
+            let parts: Vec<&str> = rest.split('/').collect();
+            if parts.len() == 3
+                && (parts[2] == "state-latest.zst" || parts[2] == "snap-latest")
+                && !parts[0].is_empty()
+                && parts[0] != current_bucket
+            {
+                found.insert(parts[0].to_string());
+            }
+        }
+        match res.next_token {
+            Some(t) => token = Some(t),
+            None => break,
+        }
+    }
+    Ok(found.into_iter().collect())
+}
+
+/// Load persisted state into the live state for every namespace found for this bucket.
+pub async fn load_all_persisted(state: &Arc<KvcatState>) -> usize {
+    load_all_persisted_checked(state).await.unwrap_or_default()
+}
+
+pub async fn load_all_persisted_checked(state: &Arc<KvcatState>) -> Result<usize, String> {
+    let Some(store) = state.store.clone() else {
+        return Ok(0);
+    };
+    let namespaces = list_persisted_namespaces_checked(
+        &store,
+        &state.cfg.kvcat_meta_bucket,
+        &state.cfg.s3_bucket,
+        state.cfg.s3_timeout_ms,
+    )
+    .await?;
+    let mut loaded = 0;
+    let mut errors = Vec::new();
+    for ns in namespaces {
+        let primary_key = state_key(&state.cfg.s3_bucket, &ns);
+        let primary_resp =
+            match timed_get(state, &store, &state.cfg.kvcat_meta_bucket, &primary_key).await {
+                Ok(r) => r,
+                Err(e) => {
+                    let msg = format!("state get {ns}: {e}");
+                    state.mark_ns_failed(&ns, &msg);
+                    errors.push(msg);
+                    continue;
+                }
+            };
+        let legacy_resp = if primary_resp.status == 404 {
+            let key = legacy_state_key(&ns);
+            match timed_get(state, &store, &state.cfg.kvcat_meta_bucket, &key).await {
+                Ok(r) => Some(r),
+                Err(e) => {
+                    let msg = format!("legacy state get {ns}: {e}");
+                    state.mark_ns_failed(&ns, &msg);
+                    errors.push(msg);
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        let resp = match legacy_resp {
+            Some(r) => r,
+            None => primary_resp,
+        };
+        if resp.status == 404 {
+            state.clear_ns_failed(&ns);
+            continue;
+        }
+        if resp.status != 200 {
+            let msg = format!("state get {ns} status {}", resp.status);
+            state.mark_ns_failed(&ns, &msg);
+            errors.push(msg);
+            continue;
+        }
+        let raw = match zstd::stream::decode_all(resp.body.as_slice()) {
+            Ok(r) => r,
+            Err(e) => {
+                let msg = format!("state decode {ns}: {e}");
+                state.mark_ns_failed(&ns, &msg);
+                errors.push(msg);
+                continue;
+            }
+        };
+        let mut ns_state: NsState = match serde_json::from_slice(&raw) {
+            Ok(s) => s,
+            Err(e) => {
+                let msg = format!("state parse {ns}: {e}");
+                state.mark_ns_failed(&ns, &msg);
+                errors.push(msg);
+                continue;
+            }
+        };
+        ns_state.ensure_filter();
+        ns_state.set_log_capacity(state.cfg.delta_log_capacity);
+        ns_state.rebuild_indexes();
+        if ns_state.last_active_ms == 0 {
+            ns_state.last_active_ms = real_now_ms();
+        }
+        {
+            let mut map = state.namespaces.write().unwrap();
+            map.insert(ns.clone(), ns_state);
+            state
+                .metrics
+                .namespaces
+                .store(map.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        state.clear_ns_failed(&ns);
+        loaded += 1;
+    }
+    if errors.is_empty() {
+        Ok(loaded)
+    } else {
+        Err(errors.join("; "))
+    }
 }
 
 #[cfg(test)]
@@ -176,10 +436,11 @@ mod tests {
         assert!(errors.is_empty(), "{errors:?}");
         // Verify snapshot body exists at expected key.
         let snap_obj = store
-            .get_sync("meta", "kvcat-meta/ns1/snap-latest")
+            .get_sync("meta", "kvcat-meta/kv/ns1/snap-latest")
             .unwrap();
-        let snap: kvs3_common::proto::Snapshot = serde_json::from_slice(&snap_obj.body).unwrap();
+        let snap = kvs3_common::snapfmt::decode_snapshot_bytes(&snap_obj.body).unwrap();
         assert_eq!(snap.keys, 1);
+        assert_eq!(snap.seq, 1);
         // Load into fresh state.
         let state2 = Arc::new(KvcatState::new(cfg(), Some(store.clone())));
         let loaded = load_all_persisted(&state2).await;
@@ -205,11 +466,15 @@ mod tests {
             Default::default(),
         );
         let store_dyn: Arc<dyn ObjectStore> = store.clone();
-        let list = list_persisted_namespaces(&store_dyn, "meta").await;
-        assert_eq!(list, vec!["ns1".to_string(), "other".to_string()]);
+        let list = list_persisted_namespaces(&store_dyn, "meta", "kv").await;
+        assert_eq!(list, vec!["ns1".to_string()]);
         // Corrupt zstd yields None.
-        assert!(load_state(&store_dyn, "meta", "other").await.is_none());
-        assert!(load_state(&store_dyn, "meta", "missing").await.is_none());
+        assert!(load_state(&store_dyn, "meta", "kv", "other")
+            .await
+            .is_none());
+        assert!(load_state(&store_dyn, "meta", "kv", "missing")
+            .await
+            .is_none());
         // Missing store -> persist errors.
         let state3 = KvcatState::new(cfg(), None);
         assert!(persist_snapshot(&state3, "x", 0).await.is_err());
@@ -272,5 +537,160 @@ mod tests {
         assert_eq!(load_all_persisted(&state_empty).await, 0);
         let state_none = KvcatState::new(cfg(), None);
         assert_eq!(load_all_persisted(&Arc::new(state_none)).await, 0);
+    }
+    #[tokio::test]
+    async fn load_failure_marks_ns_and_blocks_persist_overwrite() {
+        let store = Arc::new(MemoryStore::new());
+        let state = Arc::new(KvcatState::new(cfg(), Some(store.clone())));
+        state.ensure_ns("good");
+        state.claim("good", "i", 60, &["k1".into()], 0);
+        state.publish("good", "i", &[meta("k1")], 100);
+        persist_state(&state, "good").await.unwrap();
+        // Add a corrupt state object for another namespace.
+        store.put_sync(
+            "meta",
+            &state_key("kv", "bad"),
+            b"not-zstd".to_vec(),
+            Default::default(),
+        );
+        let loader = Arc::new(KvcatState::new(cfg(), Some(store.clone())));
+        let err = load_all_persisted_checked(&loader).await.unwrap_err();
+        assert!(err.contains("bad"), "{err}");
+        assert!(loader.ns_persist_failed("bad"));
+        assert!(!loader.ns_persist_failed("good"));
+        assert!(loader.namespaces.read().unwrap().contains_key("good"));
+        assert!(!loader.namespaces.read().unwrap().contains_key("bad"));
+        assert_eq!(
+            loader
+                .metrics
+                .persisted_load_errors_total
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        // persist_all must skip the failed namespace and leave its bytes intact.
+        let before = store.get_sync("meta", &state_key("kv", "bad")).unwrap();
+        let errs = persist_all(&loader, 500).await;
+        assert!(errs
+            .iter()
+            .any(|e| e.contains("skipping failed-load ns bad")));
+        let after = store.get_sync("meta", &state_key("kv", "bad")).unwrap();
+        assert_eq!(before.body, after.body);
+    }
+
+    #[tokio::test]
+    async fn foreign_partition_isolated() {
+        let store = Arc::new(MemoryStore::new());
+        // Persist a namespace for bucket "kv".
+        let state = Arc::new(KvcatState::new(cfg(), Some(store.clone())));
+        state.ensure_ns("ns1");
+        state.claim("ns1", "i", 60, &["k1".into()], 0);
+        state.publish("ns1", "i", &[meta("k1")], 100);
+        persist_state(&state, "ns1").await.unwrap();
+        // Another bucket's partition in the same meta bucket.
+        store.put_sync(
+            "meta",
+            &state_key("other", "ns2"),
+            b"foreign-state".to_vec(),
+            Default::default(),
+        );
+        let store_dyn: Arc<dyn ObjectStore> = store.clone();
+        let foreign = foreign_partition_buckets(&store_dyn, "meta", "kv", 1000)
+            .await
+            .unwrap();
+        assert_eq!(foreign, vec!["other".to_string()]);
+        let loader = Arc::new(KvcatState::new(cfg(), Some(store.clone())));
+        assert_eq!(load_all_persisted_checked(&loader).await.unwrap(), 1);
+        assert!(loader.namespaces.read().unwrap().contains_key("ns1"));
+        assert!(!loader.namespaces.read().unwrap().contains_key("ns2"));
+        // Foreign bytes are untouched.
+        assert_eq!(
+            store
+                .get_sync("meta", &state_key("other", "ns2"))
+                .unwrap()
+                .body,
+            b"foreign-state"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_errors_propagate() {
+        struct ListErrStore;
+        #[async_trait::async_trait]
+        impl ObjectStore for ListErrStore {
+            async fn get(
+                &self,
+                _: &str,
+                _: &str,
+            ) -> Result<kvs3_common::s3::GetObject, kvs3_common::s3::StoreError> {
+                Err(kvs3_common::s3::StoreError::Http("x".into()))
+            }
+            async fn put(
+                &self,
+                _: &str,
+                _: &str,
+                _: &[u8],
+                _: &std::collections::BTreeMap<String, String>,
+            ) -> Result<kvs3_common::s3::PutObjectResult, kvs3_common::s3::StoreError> {
+                Err(kvs3_common::s3::StoreError::Http("x".into()))
+            }
+            async fn head(
+                &self,
+                _: &str,
+                _: &str,
+            ) -> Result<kvs3_common::s3::GetObject, kvs3_common::s3::StoreError> {
+                Err(kvs3_common::s3::StoreError::Http("x".into()))
+            }
+            async fn delete_objects(
+                &self,
+                _: &str,
+                _: &[String],
+            ) -> Result<kvs3_common::s3::DeleteResult, kvs3_common::s3::StoreError> {
+                Err(kvs3_common::s3::StoreError::Http("x".into()))
+            }
+            async fn list(
+                &self,
+                _: &str,
+                _: Option<&str>,
+                _: Option<u32>,
+                _: Option<&str>,
+            ) -> Result<kvs3_common::s3::ListResult, kvs3_common::s3::StoreError> {
+                Ok(kvs3_common::s3::ListResult {
+                    status: 503,
+                    keys: vec![],
+                    next_token: None,
+                })
+            }
+        }
+        let state = Arc::new(KvcatState::new(cfg(), Some(Arc::new(ListErrStore))));
+        let err = load_all_persisted_checked(&state).await.unwrap_err();
+        assert!(err.contains("status 503"), "{err}");
+        assert!(state.namespaces.read().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn legacy_state_key_fallback() {
+        let store = Arc::new(MemoryStore::new());
+        let state = Arc::new(KvcatState::new(cfg(), Some(store.clone())));
+        state.ensure_ns("old");
+        state.claim("old", "i", 60, &["k1".into()], 0);
+        state.publish("old", "i", &[meta("k1")], 100);
+        // Write state under legacy key only.
+        let ns_state = {
+            let map = state.namespaces.read().unwrap();
+            map.get("old").unwrap().clone()
+        };
+        let raw = serde_json::to_vec(&ns_state).unwrap();
+        let compressed = zstd::stream::encode_all(raw.as_slice(), 3).unwrap();
+        store.put_sync(
+            "meta",
+            &legacy_state_key("old"),
+            compressed,
+            Default::default(),
+        );
+        let loader = Arc::new(KvcatState::new(cfg(), Some(store.clone())));
+        assert_eq!(load_all_persisted_checked(&loader).await.unwrap(), 1);
+        let map = loader.namespaces.read().unwrap();
+        assert!(map.contains_key("old"));
+        assert_eq!(map.get("old").unwrap().present_count(), 1);
     }
 }

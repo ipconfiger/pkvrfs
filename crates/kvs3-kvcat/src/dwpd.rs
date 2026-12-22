@@ -194,8 +194,17 @@ impl DwpdTracker {
     }
 }
 
-async fn fetch_mock_json(endpoint: &str, path: &str) -> Result<serde_json::Value, String> {
-    let client = HttpClient::default();
+async fn fetch_mock_json_timeout(
+    endpoint: &str,
+    path: &str,
+    timeout_ms: u64,
+) -> Result<serde_json::Value, String> {
+    let mut cfg = kvs3_common::s3::http1::HttpConfig::default();
+    let t = Duration::from_millis(timeout_ms.max(1));
+    cfg.connect_timeout = t.min(Duration::from_secs(10));
+    cfg.read_timeout = t;
+    cfg.write_timeout = t;
+    let client = HttpClient::with_config(cfg);
     let base = endpoint.trim_end_matches('/');
     let url = format!("{base}{path}");
     let resp = client
@@ -209,7 +218,14 @@ async fn fetch_mock_json(endpoint: &str, path: &str) -> Result<serde_json::Value
 }
 
 pub async fn read_mock_write_bytes(endpoint: &str) -> Result<Vec<u64>, String> {
-    let v = fetch_mock_json(endpoint, "/_mock/write_bytes").await?;
+    read_mock_write_bytes_timeout(endpoint, 10_000).await
+}
+
+pub async fn read_mock_write_bytes_timeout(
+    endpoint: &str,
+    timeout_ms: u64,
+) -> Result<Vec<u64>, String> {
+    let v = fetch_mock_json_timeout(endpoint, "/_mock/write_bytes", timeout_ms).await?;
     let arr = v
         .get("data_units_written")
         .and_then(|x| x.as_array())
@@ -218,7 +234,11 @@ pub async fn read_mock_write_bytes(endpoint: &str) -> Result<Vec<u64>, String> {
 }
 
 pub async fn read_mock_usage(endpoint: &str) -> Result<f64, String> {
-    let v = fetch_mock_json(endpoint, "/_mock/usage").await?;
+    read_mock_usage_timeout(endpoint, 10_000).await
+}
+
+pub async fn read_mock_usage_timeout(endpoint: &str, timeout_ms: u64) -> Result<f64, String> {
+    let v = fetch_mock_json_timeout(endpoint, "/_mock/usage", timeout_ms).await?;
     v.get("ratio")
         .and_then(|x| x.as_f64())
         .ok_or_else(|| "missing ratio".to_string())
@@ -241,7 +261,7 @@ pub async fn read_write_meter(cfg: &crate::config::Config) -> Result<u64, String
 /// Read usage ratio from statvfs mounts or mocks3.
 pub async fn read_usage(cfg: &crate::config::Config) -> Result<f64, String> {
     if cfg.usage_source == "mock" {
-        return read_mock_usage(&cfg.s3_endpoint).await;
+        return read_mock_usage_timeout(&cfg.s3_endpoint, cfg.s3_timeout_ms).await;
     }
     if cfg.volumes.is_empty() {
         return Ok(0.0);

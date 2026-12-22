@@ -1,11 +1,19 @@
 # /etc/kvs3/kvcat.toml -- kvs3 directory service
-listen = "0.0.0.0:7070"
-# Generate token files (0600, root:root):
+# Default listens on loopback only. For multi-host deployments set explicitly:
+# listen = "0.0.0.0:7070"
+# and restrict the port to GPU hosts with firewall/security groups; traffic is HTTP.
+listen = "127.0.0.1:7070"
+
+# Auth token files are mandatory (0600, root:root) unless insecure=true (tests only).
+# Data-plane and admin tokens must be separate files and should differ.
+# Generate them with umask 077 so the files are created 0600:
+#   umask 077
 #   openssl rand -hex 32 > /etc/kvs3/kvcat.token
 #   openssl rand -hex 32 > /etc/kvs3/kvcat-admin.token
 auth_token_file = "/etc/kvs3/kvcat.token"
 admin_token_file = "/etc/kvs3/kvcat-admin.token"
 insecure = false
+
 s3_endpoint = "http://10.10.0.10:9000"
 s3_bucket = "kv-llama31-70b"
 kvcat_meta_bucket = "kvcat-meta"
@@ -21,5 +29,21 @@ ew = 0.92
 grace_s = 60
 link_bytes_per_s = 11500000000
 region = "us-east-1"
+
+# --- optional / newer kvcat settings (defaults shown as comments) ---
+# ec_factor = 1.25                  # physical/logical byte factor for GC accounting
+# s3_timeout_ms = 10000             # timeout for kvcat S3 calls
+# delta_log_capacity = 8000         # delta log entry cap
+# verify_enabled = true             # verify absent/corrupt reports before tombstoning
+# verify_max_queue = 4096           # background verify queue bound
+# verify_max_attempts = 5           # verify retry attempts
+# write_burst_bytes = 2000000000000 # write burst cap (bytes)
+# w_avg_bytes_per_s = 1000000000    # rolling write budget; default derived from disks/dwpd
+# write_static_rate_bytes_s = 125000000
+
 # Auth tokens are mandatory unless insecure=true is set for tests only.
-# S3 credentials come from AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY.
+# S3 credentials come from environment variables:
+#   AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY (and optional AWS_SESSION_TOKEN),
+# e.g. via EnvironmentFile=-/etc/kvs3/kvcat.env, or optionally access_key/secret_key below.
+# access_key = "<kvcat-account-ak>"
+# secret_key = "<kvcat-account-sk>"

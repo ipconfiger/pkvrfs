@@ -20,8 +20,8 @@
         "backpressure": {
           "backpressure_cls": "EMABackpressureDetector",
           "policy_cls": "ThrottledDropPolicy",
-          "high_water_s": 0.004,
-          "low_water_s": 0.002,
+          "high_water_s": 0.05,
+          "low_water_s": 0.025,
           "failure_threshold": 3
         },
         "endpoints": [

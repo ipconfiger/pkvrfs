@@ -13,8 +13,6 @@ dev-docs/vLLM-KV-FINAL_PLAN.md.
 - docs/ops-runbook.md — 运维开关、故障处理、升级/回滚演练
 - deploy/README.md — deploy/ 模板到目标路径映射与部署前必改项
 - deploy/docker/README.md — vLLM 0.35.0 + kvs3 单镜像构建/打包脚本与 docker exec 全流程
-- dev-docs/kvs3-docker-design-review.md — Docker 打包方案多代理评审与评分记录
-- dev-docs/rustfs-host245.md — 当前真实 RustFS 测试实例凭据与 e2e/benchmark 记录（权限 600，勿外传）
 
 ## Layout
 
@@ -100,5 +98,6 @@ See docs/install-deploy.md, docs/model-adaptation.md and deploy/README.md. Typic
 - kv_load_failure_policy=recompute; namespace.hash_algo=sha256_cbor; model_fp 16-hex matches fingerprint tool.
 - Current minimal S3 HTTP client supports http:// only (no HTTPS).
 - Shared kvcat: all instances use the same bucket/namespace; catalog_url points to reachable kvcat.
+- kvcat requires 0600 auth_token_file and admin_token_file (generate with umask 077); the engine sends catalog_token_file as Bearer and uses catalog_meta_bucket for metadata fallback. Default kvcat listen is 127.0.0.1:7070.
 - cpu_bytes_to_use consumes real pinned memory and /dev/shm; size host memory/limits accordingly.
 - Full schema and constraints: docs/config-reference.md.

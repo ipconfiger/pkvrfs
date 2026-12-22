@@ -5,7 +5,11 @@ from types import SimpleNamespace
 import pytest
 
 from kvs3.gateway import plugin
-from kvs3.gateway.classify import PrefixRegistry, _body_text, _classify_full, _session_header, classify, tokenize_text
+from kvs3.gateway.classify import PrefixRegistry, _body_text, _classify_full, _session_header, classify
+
+
+def tokenize_text(text):
+    return list(text.encode("utf-8"))
 from kvs3.metrics import MetricDef, Metrics, build_metric_definitions, render_prometheus
 from kvs3.tools import fingerprint, lint, smoke_keyname, warmup
 from conftest import tier_cfg_dict
@@ -39,11 +43,13 @@ def test_prefix_registry_and_classify():
     # first_seen.
     assert reg.first_seen("doc1") is True
     assert reg.first_seen("doc1") is False
-    # classify shared when >= min_load_tokens.
-    assert classify({"prompt": "sys prompt"}, registry=reg, min_load_tokens=5) == ("shared", 10)
+    # classify shared when >= min_load_tokens; tokenizer is required with a registry.
+    assert classify({"prompt": "sys prompt"}, registry=reg, tokenizer=tokenize_text, min_load_tokens=5) == ("shared", 10)
+    with pytest.raises(ValueError):
+        classify({"prompt": "sys prompt"}, registry=reg)
     # below min falls back to session or auto.
-    assert classify({"prompt": "sys prompt"}, registry=reg, min_load_tokens=100) == ("auto", 0)
-    assert classify({"prompt": "sys prompt"}, registry=reg, min_load_tokens=100, headers={"x-session-id": "s"}) == ("session", 0)
+    assert classify({"prompt": "sys prompt"}, registry=reg, tokenizer=tokenize_text, min_load_tokens=100) == ("auto", 0)
+    assert classify({"prompt": "sys prompt"}, registry=reg, tokenizer=tokenize_text, min_load_tokens=100, headers={"x-session-id": "s"}) == ("session", 0)
     assert classify({"prompt": "other"}, headers={"X-Session-ID": "s"}) == ("session", 0)
     assert classify({"prompt": "other"}) == ("auto", 0)
     assert classify({"prompt": "x"}, registry=None) == ("auto", 0)
@@ -64,13 +70,15 @@ def test_plugin_rewrite_salt_and_session():
         "kv_transfer_params": {"kvs3": {"class": "never"}},
         "prompt": "shared doc plus user",
     }
-    out = plugin.rewrite(body, "tenant-a", registry=reg, min_load_tokens=3, tenant_keys=keys)
+    out = plugin.rewrite(body, "tenant-a", registry=reg, tokenizer=tokenize_text,
+                         min_load_tokens=3, tenant_keys=keys)
     assert "cache_salt" in out and out["cache_salt"] != "client-salt"
     assert len(out["cache_salt"]) == 64
     assert out["kv_transfer_params"]["kvs3"] == {"class": "shared", "tenant": "tenant-a", "persist": True}
     assert out["kv_transfer_params"]["max_offload_tokens"] == 10
     # Same tenant deterministic salt; second doc occurrence persist false.
-    out2 = plugin.rewrite({"prompt": "shared doc again"}, "tenant-a", registry=reg, min_load_tokens=3, tenant_keys=keys)
+    out2 = plugin.rewrite({"prompt": "shared doc again"}, "tenant-a", registry=reg,
+                          tokenizer=tokenize_text, min_load_tokens=3, tenant_keys=keys)
     assert out2["cache_salt"] == out["cache_salt"]
     assert out2["kv_transfer_params"]["kvs3"]["persist"] is False
     # Different tenant salt differs.
@@ -198,6 +206,7 @@ def test_lint_rules(creds_file, tmp_path, capsys):
     assert lint.check_fleet([c1, c2]) == []
     c3 = full_kv_config(creds_file)
     c3["kv_connector_extra_config"]["secondary_tiers"][0]["bucket"] = "other-bucket"
+    c3["kv_connector_extra_config"]["secondary_tiers"][0]["catalog_url"] = "http://127.0.0.1:7071"
     errs = lint.check_fleet([c1, c3])
     assert len(errs) == 1 and "instance[1]" in errs[0]
     assert lint.check_fleet([{"kv_connector_extra_config": {"secondary_tiers": [{"type": "obj"}]}}]) == []
@@ -223,7 +232,9 @@ def test_lint_rules(creds_file, tmp_path, capsys):
 def test_warmup_tools(monkeypatch, capsys):
     body = warmup.build_warmup_body("hello", "model-x", tenant="t")
     assert body["max_tokens"] == 1
-    assert body["max_offload_tokens"] == 0
+    assert body["priority"] == 100
+    assert "max_offload_tokens" not in body
+    assert body["kv_transfer_params"]["max_offload_tokens"] == 0
     assert body["kv_transfer_params"]["kvs3"] == {"class": "prefetch", "tenant": "t", "persist": False}
     assert body["messages"][0]["content"] == "hello"
     called = {}

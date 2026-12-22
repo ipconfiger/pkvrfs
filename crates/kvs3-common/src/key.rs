@@ -14,6 +14,8 @@ pub enum KeyError {
     Hex(String),
     #[error("object key violates RustFS naming rules: {0}")]
     NamingRule(String),
+    #[error("output buffer too small: need {0} bytes")]
+    BufferTooSmall(usize),
 }
 
 /// OffloadKey is a block hash followed by a big-endian u32 group index.
@@ -60,6 +62,58 @@ pub fn key_id(block_hash: &[u8], group_idx: u32) -> Result<String, KeyError> {
 pub fn key_id_from_offload(key: &[u8]) -> Result<String, KeyError> {
     let k = OffloadKey::from_bytes(key)?;
     key_id(&k.block_hash, k.group_idx)
+}
+
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+/// Format <hash-hex>-g<group> directly into a caller-provided buffer without
+/// any intermediate allocation. Returns the number of bytes written.
+pub fn key_id_into(block_hash: &[u8], group_idx: u32, out: &mut [u8]) -> Result<usize, KeyError> {
+    if block_hash.is_empty() {
+        return Err(KeyError::ShortHash(0));
+    }
+    let mut digits = [0u8; 10];
+    let mut nd = 0usize;
+    let mut g = group_idx;
+    loop {
+        digits[nd] = b'0' + (g % 10) as u8;
+        nd += 1;
+        g /= 10;
+        if g == 0 {
+            break;
+        }
+    }
+    let needed = block_hash.len() * 2 + 2 + nd;
+    if out.len() < needed {
+        return Err(KeyError::BufferTooSmall(needed));
+    }
+    let mut w = 0usize;
+    for &b in block_hash {
+        out[w] = HEX_LOWER[(b >> 4) as usize];
+        out[w + 1] = HEX_LOWER[(b & 0x0f) as usize];
+        w += 2;
+    }
+    out[w] = b'-';
+    out[w + 1] = b'g';
+    w += 2;
+    for i in 0..nd {
+        out[w + i] = digits[nd - 1 - i];
+    }
+    Ok(needed)
+}
+
+/// Zero-extra-allocation variant of key_id_from_offload: parses the offload
+/// key in place and writes its key id into `out`.
+pub fn key_id_from_offload_into(key: &[u8], out: &mut [u8]) -> Result<usize, KeyError> {
+    if key.len() < 4 {
+        return Err(KeyError::InvalidKeyId(format!("too short: {}", key.len())));
+    }
+    let (hash, group) = key.split_at(key.len() - 4);
+    if hash.is_empty() {
+        return Err(KeyError::ShortHash(0));
+    }
+    let group_idx = u32::from_be_bytes([group[0], group[1], group[2], group[3]]);
+    key_id_into(hash, group_idx, out)
 }
 
 pub fn parse_key_id(k: &str) -> Result<OffloadKey, KeyError> {
@@ -285,6 +339,53 @@ mod tests {
         assert!(matches!(
             validate_object_key("a\0b"),
             Err(KeyError::NamingRule(_))
+        ));
+    }
+
+    #[test]
+    fn key_id_into_matches_string_and_checks_capacity() {
+        let h = hash(0x5a);
+        let expected = key_id(&h, 123456).unwrap();
+        let offload = OffloadKey {
+            block_hash: h.clone(),
+            group_idx: 123456,
+        }
+        .to_bytes();
+        let mut buf = [0u8; 128];
+        let n = key_id_from_offload_into(&offload, &mut buf).unwrap();
+        assert_eq!(&buf[..n], expected.as_bytes());
+        assert_eq!(n, expected.len());
+        // Group 0 and u32::MAX formatting.
+        for g in [0u32, 1, 9, 10, 99, 100, 123456, u32::MAX] {
+            let exp = key_id(&h, g).unwrap();
+            let mut b = [0u8; 96];
+            let n = key_id_from_offload_into(
+                &OffloadKey {
+                    block_hash: h.clone(),
+                    group_idx: g,
+                }
+                .to_bytes(),
+                &mut b,
+            )
+            .unwrap();
+            assert_eq!(&b[..n], exp.as_bytes());
+        }
+        let mut small = [0u8; 4];
+        assert!(matches!(
+            key_id_from_offload_into(&offload, &mut small),
+            Err(KeyError::BufferTooSmall(_))
+        ));
+        assert!(matches!(
+            key_id_from_offload_into(&[1, 2, 3], &mut buf),
+            Err(KeyError::InvalidKeyId(_))
+        ));
+        assert!(matches!(
+            key_id_from_offload_into(&[0, 0, 0, 1], &mut buf),
+            Err(KeyError::ShortHash(0))
+        ));
+        assert!(matches!(
+            key_id_into(&[], 0, &mut buf),
+            Err(KeyError::ShortHash(0))
         ));
     }
 

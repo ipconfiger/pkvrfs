@@ -1,12 +1,14 @@
 [Unit]
 Description=kvs3 kvcat directory service
-After=network-online.target
-Wants=network-online.target
+After=network-online.target rustfs.service
+Wants=network-online.target rustfs.service
+StartLimitIntervalSec=0
 
 [Service]
 ExecStart=/usr/local/bin/kvcat --config /etc/kvs3/kvcat.toml
 EnvironmentFile=-/etc/kvs3/kvcat.env
 Restart=always
+RestartSec=5
 LimitNOFILE=65536
 
 [Install]

@@ -177,6 +177,12 @@ pub struct HeartbeatResponse {
     pub epoch: u64,
     pub epoch_ok: bool,
     pub share_ttl_s: u64,
+    #[serde(default)]
+    pub generation: String,
+    #[serde(default)]
+    pub read_link_bytes_per_s: f64,
+    #[serde(default)]
+    pub read_active_instances: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -188,6 +194,8 @@ pub struct FlagsRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct EpochResponse {
     pub epoch: u64,
+    #[serde(default)]
+    pub generation: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -265,7 +273,10 @@ mod tests {
         assert_eq!(fr.count, 2);
         let rr = RetireResponse::default();
         assert_eq!(rr.tombstoned, 0);
-        let er = EpochResponse { epoch: 3 };
+        let er = EpochResponse {
+            epoch: 3,
+            generation: "g".into(),
+        };
         assert_eq!(er.epoch, 3);
         let hr = HeartbeatResponse {
             read_grant_bytes_per_s: 1.0,
@@ -275,6 +286,9 @@ mod tests {
             epoch: 3,
             epoch_ok: true,
             share_ttl_s: 5,
+            generation: "g".into(),
+            read_link_bytes_per_s: 10.0,
+            read_active_instances: 1,
         };
         assert!(hr.epoch_ok);
         let _ = AbsentReport {

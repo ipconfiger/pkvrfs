@@ -13,8 +13,11 @@ use tokio::sync::Mutex;
 
 use super::sigv4::{self, build_query, Credentials};
 use super::{
-    DeleteResult, GetObject, ListEntry, ListResult, ObjectStore, PutObjectResult, StoreError,
+    DeleteResult, GetObject, GetSpec, IntoResponse, ListEntry, ListResult, ObjectStore,
+    PutObjectResult, StoreError,
 };
+use crate::xxh3::kv_mac_hex;
+use xxhash_rust::xxh3::Xxh3;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum HttpError {
@@ -32,8 +35,16 @@ pub enum HttpError {
     MissingContentLength,
     #[error("short body: expected {expected}, got {got}")]
     ShortBody { expected: usize, got: usize },
+    #[error("length mismatch: expected {expected}, got {got}")]
+    LengthMismatch { expected: usize, got: usize },
+    #[error("response too large: {0}")]
+    TooLarge(usize),
+    #[error("header verification failed: {0}")]
+    VerifyHeader(String),
     #[error("http parse error: {0}")]
     Parse(String),
+    #[error("timeout: {0}")]
+    Timeout(String),
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -43,23 +54,155 @@ pub struct RawResponse {
     pub body: Vec<u8>,
 }
 
+/// Transport configuration for the minimal HTTP/1.1 client.
+#[derive(Debug, Clone)]
+pub struct HttpConfig {
+    pub connect_timeout: Duration,
+    pub read_timeout: Duration,
+    pub write_timeout: Duration,
+    /// Optional total timeout applied by S3Store around each HTTP attempt.
+    pub total_timeout: Option<Duration>,
+    pub max_idle_per_host: usize,
+    pub max_hosts: usize,
+    pub max_conn_age: Duration,
+    pub keepalive: bool,
+    pub keepalive_idle: Duration,
+    pub keepalive_interval: Duration,
+    pub keepalive_count: u32,
+}
+
+impl Default for HttpConfig {
+    fn default() -> Self {
+        Self {
+            connect_timeout: Duration::from_secs(10),
+            read_timeout: Duration::from_secs(30),
+            write_timeout: Duration::from_secs(30),
+            total_timeout: None,
+            max_idle_per_host: 8,
+            max_hosts: 32,
+            max_conn_age: Duration::from_secs(55),
+            keepalive: true,
+            keepalive_idle: Duration::from_secs(30),
+            keepalive_interval: Duration::from_secs(10),
+            keepalive_count: 3,
+        }
+    }
+}
+
+struct PooledConn {
+    stream: TcpStream,
+    idle_since: std::time::Instant,
+}
+
 pub struct HttpClient {
-    pool: Mutex<BTreeMap<String, Vec<TcpStream>>>,
-    max_idle_per_host: usize,
+    pool: Mutex<BTreeMap<String, Vec<PooledConn>>>,
+    config: HttpConfig,
 }
 
 impl Default for HttpClient {
     fn default() -> Self {
-        Self::new(8)
+        Self::with_config(HttpConfig::default())
     }
 }
 
 impl HttpClient {
     pub fn new(max_idle_per_host: usize) -> Self {
+        Self::with_config(HttpConfig {
+            max_idle_per_host,
+            ..HttpConfig::default()
+        })
+    }
+
+    pub fn with_config(config: HttpConfig) -> Self {
         Self {
             pool: Mutex::new(BTreeMap::new()),
-            max_idle_per_host,
+            config,
         }
+    }
+
+    pub fn config(&self) -> &HttpConfig {
+        &self.config
+    }
+
+    async fn pop_pooled(&self, authority: &str) -> Option<TcpStream> {
+        let now = std::time::Instant::now();
+        let mut pool = self.pool.lock().await;
+        let mut expired = false;
+        while let Some(entry) = pool.get_mut(authority) {
+            match entry.pop() {
+                Some(c) if now.duration_since(c.idle_since) <= self.config.max_conn_age => {
+                    return Some(c.stream);
+                }
+                Some(_) => {
+                    expired = true;
+                    continue;
+                }
+                None => break,
+            }
+        }
+        if expired || pool.get(authority).map(|v| v.is_empty()).unwrap_or(false) {
+            pool.remove(authority);
+        }
+        None
+    }
+
+    async fn return_pooled(&self, authority: &str, stream: TcpStream) {
+        if self.config.max_idle_per_host == 0 {
+            return;
+        }
+        let mut pool = self.pool.lock().await;
+        if !pool.contains_key(authority) && pool.len() >= self.config.max_hosts.max(1) {
+            if let Some(k) = pool.keys().next().cloned() {
+                pool.remove(&k);
+            }
+        }
+        let entry = pool.entry(authority.to_string()).or_default();
+        if entry.len() < self.config.max_idle_per_host {
+            entry.push(PooledConn {
+                stream,
+                idle_since: std::time::Instant::now(),
+            });
+        }
+    }
+
+    async fn connect(&self, authority: &str) -> Result<TcpStream, HttpError> {
+        let connect = TcpStream::connect(authority);
+        let stream = tokio::time::timeout(self.config.connect_timeout, connect)
+            .await
+            .map_err(|_| HttpError::Connect(format!("timeout connecting to {authority}")))?
+            .map_err(|e| HttpError::Connect(e.to_string()))?;
+        let _ = stream.set_nodelay(true);
+        apply_tcp_keepalive(&stream, &self.config);
+        Ok(stream)
+    }
+
+    async fn acquire(
+        &self,
+        authority: &str,
+        force_fresh: bool,
+    ) -> Result<(TcpStream, bool), HttpError> {
+        if !force_fresh {
+            if let Some(s) = self.pop_pooled(authority).await {
+                return Ok((s, true));
+            }
+        }
+        Ok((self.connect(authority).await?, false))
+    }
+
+    async fn write_request(
+        &self,
+        stream: &mut TcpStream,
+        head: &str,
+        body: Option<&[u8]>,
+    ) -> Result<(), HttpError> {
+        write_all_timeout(stream, head.as_bytes(), self.config.write_timeout).await?;
+        if let Some(b) = body {
+            write_all_timeout(stream, b, self.config.write_timeout).await?;
+        }
+        tokio::time::timeout(self.config.write_timeout, stream.flush())
+            .await
+            .map_err(|_| HttpError::Timeout("write timeout".into()))?
+            .map_err(|e| HttpError::Io(e.to_string()))
     }
 
     /// Request a URL. path_and_query is appended to scheme://authority.
@@ -110,44 +253,11 @@ impl HttpClient {
         let mut last_err: Option<HttpError> = None;
         let mut force_fresh = false;
         for attempt in 0..2 {
-            let (mut stream, from_pool) = {
-                let pooled = if force_fresh {
-                    None
-                } else {
-                    let mut pool = self.pool.lock().await;
-                    pool.get_mut(&authority).and_then(|v| v.pop())
-                };
-                if let Some(s) = pooled {
-                    (s, true)
-                } else {
-                    let connect = TcpStream::connect(&authority);
-                    let s = tokio::time::timeout(Duration::from_secs(10), connect)
-                        .await
-                        .map_err(|_| {
-                            HttpError::Connect(format!("timeout connecting to {authority}"))
-                        })?
-                        .map_err(|e| HttpError::Connect(e.to_string()))?;
-                    let _ = s.set_nodelay(true);
-                    (s, false)
-                }
-            };
+            let (mut stream, from_pool) = self.acquire(&authority, force_fresh).await?;
 
             let write_result = async {
-                stream
-                    .write_all(head.as_bytes())
-                    .await
-                    .map_err(|e| HttpError::Io(e.to_string()))?;
-                if let Some(b) = body {
-                    stream
-                        .write_all(b)
-                        .await
-                        .map_err(|e| HttpError::Io(e.to_string()))?;
-                }
-                stream
-                    .flush()
-                    .await
-                    .map_err(|e| HttpError::Io(e.to_string()))?;
-                read_response(&mut stream, method == "HEAD").await
+                self.write_request(&mut stream, &head, body).await?;
+                read_response(&mut stream, method == "HEAD", self.config.read_timeout).await
             }
             .await;
 
@@ -159,17 +269,13 @@ impl HttpClient {
                         .map(|v| v.to_ascii_lowercase().contains("close"))
                         .unwrap_or(false)
                         || resp.headers.contains_key("transfer-encoding");
-                    if !close && self.max_idle_per_host > 0 {
-                        let mut pool = self.pool.lock().await;
-                        let entry = pool.entry(authority.clone()).or_default();
-                        if entry.len() < self.max_idle_per_host {
-                            entry.push(stream);
-                        }
+                    if !close {
+                        self.return_pooled(&authority, stream).await;
                     }
                     return Ok(resp);
                 }
                 Err(e) => {
-                    if from_pool && attempt == 0 {
+                    if from_pool && attempt == 0 && retryable_stale_error(&e) {
                         // A kept-alive connection may have been closed by an idle
                         // timeout without Connection: close. Drop only this bad
                         // connection and retry on a fresh one.
@@ -183,6 +289,331 @@ impl HttpClient {
         }
         Err(last_err.unwrap_or_else(|| HttpError::Io("request failed".into())))
     }
+
+    /// GET whose response body is streamed directly into `dst` after header
+    /// verification. No full-body buffer is allocated in the hot path.
+    pub async fn request_into(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &BTreeMap<String, String>,
+        body: Option<&[u8]>,
+        spec: &GetSpec,
+        dst: &mut [u8],
+    ) -> Result<IntoResponse, HttpError> {
+        let (authority, path, query) = parse_url(url)?;
+        let target = if query.is_empty() {
+            path
+        } else {
+            format!("{path}?{query}")
+        };
+        let mut head = String::new();
+        head.push_str(&format!("{method} {target} HTTP/1.1\r\n"));
+        let mut has_host = false;
+        let mut has_length = false;
+        let mut has_connection = false;
+        for (k, v) in headers {
+            let lower = k.to_ascii_lowercase();
+            if lower == "host" {
+                has_host = true;
+            }
+            if lower == "content-length" {
+                has_length = true;
+            }
+            if lower == "connection" {
+                has_connection = true;
+            }
+            head.push_str(&format!("{k}: {v}\r\n"));
+        }
+        if !has_host {
+            head.push_str(&format!("Host: {authority}\r\n"));
+        }
+        if !has_length {
+            if let Some(b) = body {
+                head.push_str(&format!("Content-Length: {}\r\n", b.len()));
+            }
+        }
+        if !has_connection {
+            head.push_str("Connection: keep-alive\r\n");
+        }
+        head.push_str("\r\n");
+
+        let mut last_err: Option<HttpError> = None;
+        let mut force_fresh = false;
+        for attempt in 0..2 {
+            let (mut stream, from_pool) = self.acquire(&authority, force_fresh).await?;
+            let attempt_res: Result<(IntoResponse, bool), HttpError> = async {
+                self.write_request(&mut stream, &head, body).await?;
+                let head_read = read_head(&mut stream, self.config.read_timeout).await?;
+                perform_into(&mut stream, head_read, spec, dst, self.config.read_timeout).await
+            }
+            .await;
+            match attempt_res {
+                Ok((resp, can_pool)) => {
+                    let close = resp
+                        .headers
+                        .get("connection")
+                        .map(|v| v.to_ascii_lowercase().contains("close"))
+                        .unwrap_or(false);
+                    if can_pool && !close {
+                        self.return_pooled(&authority, stream).await;
+                    }
+                    return Ok(resp);
+                }
+                Err(e) => {
+                    if from_pool && attempt == 0 && retryable_stale_error(&e) {
+                        force_fresh = true;
+                        last_err = Some(e);
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| HttpError::Io("request failed".into())))
+    }
+}
+
+fn retryable_stale_error(e: &HttpError) -> bool {
+    matches!(e, HttpError::Io(_)) || matches!(e, HttpError::ShortBody { got: 0, .. })
+}
+
+fn apply_tcp_keepalive(stream: &TcpStream, cfg: &HttpConfig) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let fd = stream.as_raw_fd();
+        let val: libc::c_int = if cfg.keepalive { 1 } else { 0 };
+        unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_KEEPALIVE,
+                &val as *const _ as *const libc::c_void,
+                std::mem::size_of_val(&val) as libc::socklen_t,
+            );
+            #[cfg(target_os = "linux")]
+            if cfg.keepalive {
+                let idle = cfg.keepalive_idle.as_secs().max(1) as libc::c_int;
+                let intvl = cfg.keepalive_interval.as_secs().max(1) as libc::c_int;
+                let cnt = cfg.keepalive_count.max(1) as libc::c_int;
+                for (opt, v) in [
+                    (libc::TCP_KEEPIDLE, idle),
+                    (libc::TCP_KEEPINTVL, intvl),
+                    (libc::TCP_KEEPCNT, cnt),
+                ] {
+                    libc::setsockopt(
+                        fd,
+                        libc::IPPROTO_TCP,
+                        opt,
+                        &v as *const _ as *const libc::c_void,
+                        std::mem::size_of_val(&v) as libc::socklen_t,
+                    );
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (stream, cfg);
+    }
+}
+
+async fn write_all_timeout(
+    stream: &mut TcpStream,
+    data: &[u8],
+    timeout: Duration,
+) -> Result<(), HttpError> {
+    tokio::time::timeout(timeout, stream.write_all(data))
+        .await
+        .map_err(|_| HttpError::Timeout("write timeout".into()))?
+        .map_err(|e| HttpError::Io(e.to_string()))
+}
+
+async fn read_timeout(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    timeout: Duration,
+) -> Result<usize, HttpError> {
+    match tokio::time::timeout(timeout, stream.read(buf)).await {
+        Ok(Ok(n)) => Ok(n),
+        Ok(Err(e)) => Err(HttpError::Io(e.to_string())),
+        Err(_) => Err(HttpError::Timeout("read timeout".into())),
+    }
+}
+
+struct HeadRead {
+    status: u16,
+    headers: BTreeMap<String, String>,
+    prefix: Vec<u8>,
+}
+
+async fn read_head(stream: &mut TcpStream, timeout: Duration) -> Result<HeadRead, HttpError> {
+    let mut buf: Vec<u8> = Vec::with_capacity(8192);
+    let mut tmp = [0u8; 8192];
+    let header_end;
+    loop {
+        let n = read_timeout(stream, &mut tmp, timeout).await?;
+        if n == 0 {
+            return Err(HttpError::ShortBody {
+                expected: 0,
+                got: buf.len(),
+            });
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = find_header_end(&buf) {
+            header_end = pos;
+            break;
+        }
+        if buf.len() > 256 * 1024 {
+            return Err(HttpError::Parse("headers too large".into()));
+        }
+    }
+    let mut header_storage = [httparse::EMPTY_HEADER; 128];
+    let mut parsed = httparse::Response::new(&mut header_storage);
+    let status = match parsed.parse(&buf[..header_end + 4]) {
+        Ok(httparse::Status::Complete(_)) => parsed.code.unwrap_or(0),
+        Ok(httparse::Status::Partial) => return Err(HttpError::Parse("partial response".into())),
+        Err(e) => return Err(HttpError::Parse(e.to_string())),
+    };
+    let mut headers = BTreeMap::new();
+    for h in parsed.headers.iter() {
+        let name = h.name.to_ascii_lowercase();
+        let value = String::from_utf8_lossy(h.value).trim().to_string();
+        headers.insert(name, value);
+    }
+    let body_start = header_end + 4;
+    let prefix = buf[body_start.min(buf.len())..].to_vec();
+    Ok(HeadRead {
+        status,
+        headers,
+        prefix,
+    })
+}
+
+async fn perform_into(
+    stream: &mut TcpStream,
+    head: HeadRead,
+    spec: &GetSpec,
+    dst: &mut [u8],
+    timeout: Duration,
+) -> Result<(IntoResponse, bool), HttpError> {
+    if let Some(te) = head.headers.get("transfer-encoding") {
+        if te.to_ascii_lowercase().contains("chunked") {
+            return Err(HttpError::Chunked);
+        }
+    }
+    if head.status != 200 {
+        let mut error_body = Vec::new();
+        let take = head.prefix.len().min(64 * 1024);
+        error_body.extend_from_slice(&head.prefix[..take]);
+        if error_body.len() < 64 * 1024 {
+            if let Some(cl) = head
+                .headers
+                .get("content-length")
+                .and_then(|v| v.parse::<usize>().ok())
+            {
+                let want = cl.min(64 * 1024);
+                let mut remaining = want.saturating_sub(error_body.len());
+                let mut buf = [0u8; 8192];
+                while remaining > 0 {
+                    let limit = remaining.min(buf.len());
+                    let n = read_timeout(stream, &mut buf[..limit], timeout).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    error_body.extend_from_slice(&buf[..n]);
+                    remaining -= n;
+                }
+            }
+        }
+        let resp = IntoResponse {
+            status: head.status,
+            headers: head.headers,
+            error_body,
+            bytes_read: 0,
+            xxh3: String::new(),
+        };
+        return Ok((resp, false));
+    }
+    let content_length = head
+        .headers
+        .get("content-length")
+        .and_then(|v| v.parse::<usize>().ok())
+        .ok_or(HttpError::MissingContentLength)?;
+    if content_length != spec.expected_len {
+        return Err(HttpError::LengthMismatch {
+            expected: spec.expected_len,
+            got: content_length,
+        });
+    }
+    let h = &head.headers;
+    if h.get("x-amz-meta-kv-ns").map(|s| s.as_str()) != Some(spec.ns_id.as_str()) {
+        return Err(HttpError::VerifyHeader("ns".into()));
+    }
+    if h.get("x-amz-meta-kv-key").map(|s| s.as_str()) != Some(spec.key_id.as_str()) {
+        return Err(HttpError::VerifyHeader("key".into()));
+    }
+    if h.get("x-amz-meta-kv-parent").map(|s| s.as_str()) != Some(spec.parent.as_str()) {
+        return Err(HttpError::VerifyHeader("parent".into()));
+    }
+    let header_xxh3 = h
+        .get("x-amz-meta-kv-xxh3")
+        .map(|s| s.as_str())
+        .unwrap_or("");
+    if header_xxh3.len() != 16 || !header_xxh3.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(HttpError::VerifyHeader("xxh3".into()));
+    }
+    if let Some(mac_key) = spec.mac_key.as_deref() {
+        let expected_mac = kv_mac_hex(mac_key, &spec.ns_id, &spec.key_id, header_xxh3);
+        if h.get("x-amz-meta-kv-mac").map(|s| s.as_str()) != Some(expected_mac.as_str()) {
+            return Err(HttpError::VerifyHeader("mac".into()));
+        }
+    } else if let Some(provided) = h.get("x-amz-meta-kv-mac") {
+        if provided.is_empty() {
+            return Err(HttpError::VerifyHeader("mac".into()));
+        }
+    }
+    if head.prefix.len() > content_length || dst.len() < content_length {
+        return Err(HttpError::LengthMismatch {
+            expected: content_length,
+            got: head.prefix.len(),
+        });
+    }
+    let mut hasher = Xxh3::new();
+    let prefix_len = head.prefix.len();
+    dst[..prefix_len].copy_from_slice(&head.prefix);
+    hasher.update(&dst[..prefix_len]);
+    let mut filled = prefix_len;
+    while filled < content_length {
+        let limit = (content_length - filled).min(1 << 20);
+        let n = read_timeout(stream, &mut dst[filled..filled + limit], timeout).await?;
+        if n == 0 {
+            return Err(HttpError::ShortBody {
+                expected: content_length,
+                got: filled,
+            });
+        }
+        hasher.update(&dst[filled..filled + n]);
+        filled += n;
+    }
+    let xxh3 = format!("{:016x}", hasher.digest());
+    let digest_ok = head
+        .headers
+        .get("x-amz-meta-kv-xxh3")
+        .map(|s| s.eq_ignore_ascii_case(&xxh3))
+        .unwrap_or(false);
+    if !digest_ok {
+        return Err(HttpError::VerifyHeader("xxh3".into()));
+    }
+    let resp = IntoResponse {
+        status: head.status,
+        headers: head.headers,
+        error_body: Vec::new(),
+        bytes_read: filled,
+        xxh3,
+    };
+    Ok((resp, true))
 }
 
 pub fn parse_url(url: &str) -> Result<(String, String, String), HttpError> {
@@ -207,15 +638,16 @@ pub fn parse_url(url: &str) -> Result<(String, String, String), HttpError> {
     Ok((authority.to_string(), path, query))
 }
 
-async fn read_response(stream: &mut TcpStream, is_head: bool) -> Result<RawResponse, HttpError> {
+async fn read_response(
+    stream: &mut TcpStream,
+    is_head: bool,
+    timeout: Duration,
+) -> Result<RawResponse, HttpError> {
     let mut buf: Vec<u8> = Vec::with_capacity(8192);
     let mut tmp = [0u8; 8192];
     let header_end;
     loop {
-        let n = stream
-            .read(&mut tmp)
-            .await
-            .map_err(|e| HttpError::Io(e.to_string()))?;
+        let n = read_timeout(stream, &mut tmp, timeout).await?;
         if n == 0 {
             return Err(HttpError::ShortBody {
                 expected: 0,
@@ -275,10 +707,7 @@ async fn read_response(stream: &mut TcpStream, is_head: bool) -> Result<RawRespo
         let mut chunk = vec![0u8; 65536];
         while remaining > 0 {
             let limit = remaining.min(chunk.len());
-            let n = stream
-                .read(&mut chunk[..limit])
-                .await
-                .map_err(|e| HttpError::Io(e.to_string()))?;
+            let n = read_timeout(stream, &mut chunk[..limit], timeout).await?;
             if n == 0 {
                 return Err(HttpError::ShortBody {
                     expected,
@@ -306,33 +735,39 @@ fn parse_delete_result(
     let mut reader = Reader::from_reader(body);
     let mut buf = Vec::new();
     let mut section = String::new();
+    let mut field = String::new();
     let mut key = String::new();
     let mut code = String::new();
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
-                let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                let full = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                let name = full.rsplit(':').next().unwrap_or(&full).to_string();
                 if name == "Deleted" || name == "Error" {
                     section = name;
+                    field.clear();
                     key.clear();
                     code.clear();
+                } else if !section.is_empty() {
+                    field = name;
                 }
             }
             Ok(Event::Text(e)) => {
-                if !section.is_empty() {
+                if !section.is_empty() && !field.is_empty() {
                     let text = e
                         .unescape()
                         .map(|c| c.into_owned())
                         .unwrap_or_else(|_| String::from_utf8_lossy(e.as_ref()).to_string());
-                    if key.is_empty() && !text.is_empty() {
-                        key = text;
-                    } else if section == "Error" && code.is_empty() && !text.is_empty() {
-                        code = text;
+                    match field.as_str() {
+                        "Key" => key.push_str(&text),
+                        "Code" => code.push_str(&text),
+                        _ => {}
                     }
                 }
             }
             Ok(Event::End(e)) => {
-                let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                let full = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                let name = full.rsplit(':').next().unwrap_or(&full).to_string();
                 if name == section {
                     if name == "Deleted" && !key.is_empty() {
                         deleted.push(key.clone());
@@ -343,8 +778,11 @@ fn parse_delete_result(
                         });
                     }
                     section.clear();
+                    field.clear();
                     key.clear();
                     code.clear();
+                } else if name == field {
+                    field.clear();
                 }
             }
             Ok(Event::Eof) => break,
@@ -364,7 +802,11 @@ fn http_err_to_store(e: HttpError) -> StoreError {
         HttpError::Chunked => StoreError::Chunked,
         HttpError::MissingContentLength => StoreError::MissingContentLength,
         HttpError::ShortBody { expected, got } => StoreError::ShortBody { expected, got },
+        HttpError::LengthMismatch { expected, got } => StoreError::LengthMismatch { expected, got },
+        HttpError::TooLarge(n) => StoreError::TooLarge(n),
+        HttpError::VerifyHeader(r) => StoreError::VerifyHeader(r),
         HttpError::Parse(s) => StoreError::Parse(s),
+        HttpError::Timeout(s) => StoreError::Timeout(s),
         other => StoreError::Http(other.to_string()),
     }
 }
@@ -394,6 +836,7 @@ pub struct S3Store {
     region: String,
     creds: Credentials,
     rr: AtomicUsize,
+    request_timeout: Option<Duration>,
 }
 
 impl S3Store {
@@ -403,12 +846,49 @@ impl S3Store {
         region: impl Into<String>,
         creds: Credentials,
     ) -> Self {
+        Self::with_http_config(endpoints, _bucket, region, creds, HttpConfig::default())
+    }
+
+    /// Construct with explicit transport timeouts, keepalive and pool limits.
+    pub fn with_http_config(
+        endpoints: Vec<String>,
+        _bucket: impl Into<String>,
+        region: impl Into<String>,
+        creds: Credentials,
+        config: HttpConfig,
+    ) -> Self {
+        let request_timeout = config.total_timeout;
         Self {
-            client: Arc::new(HttpClient::default()),
+            client: Arc::new(HttpClient::with_config(config)),
             endpoints,
             region: region.into(),
             creds,
             rr: AtomicUsize::new(0),
+            request_timeout,
+        }
+    }
+
+    pub fn http_config(&self) -> &HttpConfig {
+        self.client.config()
+    }
+
+    async fn timed_request(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &BTreeMap<String, String>,
+        body: Option<&[u8]>,
+    ) -> Result<RawResponse, StoreError> {
+        let fut = self.client.request(method, url, headers, body);
+        match self.request_timeout {
+            Some(t) => match tokio::time::timeout(t, fut).await {
+                Ok(r) => r.map_err(http_err_to_store),
+                Err(_) => Err(StoreError::Timeout(format!(
+                    "request timeout after {}ms",
+                    t.as_millis()
+                ))),
+            },
+            None => fut.await.map_err(http_err_to_store),
         }
     }
 
@@ -475,9 +955,9 @@ impl S3Store {
             } else {
                 format!("{endpoint}{encoded}?{query}")
             };
-            match self.client.request(method, &url, &headers, body).await {
+            match self.timed_request(method, &url, &headers, body).await {
                 Ok(resp) => return Ok(resp),
-                Err(e) => last_err = Some(http_err_to_store(e)),
+                Err(e) => last_err = Some(e),
             }
         }
         Err(last_err.unwrap_or_else(|| StoreError::Http("no endpoint".into())))
@@ -499,9 +979,46 @@ impl S3Store {
             let endpoint = self.endpoint();
             let headers = self.signed_headers(method, &raw_path, query, &endpoint, extra.clone());
             let url = format!("{endpoint}{encoded}?{query}");
-            match self.client.request(method, &url, &headers, body).await {
+            match self.timed_request(method, &url, &headers, body).await {
                 Ok(resp) => return Ok(resp),
-                Err(e) => last_err = Some(http_err_to_store(e)),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| StoreError::Http("no endpoint".into())))
+    }
+
+    /// Direct-to-slot GET with header pre-validation and streaming xxh3.
+    pub async fn get_into(
+        &self,
+        bucket: &str,
+        key: &str,
+        spec: &GetSpec,
+        dst: &mut [u8],
+    ) -> Result<IntoResponse, StoreError> {
+        let raw_path = format!("/{bucket}/{key}");
+        let encoded = sigv4::canonical_uri(&raw_path);
+        let mut last_err = None;
+        let attempts = self.endpoints.len();
+        for _ in 0..attempts {
+            let endpoint = self.endpoint();
+            let headers = self.signed_headers("GET", &raw_path, "", &endpoint, BTreeMap::new());
+            let url = format!("{endpoint}{encoded}");
+            let fut = self
+                .client
+                .request_into("GET", &url, &headers, None, spec, dst);
+            let res = match self.request_timeout {
+                Some(t) => match tokio::time::timeout(t, fut).await {
+                    Ok(r) => r.map_err(http_err_to_store),
+                    Err(_) => Err(StoreError::Timeout(format!(
+                        "request timeout after {}ms",
+                        t.as_millis()
+                    ))),
+                },
+                None => fut.await.map_err(http_err_to_store),
+            };
+            match res {
+                Ok(resp) => return Ok(resp),
+                Err(e) => last_err = Some(e),
             }
         }
         Err(last_err.unwrap_or_else(|| StoreError::Http("no endpoint".into())))
@@ -539,6 +1056,34 @@ impl ObjectStore for S3Store {
             extra.insert(name, v.clone());
         }
         extra.insert("content-type".into(), "application/octet-stream".into());
+        let resp = self.call("PUT", bucket, key, "", extra, Some(body)).await?;
+        Ok(PutObjectResult {
+            status: resp.status,
+            etag: resp.headers.get("etag").cloned(),
+        })
+    }
+
+    async fn put_conditional(
+        &self,
+        bucket: &str,
+        key: &str,
+        body: &[u8],
+        meta: &BTreeMap<String, String>,
+        if_match: Option<&str>,
+    ) -> Result<PutObjectResult, StoreError> {
+        let mut extra = BTreeMap::new();
+        for (k, v) in meta {
+            let name = if k.starts_with("x-amz-meta-") {
+                k.to_ascii_lowercase()
+            } else {
+                format!("x-amz-meta-{}", k.to_ascii_lowercase())
+            };
+            extra.insert(name, v.clone());
+        }
+        extra.insert("content-type".into(), "application/octet-stream".into());
+        if let Some(etag) = if_match {
+            extra.insert("if-match".into(), etag.to_string());
+        }
         let resp = self.call("PUT", bucket, key, "", extra, Some(body)).await?;
         Ok(PutObjectResult {
             status: resp.status,
@@ -1045,5 +1590,252 @@ mod tests {
             store.get("b", "kv/a").await,
             Err(StoreError::Http(_))
         ));
+    }
+    #[test]
+    fn delete_result_element_order_parsing() {
+        // RustFS legacy order: Error has Code before Key; Deleted has
+        // DeleteMarker/DeleteMarkerVersionId before Key.
+        let rustfs = br#"<DeleteResult><Error><Code>AccessDenied</Code><Key>kv/b</Key></Error><Deleted><DeleteMarker>true</DeleteMarker><DeleteMarkerVersionId>1</DeleteMarkerVersionId><Key>kv/a</Key></Deleted></DeleteResult>"#;
+        let mut deleted = Vec::new();
+        let mut errors = Vec::new();
+        parse_delete_result(rustfs, &mut deleted, &mut errors);
+        assert_eq!(deleted, vec!["kv/a".to_string()]);
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].key, "kv/b");
+        assert_eq!(errors[0].code, "AccessDenied");
+        // AWS order: Key before Code.
+        let aws = br#"<DeleteResult><Deleted><Key>k1</Key></Deleted><Error><Key>k2</Key><Code>NoSuchKey</Code></Error></DeleteResult>"#;
+        deleted.clear();
+        errors.clear();
+        parse_delete_result(aws, &mut deleted, &mut errors);
+        assert_eq!(deleted, vec!["k1".to_string()]);
+        assert_eq!(errors[0].key, "k2");
+        assert_eq!(errors[0].code, "NoSuchKey");
+        // Namespaced XML tags.
+        let ns_xml = br#"<s3:DeleteResult xmlns:s3="http://s3.amazonaws.com/doc/2006-03-01/"><s3:Deleted><s3:Key>a&lt;b</s3:Key></s3:Deleted></s3:DeleteResult>"#;
+        deleted.clear();
+        errors.clear();
+        parse_delete_result(ns_xml, &mut deleted, &mut errors);
+        assert_eq!(deleted, vec!["a<b".to_string()]);
+        assert!(errors.is_empty());
+    }
+
+    #[test]
+    fn retry_conditions_and_config() {
+        assert!(retryable_stale_error(&HttpError::Io("reset".into())));
+        assert!(retryable_stale_error(&HttpError::ShortBody {
+            expected: 0,
+            got: 0
+        }));
+        assert!(!retryable_stale_error(&HttpError::LengthMismatch {
+            expected: 4,
+            got: 5
+        }));
+        assert!(!retryable_stale_error(&HttpError::VerifyHeader(
+            "xxh3".into()
+        )));
+        assert!(!retryable_stale_error(&HttpError::Chunked));
+        assert!(!retryable_stale_error(&HttpError::Timeout("x".into())));
+        let cfg = HttpConfig::default();
+        assert_eq!(cfg.max_idle_per_host, 8);
+        assert!(cfg.keepalive);
+        assert!(cfg.read_timeout > Duration::from_secs(0));
+        let client = HttpClient::new(3);
+        assert_eq!(client.config().max_idle_per_host, 3);
+    }
+
+    #[tokio::test]
+    async fn read_timeout_returns_timeout_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                // Hold the connection open without sending a response.
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                drop(stream);
+            }
+        });
+        let cfg = HttpConfig {
+            read_timeout: Duration::from_millis(50),
+            ..HttpConfig::default()
+        };
+        let client = HttpClient::with_config(cfg);
+        let err = client
+            .request("GET", &format!("http://{addr}/x"), &BTreeMap::new(), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, HttpError::Timeout(_)), "{err:?}");
+        // S3Store also maps the read timeout into StoreError::Timeout.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                drop(stream);
+            }
+        });
+        let cfg = HttpConfig {
+            read_timeout: Duration::from_millis(50),
+            total_timeout: Some(Duration::from_millis(80)),
+            ..HttpConfig::default()
+        };
+        let store = S3Store::with_http_config(
+            vec![format!("http://{addr}")],
+            "b",
+            "us-east-1",
+            Credentials {
+                access_key_id: "AK".into(),
+                secret_access_key: "SK".into(),
+                session_token: None,
+            },
+            cfg,
+        );
+        let err = store.list("b", None, None, None).await.unwrap_err();
+        assert!(matches!(err, StoreError::Timeout(_)), "{err:?}");
+        assert_eq!(store.http_config().max_idle_per_host, 8);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tcp_keepalive_socket_options() {
+        use std::os::unix::io::AsRawFd;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = listener.accept().await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let mut cfg = HttpConfig {
+            keepalive_idle: Duration::from_secs(42),
+            keepalive_interval: Duration::from_secs(7),
+            keepalive_count: 5,
+            ..HttpConfig::default()
+        };
+        apply_tcp_keepalive(&stream, &cfg);
+        let fd = stream.as_raw_fd();
+        let get = |level: libc::c_int, opt: libc::c_int| -> libc::c_int {
+            let mut v: libc::c_int = 0;
+            let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            unsafe {
+                libc::getsockopt(
+                    fd,
+                    level,
+                    opt,
+                    &mut v as *mut _ as *mut libc::c_void,
+                    &mut len,
+                );
+            }
+            v
+        };
+        assert_eq!(get(libc::SOL_SOCKET, libc::SO_KEEPALIVE), 1);
+        assert_eq!(get(libc::IPPROTO_TCP, libc::TCP_KEEPIDLE), 42);
+        assert_eq!(get(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL), 7);
+        assert_eq!(get(libc::IPPROTO_TCP, libc::TCP_KEEPCNT), 5);
+        cfg.keepalive = false;
+        apply_tcp_keepalive(&stream, &cfg);
+        assert_eq!(get(libc::SOL_SOCKET, libc::SO_KEEPALIVE), 0);
+    }
+
+    #[tokio::test]
+    async fn request_into_stale_pool_retries_fresh_and_headers_verified() {
+        let h = b"abc".to_vec();
+        let xxh = format!("{:016x}", xxhash_rust::xxh3::xxh3_64(&h));
+        let xxh_for_resp = xxh.clone();
+        let make_resp = move || {
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nx-amz-meta-kv-ns: ns\r\nx-amz-meta-kv-key: k\r\nx-amz-meta-kv-parent: -\r\nx-amz-meta-kv-xxh3: {xxh_for_resp}\r\n\r\nabc"
+            )
+            .into_bytes()
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let c2 = count.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let n = c2.fetch_add(1, Ordering::SeqCst);
+                let resp = make_resp();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let _ = stream.write_all(&resp).await;
+                    if n == 0 {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                });
+            }
+        });
+        let client = HttpClient::default();
+        let spec = GetSpec {
+            expected_len: 3,
+            ns_id: "ns".into(),
+            key_id: "k".into(),
+            parent: "-".into(),
+            mac_key: None,
+        };
+        let mut dst = [0u8; 3];
+        let r = client
+            .request_into(
+                "GET",
+                &format!("http://{addr}/a"),
+                &BTreeMap::new(),
+                None,
+                &spec,
+                &mut dst,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.xxh3, xxh);
+        assert_eq!(&dst, b"abc");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let mut dst2 = [0u8; 3];
+        let r2 = client
+            .request_into(
+                "GET",
+                &format!("http://{addr}/b"),
+                &BTreeMap::new(),
+                None,
+                &spec,
+                &mut dst2,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.status, 200);
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        // A real length mismatch must not be retried on a fresh connection.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mismatches = Arc::new(AtomicUsize::new(0));
+        let m2 = mismatches.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                m2.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+                    .await;
+            }
+        });
+        let mut dst3 = [0u8; 3];
+        let err = client
+            .request_into(
+                "GET",
+                &format!("http://{addr}/c"),
+                &BTreeMap::new(),
+                None,
+                &spec,
+                &mut dst3,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, HttpError::LengthMismatch { .. }));
+        assert_eq!(mismatches.load(Ordering::SeqCst), 1);
     }
 }

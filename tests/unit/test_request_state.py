@@ -20,6 +20,7 @@ def test_parse_defaults_and_valid_classes(cfg):
     assert (st.cls, st.tenant, st.persist) == ("auto", None, False)
     assert st.store_enabled is True and st.load_enabled is True
     assert m.calls == []
+    cfg.trust_client_hints = "all"
     for cls in ["auto", "session", "shared", "never", "prefetch"]:
         c = SimpleNamespace(req_id="r", kv_transfer_params={"kvs3": {"class": cls, "tenant": "t", "persist": True}},
                             num_prompt_tokens=100)
@@ -33,6 +34,7 @@ def test_parse_defaults_and_valid_classes(cfg):
 
 
 def test_parse_invalid_types_counted(cfg):
+    cfg.trust_client_hints = "all"
     m = MetricsStub()
     bad_params = [
         {"kvs3": "bad"},
@@ -71,12 +73,73 @@ def test_parse_store_and_load_gates(cfg, creds_file):
     for ml, expected in [(0, False), (10, True), (True, True), ("0", True), (None, True)]:
         c = SimpleNamespace(req_id="r", kv_transfer_params=None, num_prompt_tokens=100, max_load_tokens=ml)
         assert ReqState.parse(c, cfg).load_enabled is expected
-    # max_offload_tokens from kv_transfer_params, then context attr, ignoring invalid values.
+    # max_offload_tokens from kv_transfer_params (legacy trust=all), then context attr.
+    cfg.trust_client_hints = "all"
     c = SimpleNamespace(req_id="r", kv_transfer_params={"max_offload_tokens": 32}, num_prompt_tokens=100)
     assert ReqState.parse(c, cfg).max_offload_tokens == 32
     c = SimpleNamespace(req_id="r", kv_transfer_params={"max_offload_tokens": True}, num_prompt_tokens=100,
                         max_offload_tokens=64)
     assert ReqState.parse(c, cfg).max_offload_tokens == 64
+    # Signed mode ignores unsigned top-level max_offload_tokens hints.
+    cfg.trust_client_hints = "signed"
+    c = SimpleNamespace(req_id="r", kv_transfer_params={"max_offload_tokens": 32}, num_prompt_tokens=100)
+    assert ReqState.parse(c, cfg).max_offload_tokens is None
     for bad in [True, -1, "5", None]:
         c = SimpleNamespace(req_id="r", kv_transfer_params=None, num_prompt_tokens=100, max_offload_tokens=bad)
         assert ReqState.parse(c, cfg).max_offload_tokens is None
+
+def test_signed_none_hints_and_hmac_key_sources(cfg, tmp_path, monkeypatch):
+    from kvs3 import hints
+    now = 1_700_000_000.0
+    key = b"shared-gateway-key"
+    base = {"class": "shared", "tenant": "t1", "persist": True, "max_offload_tokens": 55,
+            "ts": int(now), "nonce": "n1", "digest": "d" * 64}
+    signed = hints.sign_hint(base, key)
+    m = MetricsStub()
+    monkeypatch.setattr("kvs3.hints.time.time", lambda: now)
+    ctx = SimpleNamespace(req_id="r", kv_transfer_params={"kvs3": signed}, num_prompt_tokens=100)
+    # No key configured: rejected with missing_key and hints ignored.
+    st = ReqState.parse(ctx, cfg, m)
+    assert (st.cls, st.persist, st.max_offload_tokens) == ("auto", False, None)
+    assert ("hints_rejected_total", {"reason": "missing_key"}, 1.0) in m.calls
+    # Key from environment.
+    monkeypatch.setenv("KVS3_GATEWAY_HMAC_KEY", key.decode())
+    st = ReqState.parse(ctx, cfg, m)
+    assert (st.cls, st.tenant, st.persist, st.max_offload_tokens) == ("shared", "t1", True, 55)
+    # Key from 0600 file.
+    monkeypatch.delenv("KVS3_GATEWAY_HMAC_KEY")
+    kp = tmp_path / "gw.key"
+    kp.write_text(key.decode() + "\n")
+    cfg.gateway_hmac_key_file = str(kp)
+    st = ReqState.parse(ctx, cfg, m)
+    assert st.cls == "shared"
+    # Missing file behaves like missing key.
+    cfg.gateway_hmac_key_file = str(tmp_path / "missing.key")
+    m2 = MetricsStub()
+    st = ReqState.parse(ctx, cfg, m2)
+    assert st.cls == "auto"
+    assert ("hints_rejected_total", {"reason": "missing_key"}, 1.0) in m2.calls
+    # Bad signature.
+    cfg.gateway_hmac_key_file = None
+    monkeypatch.setenv("KVS3_GATEWAY_HMAC_KEY", key.decode())
+    bad = dict(signed, sig="0" * 64)
+    m3 = MetricsStub()
+    st = ReqState.parse(SimpleNamespace(req_id="r", kv_transfer_params={"kvs3": bad}, num_prompt_tokens=100), cfg, m3)
+    assert st.cls == "auto" and ("hints_rejected_total", {"reason": "bad_sig"}, 1.0) in m3.calls
+    # Validly signed but invalid class is rejected.
+    bad_cls = hints.sign_hint(dict(base, **{"class": "bogus"}), key)
+    m4 = MetricsStub()
+    st = ReqState.parse(SimpleNamespace(req_id="r", kv_transfer_params={"kvs3": bad_cls}, num_prompt_tokens=100), cfg, m4)
+    assert st.cls == "auto" and ("hints_rejected_total", {"reason": "bad_fields"}, 1.0) in m4.calls
+    # mode none ignores hints even with a valid signature.
+    cfg.trust_client_hints = "none"
+    m5 = MetricsStub()
+    st = ReqState.parse(ctx, cfg, m5)
+    assert st.cls == "auto" and ("hints_rejected_total", {"reason": "disabled"}, 1.0) in m5.calls
+    # Expired timestamp is rejected.
+    cfg.trust_client_hints = "signed"
+    monkeypatch.setattr("kvs3.hints.time.time", lambda: now + 1000)
+    m6 = MetricsStub()
+    st = ReqState.parse(ctx, cfg, m6)
+    assert st.cls == "auto" and ("hints_rejected_total", {"reason": "expired"}, 1.0) in m6.calls
+

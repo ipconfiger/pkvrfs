@@ -1,0 +1,48 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  rust-and-python:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Rust format
+        run: cargo fmt --check
+      - name: Rust clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Rust tests
+        run: cargo test --workspace
+      - name: Build extension wheel
+        run: |
+          pip install 'maturin>=1,<2' pytest pytest-cov
+          maturin build --release --manifest-path crates/kvs3-engine/Cargo.toml --out target/wheels
+          python - <<'PY'
+          import glob, zipfile
+          w = glob.glob('target/wheels/kvs3-*.whl')[0]
+          with zipfile.ZipFile(w) as zf:
+              data = zf.read('kvs3/_native.abi3.so')
+          with open('python/kvs3/_native.abi3.so', 'wb') as f:
+              f.write(data)
+          PY
+      - name: Python unit coverage
+        env:
+          PYTHONPATH: python
+        run: pytest tests/unit --cov=kvs3 --cov-branch --cov-fail-under=100
+      - name: Python contract/engine/e2e/mocks3
+        env:
+          PYTHONPATH: python
+        run: pytest tests/contract tests/engine tests/e2e tests/mocks3
+      - name: Wheel import smoke
+        run: |
+          pip install target/wheels/kvs3-*.whl
+          python -c "import kvs3, kvs3._native; print(getattr(kvs3._native, '__build_id__', lambda: 'unknown')())"

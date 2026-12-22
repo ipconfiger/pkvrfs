@@ -91,6 +91,20 @@ impl SlotRegion {
         let off = self.check(slot)?;
         Ok(unsafe { std::slice::from_raw_parts(self.base.add(off), self.row_bytes) })
     }
+
+    /// # Safety
+    /// The caller must own this slot exclusively for the duration of the returned
+    /// mutable slice (submit_load -> JobResult / submit_put pin contract) and must
+    /// not alias another borrow. Used by the zero-copy GET path to receive bytes
+    /// directly into the vLLM primary-tier slot.
+    #[allow(clippy::mut_from_ref)]
+    pub unsafe fn slot_mut(&self, slot: i32) -> Result<&mut [u8], SlotError> {
+        let off = self.check(slot)?;
+        Ok(std::slice::from_raw_parts_mut(
+            self.base.add(off),
+            self.row_bytes,
+        ))
+    }
 }
 
 #[cfg(test)]

@@ -141,10 +141,10 @@ def test_ct06_reset_consistency(monkeypatch, creds_file):
 
 def test_ct07_backpressure_config(creds_file):
     d = tier_cfg_dict(creds_file)
-    d["backpressure"].pop("failure_threshold")
-    with pytest.raises(ConfigError):
-        TierConfig.parse(d)
-    d = tier_cfg_dict(creds_file)
+    # failure_threshold is optional and omitted from JSON when unset.
+    cfg = TierConfig.parse(d)
+    assert cfg.backpressure.failure_threshold is None
+    assert "failure_threshold" not in cfg.to_json()
     d["backpressure"]["failure_threshold"] = 0
     with pytest.raises(ConfigError):
         TierConfig.parse(d)
@@ -154,7 +154,9 @@ def test_ct07_backpressure_config(creds_file):
         TierConfig.parse(d)
     d = tier_cfg_dict(creds_file)
     d["backpressure"]["failure_threshold"] = 3
-    assert TierConfig.parse(d).backpressure.failure_threshold == 3
+    cfg2 = TierConfig.parse(d)
+    assert cfg2.backpressure.failure_threshold == 3
+    assert '"failure_threshold": 3' in cfg2.to_json()
 
 
 def test_ct08_request_level_switch_and_locality(monkeypatch, creds_file):
@@ -167,12 +169,10 @@ def test_ct08_request_level_switch_and_locality(monkeypatch, creds_file):
             return "skipped"
         calls.append(1)
         return tier.lookup(make_key(1), ctx)
-    ctx = make_req_ctx("r1")
-    ctx.kv_load_tiers = []
+    ctx = SimpleNamespace(req_id="r1", kv_load_tiers=[])
     assert manager_shim(ctx) == "skipped"
     assert calls == []
     ctx2 = make_req_ctx("r2", positions={make_key(1): 4})
-    ctx2.kv_load_tiers = ["REMOTE"]
     tier.on_new_request(ctx2)
     tier._cfg.read_policy.mode = "throughput"
     tier._cfg.read_policy.min_load_tokens = 4
@@ -210,10 +210,11 @@ def test_ct10_construction_zero_io(tmp_path):
     kw = {k: v for k, v in d.items()
           if k not in ("type", "module_path", "locality", "access_mode", "enable_kv_events", "backpressure")}
     spec = make_spec(instance_id="ct10")
-    view = bytearray(2 * ROW_BYTES)
+    from conftest import make_view
+    view = make_view(2, ROW_BYTES)
     t0 = time.time()
     tier = RustFSKVTier(spec, "RustFSKVTier", primary_kv_view=view,
-                        backpressure_detector=SimpleNamespace(high_water_s=0.004, low_water_s=0.002, failure_threshold=3),
+                        backpressure_detector=SimpleNamespace(high_water_s=0.05, low_water_s=0.025, failure_threshold=3),
                         access_mode="readwrite", locality="REMOTE", enable_kv_events=False, **kw)
     elapsed = time.time() - t0
     try:
@@ -256,14 +257,18 @@ def test_ct12_metrics_merge(monkeypatch, creds_file):
 def test_ct13_request_load_and_offload_limits(monkeypatch, creds_file):
     tier, eng, _ = build_tier(monkeypatch, creds_file)
     keys = [make_key(1), make_key(2)]
-    ctx = make_req_ctx("r", positions={keys[0]: 4, keys[1]: 8},
-                       kv_transfer_params={"kvs3": {"class": "shared"}}, num_prompt_tokens=16)
-    ctx.max_load_tokens = 0
-    tier.on_new_request(ctx)
+    legacy_ctx = SimpleNamespace(req_id="r-legacy", kv_transfer_params=None,
+                                 num_prompt_tokens=16, max_load_tokens=0)
+    tier.on_new_request(legacy_ctx)
     tier._cfg.read_policy.mode = "throughput"
     tier._cfg.read_policy.ttft_budget_s = 100.0
+    assert tier.lookup(keys[0], legacy_ctx) == LookupResult.MISS
+    ctx = make_req_ctx("r", positions={keys[0]: 4, keys[1]: 8},
+                       kv_transfer_params={"kvs3": {"class": "shared"}}, num_prompt_tokens=16)
+    tier.on_new_request(ctx)
     eng.present = set(keys)
-    assert tier.lookup(keys[0], ctx) == LookupResult.MISS
+    assert tier.lookup(keys[0], ctx) == LookupResult.HIT
+    eng.present = set()
     # max_offload_tokens stops store after the limit.
     ctx2 = make_req_ctx("r2", positions={keys[0]: 4, keys[1]: 8},
                         kv_transfer_params={"kvs3": {"class": "shared"}, "max_offload_tokens": 4},

@@ -6,11 +6,27 @@ use std::sync::Mutex;
 pub struct EngineMetrics {
     pub bytes_get: AtomicU64,
     pub bytes_put: AtomicU64,
+    pub zero_copy_objects: AtomicU64,
+    pub zero_copy_bytes: AtomicU64,
     pub absent_ops: AtomicU64,
+    pub config_errors: AtomicU64,
+    pub dropped_publishes: AtomicU64,
     pub verify_fail: Mutex<HashMap<String, u64>>,
 }
 
 impl EngineMetrics {
+    pub fn config_error(&self) {
+        self.config_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn config_error_count(&self) -> u64 {
+        self.config_errors.load(Ordering::Relaxed)
+    }
+
+    pub fn dropped_publish(&self, n: u64) {
+        self.dropped_publishes.fetch_add(n, Ordering::Relaxed);
+    }
+
     pub fn verify_fail(&self, reason: &str) {
         let mut m = self.verify_fail.lock().unwrap();
         *m.entry(reason.to_string()).or_insert(0) += 1;
@@ -40,6 +56,12 @@ impl EngineMetrics {
     pub fn add_put_bytes(&self, n: u64) {
         self.bytes_put.fetch_add(n, Ordering::Relaxed);
     }
+
+    /// Record one successful direct-to-slot (zero-copy) GET object.
+    pub fn add_zero_copy_get(&self, n: u64) {
+        self.zero_copy_objects.fetch_add(1, Ordering::Relaxed);
+        self.zero_copy_bytes.fetch_add(n, Ordering::Relaxed);
+    }
 }
 
 #[cfg(test)]
@@ -58,8 +80,17 @@ mod tests {
         assert_eq!(m.total_verify_fail(), 3);
         m.add_get_bytes(5);
         m.add_put_bytes(7);
+        m.add_zero_copy_get(11);
+        assert_eq!(m.zero_copy_objects.load(Ordering::Relaxed), 1);
+        assert_eq!(m.zero_copy_bytes.load(Ordering::Relaxed), 11);
         assert_eq!(m.bytes_get.load(Ordering::Relaxed), 5);
         assert_eq!(m.bytes_put.load(Ordering::Relaxed), 7);
         assert_eq!(m.absent_ops.load(Ordering::Relaxed), 0);
+        assert_eq!(m.config_error_count(), 0);
+        m.config_error();
+        m.config_error();
+        assert_eq!(m.config_error_count(), 2);
+        m.dropped_publish(3);
+        assert_eq!(m.dropped_publishes.load(Ordering::Relaxed), 3);
     }
 }

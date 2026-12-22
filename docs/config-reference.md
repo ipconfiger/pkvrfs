@@ -62,7 +62,7 @@
 | access_mode | string / readwrite | read / write / readwrite；read 关闭 store，write 关闭 load |
 | enable_kv_events | bool / false | 是否向 vLLM 发出 OffloadingEvent（需全局 KV events 开启） |
 | backpressure | object / 必填 | 5 个子键全部必填，见 2.2 |
-| endpoints | list[string] / 必填 | 非空；元素形如 http(s)://host[:port]，不能带路径；当前 HTTP/1.1 客户端仅支持 http:// |
+| endpoints | list[string] / 必填 | 非空；元素必须形如 http://host[:port]，不能带路径；不支持 https（配置校验会拒绝，报错文案提示 http://） |
 | bucket | string / 必填 | S3 桶名，正则 ^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$ |
 | region | string / us-east-1 | 非空字符串 |
 | credentials_file | string 或 null / 无默认（模板必填） | 指向 JSON 凭据文件；可配置为 null 并改用 AWS 环境变量；见第 5 节 |
@@ -70,6 +70,11 @@
 | catalog_token_file | string 或 null / null | kvcat data token 文件；普通文件、权限 0600、属主为运行用户 |
 | catalog_meta_bucket | string / kvcat-meta | kvcat 元数据桶（快照/epoch 文件/state 持久化），须与 kvcat 的 kvcat_meta_bucket 一致 |
 | startup_probe | string / warn | warn：启动探测失败仅告警并重试后台初始化；fail：启动探测失败使构造失败 |
+| instance_id | string / 自动 | 实例唯一 id；缺省取显式 vLLM config.engine_id，再退回 host:pid:dp_rank（不再用对象地址） |
+| trust_client_hints | string / signed | 客户端 kv_transfer_params 提示信任模式：signed（默认，须 HMAC 签名或受信网关）、all（单租户直连，信任全部提示）、none（忽略客户端提示） |
+| gateway_hmac_key_file | string 或 null / null | signed 模式共享 HMAC 密钥文件（0600）；也可用 KVS3_GATEWAY_HMAC_KEY 环境变量 |
+| allow_hybrid | bool / false | 混合/滑窗/多 KV group 模型默认 miss-only；显式 true 才尝试（不保证父链一致） |
+| mac_key_file | string 或 null / null | 写/读对象 MAC 校验密钥文件（0600，内容 trim 后非空；优先于 KVS3_MAC_KEY，多租户建议开启） |
 | namespace | object / 必填 | 见 2.3 |
 | io | object / {} | 缺省字段用默认值，未知键拒绝；见 2.4 |
 | breaker | object / {} | 见 2.5 |
@@ -86,7 +91,7 @@
 | low_water_s | float >= 0 且 <= high_water_s |
 | failure_threshold | int >= 1 |
 
-模板值：high_water_s=0.004、low_water_s=0.002、failure_threshold=3。
+模板值：high_water_s=0.05、low_water_s=0.025、failure_threshold=3。failure_threshold 字段保留用于兼容现有配置 schema（背压/层失败分类语义见 vLLM 集成说明，不应再依赖它触发层失败背压）。
 
 ### 2.3 namespace
 
@@ -95,6 +100,7 @@
 | model_fp | string / 必填 | 16 位十六进制（kvs3.tools.fingerprint 输出） |
 | hash_algo | string / 必填 | 必须为 sha256_cbor（与 vLLM --prefix-caching-hash-algo sha256_cbor 一致） |
 | weights_epoch | string / static | static 或 fenced |
+| weights_version_file | string 或 null / null | 权重版本文件路径（仅 weights_epoch=fenced 时必填；部署/权重加载方在权重生效后原子写入版本字符串，引擎仅在本地版本与 kvcat epoch 的 weights_version 一致且已 drain 后切换；缺失时 fenced 校验/lint 拒绝，测试启发式模式除外） |
 | tenant_partition | string 或 null / null | 多租户命名空间隔离使用 |
 
 ### 2.4 io
@@ -144,7 +150,8 @@
 | session_decode_blocks | false | bool；仅 session 类请求允许 decode 块 |
 | prefix_closed | true | bool；前缀链闭包（父块缺失则停止后续写入） |
 | static_rate_bytes_s | 125000000 | >= 1；写令牌桶静态速率 |
-| max_pending_bytes | 8589934592 | >= 0；全局在途写字节上限（约 8 GiB） |
+| max_pending_bytes | 8589934592 | >= 0；全局在途写字节上限（约 8 GiB）；0 表示不限制（Python 与引擎语义一致） |
+| write_burst_bytes | 0（自动） | >= 0；写令牌桶容量/允许透支上限，0 选择 max(static_rate*4, 4GiB) |
 | allow_unclaimed_writes | false | claim 不可用/超时是否允许本地判重后写入；默认 false（避免 lockless 并发写） |
 
 ## 3. 完整最小配置示例（请替换尖括号占位）
@@ -172,19 +179,22 @@
         "backpressure": {
           "backpressure_cls": "EMABackpressureDetector",
           "policy_cls": "ThrottledDropPolicy",
-          "high_water_s": 0.004,
-          "low_water_s": 0.002,
+          "high_water_s": 0.05,
+          "low_water_s": 0.025,
           "failure_threshold": 3
         },
         "endpoints": ["http://<rustfs-host>:9000"],
         "bucket": "kv-<model>",
         "credentials_file": "/etc/kvs3/creds.json",
         "catalog_url": "http://<kvcat-host>:7070",
+        "catalog_token_file": "/etc/kvs3/kvcat.token",
+        "catalog_meta_bucket": "kvcat-meta",
         "startup_probe": "warn",
         "namespace": {
           "model_fp": "<16-hex-fingerprint>",
           "hash_algo": "sha256_cbor",
           "weights_epoch": "static",
+          "weights_version_file": null,
           "tenant_partition": null
         },
         "io": {
@@ -225,7 +235,8 @@
           "session_decode_blocks": false,
           "prefix_closed": true,
           "static_rate_bytes_s": 125000000,
-          "max_pending_bytes": 8589934592
+          "max_pending_bytes": 8589934592,
+          "allow_unclaimed_writes": false
         }
       }
     ]
@@ -243,7 +254,7 @@ io.threads=4；benchmark 期间另有 deadline_floor_ms=30000、deadline_cap_ms=
 
 | 字段 | 默认 | 说明 |
 |---|---|---|
-| listen | 0.0.0.0:7070 | kvcat HTTP 监听；跨主机需要绑定内网可达地址 |
+| listen | 127.0.0.1:7070 | kvcat HTTP 监听；默认仅本机；跨主机需显式绑定内网可达地址（如 0.0.0.0:7070）并限制防火墙 |
 | s3_endpoint | 无（必填） | 数据桶与 meta 桶共用的 RustFS endpoint |
 | s3_bucket | 无（必填） | KV 数据桶（kv/ 前缀存放对象） |
 | kvcat_meta_bucket | 无（必填） | 持久化状态/快照桶 |
@@ -256,9 +267,10 @@ io.threads=4；benchmark 期间另有 deadline_floor_ms=30000、deadline_cap_ms=
 | grace_s | 60 | 删除宽限（秒） |
 | link_bytes_per_s | 11500000000 | 共享读链路容量（max-min 总容量） |
 | auth_token | null | 数据面 Bearer token（旧字段；推荐用 auth_token_file） |
-| auth_token_file | null | 数据面 token 文件（0600），与 admin_token_file 分离 |
-| admin_token_file | null | 管理接口 token 文件（0600）；未配置时复用数据 token |
-| insecure | false | 仅测试使用；true 时才允许不配置 token 启动 kvcat |
+| auth_token_file | null | 数据面 token 文件（0600，属主运行用户）；非 insecure 时必配 |
+| admin_token | null | 管理接口 Bearer token（旧字段；推荐用 admin_token_file） |
+| admin_token_file | null | 管理接口 token 文件（0600）；非 insecure 时必配，且必须与数据 token 分离/不同（不得静默回退为 data token） |
+| insecure | false | 仅测试使用；true 时才允许不配置 token 启动 kvcat（跳过 auth/admin token 校验） |
 | ec_factor | 1.25 | GC 物理字节/逻辑字节换算系数 |
 | s3_timeout_ms | 10000 | kvcat S3 调用（删除/校验/持久化）超时 |
 | verify_enabled | true | absent/corrupt 报告先经 HEAD/GET 复核再墓碑 |
@@ -273,19 +285,21 @@ io.threads=4；benchmark 期间另有 deadline_floor_ms=30000、deadline_cap_ms=
 | write_static_rate_bytes_s | 125000000 | 静态写速率（字节/秒） |
 | dwpd_budget | 1.0 | 每日全盘写入预算 |
 
-校验：s3_endpoint/s3_bucket/kvcat_meta_bucket 非空；hw/lw/ew 在 [0,1] 且 lw <= hw <= ew；link_bytes_per_s > 0。
-session_token 通过环境变量 AWS_SESSION_TOKEN 传入（TOML 中无此字段）。
+校验：s3_endpoint/s3_bucket/kvcat_meta_bucket 非空；hw/lw/ew 在 [0,1] 且 lw <= hw <= ew；link_bytes_per_s > 0；非 insecure 时 auth_token/auth_token_file 必配，admin_token/admin_token_file 同样必配且不能回退复用数据 token（建议生成两个不同的 0600 文件，生成前 `umask 077`）。token 文件必须是普通文件、权限恰好 0600、内容非空。
+session_token 通过环境变量 AWS_SESSION_TOKEN 传入（TOML 中无此字段）；access_key/secret_key 建议通过 AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY 环境变量提供。
 
-kvcat HTTP 接口（实现参考 crates/kvs3-kvcat/src/api.rs）：
+kvcat HTTP 接口（实现参考 crates/kvs3-kvcat/src/api.rs；healthz/metrics 无需鉴权，其余需 Bearer）：
 
 - GET /v1/healthz
 - GET /metrics
-- GET /v1/ns/<ns_id>/snapshot
-- POST /v1/ns/<ns_id>/register、/publish、/report、/delta 等实例协议
-- POST /v1/instances/<id>/heartbeat
-- POST /v1/admin/instances/<id>/flags（read_enabled/write_enabled）
-- POST /v1/admin/epoch/bump
-- POST /v1/admin/ns/<ns>/retire
+- GET /v1/ns/<ns_id>/snapshot（data token）
+- GET /v1/ns/<ns_id>/delta（data token）
+- POST /v1/ns/<ns_id>/{register,claim,claim/release,publish,report}（data token）
+- POST /v1/instances/<id>/heartbeat（data token）
+- GET /v1/epoch（data token）
+- POST /v1/admin/instances/<id>/flags（admin token；read_enabled/write_enabled）
+- POST /v1/admin/epoch/bump（admin token）
+- POST /v1/admin/ns/<ns>/retire（admin token）
 
 ## 5. 凭据、环境变量与文件权限
 
@@ -305,7 +319,7 @@ kvcat HTTP 接口（实现参考 crates/kvs3-kvcat/src/api.rs）：
 
 - 不得把 access_key/secret_key 写进 vllm-config.json；kvs3-lint 会扫描 access_key_id/secret_key/aws_* 等键并拒绝。
 - 实例账号与 kvcat 账号分离（deploy/iam/instance-policy.json 与 kvcat-policy.json）；真实凭据只存 0600 文件或生产密钥管理环境。
-- 中继/测试环境的真实存储凭据见 dev-docs/rustfs-host245.md（权限 600，勿外传）。
+- 真实存储凭据只保存在权限 0600 的凭据文件或生产密钥管理服务中，不写入公开文档或仓库。
 
 ## 6. 请求级开关（kv_transfer_params / 请求上下文）
 
@@ -320,8 +334,13 @@ vLLM 请求可通过 kv_transfer_params 控制单请求行为：
 | max_load_tokens | int（0 表示禁用加载） | 0 时 load_enabled=false，cold tier 不参与该请求 |
 | kv_load_tiers | []（按 vLLM/方案约定） | 空列表表示不使用外部 tier（ops-runbook 的请求级开关） |
 
-注意：只有完整 64-token（当前 1.5B 实测 tokens_per_chunk=64）chunk 会被写入/复用；余数 tokens 需重算。
+注意：只有完整（tokens_per_chunk 对齐的）chunk 会被写入/复用；余数 tokens 需重算。
 请求 prompt 低于 min_store_prompt_tokens 时不会写冷层；低于 min_load_tokens 时不会加载。
+
+提示安全：`trust_client_hints` 默认 `signed`，没有网关签名（`kvs3` 字段中的 `gateway_sig`）的客户端提示会被忽略并计入
+`vllm:kv_offload_rustfs_hints_rejected_total{reason="missing_key"}`，请求按默认 auto 类策略处理；这也意味着不带网关的
+单租户直连部署若需要在请求里指定 `kv_transfer_params.kvs3.class`，必须显式配置 `"trust_client_hints": "all"`
+（仅限单租户/可信网络）。多租户部署应保持 `signed` 并配置 `gateway_hmac_key_file`，由网关签发提示字段。
 
 ## 7. 快速静态校验
 

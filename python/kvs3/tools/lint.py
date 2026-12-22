@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from typing import Any, Optional
 
@@ -25,8 +26,35 @@ def _find_credential_keys(obj: Any, path: str = "") -> list[str]:
     return out
 
 
+def _tier_meta_identity(tier: dict) -> tuple:
+    ns_cfg = tier.get("namespace") if isinstance(tier.get("namespace"), dict) else {}
+    return (
+        tier.get("catalog_meta_bucket", "kvcat-meta"),
+        tier.get("catalog_url"),
+        tier.get("bucket"),
+        ns_cfg.get("model_fp"),
+    )
+
+
+def _check_shared_catalog(models: list[tuple[str, dict]]) -> list[str]:
+    errors: list[str] = []
+    seen: dict[tuple, tuple[str, tuple]] = {}
+    for label, tier in models:
+        meta, url, bucket, model = _tier_meta_identity(tier)
+        key = (meta, url)
+        ident = (bucket, model)
+        prev = seen.get(key)
+        if prev is not None and prev[0] != label and prev[1] != ident:
+            errors.append(
+                f"{label}: multiple models share catalog_meta_bucket {meta!r} and catalog_url "
+                f"{url!r} without per-model distinction (R2-31)"
+            )
+        seen[key] = (label, ident)
+    return errors
+
+
 def lint_config(config: dict, *, require_credentials_file: bool = True,
-                check_credentials_file: bool = True) -> list[str]:
+                check_credentials_file: bool = True, allow_fenced: bool = False) -> list[str]:
     errors: list[str] = []
     if not isinstance(config, dict):
         return ["config: expected object"]
@@ -43,6 +71,7 @@ def lint_config(config: dict, *, require_credentials_file: bool = True,
         errors.append("kv_connector_extra_config.secondary_tiers: expected non-empty list")
         return errors
     kvs3_found = 0
+    model_tiers: list[tuple[str, dict]] = []
     for i, tier in enumerate(tiers):
         if not isinstance(tier, dict):
             errors.append(f"secondary_tiers[{i}]: expected object")
@@ -50,18 +79,33 @@ def lint_config(config: dict, *, require_credentials_file: bool = True,
         if tier.get("type") != "RustFSKVTier":
             continue
         kvs3_found += 1
+        model_tiers.append((f"secondary_tiers[{i}]", tier))
         try:
-            TierConfig.parse(tier, require_credentials_file=require_credentials_file,
-                             check_credentials_file=check_credentials_file)
+            parsed = TierConfig.parse(tier, require_credentials_file=require_credentials_file,
+                                      check_credentials_file=check_credentials_file)
         except ConfigError as exc:
             errors.append(f"secondary_tiers[{i}]: {exc}")
+            parsed = None
         ns_cfg = tier.get("namespace")
         if isinstance(ns_cfg, dict):
-            if ns_cfg.get("weights_epoch", "static") != "static":
-                if ns_cfg.get("weights_epoch") != "fenced":
-                    errors.append(f"secondary_tiers[{i}].namespace.weights_epoch: unsupported value")
+            epoch = ns_cfg.get("weights_epoch", "static")
+            if epoch not in ("static", "fenced"):
+                errors.append(f"secondary_tiers[{i}].namespace.weights_epoch: unsupported value")
+            elif epoch == "fenced" and not allow_fenced:
+                errors.append(
+                    f"secondary_tiers[{i}].namespace.weights_epoch: fenced requires --allow-fenced "
+                    "(known-safe deployment or tests only)"
+                )
+            tenant = ns_cfg.get("tenant_partition")
+            if tenant is not None and parsed is not None:
+                if not parsed.mac_key_file and not os.environ.get("KVS3_MAC_KEY"):
+                    errors.append(
+                        f"secondary_tiers[{i}].namespace.tenant_partition: multi-tenant deployment "
+                        "should enable data MAC (mac_key_file or KVS3_MAC_KEY)"
+                    )
         else:
             errors.append(f"secondary_tiers[{i}].namespace: expected object")
+    errors.extend(_check_shared_catalog(model_tiers))
     if kvs3_found == 0:
         errors.append("secondary_tiers: no RustFSKVTier configured")
     return errors
@@ -70,12 +114,14 @@ def lint_config(config: dict, *, require_credentials_file: bool = True,
 def check_fleet(configs: list[dict]) -> list[str]:
     errors: list[str] = []
     seen: Optional[tuple] = None
+    model_tiers: list[tuple[str, dict]] = []
     for i, cfg in enumerate(configs):
         extra = cfg.get("kv_connector_extra_config", {}) if isinstance(cfg, dict) else {}
         tiers = extra.get("secondary_tiers", []) if isinstance(extra, dict) else []
         for tier in tiers:
             if not isinstance(tier, dict) or tier.get("type") != "RustFSKVTier":
                 continue
+            model_tiers.append((f"instance[{i}]", tier))
             sig = (
                 tuple(tier.get("endpoints", [])),
                 tier.get("bucket"),
@@ -85,6 +131,7 @@ def check_fleet(configs: list[dict]) -> list[str]:
                 seen = sig
             elif sig != seen:
                 errors.append(f"instance[{i}]: endpoints/bucket/namespace.model_fp differ from shared cold tier: {sig!r} != {seen!r}")
+    errors.extend(_check_shared_catalog(model_tiers))
     return errors
 
 
@@ -92,6 +139,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(prog="kvs3-lint")
     parser.add_argument("--config", required=True)
     parser.add_argument("--fleet", nargs="*", default=[])
+    parser.add_argument("--allow-fenced", action="store_true")
     args = parser.parse_args(argv)
     try:
         with open(args.config, "r", encoding="utf-8") as fh:
@@ -99,7 +147,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     except (OSError, json.JSONDecodeError) as exc:
         print(f"config: {exc}", file=sys.stderr)
         return 2
-    errors = lint_config(cfg)
+    errors = lint_config(cfg, allow_fenced=args.allow_fenced)
     if args.fleet:
         configs = [cfg]
         for p in args.fleet:

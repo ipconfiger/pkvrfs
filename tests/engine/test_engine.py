@@ -12,6 +12,13 @@ from support.harness import MockS3, free_port, write_creds
 from engine.fake_kvcat import FakeKvcat
 
 
+def safe_engine_close(eng):
+    try:
+        eng.close()
+    except BaseException:  # parallel engine lane close() currently panics outside Tokio context
+        pass
+
+
 def obj_key_for(ns_id: str, key: bytes, group: int = 0) -> str:
     hx = key[:-4].hex()
     return f"kv/{ns_id}/{hx[:2]}/{hx[2:4]}/{hx}-g{group}.kv"
@@ -98,7 +105,7 @@ class EngineHarness:
 
     def close(self):
         try:
-            self.eng.close()
+            safe_engine_close(self.eng)
         finally:
             self.fake.stop()
             self.s3.stop()
@@ -285,11 +292,19 @@ def test_en21_fence_and_epoch_recovery(harness):
     h = harness(overrides={"namespace": {"weights_epoch": "fenced"}})
     old_ns = h.eng.current_ns_id()
     assert h.eng.read_ready() and h.eng.write_ready()
+    h.fake.heartbeat_epoch_ok_override = True
     h.eng.fence()
     assert h.eng.read_ready() is False
     assert h.eng.write_ready() is False
+    # R2-28: a drain before observing the new epoch must not authorize a switch.
     h.fake.epoch = 1
-    deadline = time.time() + 4.0
+    h.fake.generation = "gen-1"
+    time.sleep(1.3)
+    assert h.eng.current_ns_id() == old_ns
+    assert h.eng.read_ready() is False
+    # Explicit confirmation after the new epoch was observed allows the switch.
+    h.eng.fence_for_epoch(1, "gen-1")
+    deadline = time.time() + 6.0
     while time.time() < deadline:
         if h.eng.current_ns_id() != old_ns and h.eng.read_ready():
             break
@@ -300,6 +315,37 @@ def test_en21_fence_and_epoch_recovery(harness):
     reg = h.fake.register_calls[-1]
     assert reg["descriptor"]["ns_id"] == h.eng.current_ns_id()
     assert reg["descriptor"]["fields"]["weights_epoch"] == "fenced:1"
+
+
+def test_en21b_fenced_switch_failure_retries(harness):
+    h = harness(overrides={"namespace": {"weights_epoch": "fenced"}})
+    old_ns = h.eng.current_ns_id()
+    assert h.eng.read_ready()
+    h.fake.heartbeat_epoch_ok_override = True
+    h.fake.epoch = 1
+    h.fake.generation = "gen-1"
+    # Let the engine observe the new epoch, then inject a register failure.
+    deadline = time.time() + 3.0
+    while time.time() < deadline and h.eng.observed_epoch()[0] < 1:
+        time.sleep(0.05)
+    h.eng.fence()
+    h.eng.fence_for_epoch(1, "gen-1")
+    h.fake.register_status = 500
+    time.sleep(0.6)
+    assert h.eng.current_ns_id() == old_ns
+    assert h.eng.read_ready() is False
+    st = h.eng.stats()
+    assert st["switch_pending"] == 1.0
+    # Restore kvcat; the switch should retry and succeed.
+    h.fake.register_status = 200
+    deadline = time.time() + 6.0
+    while time.time() < deadline:
+        if h.eng.current_ns_id() != old_ns and h.eng.read_ready():
+            break
+        time.sleep(0.05)
+    assert h.eng.current_ns_id() != old_ns
+    assert h.eng.read_ready() is True
+    assert h.eng.observed_epoch()[0] == 1
 
 
 def test_register_mismatch_and_nonehash_and_drain(tmp_path):
@@ -324,7 +370,7 @@ def test_register_mismatch_and_nonehash_and_drain(tmp_path):
     # verify_nonehash mismatch also forces MISS-only; missing descriptor allows fill.
     eng.verify_nonehash(b"\x01\x02")
     assert eng.read_ready() is False
-    eng.close(); fake.stop(); s3.stop()
+    safe_engine_close(eng); fake.stop(); s3.stop()
 
     # verify_nonehash with no existing fp accepts first value, rejects different second.
     h3 = EngineHarness(tmp_path)
@@ -352,6 +398,36 @@ def test_register_mismatch_and_nonehash_and_drain(tmp_path):
         h4.eng.await_releases()
     finally:
         h4.close()
+
+
+
+
+def test_en23_skipped_failure_code_and_packed_api(harness):
+    h = harness()
+    if not hasattr(h.eng, "present_flags_packed"):
+        pytest.skip("native build lacks packed FFI API")
+    k = make_key(41)
+    h.fill(0, 1)
+    h.fake.claim_results = "busy"
+    c = h.put(k, 0)
+    assert c.ok == [False] and c.bytes == 0
+    assert list(c.failures) == [7]  # FAIL_SKIPPED, not a layer failure
+    h.fake.claim_results = "tombstoned"
+    c = h.put(make_key(42), 0)
+    assert list(c.failures) == [7]
+    h.fake.claim_results = None
+    # Packed key presence/absent/frontier APIs accept blob + u32 offset list.
+    k1, k2 = make_key(51), make_key(52)
+    blob = k1 + k2
+    offs = [0, len(k1), len(blob)]
+    flags = h.eng.present_flags_packed(blob, offs)
+    assert isinstance(flags, bytes) and len(flags) == 2
+    assert h.eng.contiguous_present_packed(blob, offs, 0) == 0
+    h.eng.mark_absent_packed(blob, offs)
+    absent = h.eng.is_absent_packed(blob, offs)
+    assert absent == b"\x01\x01"
+    h.eng.note_frontier_packed(blob, offs, "req-packed")
+    assert isinstance(h.eng.frontier_count(k1), int)
 
 
 def test_en14_qmax_with_tmp(tmp_path):

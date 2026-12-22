@@ -49,8 +49,13 @@ colocated/test use).
 ```bash
 sudo mkdir -p /srv/models /srv/kvs3/<model>/etc /srv/kvs3/<model>/logs
 sudo install -m 0600 -o root -g root creds.json /srv/kvs3/<model>/etc/creds.json
+sudo install -m 0600 -o root -g root kvcat.token /srv/kvs3/<model>/etc/kvcat.token
 # creds.json: {"access_key_id":"...","secret_access_key":"...","session_token":null}
-# Image runs as root (matches upstream vLLM image), so credentials must be root:root 0600.
+# kvcat.token: the kvcat data-plane bearer token (generate on the kvcat host with
+#   umask 077; openssl rand -hex 32 > kvcat.token), identical on hosts A and B and
+#   matching the kvcat server auth_token_file. The vLLM config's catalog_token_file
+#   must point to /etc/kvs3/kvcat.token inside the container (0600).
+# Image runs as root (matches upstream vLLM image), so credentials/tokens must be root:root 0600.
 ```
 
 Load image on GPU hosts from the saved tar (air-gap friendly):
@@ -151,8 +156,10 @@ docker stop kvs3-a   # kvs3 hold forwards SIGTERM to background vLLM processes
 ```
 
 On B, repeat `plan/generate/serve/check` with port 8002 and B's reachable
-`catalog_url`; keep `bucket`, `namespace.model_fp`, `endpoint`, and
-`namespace.hash_algo` identical to A.
+`catalog_url`; keep `bucket`, `namespace.model_fp`, `endpoint`,
+`catalog_meta_bucket`, `catalog_token_file`, and `namespace.hash_algo` identical to A,
+and make sure `/srv/kvs3/<model>/etc/kvcat.token` (0600) matches the kvcat server's
+`auth_token_file`.
 
 ## Upgrade / rollback
 

@@ -1,14 +1,15 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use kvs3_common::key::{key_id_from_offload, object_key_from_offload};
-use kvs3_common::s3::{ObjectStore, StoreError};
+use futures::stream::{FuturesUnordered, StreamExt};
+use kvs3_common::key::object_key_from_offload;
+use kvs3_common::s3::{GetSpec, IntoResponse, StoreError};
 
 use crate::config::K_WAY;
 use crate::{
-    get_s3, mono_now_ms, unix_secs_f64, verify_get, CompletionData, EngineInner, GetJob,
-    VerifyReason, FAIL_CANCELLED, FAIL_CONFIG, FAIL_CORRUPT, FAIL_LOCAL, FAIL_NOT_FOUND, FAIL_OK,
-    FAIL_TRANSIENT,
+    get_s3, key_id_string, mono_finished_at, mono_now_ms, refresh_s3_credentials, CompletionData,
+    EngineInner, GetJob, FAIL_CANCELLED, FAIL_CONFIG, FAIL_CORRUPT, FAIL_LOCAL, FAIL_NOT_FOUND,
+    FAIL_OK, FAIL_TRANSIENT, KEY_COOLDOWN_DEFAULT_MS,
 };
 
 struct ReadGuard {
@@ -22,7 +23,7 @@ impl Drop for ReadGuard {
             let mut b = self.inner.budget.lock().unwrap();
             b.inflight_read_bytes = b.inflight_read_bytes.saturating_sub(self.bytes);
         }
-        self.inner.notify_budget.notify_one();
+        self.inner.notify_budget.notify_waiters();
     }
 }
 
@@ -33,18 +34,57 @@ fn s3_error_code(body: &[u8]) -> Option<String> {
     Some(text[start..start + end].trim().to_string())
 }
 
-async fn fetch_one(inner: &Arc<EngineInner>, job: &GetJob, idx: usize) -> u8 {
+fn cooldown_key(inner: &Arc<EngineInner>, kid: &str, reason: &str) {
+    inner.presence.write().unwrap().mark_cooldown(
+        kid,
+        mono_now_ms(),
+        KEY_COOLDOWN_DEFAULT_MS,
+        reason,
+    );
+}
+
+async fn call_get_into(
+    inner: &Arc<EngineInner>,
+    s3: &Arc<kvs3_common::s3::http1::S3Store>,
+    obj_key: &str,
+    spec: &GetSpec,
+    dst: &mut [u8],
+    fetch_deadline: Instant,
+) -> Result<Result<IntoResponse, StoreError>, ()> {
+    match tokio::time::timeout_at(
+        fetch_deadline.into(),
+        s3.get_into(&inner.cfg.bucket, obj_key, spec, dst),
+    )
+    .await
+    {
+        Ok(Ok(r)) => Ok(Ok(r)),
+        Ok(Err(e)) => Ok(Err(e)),
+        Err(_) => Err(()),
+    }
+}
+
+async fn fetch_one(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize) -> u8 {
     if inner.closed.load(std::sync::atomic::Ordering::Relaxed)
         || inner.draining.load(std::sync::atomic::Ordering::Relaxed)
     {
         return FAIL_CANCELLED;
     }
+    if !inner.read_breaker_closed() {
+        return FAIL_CANCELLED;
+    }
     let key = &job.keys[idx];
     let slot = job.slots.get(idx).copied().unwrap_or(-1);
-    let kid = match key_id_from_offload(key) {
-        Ok(k) => k,
-        Err(_) => return FAIL_LOCAL,
+    let kid = match key_id_string(key) {
+        Some(k) => k,
+        None => return FAIL_LOCAL,
     };
+    // R2-23: deterministic per-key failure cooldown fast-fails without S3.
+    {
+        let p = inner.presence.read().unwrap();
+        if p.in_cooldown(&kid, mono_now_ms()) {
+            return FAIL_LOCAL;
+        }
+    }
     let region = match inner.slot_region.read().unwrap().clone() {
         Some(r) => r,
         None => return FAIL_LOCAL,
@@ -55,88 +95,155 @@ async fn fetch_one(inner: &Arc<EngineInner>, job: &GetJob, idx: usize) -> u8 {
     if Instant::now() >= job.deadline {
         return FAIL_CANCELLED;
     }
-    let _permit = match tokio::time::timeout_at(job.deadline.into(), inner.get_sem.acquire()).await
-    {
-        Ok(Ok(p)) => p,
-        _ => return FAIL_CANCELLED,
-    };
-    let row = inner.row_bytes as f64;
+    // EF-4 residual: byte budget is reserved BEFORE the global object permit,
+    // and Notified is registered before the budget check (no lost wakeups).
+    let qmax = inner
+        .budget
+        .lock()
+        .unwrap()
+        .q_max()
+        .max((inner.row_bytes * K_WAY) as f64);
     loop {
         if Instant::now() >= job.deadline {
             return FAIL_CANCELLED;
         }
-        let qmax = inner
-            .budget
-            .lock()
-            .unwrap()
-            .q_max()
-            .max((inner.row_bytes * K_WAY) as f64);
-        let ok = {
+        let notified = inner.notify_budget.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let fits = {
             let mut b = inner.budget.lock().unwrap();
-            let fits = (b.inflight_read_bytes as f64) + row <= qmax;
+            let fits = (b.inflight_read_bytes as f64) + (inner.row_bytes as f64) <= qmax;
             if fits {
                 b.inflight_read_bytes += inner.row_bytes as u64;
-                true
             } else {
-                false
+                b.note_read_blocked();
             }
+            fits
         };
-        if ok {
+        if fits {
             break;
         }
-        if tokio::time::timeout_at(job.deadline.into(), inner.notify_budget.notified())
-            .await
-            .is_err()
-        {
-            return FAIL_CANCELLED;
+        let wait = job.deadline.saturating_duration_since(Instant::now());
+        tokio::select! {
+            _ = notified => {}
+            _ = tokio::time::sleep(wait.min(Duration::from_millis(10))) => {}
         }
     }
     let _guard = ReadGuard {
         inner: inner.clone(),
         bytes: inner.row_bytes as u64,
     };
+    let _permit = match tokio::time::timeout_at(job.deadline.into(), inner.get_sem.acquire()).await
+    {
+        Ok(Ok(p)) => p,
+        _ => return FAIL_CANCELLED,
+    };
 
     let start = Instant::now();
     let s3 = match get_s3(inner) {
         Ok(s) => s,
-        Err(_) => return FAIL_CONFIG,
+        Err(e) => {
+            inner.record_config_error(&format!("GET s3 unavailable: {e}"));
+            return FAIL_CONFIG;
+        }
     };
     let ns_id = inner.current_ns_id();
     let obj_key = match object_key_from_offload(&ns_id, key) {
         Ok(k) => k,
         Err(_) => return FAIL_LOCAL,
     };
+    let parent = job.parents.get(idx).map(|p| p.as_slice()).unwrap_or(&[]);
+    let expected_parent = if parent.is_empty() {
+        "-".to_string()
+    } else {
+        match key_id_string(parent) {
+            Some(k) => k,
+            None => {
+                cooldown_key(inner, &kid, "parent");
+                return FAIL_LOCAL;
+            }
+        }
+    };
+    let mac_key = inner.control.lock().unwrap().mac_key.clone();
+    let spec = GetSpec {
+        expected_len: inner.row_bytes,
+        ns_id: ns_id.clone(),
+        key_id: kid.clone(),
+        parent: expected_parent,
+        mac_key,
+    };
+    // The slot is exclusively owned by this object job until JobResult; header
+    // validation happens inside get_into before any byte is written to dst.
+    let dst = match unsafe { region.slot_mut(slot) } {
+        Ok(d) => d,
+        Err(_) => return FAIL_LOCAL,
+    };
     let per_timeout = Instant::now() + Duration::from_millis(inner.cfg.io.get_timeout_ms);
     let fetch_deadline = job.deadline.min(per_timeout);
-    let res =
-        tokio::time::timeout_at(fetch_deadline.into(), s3.get(&inner.cfg.bucket, &obj_key)).await;
+    let mut res = call_get_into(inner, &s3, &obj_key, &spec, dst, fetch_deadline).await;
+    // C-2 residual: on 401/403 signature errors reload credentials once and
+    // retry the (still not body-written) request.
+    if let Ok(Ok(ref r)) = res {
+        if r.status == 401 || r.status == 403 {
+            let code = s3_error_code(&r.error_body).unwrap_or_default();
+            eprintln!(
+                "kvs3-engine: GET status {} code '{}'; reloading credentials and retrying once",
+                r.status, code
+            );
+            if refresh_s3_credentials(inner).is_ok() {
+                if let Ok(s3b) = get_s3(inner) {
+                    res = call_get_into(inner, &s3b, &obj_key, &spec, dst, fetch_deadline).await;
+                }
+            }
+        }
+    }
     let elapsed = start.elapsed().as_secs_f64();
     let now_s = mono_now_ms() as f64 / 1000.0;
     let resp = match res {
-        Err(_) => {
+        Err(()) => {
             if Instant::now() >= job.deadline {
                 return FAIL_CANCELLED;
             }
             inner.breaker.lock().unwrap().record_error(now_s, elapsed);
             return FAIL_TRANSIENT;
         }
-        Ok(Err(e)) => match e {
-            StoreError::Chunked
-            | StoreError::MissingContentLength
-            | StoreError::ShortBody { .. } => {
-                inner.metrics.verify_fail("len");
-                inner.breaker.lock().unwrap().record_error(now_s, elapsed);
-                return FAIL_TRANSIENT;
+        Ok(Err(
+            StoreError::Chunked | StoreError::MissingContentLength | StoreError::ShortBody { .. },
+        )) => {
+            inner.metrics.verify_fail("len");
+            inner.breaker.lock().unwrap().record_error(now_s, elapsed);
+            return FAIL_TRANSIENT;
+        }
+        Ok(Err(StoreError::LengthMismatch { .. })) => {
+            inner.metrics.verify_fail("len");
+            inner.mark_absent_key(&kid, "len", true);
+            return FAIL_CORRUPT;
+        }
+        Ok(Err(StoreError::VerifyHeader(reason))) => {
+            if reason == "parent" {
+                inner.metrics.verify_fail("parent");
+                cooldown_key(inner, &kid, "parent");
+                return FAIL_LOCAL;
             }
-            _ => {
-                inner.breaker.lock().unwrap().record_error(now_s, elapsed);
-                return FAIL_TRANSIENT;
+            inner.metrics.verify_fail(&reason);
+            inner.mark_absent_key(&kid, &reason, true);
+            return FAIL_CORRUPT;
+        }
+        Ok(Err(StoreError::Timeout(_))) => {
+            if Instant::now() >= job.deadline {
+                return FAIL_CANCELLED;
             }
-        },
+            inner.breaker.lock().unwrap().record_error(now_s, elapsed);
+            return FAIL_TRANSIENT;
+        }
+        Ok(Err(_)) => {
+            inner.breaker.lock().unwrap().record_error(now_s, elapsed);
+            return FAIL_TRANSIENT;
+        }
         Ok(Ok(r)) => r,
     };
     if resp.status == 404 {
-        match s3_error_code(&resp.body).as_deref() {
+        match s3_error_code(&resp.error_body).as_deref() {
             Some(code) if code.eq_ignore_ascii_case("NoSuchKey") => {
                 inner.mark_absent_key(&kid, "404", false);
                 return FAIL_NOT_FOUND;
@@ -147,6 +254,13 @@ async fn fetch_one(inner: &Arc<EngineInner>, job: &GetJob, idx: usize) -> u8 {
             {
                 inner.metrics.verify_fail("status");
                 inner.breaker.lock().unwrap().record_error(now_s, elapsed);
+                inner.record_config_error(&format!(
+                    "GET 404 {code} for bucket {}",
+                    inner.cfg.bucket
+                ));
+                if code.eq_ignore_ascii_case("AccessDenied") {
+                    cooldown_key(inner, &kid, "403");
+                }
                 return FAIL_CONFIG;
             }
             _ => {
@@ -156,75 +270,118 @@ async fn fetch_one(inner: &Arc<EngineInner>, job: &GetJob, idx: usize) -> u8 {
             }
         }
     }
+    if resp.status == 401 || resp.status == 403 {
+        let code = s3_error_code(&resp.error_body).unwrap_or_default();
+        inner.metrics.verify_fail("status");
+        inner.breaker.lock().unwrap().record_error(now_s, elapsed);
+        inner.record_config_error(&format!("GET status {} code {code}", resp.status));
+        cooldown_key(inner, &kid, "403");
+        return FAIL_CONFIG;
+    }
     if resp.status != 200 {
         inner.metrics.verify_fail("status");
         inner.breaker.lock().unwrap().record_error(now_s, elapsed);
         if resp.status >= 500 || resp.status == 408 || resp.status == 429 {
             return FAIL_TRANSIENT;
         }
+        inner.record_config_error(&format!("GET unexpected status {}", resp.status));
         return FAIL_CONFIG;
     }
-    let parent = job.parents.get(idx).map(|p| p.as_slice()).unwrap_or(&[]);
-    let mac_key = inner.control.lock().unwrap().mac_key.clone();
-    if let Err(reason) = verify_get(
-        &resp,
-        &ns_id,
-        &kid,
-        parent,
-        inner.row_bytes,
-        mac_key.as_deref(),
-    ) {
-        let r = reason.as_str();
-        inner.metrics.verify_fail(r);
-        match reason {
-            VerifyReason::Slot => return FAIL_LOCAL,
-            VerifyReason::Parent => {
-                // Parent-chain mismatch is a lookup/prefix issue, not proof of
-                // object corruption; do not report it for tombstoning.
-                return FAIL_LOCAL;
-            }
-            _ => {
-                inner.mark_absent_key(&kid, r, true);
-                return FAIL_CORRUPT;
-            }
-        }
+    if resp.bytes_read != inner.row_bytes {
+        inner.metrics.verify_fail("len");
+        inner.breaker.lock().unwrap().record_error(now_s, elapsed);
+        return FAIL_TRANSIENT;
     }
     if Instant::now() >= job.deadline {
         return FAIL_CANCELLED;
     }
-    if region.write_slot(slot, &resp.body).is_err() {
-        return FAIL_LOCAL;
-    }
     inner.breaker.lock().unwrap().record_success(now_s, elapsed);
-    let bytes = resp.body.len() as u64;
+    inner.presence.write().unwrap().clear_cooldown(&kid);
+    let bytes = resp.bytes_read as u64;
     inner.metrics.add_get_bytes(bytes);
+    inner.metrics.add_zero_copy_get(bytes);
     inner.budget.lock().unwrap().on_get_bytes(bytes);
     inner.queue_access(&kid);
     FAIL_OK
 }
 
+#[allow(clippy::too_many_arguments)]
+fn can_spawn_next(
+    next: usize,
+    n: usize,
+    futs_len: usize,
+    window: usize,
+    failed: bool,
+    breaker_closed: bool,
+    draining: bool,
+    closed: bool,
+    now: Instant,
+    deadline: Instant,
+) -> bool {
+    next < n
+        && futs_len < window
+        && !failed
+        && breaker_closed
+        && !closed
+        && !draining
+        && now < deadline
+}
+
 pub(crate) async fn run_get_job(inner: Arc<EngineInner>, job: GetJob) -> CompletionData {
+    let job = Arc::new(job);
     let n = job.keys.len();
     let mut outcomes = vec![FAIL_CANCELLED; n];
-    let start = Instant::now();
-    let mut idx = 0usize;
-    while idx < n {
-        if inner.closed.load(std::sync::atomic::Ordering::Relaxed)
-            || inner.draining.load(std::sync::atomic::Ordering::Relaxed)
-            || Instant::now() >= job.deadline
-        {
-            break;
+    let mut futs: FuturesUnordered<_> = FuturesUnordered::new();
+    let mut next = 0usize;
+    let mut failed = false;
+    let window = inner.cfg.io.max_inflight_reads.max(1);
+    let spawn_next = |futs: &mut FuturesUnordered<_>,
+                      next: &mut usize,
+                      inner: &Arc<EngineInner>,
+                      job: &Arc<GetJob>| {
+        let idx = *next;
+        *next += 1;
+        let inner2 = inner.clone();
+        let job2 = job.clone();
+        futs.push(async move {
+            let r = fetch_one(&inner2, &job2, idx).await;
+            (idx, r)
+        });
+    };
+    while can_spawn_next(
+        next,
+        n,
+        futs.len(),
+        window,
+        failed,
+        inner.read_breaker_closed(),
+        inner.draining.load(std::sync::atomic::Ordering::Relaxed),
+        inner.closed.load(std::sync::atomic::Ordering::Relaxed),
+        Instant::now(),
+        job.deadline,
+    ) {
+        spawn_next(&mut futs, &mut next, &inner, &job);
+    }
+    while let Some((idx, r)) = futs.next().await {
+        outcomes[idx] = r;
+        if r != FAIL_OK {
+            // R2-35: first non-OK result stops issuing new batches.
+            failed = true;
         }
-        let end = (idx + K_WAY).min(n);
-        let mut futs = Vec::new();
-        for i in idx..end {
-            futs.push(fetch_one(&inner, &job, i));
+        while can_spawn_next(
+            next,
+            n,
+            futs.len(),
+            window,
+            failed,
+            inner.read_breaker_closed(),
+            inner.draining.load(std::sync::atomic::Ordering::Relaxed),
+            inner.closed.load(std::sync::atomic::Ordering::Relaxed),
+            Instant::now(),
+            job.deadline,
+        ) {
+            spawn_next(&mut futs, &mut next, &inner, &job);
         }
-        let results = futures::future::join_all(futs).await;
-        for (off, r) in results.into_iter().enumerate() {
-            outcomes[idx + off] = r;
-        }
-        idx = end;
     }
     let ok: Vec<bool> = outcomes.iter().map(|r| *r == FAIL_OK).collect();
     let ok_count = ok.iter().filter(|b| **b).count() as u64;
@@ -233,8 +390,8 @@ pub(crate) async fn run_get_job(inner: Arc<EngineInner>, job: GetJob) -> Complet
         ok,
         failures: outcomes,
         bytes: ok_count * inner.row_bytes as u64,
-        seconds: start.elapsed().as_secs_f64(),
-        finished_at: unix_secs_f64(),
+        seconds: job.submitted.elapsed().as_secs_f64(),
+        finished_at: mono_finished_at(),
         release_token: 0,
     }
 }
@@ -251,7 +408,11 @@ mod tests {
             group_idx: 0,
         }
         .to_bytes();
-        assert!(key_id_from_offload(&k).is_ok());
+        assert!(key_id_string(&k).is_some());
+        assert_eq!(
+            crate::with_key_id(&k, |s| s.to_string()).unwrap(),
+            key_id_string(&k).unwrap()
+        );
     }
 
     #[test]
@@ -261,5 +422,39 @@ mod tests {
             Some("NoSuchKey")
         );
         assert_eq!(s3_error_code(b"plain"), None);
+    }
+
+    #[test]
+    fn spawn_gate_stops_on_failure_breaker_or_deadline() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(5);
+        // Normal window has room.
+        assert!(can_spawn_next(
+            0, 4, 0, 8, false, true, false, false, now, deadline
+        ));
+        // First failure stops subsequent items.
+        assert!(!can_spawn_next(
+            1, 4, 0, 8, true, true, false, false, now, deadline
+        ));
+        // Open breaker stops subsequent items.
+        assert!(!can_spawn_next(
+            1, 4, 0, 8, false, false, false, false, now, deadline
+        ));
+        // Drained/closed/deadline/window-full stop.
+        assert!(!can_spawn_next(
+            1, 4, 0, 8, false, true, true, false, now, deadline
+        ));
+        assert!(!can_spawn_next(
+            1, 4, 0, 8, false, true, false, true, now, deadline
+        ));
+        assert!(!can_spawn_next(
+            1, 4, 0, 8, false, true, false, false, deadline, deadline
+        ));
+        assert!(!can_spawn_next(
+            1, 4, 8, 8, false, true, false, false, now, deadline
+        ));
+        assert!(!can_spawn_next(
+            4, 4, 0, 8, false, true, false, false, now, deadline
+        ));
     }
 }

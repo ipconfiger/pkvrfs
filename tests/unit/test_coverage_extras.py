@@ -5,7 +5,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from kvs3.gateway.classify import PrefixRegistry, classify, tokenize_text
+from kvs3.gateway.classify import PrefixRegistry, classify
+
+
+def tokenize_text(text):
+    return list(text.encode("utf-8"))
 from kvs3.metrics import Metrics, build_metric_definitions, render_prometheus
 from kvs3.policies import WritePolicy
 from kvs3.request_state import ReqState
@@ -18,7 +22,8 @@ def test_classify_keeps_longest_match_when_shorter_registered_later():
     reg = PrefixRegistry()
     reg.register(tokenize_text("sys prompt extra"), doc_id="long")
     reg.register(tokenize_text("sys prompt"), doc_id="short")
-    assert classify({"prompt": "sys prompt extra!"}, registry=reg, min_load_tokens=1) == ("shared", 16)
+    assert classify({"prompt": "sys prompt extra!"}, registry=reg, tokenizer=tokenize_text,
+                     min_load_tokens=1) == ("shared", 16)
 
 
 def test_metrics_flatten_without_engine_stats():
@@ -42,8 +47,8 @@ def test_write_policy_l3_break_and_frontier_window(creds_file):
                        kv_transfer_params={"kvs3": {"class": "shared"}})
     st = ReqState("r", cls="shared", store_enabled=True)
     plan = wp.plan(make_job(1, [k1, k3], ctx=ctx), st)
-    assert plan.keys == [k1]
-    assert st.store_frontier_ok is False
+    assert plan.keys == []
+    assert st.store_frontier_ok is True
     # Frontier window rejection: pos 24 outside [4, 20).
     eng2 = FakeEngine()
     eng2.frontier_counts = {k1: 5}
@@ -75,7 +80,8 @@ def test_lint_weights_epoch_branches_and_cli(creds_file, tmp_path, monkeypatch, 
             tier_cfg_dict(creds_file, namespace={"weights_epoch": "fenced"})
         ]},
     }
-    assert lint.lint_config(c) == []
+    assert any("allow-fenced" in e for e in lint.lint_config(c))
+    assert lint.lint_config(c, allow_fenced=True) == []
     c["kv_connector_extra_config"]["secondary_tiers"][0]["namespace"]["weights_epoch"] = "weird"
     errs = lint.lint_config(c)
     assert any("weights_epoch" in e for e in errs)
@@ -115,14 +121,10 @@ def test_tier_extra_branches(monkeypatch, creds_file, engine_factory):
     from conftest import ROW_BYTES
     from vllm.v1.kv_offload.tiering.base import Completion
 
-    # Explicit backpressure key (skips synthesis) and spec without tokens_per_chunk.
+    # Explicit backpressure key (skips synthesis).
     bp = {"backpressure_cls": "EMABackpressureDetector", "policy_cls": "ThrottledDropPolicy",
           "high_water_s": 0.01, "low_water_s": 0.005, "failure_threshold": 3}
-    spec = SimpleNamespace(
-        blocks_per_chunk=1, block_size_bytes=ROW_BYTES, tokens_per_hash=8, tp_size=1,
-        model_name="m", kv_cache_groups=[], kv_cache_layout="direct",
-        kv_events_config=None, backpressure=None,
-    )
+    spec = make_spec(tokens_per_chunk=8)
     tier, eng, _ = build_tier(monkeypatch, creds_file, spec=spec,
                               extra_cfg={"backpressure": bp, "namespace": {
                                   "model_fp": "0123456789abcdef", "hash_algo": "sha256_cbor"}})

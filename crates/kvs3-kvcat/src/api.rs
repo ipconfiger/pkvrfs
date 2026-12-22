@@ -81,13 +81,7 @@ fn check_auth(st: &Shared, headers: &HeaderMap) -> Result<(), Response> {
 }
 
 fn check_admin_auth(st: &Shared, headers: &HeaderMap) -> Result<(), Response> {
-    let expected = st
-        .state
-        .cfg
-        .admin_token
-        .as_deref()
-        .or(st.state.cfg.auth_token.as_deref());
-    check_token(expected, headers)
+    check_token(st.state.cfg.admin_token.as_deref(), headers)
 }
 
 async fn healthz() -> Json<Value> {
@@ -105,12 +99,36 @@ async fn metrics(State(st): State<Shared>) -> Response {
 async fn snapshot(
     State(st): State<Shared>,
     Path(ns): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Response {
     if let Err(r) = check_auth(&st, &headers) {
         return r;
     }
-    Json(st.state.snapshot(&ns, real_now_ms())).into_response()
+    let now = real_now_ms();
+    if q.get("format").map(|s| s.as_str()) == Some("json") {
+        match st.state.snapshot_json(&ns, now).await {
+            Ok(bytes) => {
+                let mut resp = Response::new(axum::body::Body::from(bytes));
+                resp.headers_mut()
+                    .insert("content-type", "application/json".parse().unwrap());
+                resp
+            }
+            Err(e) => json_error(503, "snapshot_failed", &e),
+        }
+    } else {
+        match st.state.snapshot_binary(&ns, now).await {
+            Ok(binary) => {
+                // Request path only clones the cached Arc; building never holds
+                // the namespaces write lock across an O(N) scan.
+                let mut resp = Response::new(axum::body::Body::from(binary.as_ref().clone()));
+                resp.headers_mut()
+                    .insert("content-type", "application/octet-stream".parse().unwrap());
+                resp
+            }
+            Err(e) => json_error(503, "snapshot_failed", &e),
+        }
+    }
 }
 
 async fn delta(
@@ -167,8 +185,8 @@ async fn epoch_info(State(st): State<Shared>, headers: HeaderMap) -> Response {
     if let Err(r) = check_auth(&st, &headers) {
         return r;
     }
-    let epoch = st.state.epoch.load(std::sync::atomic::Ordering::SeqCst);
-    Json(EpochResponse { epoch }).into_response()
+    let (epoch, generation) = st.state.epoch_info();
+    Json(EpochResponse { epoch, generation }).into_response()
 }
 
 async fn publish(
@@ -252,7 +270,10 @@ async fn bump_epoch(State(st): State<Shared>, headers: HeaderMap) -> Response {
         return r;
     }
     match crate::admin::bump_epoch(&st.state).await {
-        Ok(epoch) => Json(EpochResponse { epoch }).into_response(),
+        Ok(epoch) => {
+            let (_, generation) = st.state.epoch_info();
+            Json(EpochResponse { epoch, generation }).into_response()
+        }
         Err(e) => json_error(503, "persist_failed", &e),
     }
 }
@@ -331,7 +352,7 @@ mod tests {
         let (s, v) = send(&app, "GET", "/metrics", None, None).await;
         assert_eq!(s, 200);
         assert!(v.as_str().unwrap().contains("kvs3_kvcat_objects"));
-        let (s, v) = send(&app, "GET", "/v1/ns/ns1/snapshot", None, None).await;
+        let (s, v) = send(&app, "GET", "/v1/ns/ns1/snapshot?format=json", None, None).await;
         assert_eq!(s, 200);
         assert_eq!(v["keys"], 0);
         // Register descriptor.
@@ -400,7 +421,7 @@ mod tests {
         assert_eq!(s, 400);
         assert_eq!(v["error"], "invalid_since");
         // Snapshot now has key and fuse filter.
-        let (s, v) = send(&app, "GET", "/v1/ns/ns1/snapshot", None, None).await;
+        let (s, v) = send(&app, "GET", "/v1/ns/ns1/snapshot?format=json", None, None).await;
         assert_eq!(s, 200);
         assert_eq!(v["keys"], 1);
         assert_eq!(v["filter"]["kind"], "fuse16");
@@ -465,5 +486,130 @@ mod tests {
         assert_eq!(s, 200);
         // healthz and metrics stay open.
         assert_eq!(send(&app, "GET", "/v1/healthz", None, None).await.0, 200);
+    }
+    #[tokio::test]
+    async fn admin_token_required_and_separate_from_data_token() {
+        let cfg = Config {
+            s3_endpoint: "http://127.0.0.1:9100".into(),
+            s3_bucket: "kv".into(),
+            kvcat_meta_bucket: "meta".into(),
+            auth_token: Some("data".into()),
+            admin_token: Some("admin".into()),
+            ..Default::default()
+        };
+        cfg.validate().unwrap();
+        let state = Arc::new(KvcatState::new(cfg, None));
+        let app = router(Arc::new(AppState { state }));
+        // Admin endpoints reject the data token.
+        let (s, _) = send(&app, "POST", "/v1/admin/epoch/bump", Some("data"), None).await;
+        assert_eq!(s, 401);
+        let (s, _) = send(&app, "POST", "/v1/admin/ns/x/retire", Some("data"), None).await;
+        assert_eq!(s, 401);
+        let (s, _) = send(
+            &app,
+            "POST",
+            "/v1/admin/instances/x/flags",
+            Some("data"),
+            Some(json!({"read_enabled":true})),
+        )
+        .await;
+        assert_eq!(s, 401);
+        // Admin token works on admin endpoints.
+        let (s, v) = send(&app, "POST", "/v1/admin/epoch/bump", Some("admin"), None).await;
+        assert_eq!(s, 200);
+        assert_eq!(v["epoch"], 1);
+        // Data endpoints accept data token and reject admin token.
+        let (s, _) = send(&app, "GET", "/v1/epoch", Some("data"), None).await;
+        assert_eq!(s, 200);
+        let (s, _) = send(&app, "GET", "/v1/epoch", Some("admin"), None).await;
+        assert_eq!(s, 401);
+    }
+
+    async fn send_raw(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+    ) -> (u16, String, Vec<u8>) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        if let Some(t) = token {
+            builder = builder.header("authorization", format!("Bearer {t}"));
+        }
+        let body = match body {
+            Some(v) => {
+                builder = builder.header("content-type", "application/json");
+                Body::from(v.to_string())
+            }
+            None => Body::empty(),
+        };
+        let resp = app
+            .clone()
+            .oneshot(builder.body(body).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status().as_u16();
+        let ct = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, ct, bytes.to_vec())
+    }
+
+    #[tokio::test]
+    async fn snapshot_binary_default_json_compat_and_cache() {
+        let (app, _state) = app(None);
+        let (s, _) = send(
+            &app,
+            "POST",
+            "/v1/ns/ns1/claim",
+            None,
+            Some(json!({"owner":"i","keys":["k1"]})),
+        )
+        .await;
+        assert_eq!(s, 200);
+        let objs = json!([{"key":"k1","len":4,"pos":1,"parent":"-","class":"auto","xxh3":"aa"}]);
+        let (s, _) = send(
+            &app,
+            "POST",
+            "/v1/ns/ns1/publish",
+            None,
+            Some(json!({"owner":"i","objs":objs})),
+        )
+        .await;
+        assert_eq!(s, 200);
+        let (s, ct, bytes) = send_raw(&app, "GET", "/v1/ns/ns1/snapshot", None, None).await;
+        assert_eq!(s, 200);
+        assert_eq!(ct, "application/octet-stream");
+        assert!(bytes.starts_with(b"KVS3SNP2"));
+        let d = kvs3_common::snapfmt::decode_snapshot_bytes(&bytes).unwrap();
+        assert_eq!(d.ns, "ns1");
+        assert_eq!(d.seq, 1);
+        assert_eq!(d.keys, 1);
+        // Same seq returns the cached Arc content unchanged.
+        let (_, _, bytes2) = send_raw(&app, "GET", "/v1/ns/ns1/snapshot", None, None).await;
+        assert_eq!(bytes, bytes2);
+        // JSON compatibility via ?format=json.
+        let (s, v) = send(&app, "GET", "/v1/ns/ns1/snapshot?format=json", None, None).await;
+        assert_eq!(s, 200);
+        assert_eq!(v["keys"], 1);
+        assert_eq!(v["seq"], 1);
+        // New seq invalidates and returns a rebuilt snapshot.
+        let (s, _) = send(
+            &app,
+            "POST",
+            "/v1/ns/ns1/publish",
+            None,
+            Some(json!({"owner":"i","objs":[{"key":"k2","len":4,"pos":1,"parent":"-","class":"auto","xxh3":"bb"}]})),
+        )
+        .await;
+        assert_eq!(s, 200);
+        let (_, _, bytes3) = send_raw(&app, "GET", "/v1/ns/ns1/snapshot", None, None).await;
+        let d3 = kvs3_common::snapfmt::decode_snapshot_bytes(&bytes3).unwrap();
+        assert_eq!(d3.seq, 2);
+        assert_eq!(d3.keys, 2);
     }
 }

@@ -3,13 +3,22 @@ use std::collections::{HashMap, HashSet};
 use crate::config::ABSENT_TTL_S;
 use kvs3_common::fuse16::Fuse16;
 
+pub const KEY_COOLDOWN_CAP: usize = 4096;
+
 #[derive(Debug, Clone)]
 struct AbsentEntry {
     seq: u64,
     at_ms: u64,
 }
 
+#[derive(Debug, Clone)]
+struct CooldownEntry {
+    until_ms: u64,
+    reason: String,
+}
+
 /// Local existence filter: snapshot + delta sets + own writes - removes - absent.
+/// Also holds a bounded per-key deterministic-failure cooldown map (R2-23).
 #[derive(Default)]
 pub struct Presence {
     snapshot: Option<Fuse16>,
@@ -20,6 +29,7 @@ pub struct Presence {
     own_writes: HashSet<String>,
     pending_writes: HashSet<String>,
     absent: HashMap<String, AbsentEntry>,
+    cooldown: HashMap<String, CooldownEntry>,
 }
 
 impl Presence {
@@ -46,6 +56,7 @@ impl Presence {
                 self.absent.remove(key);
             }
         }
+        self.cooldown.remove(key);
     }
 
     pub fn apply_remove(&mut self, key: &str, seq: u64) {
@@ -75,6 +86,54 @@ impl Presence {
         let ttl_ms = ABSENT_TTL_S * 1000;
         self.absent
             .retain(|_, a| now_ms.saturating_sub(a.at_ms) < ttl_ms);
+        self.cooldown.retain(|_, c| c.until_ms > now_ms);
+    }
+
+    /// Record a bounded local cooldown for a key that failed deterministically
+    /// (FAIL_LOCAL / parent mismatch etc.). A key in cooldown fast-fails without
+    /// issuing another S3 request until it expires or a success clears it.
+    pub fn mark_cooldown(&mut self, key: &str, now_ms: u64, ttl_ms: u64, reason: &str) {
+        self.cooldown.retain(|_, c| c.until_ms > now_ms);
+        if !self.cooldown.contains_key(key) && self.cooldown.len() >= KEY_COOLDOWN_CAP {
+            // Evict the entry expiring soonest to keep the map bounded.
+            if let Some(old) = self
+                .cooldown
+                .iter()
+                .min_by_key(|(_, c)| c.until_ms)
+                .map(|(k, _)| k.clone())
+            {
+                self.cooldown.remove(&old);
+            }
+        }
+        self.cooldown.insert(
+            key.to_string(),
+            CooldownEntry {
+                until_ms: now_ms.saturating_add(ttl_ms),
+                reason: reason.to_string(),
+            },
+        );
+    }
+
+    pub fn in_cooldown(&self, key: &str, now_ms: u64) -> bool {
+        self.cooldown
+            .get(key)
+            .map(|c| c.until_ms > now_ms)
+            .unwrap_or(false)
+    }
+
+    pub fn cooldown_reason(&self, key: &str, now_ms: u64) -> Option<&str> {
+        self.cooldown
+            .get(key)
+            .filter(|c| c.until_ms > now_ms)
+            .map(|c| c.reason.as_str())
+    }
+
+    pub fn clear_cooldown(&mut self, key: &str) {
+        self.cooldown.remove(key);
+    }
+
+    pub fn cooldown_count(&self) -> usize {
+        self.cooldown.len()
     }
 
     pub fn reset(&mut self) {
@@ -241,5 +300,44 @@ mod tests {
         assert!(p2.maybe_present("k2", 1000 + ttl_ms));
         assert_eq!(p2.absent_count(1000 + ttl_ms), 0);
         assert_eq!(Presence::next_seq(4, "x"), 5);
+    }
+
+    #[test]
+    fn cooldown_fast_fails_then_expires_or_clears() {
+        let mut p = Presence::new();
+        assert!(!p.in_cooldown("k1", 1000));
+        p.mark_cooldown("k1", 1000, 60_000, "parent");
+        assert!(p.in_cooldown("k1", 1000));
+        assert!(p.in_cooldown("k1", 60_999));
+        assert_eq!(p.cooldown_reason("k1", 1000), Some("parent"));
+        assert!(!p.in_cooldown("k1", 61_000));
+        assert_eq!(p.cooldown_reason("k1", 61_000), None);
+        // Success clears cooldown.
+        p.mark_cooldown("k2", 1000, 60_000, "parent");
+        p.clear_cooldown("k2");
+        assert!(!p.in_cooldown("k2", 1000));
+        // Catalog add clears cooldown.
+        p.mark_cooldown("k3", 1000, 60_000, "parent");
+        p.apply_add("k3", 5);
+        assert!(!p.in_cooldown("k3", 1000));
+        // prune_expired removes only expired entries (k1 still active here).
+        p.mark_cooldown("k4", 1000, 10, "parent");
+        p.prune_expired(2000);
+        assert!(!p.in_cooldown("k4", 2000));
+        assert!(p.in_cooldown("k1", 2000));
+        let mut p3 = Presence::new();
+        p3.mark_cooldown("k5", 1000, 10, "parent");
+        p3.prune_expired(2000);
+        assert_eq!(p3.cooldown_count(), 0);
+    }
+
+    #[test]
+    fn cooldown_map_is_bounded() {
+        let mut p = Presence::new();
+        for i in 0..(KEY_COOLDOWN_CAP + 100) {
+            p.mark_cooldown(&format!("k{i}"), 1000, 60_000, "local");
+        }
+        assert!(p.cooldown_count() <= KEY_COOLDOWN_CAP);
+        assert!(p.in_cooldown(&format!("k{}", KEY_COOLDOWN_CAP + 99), 1000));
     }
 }

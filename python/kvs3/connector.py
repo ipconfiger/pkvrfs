@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from vllm.v1.kv_connector.v1.offloading_connector import OffloadingConnector
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import OffloadingConnector
 
 from . import registry
 

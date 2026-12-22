@@ -16,6 +16,10 @@ def test_defaults_and_to_json(creds_file):
     assert data["read_policy"]["prefill_cost"]["a_s_per_tok"] == 5e-5
     assert cfg.deadline_cap_s == 20.0
     assert data["tokens_per_chunk"] == 0
+    assert data["write_policy"]["allow_unclaimed_writes"] is False
+    assert "failure_threshold" not in data["backpressure"]
+    assert cfg.backpressure.failure_threshold is None
+    assert data["namespace"]["weights_version_file"] is None
     # Optional native keys default.
     d = tier_cfg_dict(creds_file)
     for k in ["type", "module_path", "locality", "access_mode", "enable_kv_events", "region", "startup_probe"]:
@@ -146,7 +150,6 @@ def test_required_sections_and_enums(creds_file):
     case(lambda d: d["read_policy"]["prefill_cost"].pop("a_s_per_tok"))
     case(lambda d: d["read_policy"]["prefill_cost"].pop("b_s_per_tok2"))
     case(lambda d: d["backpressure"].pop("high_water_s"))
-    case(lambda d: d["backpressure"].pop("failure_threshold"))
     for d in cases:
         with pytest.raises(ConfigError):
             TierConfig.parse(d)
@@ -166,11 +169,12 @@ def test_required_sections_and_enums(creds_file):
     for section, key, val in [
         ("backpressure", "backpressure_cls", "X"), ("backpressure", "policy_cls", "X"),
         ("backpressure", "high_water_s", 0), ("backpressure", "high_water_s", "x"),
-        ("backpressure", "low_water_s", 0.01), ("backpressure", "failure_threshold", 0),
+        ("backpressure", "low_water_s", 0.1), ("backpressure", "failure_threshold", 0),
         ("backpressure", "failure_threshold", True),
         ("namespace", "model_fp", "zzzz"), ("namespace", "model_fp", 5),
         ("namespace", "hash_algo", "sha256"), ("namespace", "weights_epoch", "x"),
         ("namespace", "tenant_partition", 5),
+        ("namespace", "weights_version_file", ""), ("namespace", "weights_version_file", 5),
         ("io", "threads", 0), ("io", "threads", 65), ("io", "threads", True), ("io", "threads", "x"),
         ("io", "cpu_list", 5), ("io", "connections", 0), ("io", "connections", 5000),
         ("io", "max_inflight_reads", 0), ("io", "max_inflight_reads", 257),
@@ -191,9 +195,18 @@ def test_required_sections_and_enums(creds_file):
         ("write_policy", "frontier_window_tokens", -1), ("write_policy", "session_decode_blocks", 1),
         ("write_policy", "prefix_closed", "yes"), ("write_policy", "static_rate_bytes_s", 0),
         ("write_policy", "max_pending_bytes", -1),
+        ("write_policy", "max_pending_bytes", True),
+        ("write_policy", "allow_unclaimed_writes", "yes"),
     ]:
         d = tier_cfg_dict(creds_file)
         d[section][key] = val
+        with pytest.raises(ConfigError):
+            TierConfig.parse(d)
+    for k, v in [("trust_client_hints", "bogus"), ("gateway_hmac_key_file", ""),
+                 ("gateway_hmac_key_file", 5), ("allow_hybrid", "yes"),
+                 ("instance_id", 5), ("mac_key_file", ""), ("mac_key_file", 5)]:
+        d = tier_cfg_dict(creds_file)
+        d[k] = v
         with pytest.raises(ConfigError):
             TierConfig.parse(d)
 
@@ -245,6 +258,25 @@ def test_cpu_list_parsing_and_validation(creds_file):
     assert c.write_policy.admission == "always"
     assert c.namespace.tenant_partition == "tenant-a"
     assert c.enable_kv_events is True
+    # Optional allow_unclaimed_writes, weights_version_file, trust settings.
+    d2 = tier_cfg_dict(creds_file, trust_client_hints="all", allow_hybrid=True,
+                       instance_id="inst-x", mac_key_file=None,
+                       write_policy={"allow_unclaimed_writes": True, "max_pending_bytes": 0},
+                       namespace={"weights_version_file": "/run/kvs3/weights-version"})
+    c2 = TierConfig.parse(d2)
+    assert c2.write_policy.allow_unclaimed_writes is True
+    assert c2.write_policy.max_pending_bytes == 0
+    assert c2.namespace.weights_version_file == "/run/kvs3/weights-version"
+    assert c2.trust_client_hints == "all" and c2.allow_hybrid is True and c2.instance_id == "inst-x"
+    data2 = json.loads(c2.to_json())
+    assert data2["write_policy"]["allow_unclaimed_writes"] is True
+    assert data2["namespace"]["weights_version_file"] == "/run/kvs3/weights-version"
+    # Explicit failure_threshold present is preserved.
+    d3 = tier_cfg_dict(creds_file)
+    d3["backpressure"]["failure_threshold"] = 3
+    c3 = TierConfig.parse(d3)
+    assert c3.backpressure.failure_threshold == 3
+    assert json.loads(c3.to_json())["backpressure"]["failure_threshold"] == 3
 
 
 def test_catalog_token_file_and_meta_bucket_validation(creds_file, tmp_path, monkeypatch):

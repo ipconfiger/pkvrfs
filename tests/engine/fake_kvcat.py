@@ -7,6 +7,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 
+class _FakeKvcatServer(ThreadingHTTPServer):
+    # Python's default backlog is 5, which stalls bursts of 8+ concurrent
+    # claim/publish requests from the engine (R2-08/R2-11 tests).
+    request_queue_size = 128
+    daemon_threads = True
+
+
 class FakeKvcat:
     """Configurable in-process fake kvcat implementing all engine-facing routes."""
 
@@ -32,6 +39,9 @@ class FakeKvcat:
         self.heartbeat_write_enabled = True
         self.heartbeat_hang_ms = 0
         self.epoch = 0
+        self.generation = "gen-0"
+        self.heartbeat_epoch_ok_override = None
+        self.weights_version = None
         self.lock = threading.Lock()
         fake = self
 
@@ -68,7 +78,7 @@ class FakeKvcat:
                         self._send(200, res)
                         return
                     if path == "/v1/epoch":
-                        self._send(200, {"epoch": fake.epoch})
+                        self._send(200, {"epoch": fake.epoch, "generation": fake.generation})
                         return
                     if path.endswith("/delta"):
                         q = parse_qs(u.query)
@@ -131,8 +141,11 @@ class FakeKvcat:
                             self.lock.acquire()
                         epoch = fake.epoch
                         req_epoch = body.get("epoch")
-                        epoch_ok = True if req_epoch is None else req_epoch == epoch
-                        self._send(200, {
+                        if fake.heartbeat_epoch_ok_override is not None:
+                            epoch_ok = fake.heartbeat_epoch_ok_override
+                        else:
+                            epoch_ok = True if req_epoch is None else req_epoch == epoch
+                        resp = {
                             "read_grant_bytes_per_s": fake.heartbeat_read_grant,
                             "write_grant_bytes_per_s": fake.heartbeat_write_grant,
                             "read_enabled": fake.heartbeat_read_enabled,
@@ -140,11 +153,15 @@ class FakeKvcat:
                             "epoch": epoch,
                             "epoch_ok": epoch_ok,
                             "share_ttl_s": 5,
-                        })
+                            "generation": fake.generation,
+                        }
+                        if fake.weights_version is not None:
+                            resp["weights_version"] = fake.weights_version
+                        self._send(200, resp)
                         return
                 self._send(404, {"error": "not_found", "message": path})
 
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server = _FakeKvcatServer(("127.0.0.1", 0), Handler)
         self.port = self.server.server_address[1]
         self.url = f"http://127.0.0.1:{self.port}"
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)

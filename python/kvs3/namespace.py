@@ -89,6 +89,8 @@ class Namespace:
             "weights_epoch": weights_epoch,
             "tenant_partition": cfg.namespace.tenant_partition,
         }
+        if cfg.namespace.weights_version_file is not None:
+            fields["weights_version_file"] = cfg.namespace.weights_version_file
         return cls(fields, cfg)
 
     def descriptor(self, instance_id: str, created_at: str) -> dict:
@@ -105,6 +107,6 @@ class Namespace:
 
     def parents(self, ctx: Any, keys: list[bytes]) -> list[bytes]:
         """For each key, return the previous key in the same group's prefix chain, or b''."""
-        ordered = compat.prefix_keys(ctx)
+        ordered = compat.prefix_keys(ctx, self.cfg.tokens_per_chunk)
         prev_map = group_parent_map(ordered, self.cfg.sliding_groups)
         return [prev_map.get(k, b"") for k in keys]

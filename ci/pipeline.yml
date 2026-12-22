@@ -1,43 +1,40 @@
 # CI/CD definitions mirroring dev-docs/kvs3-dev-plan.md §9.2.
+# Local/generic runner pipeline. Keep paths in sync with the repository; the
+# GitHub Actions mirror lives in .github/workflows/ci.yml.
 stages: [pr, nightly, release]
 
 pr:
   stage: pr
-  tier: 1
   script:
     - ruff check python/kvs3
     - mypy python/kvs3
     - cargo fmt --check
-    - cargo clippy --all-targets -- -D warnings
+    - cargo clippy --workspace --all-targets -- -D warnings
     - cargo test --workspace
     - maturin build --release --manifest-path crates/kvs3-engine/Cargo.toml --out target/wheels
-    - unzip -p target/wheels/kvs3-*.whl kvs3/_native.abi3.so > python/kvs3/_native.abi3.so
-    - pytest tests/unit --cov=kvs3 --cov-branch --cov-fail-under=100
-    - pytest tests/contract
-    - pytest tests/engine
-    - pytest tests/mocks3
+    - python3 -c "import glob,zipfile; w=glob.glob('target/wheels/kvs3-*.whl')[0]; open('python/kvs3/_native.abi3.so','wb').write(zipfile.ZipFile(w).read('kvs3/_native.abi3.so'))"
+    - PYTHONPATH=python pytest tests/unit --cov=kvs3 --cov-branch --cov-fail-under=100
+    - PYTHONPATH=python pytest tests/contract
+    - PYTHONPATH=python pytest tests/engine
+    - PYTHONPATH=python pytest tests/mocks3
     - pip install target/wheels/kvs3-*.whl && python -c "import kvs3._native"
 
 nightly_tier1:
   stage: nightly
-  tier: 1
   script:
-    - pytest tests/contract   # real vLLM contract smoke runs on the GPU hosts
-    - pytest tests/e2e
+    - PYTHONPATH=python pytest tests/contract
+    - PYTHONPATH=python pytest tests/e2e
 
 nightly_tier2:
   stage: nightly
-  tier: 2
   when: manual
   script:
-    - benches/g0_quick.sh
-    - pytest tests/contract -k "ct01 or ct04 or ct06"
-    - pytest tests/e2e -k "e2e_01"
+    - PYTHONPATH=python pytest tests/contract -k "ct01 or ct04 or ct06"
+    - PYTHONPATH=python pytest tests/e2e -k "e2e_01"
 
 release:
   stage: release
-  tier: "1+2"
   script:
     - cargo test --workspace
-    - pytest tests/unit tests/contract tests/engine tests/e2e
-    - python -m kvs3.tools.lint --config deploy/vllm/llama31-70b.json
+    - PYTHONPATH=python pytest tests/unit tests/contract tests/engine tests/e2e tests/mocks3
+    - PYTHONPATH=python python3 -m kvs3.tools.lint --config deploy/vllm/llama31-70b.json

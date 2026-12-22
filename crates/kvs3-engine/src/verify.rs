@@ -1,4 +1,4 @@
-use kvs3_common::key::key_id_from_offload;
+use crate::key_id_string;
 use kvs3_common::s3::GetObject;
 use kvs3_common::xxh3::{kv_mac_hex, xxh3_hex};
 
@@ -33,7 +33,7 @@ pub fn expected_parent_header(parent: &[u8]) -> Result<String, VerifyReason> {
     if parent.is_empty() {
         return Ok("-".to_string());
     }
-    key_id_from_offload(parent).map_err(|_| VerifyReason::Parent)
+    key_id_string(parent).ok_or(VerifyReason::Parent)
 }
 
 /// Verify all read success conditions before any slot write.

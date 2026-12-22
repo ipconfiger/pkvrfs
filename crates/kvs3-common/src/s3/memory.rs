@@ -255,6 +255,28 @@ impl ObjectStore for MemoryStore {
         })
     }
 
+    async fn put_conditional(
+        &self,
+        bucket: &str,
+        key: &str,
+        body: &[u8],
+        meta: &BTreeMap<String, String>,
+        if_match: Option<&str>,
+    ) -> Result<PutObjectResult, StoreError> {
+        if let Some(expected) = if_match {
+            let current = self
+                .get_sync(bucket, key)
+                .map(|o| format!("\"{}\"", o.etag));
+            if current.as_deref() != Some(expected) {
+                return Ok(PutObjectResult {
+                    status: 412,
+                    etag: current,
+                });
+            }
+        }
+        self.put(bucket, key, body, meta).await
+    }
+
     async fn head(&self, bucket: &str, key: &str) -> Result<GetObject, StoreError> {
         match self.get_sync(bucket, key) {
             Some(obj) => Ok(GetObject {
@@ -409,5 +431,24 @@ mod tests {
     fn simple_map_default() {
         let m = SimpleMap::default();
         assert!(m.0.is_empty());
+    }
+    #[tokio::test]
+    async fn conditional_put_honors_if_match() {
+        let s = MemoryStore::new();
+        let first = s.put("b", "k", b"1", &BTreeMap::new()).await.unwrap();
+        assert_eq!(first.status, 200);
+        let etag = first.etag.unwrap();
+        let stale = s
+            .put_conditional("b", "k", b"2", &BTreeMap::new(), Some("\"bogus\""))
+            .await
+            .unwrap();
+        assert_eq!(stale.status, 412);
+        assert_eq!(s.get_sync("b", "k").unwrap().body, b"1");
+        let ok = s
+            .put_conditional("b", "k", b"2", &BTreeMap::new(), Some(&etag))
+            .await
+            .unwrap();
+        assert_eq!(ok.status, 200);
+        assert_eq!(s.get_sync("b", "k").unwrap().body, b"2");
     }
 }

@@ -4,17 +4,18 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 use kvs3_common::fuse16::Fuse16;
-use kvs3_common::key::key_id_from_offload;
+use kvs3_common::key::key_id_from_offload_into;
 use kvs3_common::ns::{sha256_hex, Descriptor};
 use kvs3_common::proto::*;
-use kvs3_common::s3::http1::S3Store;
+use kvs3_common::s3::http1::{HttpConfig, S3Store};
 use kvs3_common::s3::sigv4::{amz_date_from_epoch, epoch_now, Credentials};
 use kvs3_common::s3::ObjectStore;
+use kvs3_common::snapfmt::DecodedSnapshot;
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyBytes, PyDict};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -40,18 +41,95 @@ use kvcat_client::{DeltaResult, KvcatClient};
 use metrics::EngineMetrics;
 use presence::Presence;
 use slots::SlotRegion;
-use verify::{verify_get, VerifyReason};
 
 pub(crate) fn mono_now_ms() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
-fn unix_secs_f64() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0)
+pub(crate) fn packed_present_flags(
+    p: &Presence,
+    blob: &[u8],
+    offsets: &[u32],
+    now: u64,
+    for_write: bool,
+) -> Result<Vec<u8>, String> {
+    let n = validate_packed_offsets(blob.len(), offsets)?;
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let seg = &blob[offsets[i] as usize..offsets[i + 1] as usize];
+        let present = if for_write {
+            with_key_id(seg, |kid| p.maybe_present_for_write(kid, now)).unwrap_or(false)
+        } else {
+            with_key_id(seg, |kid| p.maybe_present(kid, now)).unwrap_or(false)
+        };
+        out.push(if present { 1 } else { 0 });
+    }
+    Ok(out)
+}
+
+pub(crate) fn packed_absent_flags(
+    p: &Presence,
+    blob: &[u8],
+    offsets: &[u32],
+    now: u64,
+) -> Result<Vec<u8>, String> {
+    let n = validate_packed_offsets(blob.len(), offsets)?;
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let seg = &blob[offsets[i] as usize..offsets[i + 1] as usize];
+        let absent = with_key_id(seg, |kid| p.is_absent(kid, now)).unwrap_or(false);
+        out.push(if absent { 1 } else { 0 });
+    }
+    Ok(out)
+}
+
+pub(crate) fn packed_contiguous_present(
+    p: &Presence,
+    blob: &[u8],
+    offsets: &[u32],
+    start: usize,
+    now: u64,
+) -> Result<usize, String> {
+    let n = validate_packed_offsets(blob.len(), offsets)?;
+    let mut count = 0usize;
+    for i in start.min(n)..n {
+        let seg = &blob[offsets[i] as usize..offsets[i + 1] as usize];
+        let present = match with_key_id(seg, |kid| p.maybe_present(kid, now)) {
+            Some(v) => v,
+            None => break,
+        };
+        if !present {
+            break;
+        }
+        count += 1;
+    }
+    Ok(count)
+}
+
+/// Validate packed key offsets: n+1 entries, offsets[0]==0, monotonic and
+/// offsets.last() == blob.len(). Returns n.
+pub(crate) fn validate_packed_offsets(blob_len: usize, offsets: &[u32]) -> Result<usize, String> {
+    if offsets.is_empty() {
+        return Err("offsets must contain n+1 entries".into());
+    }
+    if offsets[0] != 0 {
+        return Err("offsets[0] must be 0".into());
+    }
+    let mut prev = 0u32;
+    for (i, &off) in offsets.iter().enumerate() {
+        if off < prev {
+            return Err(format!("offsets must be monotonic at index {i}"));
+        }
+        prev = off;
+    }
+    let last = *offsets.last().unwrap();
+    if last as usize != blob_len {
+        return Err(format!(
+            "offsets last entry {last} != keys length {blob_len}"
+        ));
+    }
+    Ok(offsets.len() - 1)
 }
 
 pub(crate) const FAIL_OK: u8 = 0;
@@ -61,6 +139,32 @@ pub(crate) const FAIL_TRANSIENT: u8 = 3;
 pub(crate) const FAIL_CANCELLED: u8 = 4;
 pub(crate) const FAIL_LOCAL: u8 = 5;
 pub(crate) const FAIL_CONFIG: u8 = 6;
+/// Policy/claim skip: not a storage-layer failure; Python must not trigger
+/// layer-failure backpressure or count bytes (R2-11 / R2-33 / R2-37).
+pub(crate) const FAIL_SKIPPED: u8 = 7;
+
+pub(crate) const FRONTIER_COUNTS_CAP: usize = 4096;
+pub(crate) const PENDING_PUBLISHES_CAP: usize = 4096;
+pub(crate) const PENDING_RELEASES_CAP: usize = 4096;
+pub(crate) const REPORT_BUF_CAP: usize = 4096;
+pub(crate) const KEY_COOLDOWN_DEFAULT_MS: u64 = 60_000;
+
+/// Format an offload key id on the stack and pass the borrowed &str to `f`.
+/// Zero heap allocations on the valid-key path.
+pub(crate) fn with_key_id<R>(key: &[u8], f: impl FnOnce(&str) -> R) -> Option<R> {
+    let mut buf = [0u8; 176];
+    let n = key_id_from_offload_into(key, &mut buf).ok()?;
+    let s = std::str::from_utf8(&buf[..n]).ok()?;
+    Some(f(s))
+}
+
+pub(crate) fn key_id_string(key: &[u8]) -> Option<String> {
+    with_key_id(key, |s| s.to_string())
+}
+
+pub(crate) fn mono_finished_at() -> f64 {
+    mono_now_ms() as f64 / 1000.0
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct CompletionData {
@@ -100,6 +204,8 @@ pub(crate) struct PutJob {
     pub keys: Vec<Vec<u8>>,
     pub meta: Vec<PutMetaItem>,
     pub ns_id: String,
+    pub deadline: Instant,
+    pub submitted: Instant,
 }
 
 pub(crate) struct QueueState {
@@ -122,18 +228,37 @@ pub(crate) struct ControlState {
     pub seq: u64,
     pub report_buf: ReportBuffer,
     pub pending_publishes: Vec<(String, ObjMeta)>,
+    pub pending_releases: Vec<(String, String)>,
     pub frontier_counts: HashMap<String, u32>,
     pub local_epoch: u64,
+    pub local_generation: String,
+    pub observed_epoch: u64,
+    pub observed_generation: String,
+    pub drain_counter: u64,
+    /// Epoch/generation observed at the time of the most recent drain/fence.
+    /// A switch is only allowed when this matches the newer target; it is not
+    /// a sticky permit (R2-28).
+    pub drained_for: Option<(u64, String)>,
+    pub switch_target: Option<(u64, String)>,
+    pub switch_pending: bool,
+    pub switch_in_flight: bool,
+    pub switch_attempts: u32,
+    pub switch_last_error: String,
+    pub switch_retry_at: Option<Instant>,
+    pub none_hash_mismatch: bool,
+    pub last_weights_version: Option<String>,
     pub read_enabled: bool,
     pub write_enabled: bool,
     pub fenced: bool,
-    pub drain_fenced: bool,
     pub switch_read_ok: bool,
     pub switch_write_ok: bool,
     pub s3: Option<Arc<S3Store>>,
     pub kvcat: Option<Arc<KvcatClient>>,
     pub mac_key: Option<Vec<u8>>,
     pub catalog_down_start: Option<Instant>,
+    pub creds_mtime: Option<SystemTime>,
+    pub creds_mtime_set: bool,
+    pub config_error_logged: bool,
 }
 
 impl Default for ControlState {
@@ -142,18 +267,34 @@ impl Default for ControlState {
             seq: 0,
             report_buf: ReportBuffer::default(),
             pending_publishes: Vec::new(),
+            pending_releases: Vec::new(),
             frontier_counts: HashMap::new(),
             local_epoch: 0,
+            local_generation: String::new(),
+            observed_epoch: 0,
+            observed_generation: String::new(),
+            drain_counter: 0,
+            drained_for: None,
+            switch_target: None,
+            switch_pending: false,
+            switch_in_flight: false,
+            switch_attempts: 0,
+            switch_last_error: String::new(),
+            switch_retry_at: None,
+            none_hash_mismatch: false,
+            last_weights_version: None,
             read_enabled: true,
             write_enabled: true,
             fenced: false,
-            drain_fenced: false,
             switch_read_ok: true,
             switch_write_ok: true,
             s3: None,
             kvcat: None,
             mac_key: None,
             catalog_down_start: None,
+            creds_mtime: None,
+            creds_mtime_set: false,
+            config_error_logged: false,
         }
     }
 }
@@ -183,6 +324,8 @@ pub(crate) struct EngineInner {
     pub notify_dispatcher: tokio::sync::Notify,
     pub notify_job_done: tokio::sync::Notify,
     pub notify_budget: tokio::sync::Notify,
+    pub notify_publish: tokio::sync::Notify,
+    pub publish_mu: tokio::sync::Mutex<()>,
     pub get_sem: tokio::sync::Semaphore,
     pub put_sem: tokio::sync::Semaphore,
 }
@@ -193,7 +336,13 @@ impl EngineInner {
     }
 
     pub(crate) fn current_ns_id(&self) -> String {
+        // Always the namespace actually in use (also while fenced: the last
+        // committed ns, never a placeholder) — R2-17.
         self.ns.read().unwrap().ns_id.clone()
+    }
+
+    pub(crate) fn current_generation(&self) -> String {
+        self.control.lock().unwrap().local_generation.clone()
     }
 
     pub(crate) fn apply_snapshot(&self, snap: &Snapshot) {
@@ -208,42 +357,64 @@ impl EngineInner {
         self.control.lock().unwrap().seq = snap.seq;
     }
 
+    pub(crate) fn apply_decoded_snapshot(&self, snap: &DecodedSnapshot) -> Result<(), String> {
+        let filter = snap.filter_obj()?;
+        self.presence
+            .write()
+            .unwrap()
+            .apply_snapshot(snap.seq, filter, snap.keys);
+        self.control.lock().unwrap().seq = snap.seq;
+        Ok(())
+    }
+
     pub(crate) fn push_completion(&self, c: CompletionData) {
         self.completions.lock().unwrap().push_back(c);
         self.notify_dispatcher.notify_one();
     }
 
+    pub(crate) fn record_config_error(&self, context: &str) {
+        self.metrics.config_error();
+        eprintln!("kvs3-engine: FAIL_CONFIG: {context}");
+    }
+
     pub(crate) fn queue_access(&self, key: &str) {
-        self.control
-            .lock()
-            .unwrap()
-            .report_buf
-            .access
-            .push(key.to_string());
+        let mut ctrl = self.control.lock().unwrap();
+        if ctrl.report_buf.access.len() < REPORT_BUF_CAP {
+            ctrl.report_buf.access.push(key.to_string());
+        }
     }
 
     pub(crate) fn queue_absent(&self, key: &str, reason: &str) {
-        self.control
-            .lock()
-            .unwrap()
-            .report_buf
-            .absent
-            .push(AbsentReport {
+        let mut ctrl = self.control.lock().unwrap();
+        if ctrl.report_buf.absent.len() < REPORT_BUF_CAP {
+            ctrl.report_buf.absent.push(AbsentReport {
                 key: key.to_string(),
                 reason: reason.to_string(),
             });
+        }
     }
 
     pub(crate) fn queue_corrupt(&self, key: &str, reason: &str) {
-        self.control
-            .lock()
-            .unwrap()
-            .report_buf
-            .corrupt
-            .push(AbsentReport {
+        let mut ctrl = self.control.lock().unwrap();
+        if ctrl.report_buf.corrupt.len() < REPORT_BUF_CAP {
+            ctrl.report_buf.corrupt.push(AbsentReport {
                 key: key.to_string(),
                 reason: reason.to_string(),
             });
+        }
+    }
+
+    pub(crate) fn queue_frontier(&self, key: String, req_tag: &str) {
+        let mut ctrl = self.control.lock().unwrap();
+        if ctrl.report_buf.frontier.len() < REPORT_BUF_CAP {
+            ctrl.report_buf.frontier.push((
+                Instant::now(),
+                FrontierReport {
+                    key,
+                    req: req_tag.to_string(),
+                },
+            ));
+        }
     }
 
     pub(crate) fn mark_absent_key(&self, key: &str, reason: &str, corrupt: bool) {
@@ -260,6 +431,53 @@ impl EngineInner {
         }
     }
 
+    pub(crate) fn enqueue_publishes(&self, ns_id: &str, objs: Vec<ObjMeta>) {
+        let mut dropped = 0u64;
+        {
+            let mut ctrl = self.control.lock().unwrap();
+            for o in objs {
+                if ctrl.pending_publishes.len() < PENDING_PUBLISHES_CAP {
+                    ctrl.pending_publishes.push((ns_id.to_string(), o));
+                } else {
+                    dropped += 1;
+                }
+            }
+        }
+        if dropped > 0 {
+            self.metrics.dropped_publish(dropped);
+            eprintln!("kvs3-engine: pending_publishes full, dropped {dropped} publish(es)");
+        }
+        self.notify_publish.notify_one();
+    }
+
+    pub(crate) fn enqueue_releases(&self, ns_id: &str, keys: Vec<String>) {
+        let mut ctrl = self.control.lock().unwrap();
+        for k in keys {
+            if ctrl.pending_releases.len() < PENDING_RELEASES_CAP {
+                ctrl.pending_releases.push((ns_id.to_string(), k));
+            }
+        }
+    }
+
+    pub(crate) fn enqueue_frontier_count(&self, key: String, count: u32) {
+        let mut ctrl = self.control.lock().unwrap();
+        if ctrl.frontier_counts.contains_key(&key)
+            || ctrl.frontier_counts.len() < FRONTIER_COUNTS_CAP
+        {
+            ctrl.frontier_counts.insert(key, count);
+        }
+    }
+
+    pub(crate) fn read_breaker_closed(&self) -> bool {
+        let now_s = mono_now_ms() as f64 / 1000.0;
+        self.breaker.lock().unwrap().is_closed(now_s)
+    }
+
+    pub(crate) fn write_breaker_closed(&self) -> bool {
+        let now_s = mono_now_ms() as f64 / 1000.0;
+        self.write_breaker.lock().unwrap().is_closed(now_s)
+    }
+
     pub(crate) fn is_read_ready(&self) -> bool {
         if self.closed.load(Ordering::Relaxed)
             || !self.ready.load(Ordering::Relaxed)
@@ -272,21 +490,33 @@ impl EngineInner {
             return false;
         }
         drop(ctrl);
-        let now_s = mono_now_ms() as f64 / 1000.0;
-        self.breaker.lock().unwrap().is_closed(now_s)
+        self.read_breaker_closed()
     }
 
-    pub(crate) fn is_write_ready(&self) -> bool {
-        if !self.is_read_ready() {
+    /// Write readiness excluding token-bucket pacing (fenced, flags, closed,
+    /// breaker). Used to fast-fail queued PUTs (R2-37).
+    pub(crate) fn write_gate_ready(&self) -> bool {
+        if self.closed.load(Ordering::Relaxed)
+            || !self.ready.load(Ordering::Relaxed)
+            || self.miss_only.load(Ordering::Relaxed)
+        {
             return false;
         }
         let ctrl = self.control.lock().unwrap();
-        if !ctrl.switch_write_ok || !ctrl.write_enabled {
+        if ctrl.fenced
+            || !ctrl.switch_read_ok
+            || !ctrl.read_enabled
+            || !ctrl.switch_write_ok
+            || !ctrl.write_enabled
+        {
             return false;
         }
         drop(ctrl);
-        let now_s = mono_now_ms() as f64 / 1000.0;
-        if !self.write_breaker.lock().unwrap().is_closed(now_s) {
+        self.read_breaker_closed() && self.write_breaker_closed()
+    }
+
+    pub(crate) fn is_write_ready(&self) -> bool {
+        if !self.write_gate_ready() {
             return false;
         }
         let now_ms = mono_now_ms();
@@ -297,16 +527,67 @@ impl EngineInner {
     pub(crate) fn stats_map(&self) -> BTreeMap<String, f64> {
         let now_ms = mono_now_ms();
         let now_s = now_ms as f64 / 1000.0;
-        let ctrl = self.control.lock().unwrap();
-        let lag = ctrl
-            .catalog_down_start
-            .map(|t| t.elapsed().as_secs_f64())
-            .unwrap_or(0.0);
         let mut map = BTreeMap::new();
-        let absent = self.presence.read().unwrap().absent_count(now_ms) as f64;
-        let filter_keys = self.presence.read().unwrap().filter_keys() as f64;
-        let breaker_state = self.breaker.lock().unwrap().state_code() as f64;
-        let breaker_write_state = self.write_breaker.lock().unwrap().state_code() as f64;
+        let (
+            lag,
+            fenced_ctrl,
+            miss_only_flag,
+            none_hash_mismatch,
+            switch_pending,
+            switch_attempts,
+            read_enabled,
+            write_enabled,
+            frontier_counts_len,
+            pending_publishes_len,
+            pending_releases_len,
+            report_sizes,
+            mac_enabled,
+        ) = {
+            let ctrl = self.control.lock().unwrap();
+            (
+                ctrl.catalog_down_start
+                    .map(|t| t.elapsed().as_secs_f64())
+                    .unwrap_or(0.0),
+                ctrl.fenced,
+                self.miss_only.load(Ordering::Relaxed),
+                ctrl.none_hash_mismatch,
+                ctrl.switch_pending || ctrl.switch_in_flight,
+                ctrl.switch_attempts,
+                ctrl.read_enabled,
+                ctrl.write_enabled,
+                ctrl.frontier_counts.len(),
+                ctrl.pending_publishes.len(),
+                ctrl.pending_releases.len(),
+                (
+                    ctrl.report_buf.access.len(),
+                    ctrl.report_buf.absent.len(),
+                    ctrl.report_buf.corrupt.len(),
+                    ctrl.report_buf.frontier.len(),
+                ),
+                ctrl.mac_key.is_some(),
+            )
+        };
+        let (absent, filter_keys, adds, removes, own_writes, cooldown) = {
+            let p = self.presence.read().unwrap();
+            (
+                p.absent_count(now_ms) as f64,
+                p.filter_keys() as f64,
+                p.add_count() as f64,
+                p.remove_count() as f64,
+                p.own_write_count() as f64,
+                p.cooldown_count() as f64,
+            )
+        };
+        let breaker_state = {
+            let mut br = self.breaker.lock().unwrap();
+            br.state(now_s);
+            br.state_code() as f64
+        };
+        let breaker_write_state = {
+            let mut bw = self.write_breaker.lock().unwrap();
+            bw.state(now_s);
+            bw.state_code() as f64
+        };
         let b = self.budget.lock().unwrap();
         map.insert("filter_keys".into(), filter_keys);
         map.insert("catalog_lag_seconds".into(), lag);
@@ -314,17 +595,71 @@ impl EngineInner {
         map.insert("breaker_write_state".into(), breaker_write_state);
         map.insert("read_share_bytes_per_s".into(), b.b_share());
         map.insert(
+            "read_demand_bytes_per_s".into(),
+            b.read_demand_bytes_per_s(),
+        );
+        map.insert("queued_read_bytes".into(), b.queued_read_bytes as f64);
+        map.insert("inflight_read_bytes".into(), b.inflight_read_bytes as f64);
+        map.insert(
             "write_share_bytes_per_s".into(),
             b.write_grant.unwrap_or(b.write_rate),
         );
+        map.insert("write_tokens".into(), b.write_tokens);
         map.insert("absent_keys".into(), absent);
         map.insert(
+            "zero_copy_objects".into(),
+            self.metrics.zero_copy_objects.load(Ordering::Relaxed) as f64,
+        );
+        map.insert(
+            "zero_copy_bytes".into(),
+            self.metrics.zero_copy_bytes.load(Ordering::Relaxed) as f64,
+        );
+        map.insert(
             "fenced".into(),
-            if ctrl.fenced || self.miss_only.load(Ordering::Relaxed) {
+            if fenced_ctrl || miss_only_flag {
                 1.0
             } else {
                 0.0
             },
+        );
+        map.insert("miss_only".into(), if miss_only_flag { 1.0 } else { 0.0 });
+        map.insert(
+            "none_hash_mismatch".into(),
+            if none_hash_mismatch { 1.0 } else { 0.0 },
+        );
+        map.insert(
+            "switch_pending".into(),
+            if switch_pending { 1.0 } else { 0.0 },
+        );
+        map.insert("switch_attempts".into(), switch_attempts as f64);
+        map.insert("read_enabled".into(), if read_enabled { 1.0 } else { 0.0 });
+        map.insert(
+            "write_enabled".into(),
+            if write_enabled { 1.0 } else { 0.0 },
+        );
+        map.insert("mac_enabled".into(), if mac_enabled { 1.0 } else { 0.0 });
+        map.insert(
+            "config_error".into(),
+            self.metrics.config_error_count() as f64,
+        );
+        map.insert(
+            "dropped_publishes".into(),
+            self.metrics.dropped_publishes.load(Ordering::Relaxed) as f64,
+        );
+        map.insert("frontier_counts_len".into(), frontier_counts_len as f64);
+        map.insert("pending_publishes_len".into(), pending_publishes_len as f64);
+        map.insert("pending_releases_len".into(), pending_releases_len as f64);
+        map.insert("report_buf_access_len".into(), report_sizes.0 as f64);
+        map.insert("report_buf_absent_len".into(), report_sizes.1 as f64);
+        map.insert("report_buf_corrupt_len".into(), report_sizes.2 as f64);
+        map.insert("report_buf_frontier_len".into(), report_sizes.3 as f64);
+        map.insert("adds_keys".into(), adds);
+        map.insert("removes_keys".into(), removes);
+        map.insert("own_writes_keys".into(), own_writes);
+        map.insert("key_cooldown".into(), cooldown);
+        map.insert(
+            "numa_bind_failures".into(),
+            numa::NUMA_BIND_FAILURES.load(Ordering::Relaxed) as f64,
         );
         for (reason, count) in self.metrics.verify_fail_snapshot() {
             map.insert(format!("verify_fail:{reason}"), count as f64);
@@ -337,7 +672,6 @@ impl EngineInner {
                 0.0
             },
         );
-        let _ = now_s;
         map
     }
 }
@@ -386,30 +720,130 @@ fn load_credentials(cfg: &EngineConfig) -> Result<Credentials, String> {
     })
 }
 
+fn credentials_file_mtime(cfg: &EngineConfig) -> Option<SystemTime> {
+    let path = cfg.credentials_file.as_deref()?;
+    std::fs::metadata(path).ok()?.modified().ok()
+}
+
+pub(crate) fn s3_http_config(cfg: &EngineConfig) -> HttpConfig {
+    let conns = cfg.io.connections.max(1);
+    let min_needed = (cfg.io.max_inflight_reads.max(1) + cfg.io.max_inflight_puts.max(1)).max(1);
+    let pool = conns.max(min_needed);
+    let get_ms = cfg.io.get_timeout_ms.max(100);
+    let put_ms = cfg.io.put_timeout_ms.max(100);
+    HttpConfig {
+        connect_timeout: Duration::from_millis(get_ms.min(3000)),
+        read_timeout: Duration::from_millis(get_ms),
+        write_timeout: Duration::from_millis(put_ms),
+        total_timeout: None,
+        max_idle_per_host: pool,
+        max_hosts: pool,
+        keepalive: true,
+        ..Default::default()
+    }
+}
+
+fn build_s3(cfg: &EngineConfig) -> Result<Arc<S3Store>, String> {
+    let creds = load_credentials(cfg)?;
+    let hc = s3_http_config(cfg);
+    Ok(Arc::new(S3Store::with_http_config(
+        cfg.endpoints.clone(),
+        &cfg.bucket,
+        &cfg.region,
+        creds,
+        hc,
+    )))
+}
+
+/// Reload credentials from credentials_file/env and replace the live S3Store.
+/// Called when the credentials file changes or a 401/403 signature error is
+/// observed (C-2 residual).
+pub(crate) fn refresh_s3_credentials(inner: &Arc<EngineInner>) -> Result<Arc<S3Store>, String> {
+    let fresh = build_s3(&inner.cfg)?;
+    let stamp = credentials_file_mtime(&inner.cfg);
+    let mut ctrl = inner.control.lock().unwrap();
+    ctrl.s3 = Some(fresh.clone());
+    ctrl.creds_mtime = stamp;
+    ctrl.creds_mtime_set = true;
+    Ok(fresh)
+}
+
 async fn fetch_snapshot(
     inner: &Arc<EngineInner>,
     kvcat: &Arc<KvcatClient>,
     s3: &Arc<S3Store>,
+    ns_id: &str,
     allow_s3_fallback: bool,
-) -> Result<Snapshot, String> {
-    let ns_id = inner.current_ns_id();
-    match tokio::time::timeout(Duration::from_millis(5000), kvcat.snapshot(&ns_id)).await {
-        Ok(Ok(s)) => return Ok(s),
-        _ if !allow_s3_fallback => return Err("kvcat snapshot unavailable".to_string()),
-        _ => {}
+) -> Result<DecodedSnapshot, String> {
+    match kvcat.snapshot(ns_id).await {
+        Ok(s) => {
+            if s.ns != ns_id {
+                eprintln!(
+                    "kvs3-engine: kvcat snapshot ns mismatch: want {ns_id}, got {}",
+                    s.ns
+                );
+            } else {
+                return Ok(s);
+            }
+        }
+        Err(e) => {
+            if !allow_s3_fallback {
+                return Err(format!("kvcat snapshot unavailable: {e}"));
+            }
+        }
     }
-    let key = format!("kvcat-meta/{ns_id}/snap-latest");
-    let r = tokio::time::timeout(
-        Duration::from_millis(inner.cfg.io.get_timeout_ms.min(5000)),
-        s3.get(&inner.cfg.catalog_meta_bucket, &key),
-    )
-    .await
-    .map_err(|_| "s3 snapshot timeout".to_string())?
-    .map_err(|e| e.to_string())?;
-    if r.status != 200 {
-        return Err(format!("snapshot unavailable (s3 status {})", r.status));
+    if !allow_s3_fallback {
+        return Err("kvcat snapshot unavailable".to_string());
     }
-    serde_json::from_slice::<Snapshot>(&r.body).map_err(|e| e.to_string())
+    let timeout_ms = inner.cfg.io.get_timeout_ms.clamp(100, 5000);
+    let keys = [
+        format!("kvcat-meta/{}/{ns_id}/snap-latest", inner.cfg.bucket),
+        format!("kvcat-meta/{ns_id}/snap-latest"),
+    ];
+    let mut last_err = String::from("snapshot unavailable");
+    for key in keys {
+        let r = match tokio::time::timeout(
+            Duration::from_millis(timeout_ms),
+            s3.get(&inner.cfg.catalog_meta_bucket, &key),
+        )
+        .await
+        {
+            Err(_) => {
+                last_err = format!("s3 snapshot timeout for {key}");
+                continue;
+            }
+            Ok(Err(e)) => {
+                last_err = format!("s3 snapshot error for {key}: {e}");
+                continue;
+            }
+            Ok(Ok(r)) => r,
+        };
+        if r.status == 404 {
+            last_err = format!("s3 snapshot not found at {key}");
+            continue;
+        }
+        if r.status != 200 {
+            last_err = format!("snapshot unavailable (s3 status {} at {key})", r.status);
+            continue;
+        }
+        match kvs3_common::snapfmt::decode_snapshot_bytes(&r.body) {
+            Ok(s) => {
+                if s.ns != ns_id {
+                    last_err = format!(
+                        "s3 snapshot ns mismatch at {key}: want {ns_id}, got {}",
+                        s.ns
+                    );
+                    continue;
+                }
+                return Ok(s);
+            }
+            Err(e) => {
+                last_err = format!("s3 snapshot decode failed at {key}: {e}");
+                continue;
+            }
+        }
+    }
+    Err(last_err)
 }
 
 fn load_catalog_token(cfg: &EngineConfig) -> Result<Option<String>, String> {
@@ -435,42 +869,119 @@ fn load_catalog_token(cfg: &EngineConfig) -> Result<Option<String>, String> {
     Ok(Some(tok))
 }
 
-async fn register_descriptor(
+fn load_mac_key(cfg: &EngineConfig) -> Result<Option<Vec<u8>>, String> {
+    if let Some(path) = &cfg.mac_key_file {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let st = std::fs::metadata(path).map_err(|e| format!("mac_key_file: {e}"))?;
+            if !st.is_file() {
+                return Err("mac_key_file must be a regular file".into());
+            }
+            if st.permissions().mode() & 0o777 != 0o600 {
+                return Err("mac_key_file permissions must be 0600".into());
+            }
+        }
+        let text = std::fs::read_to_string(path).map_err(|e| format!("mac_key_file: {e}"))?;
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err("mac_key_file is empty".into());
+        }
+        return Ok(Some(trimmed.as_bytes().to_vec()));
+    }
+    Ok(std::env::var("KVS3_MAC_KEY")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.into_bytes()))
+}
+
+fn weights_version_path(inner: &Arc<EngineInner>) -> Option<String> {
+    inner
+        .cfg
+        .namespace
+        .weights_version_file
+        .clone()
+        .or_else(|| {
+            inner
+                .ns
+                .read()
+                .unwrap()
+                .weights_version_file()
+                .map(|s| s.to_string())
+        })
+}
+
+fn read_weights_version(path: &str) -> Option<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn weights_version_confirmed(
+    configured: bool,
+    server_wv: Option<&str>,
+    file_version: Option<&str>,
+    target_epoch: u64,
+    target_gen: &str,
+) -> bool {
+    if !configured {
+        // Test/heuristic mode without a version file: drain observation is the
+        // confirmation.
+        return true;
+    }
+    let Some(v) = file_version else {
+        return false;
+    };
+    if let Some(swv) = server_wv {
+        return !swv.is_empty() && v == swv;
+    }
+    v == target_epoch.to_string()
+        || v == format!("fenced:{target_epoch}")
+        || v == format!("fenced:{target_epoch}:{target_gen}")
+        || v == format!("{target_epoch}:{target_gen}")
+}
+
+async fn register_descriptor_for(
     inner: &Arc<EngineInner>,
     kvcat: &Arc<KvcatClient>,
     s3: &Arc<S3Store>,
+    ns: &NsInfo,
+    allow_s3_fallback: bool,
+    strict_mismatch: bool,
 ) -> Result<(), String> {
-    let ns = inner.ns.read().unwrap().clone();
     let descriptor = json!({
         "ns_id": ns.ns_id,
         "fmt": 1,
+        "bucket": inner.cfg.bucket,
         "created_by": inner.cfg.instance_id,
         "created_at": amz_date_from_epoch(epoch_now()),
         "fields": ns.fields,
     });
-    match tokio::time::timeout(
-        Duration::from_millis(1000),
-        kvcat.register(&ns.ns_id, &inner.cfg.instance_id, &descriptor),
-    )
-    .await
+    match kvcat
+        .register(&ns.ns_id, &inner.cfg.instance_id, &descriptor)
+        .await
     {
-        Ok(Ok((200, _))) => {
+        Ok((200, _)) => {
             inner.miss_only.store(false, Ordering::Relaxed);
             return Ok(());
         }
-        Ok(Ok((409, resp))) => {
+        Ok((409, resp)) => {
             inner.miss_only.store(true, Ordering::Relaxed);
             eprintln!("kvs3-engine: descriptor mismatch fields {:?}", resp.fields);
+            if strict_mismatch {
+                return Err(format!("descriptor mismatch fields {:?}", resp.fields));
+            }
             return Ok(());
         }
-        Ok(Ok((status, _))) => return Err(format!("register status {status}")),
-        _ => {
-            if inner.cfg.namespace.weights_epoch.starts_with("fenced") {
-                return Err("kvcat register unavailable in fenced mode".into());
+        Ok((status, _)) => return Err(format!("register status {status}")),
+        Err(e) => {
+            if !allow_s3_fallback {
+                return Err(format!("kvcat register unavailable: {e}"));
             }
         }
     }
-    // S3 fallback: _ns/<ns_id>.json in the model bucket.
+    // S3 fallback: _ns/<ns_id>.json in the model bucket (static mode only).
     let key = format!("_ns/{}.json", ns.ns_id);
     let existing =
         tokio::time::timeout(Duration::from_millis(2000), s3.get(&inner.cfg.bucket, &key))
@@ -504,14 +1015,50 @@ async fn register_descriptor(
         let diff = our_desc.diff_fields(&existing_desc);
         if diff.is_empty() {
             inner.miss_only.store(false, Ordering::Relaxed);
+            Ok(())
         } else {
             inner.miss_only.store(true, Ordering::Relaxed);
             eprintln!("kvs3-engine: descriptor mismatch fields {:?}", diff);
+            if strict_mismatch {
+                Err(format!("descriptor mismatch fields {:?}", diff))
+            } else {
+                Ok(())
+            }
         }
-        Ok(())
     } else {
         Err(format!("s3 register get status {}", existing.status))
     }
+}
+
+async fn run_startup_probe(inner: &Arc<EngineInner>, s3: &Arc<S3Store>) -> Result<(), String> {
+    let res = tokio::time::timeout(
+        Duration::from_secs(2),
+        s3.list(&inner.cfg.bucket, Some("kv/"), Some(1), None),
+    )
+    .await;
+    let (ok, detail) = match res {
+        Ok(Ok(r)) if r.status == 200 => (true, String::new()),
+        Ok(Ok(r)) => (false, format!("status {}", r.status)),
+        Ok(Err(e)) => (false, format!("error {e}")),
+        Err(_) => (false, "timeout".to_string()),
+    };
+    if ok {
+        return Ok(());
+    }
+    let msg = format!(
+        "S3 startup probe failed for bucket {}: {detail}",
+        inner.cfg.bucket
+    );
+    if inner.cfg.startup_probe == "fail" {
+        return Err(msg);
+    }
+    eprintln!("kvs3-engine: WARNING {msg}");
+    if detail.contains("403") {
+        inner.record_config_error(
+            "startup S3 probe returned 403 (ListBucket missing in instance policy?)",
+        );
+    }
+    Ok(())
 }
 
 async fn initial_init(inner: &Arc<EngineInner>) -> Result<(), String> {
@@ -523,14 +1070,12 @@ async fn initial_init(inner: &Arc<EngineInner>) -> Result<(), String> {
         if let Some(s) = existing {
             s
         } else {
-            let creds = load_credentials(&inner.cfg)?;
-            let s = Arc::new(S3Store::new(
-                inner.cfg.endpoints.clone(),
-                &inner.cfg.bucket,
-                &inner.cfg.region,
-                creds,
-            ));
-            inner.control.lock().unwrap().s3 = Some(s.clone());
+            let s = build_s3(&inner.cfg)?;
+            let stamp = credentials_file_mtime(&inner.cfg);
+            let mut ctrl = inner.control.lock().unwrap();
+            ctrl.s3 = Some(s.clone());
+            ctrl.creds_mtime = stamp;
+            ctrl.creds_mtime_set = true;
             s
         }
     };
@@ -545,22 +1090,194 @@ async fn initial_init(inner: &Arc<EngineInner>) -> Result<(), String> {
             k
         }
     };
+    run_startup_probe(inner, &s3).await?;
     let fenced_cfg = inner.cfg.namespace.weights_epoch.starts_with("fenced");
+    let start_drain = inner.control.lock().unwrap().drain_counter;
+    let mut new_ns = inner.ns.read().unwrap().clone();
+    let mut epoch = 0u64;
+    let mut generation = String::new();
     if fenced_cfg {
-        let epoch = kvcat
-            .epoch()
+        let (e, g) = kvcat
+            .epoch_info()
             .await
             .map_err(|e| format!("kvcat epoch unavailable: {e}"))?;
-        let new_id = inner.ns.write().unwrap().recompute_for_epoch(epoch);
-        inner.control.lock().unwrap().local_epoch = epoch;
-        eprintln!("kvs3-engine: fenced init epoch {epoch} ns {new_id}");
+        epoch = e;
+        generation = g;
+        let new_id = new_ns.recompute_for_epoch_gen(epoch, &generation);
+        eprintln!("kvs3-engine: fenced init epoch {epoch} generation {generation} ns {new_id}");
     }
-    let snap = fetch_snapshot(inner, &kvcat, &s3, !fenced_cfg).await?;
-    inner.apply_snapshot(&snap);
-    register_descriptor(inner, &kvcat, &s3).await?;
-    inner.control.lock().unwrap().fenced = false;
+    // Snapshot is fetched before committing the namespace; fenced mode is
+    // allowed to fall back to the same namespace's S3 snapshot (R2-03).
+    let snap = fetch_snapshot(inner, &kvcat, &s3, &new_ns.ns_id, true).await?;
+    register_descriptor_for(inner, &kvcat, &s3, &new_ns, !fenced_cfg, false).await?;
+    *inner.ns.write().unwrap() = new_ns;
+    inner.apply_decoded_snapshot(&snap)?;
+    {
+        let mut ctrl = inner.control.lock().unwrap();
+        if fenced_cfg {
+            ctrl.local_epoch = epoch;
+            ctrl.local_generation = generation.clone();
+            ctrl.observed_epoch = epoch;
+            ctrl.observed_generation = generation;
+        }
+        if ctrl.none_hash_mismatch {
+            ctrl.none_hash_mismatch = false;
+            inner.miss_only.store(false, Ordering::Relaxed);
+        }
+        // Preserve any drain fence raised during init (R2-05).
+        let keep_fence = ctrl.drain_counter != start_drain || ctrl.drained_for.is_some();
+        ctrl.fenced = keep_fence;
+        if !keep_fence {
+            ctrl.drained_for = None;
+        }
+    }
     inner.ready.store(true, Ordering::Relaxed);
     Ok(())
+}
+
+async fn attempt_switch(
+    inner: &Arc<EngineInner>,
+    target_epoch: u64,
+    target_gen: &str,
+) -> Result<bool, String> {
+    let start_drain = inner.control.lock().unwrap().drain_counter;
+    {
+        let c = inner.control.lock().unwrap();
+        if target_epoch < c.local_epoch {
+            return Err(format!(
+                "refusing to switch to older epoch {target_epoch} < local {}",
+                c.local_epoch
+            ));
+        }
+        if target_epoch == c.local_epoch
+            && !target_gen.is_empty()
+            && target_gen == c.local_generation
+        {
+            return Ok(false);
+        }
+    }
+    let kvcat = get_kvcat(inner)?;
+    let s3 = get_s3(inner)?;
+    let mut new_ns = inner.ns.read().unwrap().clone();
+    let old_ns = new_ns.ns_id.clone();
+    let new_id = new_ns.recompute_for_epoch_gen(target_epoch, target_gen);
+    eprintln!(
+        "kvs3-engine: epoch switch phase 1 epoch {target_epoch} generation {target_gen} ns {old_ns} -> {new_id}"
+    );
+    register_descriptor_for(inner, &kvcat, &s3, &new_ns, false, true).await?;
+    let snap = fetch_snapshot(inner, &kvcat, &s3, &new_id, true).await?;
+    let filter = snap.filter_obj()?;
+    // All remote steps succeeded. Mark fenced during the commit window so
+    // readers never observe a half-switched namespace.
+    let keep_fenced = {
+        let mut ctrl = inner.control.lock().unwrap();
+        ctrl.fenced = true;
+        ctrl.drain_counter != start_drain
+    };
+    *inner.ns.write().unwrap() = new_ns;
+    {
+        let mut p = inner.presence.write().unwrap();
+        p.reset();
+        p.apply_snapshot(snap.seq, filter, snap.keys);
+    }
+    {
+        let mut ctrl = inner.control.lock().unwrap();
+        ctrl.seq = snap.seq;
+        ctrl.local_epoch = target_epoch;
+        ctrl.local_generation = target_gen.to_string();
+        if target_epoch >= ctrl.observed_epoch {
+            ctrl.observed_epoch = target_epoch;
+            if !target_gen.is_empty() {
+                ctrl.observed_generation = target_gen.to_string();
+            }
+        }
+        ctrl.frontier_counts.clear();
+        ctrl.report_buf = ReportBuffer::default();
+        if ctrl.none_hash_mismatch {
+            ctrl.none_hash_mismatch = false;
+            inner.miss_only.store(false, Ordering::Relaxed);
+        }
+        ctrl.fenced = keep_fenced;
+        if keep_fenced {
+            ctrl.drained_for = Some((target_epoch, target_gen.to_string()));
+        } else {
+            ctrl.drained_for = None;
+        }
+        ctrl.switch_pending = false;
+        ctrl.switch_last_error.clear();
+        ctrl.switch_attempts = 0;
+    }
+    Ok(keep_fenced)
+}
+
+fn spawn_switch_task(inner: Arc<EngineInner>) {
+    let handle = inner.rt_handle.lock().unwrap().clone();
+    let Some(handle) = handle else {
+        return;
+    };
+    {
+        let mut ctrl = inner.control.lock().unwrap();
+        if ctrl.switch_in_flight {
+            return;
+        }
+        ctrl.switch_in_flight = true;
+        ctrl.switch_pending = true;
+    }
+    handle.spawn(async move {
+        let mut backoff_ms = 200u64;
+        loop {
+            if inner.closed.load(Ordering::Relaxed) {
+                break;
+            }
+            let target = { inner.control.lock().unwrap().switch_target.clone() };
+            let Some((te, tg)) = target else {
+                break;
+            };
+            match attempt_switch(&inner, te, &tg).await {
+                Ok(keep_fenced) => {
+                    {
+                        let mut ctrl = inner.control.lock().unwrap();
+                        ctrl.switch_target = None;
+                        ctrl.switch_pending = false;
+                        ctrl.switch_in_flight = false;
+                        ctrl.switch_attempts = 0;
+                        ctrl.switch_last_error.clear();
+                        ctrl.switch_retry_at = None;
+                    }
+                    eprintln!(
+                        "kvs3-engine: epoch switch committed epoch={te} generation={tg} keep_fenced={keep_fenced}"
+                    );
+                    inner.notify_dispatcher.notify_one();
+                    inner.notify_publish.notify_one();
+                    inner.notify_job_done.notify_waiters();
+                    return;
+                }
+                Err(e) => {
+                    let attempts;
+                    let still = {
+                        let mut ctrl = inner.control.lock().unwrap();
+                        ctrl.switch_last_error = e.clone();
+                        ctrl.switch_attempts = ctrl.switch_attempts.saturating_add(1);
+                        attempts = ctrl.switch_attempts;
+                        ctrl.fenced = true;
+                        ctrl.switch_retry_at =
+                            Some(Instant::now() + Duration::from_millis(backoff_ms));
+                        ctrl.switch_target.is_some()
+                    };
+                    eprintln!(
+                        "kvs3-engine: switch attempt {attempts} failed: {e}; retrying in {backoff_ms}ms"
+                    );
+                    if !still {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                    backoff_ms = (backoff_ms * 2).min(5000);
+                }
+            }
+        }
+        let mut ctrl = inner.control.lock().unwrap();
+        ctrl.switch_in_flight = false;
+    });
 }
 
 fn spawn_loops(inner: &Arc<EngineInner>) {
@@ -591,6 +1308,10 @@ fn spawn_loops(inner: &Arc<EngineInner>) {
     handle.spawn(async move {
         timer_loop(i5).await;
     });
+    let i6 = inner.clone();
+    handle.spawn(async move {
+        publish_loop(i6).await;
+    });
 }
 
 async fn background_init(inner: Arc<EngineInner>) {
@@ -613,6 +1334,132 @@ async fn background_init(inner: Arc<EngineInner>) {
     }
 }
 
+pub(crate) fn release_put_accounting(inner: &Arc<EngineInner>, job: &PutJob) {
+    let bytes = (job.keys.len() as u64).saturating_mul(inner.row_bytes as u64);
+    let kids: Vec<String> = job.keys.iter().filter_map(|k| key_id_string(k)).collect();
+    {
+        let mut p = inner.presence.write().unwrap();
+        for kid in &kids {
+            p.remove_pending_write(kid);
+        }
+    }
+    let mut b = inner.budget.lock().unwrap();
+    b.inflight_write_bytes = b.inflight_write_bytes.saturating_sub(bytes);
+}
+
+/// Complete queued jobs whose deadline already passed with FAIL_CANCELLED.
+pub(crate) fn expire_queued(inner: &Arc<EngineInner>, now: Instant) -> usize {
+    let (exp_reads, exp_puts) = {
+        let mut q = inner.queue.lock().unwrap();
+        let mut er = Vec::new();
+        let mut kept_reads = Vec::with_capacity(q.reads.len());
+        for j in q.reads.drain(..) {
+            if j.deadline <= now {
+                er.push(j);
+            } else {
+                kept_reads.push(j);
+            }
+        }
+        q.reads = kept_reads;
+        let mut ep = Vec::new();
+        let mut kept_puts = VecDeque::new();
+        while let Some(j) = q.puts.pop_front() {
+            if j.deadline <= now {
+                ep.push(j);
+            } else {
+                kept_puts.push_back(j);
+            }
+        }
+        q.puts = kept_puts;
+        (er, ep)
+    };
+    let count = exp_reads.len() + exp_puts.len();
+    let finished_at = mono_finished_at();
+    for j in exp_reads {
+        let n = j.keys.len();
+        inner.push_completion(CompletionData {
+            job_id: j.job_id,
+            ok: vec![false; n],
+            failures: vec![FAIL_CANCELLED; n],
+            bytes: 0,
+            seconds: j.submitted.elapsed().as_secs_f64(),
+            finished_at,
+            release_token: 0,
+        });
+    }
+    for j in exp_puts {
+        let n = j.keys.len();
+        let seconds = j.submitted.elapsed().as_secs_f64();
+        release_put_accounting(inner, &j);
+        inner.push_completion(CompletionData {
+            job_id: j.job_id,
+            ok: vec![false; n],
+            failures: vec![FAIL_CANCELLED; n],
+            bytes: 0,
+            seconds,
+            finished_at,
+            release_token: 0,
+        });
+    }
+    if count > 0 {
+        inner.notify_job_done.notify_waiters();
+    }
+    count
+}
+
+pub(crate) fn fail_queued_puts(inner: &Arc<EngineInner>, failure: u8) -> usize {
+    let puts = {
+        let mut q = inner.queue.lock().unwrap();
+        std::mem::take(&mut q.puts)
+    };
+    let count = puts.len();
+    let finished_at = mono_finished_at();
+    for j in puts {
+        let n = j.keys.len();
+        let seconds = j.submitted.elapsed().as_secs_f64();
+        release_put_accounting(inner, &j);
+        inner.push_completion(CompletionData {
+            job_id: j.job_id,
+            ok: vec![false; n],
+            failures: vec![failure; n],
+            bytes: 0,
+            seconds,
+            finished_at,
+            release_token: 0,
+        });
+    }
+    if count > 0 {
+        inner.notify_job_done.notify_waiters();
+        inner.notify_dispatcher.notify_one();
+    }
+    count
+}
+
+pub(crate) fn fail_queued_reads(inner: &Arc<EngineInner>, failure: u8) -> usize {
+    let reads = {
+        let mut q = inner.queue.lock().unwrap();
+        std::mem::take(&mut q.reads)
+    };
+    let count = reads.len();
+    let finished_at = mono_finished_at();
+    for j in reads {
+        let n = j.keys.len();
+        inner.push_completion(CompletionData {
+            job_id: j.job_id,
+            ok: vec![false; n],
+            failures: vec![failure; n],
+            bytes: 0,
+            seconds: j.submitted.elapsed().as_secs_f64(),
+            finished_at,
+            release_token: 0,
+        });
+    }
+    if count > 0 {
+        inner.notify_job_done.notify_waiters();
+    }
+    count
+}
+
 async fn delta_loop(inner: Arc<EngineInner>) {
     let mut interval = tokio::time::interval(Duration::from_millis(DELTA_POLL_MS));
     interval.tick().await;
@@ -628,9 +1475,14 @@ async fn delta_loop(inner: Arc<EngineInner>) {
             continue;
         };
         let ns_id = inner.current_ns_id();
+        let generation = inner.current_generation();
         let seq = inner.control.lock().unwrap().seq;
         match kvcat.delta(&ns_id, seq).await {
             Ok(DeltaResult::Delta(d)) => {
+                if inner.current_ns_id() != ns_id || inner.current_generation() != generation {
+                    eprintln!("kvs3-engine: discarding stale delta response for old ns {ns_id}");
+                    continue;
+                }
                 {
                     let mut p = inner.presence.write().unwrap();
                     for a in &d.adds {
@@ -640,14 +1492,26 @@ async fn delta_loop(inner: Arc<EngineInner>) {
                         p.apply_remove(r, d.seq);
                     }
                 }
-                inner.control.lock().unwrap().seq = d.seq;
-                inner.control.lock().unwrap().catalog_down_start = None;
+                let mut ctrl = inner.control.lock().unwrap();
+                ctrl.seq = d.seq;
+                ctrl.catalog_down_start = None;
             }
             Ok(DeltaResult::TooFarBehind(_)) => {
                 // 410: reload snapshot atomically; read_ready stays true during reload.
-                match fetch_snapshot(&inner, &kvcat, &s3, true).await {
+                match fetch_snapshot(&inner, &kvcat, &s3, &ns_id, true).await {
                     Ok(snap) => {
-                        inner.apply_snapshot(&snap);
+                        if inner.current_ns_id() != ns_id
+                            || inner.current_generation() != generation
+                        {
+                            eprintln!(
+                                "kvs3-engine: discarding stale snapshot reload for old ns {ns_id}"
+                            );
+                            continue;
+                        }
+                        if let Err(e) = inner.apply_decoded_snapshot(&snap) {
+                            eprintln!("kvs3-engine: snapshot apply failed: {e}");
+                            continue;
+                        }
                         inner.control.lock().unwrap().catalog_down_start = None;
                         eprintln!("kvs3-engine: catalog delta behind, snapshot reloaded");
                     }
@@ -667,6 +1531,7 @@ async fn delta_loop(inner: Arc<EngineInner>) {
                 }
                 if ctrl.catalog_down_start.unwrap().elapsed().as_secs() > CATALOG_DOWN_STOP_WRITE_S
                 {
+                    drop(ctrl);
                     inner.budget.lock().unwrap().write_auto_stopped = true;
                 }
             }
@@ -685,6 +1550,25 @@ async fn heartbeat_loop(inner: Arc<EngineInner>) {
         let Ok(kvcat) = get_kvcat(&inner) else {
             continue;
         };
+        // Real backlog demand for kvcat max-min: queued + inflight bytes over
+        // the closest deadline, with EMA as a floor (EF-5).
+        let (queued_bytes, min_remaining) = {
+            let q = inner.queue.lock().unwrap();
+            let now = Instant::now();
+            let mut bytes = 0u64;
+            let mut min_d: Option<Duration> = None;
+            for j in &q.reads {
+                bytes = bytes.saturating_add(j.remaining_bytes.max(0.0) as u64);
+                let d = j.deadline.saturating_duration_since(now);
+                min_d = Some(min_d.map(|m| m.min(d)).unwrap_or(d));
+            }
+            (bytes, min_d)
+        };
+        inner
+            .budget
+            .lock()
+            .unwrap()
+            .update_read_demand(queued_bytes, min_remaining.map(|d| d.as_secs_f64()));
         let ns_id = inner.current_ns_id();
         let (seq, local_epoch, fenced_cfg) = {
             let ctrl = inner.control.lock().unwrap();
@@ -707,11 +1591,14 @@ async fn heartbeat_loop(inner: Arc<EngineInner>) {
             write_weight: 1.0,
             applied_seq: seq,
         };
-        match kvcat.heartbeat(&inner.cfg.instance_id, &req).await {
-            Ok(r) => {
+        match kvcat.heartbeat_meta(&inner.cfg.instance_id, &req).await {
+            Ok(reply) => {
+                let r = reply.resp;
                 let now_ms = mono_now_ms();
-                inner.budget.lock().unwrap().on_heartbeat_ok(
+                inner.budget.lock().unwrap().on_heartbeat_ok_with_link(
                     r.read_grant_bytes_per_s,
+                    r.read_link_bytes_per_s,
+                    r.read_active_instances,
                     r.write_grant_bytes_per_s,
                     r.write_enabled,
                     now_ms,
@@ -724,59 +1611,114 @@ async fn heartbeat_loop(inner: Arc<EngineInner>) {
                     ctrl.catalog_down_start = None;
                 }
                 inner.budget.lock().unwrap().write_auto_stopped = false;
-                if fenced_cfg {
-                    let (local, drain_fenced, currently_fenced) = {
-                        let c = inner.control.lock().unwrap();
-                        (c.local_epoch, c.drain_fenced, c.fenced)
+
+                // Monitor the weights version file: a change means new weights
+                // were loaded locally, so fence until the new epoch matches.
+                let wv_path = weights_version_path(&inner);
+                let wv_configured = wv_path.is_some();
+                let cur_wv = wv_path.as_deref().and_then(read_weights_version);
+                let mut spawn_switch = false;
+                {
+                    let mut ctrl = inner.control.lock().unwrap();
+                    let changed_wv = match (&ctrl.last_weights_version, &cur_wv) {
+                        (Some(old), Some(cur)) if old != cur => Some((old.clone(), cur.clone())),
+                        _ => None,
                     };
-                    if r.epoch > local {
-                        if drain_fenced && currently_fenced {
-                            let new_id = {
-                                let mut ns = inner.ns.write().unwrap();
-                                ns.recompute_for_epoch(r.epoch)
-                            };
-                            inner.control.lock().unwrap().local_epoch = r.epoch;
-                            inner.presence.write().unwrap().reset();
-                            {
-                                let mut c = inner.control.lock().unwrap();
-                                c.frontier_counts.clear();
-                                c.report_buf = ReportBuffer::default();
-                            }
-                            if let (Ok(s3), Ok(kvcat2)) = (get_s3(&inner), get_kvcat(&inner)) {
-                                let reg = register_descriptor(&inner, &kvcat2, &s3).await;
-                                if reg.is_ok() {
-                                    if let Ok(snap) =
-                                        fetch_snapshot(&inner, &kvcat2, &s3, false).await
-                                    {
-                                        inner.apply_snapshot(&snap);
-                                        let mut c = inner.control.lock().unwrap();
-                                        c.fenced = false;
-                                        c.drain_fenced = false;
-                                        eprintln!(
-                                            "kvs3-engine: epoch {} applied, new ns {}",
-                                            r.epoch, new_id
-                                        );
-                                    }
-                                }
-                            }
-                        } else {
-                            inner.control.lock().unwrap().fenced = true;
-                            eprintln!(
-                                "kvs3-engine: epoch {} available but local instance not drained (local {}); staying fenced",
-                                r.epoch, local
-                            );
-                        }
-                    } else if r.epoch < local || !r.epoch_ok {
-                        inner.control.lock().unwrap().fenced = true;
+                    if let Some((old, cur)) = changed_wv {
+                        ctrl.fenced = true;
                         eprintln!(
-                            "kvs3-engine: stale epoch {} (local {}) or epoch mismatch; staying fenced",
-                            r.epoch, local
+                            "kvs3-engine: weights_version_file changed {} -> {}; fencing until epoch matches",
+                            old, cur
                         );
                     }
+                    if cur_wv.is_some() {
+                        ctrl.last_weights_version = cur_wv.clone();
+                    }
+                    ctrl.observed_epoch = r.epoch;
+                    if !r.generation.is_empty() {
+                        ctrl.observed_generation = r.generation.clone();
+                    }
+                    if fenced_cfg {
+                        let local_epoch = ctrl.local_epoch;
+                        let local_gen = ctrl.local_generation.clone();
+                        let drained = ctrl.drained_for.clone();
+                        // epoch_ok reports whether the epoch WE sent matches the
+                        // server. When the server has advanced, r.epoch > local and
+                        // epoch_ok is necessarily false; that is the candidate new
+                        // epoch, not a stale one. Only a server epoch below our local
+                        // committed epoch is stale. A mismatch at equal epoch is
+                        // treated as stale only when the server explicitly disagrees.
+                        let stale =
+                            r.epoch < local_epoch || (r.epoch == local_epoch && !r.epoch_ok);
+                        let gen_changed = !r.generation.is_empty()
+                            && r.generation != local_gen
+                            && (local_gen.is_empty() || r.epoch >= local_epoch);
+                        let newer = !stale && (r.epoch > local_epoch || gen_changed);
+                        if stale {
+                            ctrl.fenced = true;
+                            eprintln!(
+                                "kvs3-engine: stale epoch {} (local {}) generation '{}' (local '{}') or epoch mismatch; staying fenced",
+                                r.epoch, local_epoch, r.generation, local_gen
+                            );
+                        } else if newer {
+                            let wv_ok = weights_version_confirmed(
+                                wv_configured,
+                                reply.weights_version.as_deref(),
+                                cur_wv.as_deref(),
+                                r.epoch,
+                                &r.generation,
+                            );
+                            let drain_ok = can_switch_to_target(
+                                r.epoch,
+                                &r.generation,
+                                &drained,
+                                wv_configured,
+                                wv_ok,
+                            );
+                            if drain_ok {
+                                ctrl.switch_target = Some((r.epoch, r.generation.clone()));
+                                ctrl.switch_pending = true;
+                                ctrl.fenced = true;
+                                spawn_switch = true;
+                            } else {
+                                ctrl.fenced = true;
+                                ctrl.switch_pending = true;
+                                ctrl.switch_last_error = if wv_configured && drained.is_some() {
+                                    format!(
+                                        "weights_version_file not confirmed for epoch {}",
+                                        r.epoch
+                                    )
+                                } else {
+                                    format!(
+                                        "waiting for drain after observing epoch {} (local {})",
+                                        r.epoch, local_epoch
+                                    )
+                                };
+                                eprintln!(
+                                    "kvs3-engine: epoch {} generation '{}' available but switch not permitted ({}); staying fenced",
+                                    r.epoch, r.generation, ctrl.switch_last_error
+                                );
+                            }
+                        }
+                    }
+                }
+                if spawn_switch {
+                    spawn_switch_task(inner.clone());
                 }
                 if inner.nh_dirty.swap(false, Ordering::SeqCst) {
                     if let (Ok(s3), Ok(kvcat2)) = (get_s3(&inner), get_kvcat(&inner)) {
-                        if let Err(e) = register_descriptor(&inner, &kvcat2, &s3).await {
+                        let ns = inner.ns.read().unwrap().clone();
+                        let allow_fallback = !fenced_cfg;
+                        if let Err(e) = register_descriptor_for(
+                            &inner,
+                            &kvcat2,
+                            &s3,
+                            &ns,
+                            allow_fallback,
+                            false,
+                        )
+                        .await
+                        {
                             eprintln!("kvs3-engine: none_hash re-register failed: {e}");
                             inner.nh_dirty.store(true, Ordering::SeqCst);
                         }
@@ -812,9 +1754,9 @@ async fn report_loop(inner: Arc<EngineInner>) {
             continue;
         };
         let ns_id = inner.current_ns_id();
-        let (publishes, req) = {
+        let generation = inner.current_generation();
+        let req = {
             let mut ctrl = inner.control.lock().unwrap();
-            let publishes = std::mem::take(&mut ctrl.pending_publishes);
             let buf = std::mem::take(&mut ctrl.report_buf);
             let frontier: Vec<FrontierReport> = buf
                 .frontier
@@ -822,33 +1764,15 @@ async fn report_loop(inner: Arc<EngineInner>) {
                 .filter(|(at, _)| at.elapsed() <= Duration::from_secs(10))
                 .map(|(_, f)| f)
                 .collect();
-            let req = ReportRequest {
+            ReportRequest {
                 instance: inner.cfg.instance_id.clone(),
                 applied_seq: ctrl.seq,
                 access: buf.access,
                 absent: buf.absent,
                 corrupt: buf.corrupt,
                 frontier,
-            };
-            (publishes, req)
+            }
         };
-        let mut matching: Vec<ObjMeta> = Vec::new();
-        for p in publishes {
-            if p.0 == ns_id {
-                matching.push(p.1);
-            }
-        }
-        if !matching.is_empty()
-            && kvcat
-                .publish(&ns_id, &inner.cfg.instance_id, &matching)
-                .await
-                .is_err()
-        {
-            let mut ctrl = inner.control.lock().unwrap();
-            for o in matching {
-                ctrl.pending_publishes.push((ns_id.clone(), o));
-            }
-        }
         if req.access.is_empty()
             && req.absent.is_empty()
             && req.corrupt.is_empty()
@@ -858,30 +1782,175 @@ async fn report_loop(inner: Arc<EngineInner>) {
         }
         match kvcat.report(&ns_id, &req).await {
             Ok(resp) => {
-                let mut ctrl = inner.control.lock().unwrap();
+                if inner.current_ns_id() != ns_id || inner.current_generation() != generation {
+                    eprintln!("kvs3-engine: discarding stale report response for old ns {ns_id}");
+                    continue;
+                }
                 for c in resp.frontier_counts {
-                    ctrl.frontier_counts.insert(c.key, c.count);
+                    inner.enqueue_frontier_count(c.key, c.count);
                 }
             }
             Err(_) => {
                 let mut ctrl = inner.control.lock().unwrap();
-                let cap = 1000usize;
-                if ctrl.report_buf.absent.len() < cap {
+                if inner.current_ns_id() != ns_id {
+                    continue;
+                }
+                let room = |len: usize| REPORT_BUF_CAP.saturating_sub(len);
+                let r = room(ctrl.report_buf.absent.len());
+                if r > 0 {
                     ctrl.report_buf
                         .absent
-                        .extend(req.absent.into_iter().take(cap));
+                        .extend(req.absent.into_iter().take(r));
                 }
-                if ctrl.report_buf.corrupt.len() < cap {
+                let r = room(ctrl.report_buf.corrupt.len());
+                if r > 0 {
                     ctrl.report_buf
                         .corrupt
-                        .extend(req.corrupt.into_iter().take(cap));
+                        .extend(req.corrupt.into_iter().take(r));
                 }
-                if ctrl.report_buf.access.len() < cap {
+                let r = room(ctrl.report_buf.access.len());
+                if r > 0 {
                     ctrl.report_buf
                         .access
-                        .extend(req.access.into_iter().take(cap));
+                        .extend(req.access.into_iter().take(r));
                 }
             }
+        }
+    }
+}
+
+/// Background async publish/release flush (EF-12 + C-8). Completion never
+/// waits for kvcat publish/release RTTs; failed batches stay in bounded
+/// pending queues and are retried with backoff by this loop.
+async fn flush_pending_publishes(inner: &Arc<EngineInner>) {
+    let _guard = inner.publish_mu.lock().await;
+    let ns_id = inner.current_ns_id();
+    let generation = inner.current_generation();
+    let mut dropped = 0u64;
+    let objs: Vec<ObjMeta> = {
+        let mut ctrl = inner.control.lock().unwrap();
+        let orig = std::mem::take(&mut ctrl.pending_publishes);
+        let mut keep = Vec::with_capacity(orig.len());
+        let mut matched = Vec::new();
+        for (ns, o) in orig {
+            if ns == ns_id {
+                if matched.len() < 500 {
+                    matched.push(o);
+                } else {
+                    keep.push((ns, o));
+                }
+            } else {
+                dropped += 1;
+            }
+        }
+        ctrl.pending_publishes = keep;
+        matched
+    };
+    if dropped > 0 {
+        inner.metrics.dropped_publish(dropped);
+        eprintln!("kvs3-engine: dropped {dropped} stale-ns publish(es)");
+    }
+    if !objs.is_empty() {
+        let mut ok = false;
+        if let Ok(kvcat) = get_kvcat(inner) {
+            ok = tokio::time::timeout(
+                Duration::from_millis(2000),
+                kvcat.publish(&ns_id, &inner.cfg.instance_id, &objs),
+            )
+            .await
+            .map(|r| r.is_ok())
+            .unwrap_or(false);
+        }
+        if !ok {
+            let mut dropped2 = 0u64;
+            let same_ns =
+                inner.current_ns_id() == ns_id && inner.current_generation() == generation;
+            if same_ns {
+                let mut ctrl = inner.control.lock().unwrap();
+                for o in objs {
+                    if ctrl.pending_publishes.len() < PENDING_PUBLISHES_CAP {
+                        ctrl.pending_publishes.push((ns_id.clone(), o));
+                    } else {
+                        dropped2 += 1;
+                    }
+                }
+            } else {
+                dropped2 = objs.len() as u64;
+            }
+            if dropped2 > 0 {
+                inner.metrics.dropped_publish(dropped2);
+                eprintln!("kvs3-engine: dropped {dropped2} publish(es) (full queue or stale ns)");
+            }
+        } else if inner.current_ns_id() != ns_id {
+            eprintln!("kvs3-engine: publish completed for previous ns {ns_id}");
+        }
+    }
+    // Releases: best-effort async; TTL expiry on kvcat is the safety net.
+    let keys: Vec<String> = {
+        let mut ctrl = inner.control.lock().unwrap();
+        let orig = std::mem::take(&mut ctrl.pending_releases);
+        let mut keep = Vec::with_capacity(orig.len());
+        let mut matched = Vec::new();
+        for (ns, k) in orig {
+            if ns == ns_id {
+                if matched.len() < 500 {
+                    matched.push(k);
+                } else {
+                    keep.push((ns, k));
+                }
+            } else {
+                dropped += 1;
+            }
+        }
+        ctrl.pending_releases = keep;
+        matched
+    };
+    if dropped > 0 {
+        eprintln!("kvs3-engine: dropped {dropped} stale-ns release(s)");
+    }
+    if !keys.is_empty() {
+        let mut ok = false;
+        if let Ok(kvcat) = get_kvcat(inner) {
+            ok = tokio::time::timeout(
+                Duration::from_millis(2000),
+                kvcat.release(&ns_id, &inner.cfg.instance_id, &keys),
+            )
+            .await
+            .map(|r| r.is_ok())
+            .unwrap_or(false);
+        }
+        if !ok {
+            let same_ns =
+                inner.current_ns_id() == ns_id && inner.current_generation() == generation;
+            if same_ns {
+                let mut ctrl = inner.control.lock().unwrap();
+                for k in keys {
+                    if ctrl.pending_releases.len() < PENDING_RELEASES_CAP {
+                        ctrl.pending_releases.push((ns_id.clone(), k));
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn publish_loop(inner: Arc<EngineInner>) {
+    let mut interval = tokio::time::interval(Duration::from_millis(200));
+    interval.tick().await;
+    loop {
+        tokio::select! {
+            _ = interval.tick() => {}
+            _ = inner.notify_publish.notified() => {}
+        }
+        if inner.closed.load(Ordering::Relaxed) {
+            return;
+        }
+        let has_pending = {
+            let ctrl = inner.control.lock().unwrap();
+            !ctrl.pending_publishes.is_empty() || !ctrl.pending_releases.is_empty()
+        };
+        if has_pending {
+            flush_pending_publishes(&inner).await;
         }
     }
 }
@@ -910,6 +1979,29 @@ async fn timer_loop(inner: Arc<EngineInner>) {
             return;
         }
         let now_ms = mono_now_ms();
+        // Queued expiry and write-not-ready fast-fail also driven from timer,
+        // so jobs do not linger even if dispatcher wakes are delayed.
+        expire_queued(&inner, Instant::now());
+        if !inner.write_gate_ready() {
+            let q_puts = inner.queue.lock().unwrap().puts.len();
+            if q_puts > 0 {
+                fail_queued_puts(&inner, FAIL_SKIPPED);
+            }
+        }
+        // Credentials file refresh (C-2 residual).
+        if inner.cfg.credentials_file.is_some() {
+            let cur = credentials_file_mtime(&inner.cfg);
+            let need = {
+                let c = inner.control.lock().unwrap();
+                c.creds_mtime_set && c.creds_mtime != cur
+            };
+            if need {
+                match refresh_s3_credentials(&inner) {
+                    Ok(_) => eprintln!("kvs3-engine: S3 credentials reloaded from file"),
+                    Err(e) => eprintln!("kvs3-engine: S3 credentials reload failed: {e}"),
+                }
+            }
+        }
         inner.budget.lock().unwrap().sample_tick(now_ms);
         inner.notify_budget.notify_waiters();
         inner.presence.write().unwrap().prune_expired(now_ms);
@@ -929,7 +2021,7 @@ async fn timer_loop(inner: Arc<EngineInner>) {
             };
             (nr, nw)
         };
-        if need_read || need_write {
+        if need_read {
             let ok = if let Ok(s3) = get_s3(&inner) {
                 match tokio::time::timeout(
                     Duration::from_millis(2000),
@@ -944,13 +2036,106 @@ async fn timer_loop(inner: Arc<EngineInner>) {
                 false
             };
             let now_s2 = mono_now_ms() as f64 / 1000.0;
-            if need_read {
-                inner.breaker.lock().unwrap().record_probe(now_s2, ok);
-            }
-            if need_write {
-                inner.write_breaker.lock().unwrap().record_probe(now_s2, ok);
+            inner.breaker.lock().unwrap().record_probe(now_s2, ok);
+        }
+        if need_write {
+            // Independent write-breaker probe: HEAD is a cheap reachability
+            // check; 404 means reachable/auth ok (C-10 residual separation).
+            let ok = if let Ok(s3) = get_s3(&inner) {
+                match tokio::time::timeout(
+                    Duration::from_millis(2000),
+                    s3.head(&inner.cfg.bucket, "_kvs3_probe_write"),
+                )
+                .await
+                {
+                    Ok(Ok(resp)) => resp.status == 200 || resp.status == 404,
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            let now_s2 = mono_now_ms() as f64 / 1000.0;
+            inner.write_breaker.lock().unwrap().record_probe(now_s2, ok);
+        }
+    }
+}
+
+/// Decide whether the current drain/version observations permit switching to
+/// the target (epoch, generation).
+pub(crate) fn can_switch_to_target(
+    target_epoch: u64,
+    target_gen: &str,
+    drained: &Option<(u64, String)>,
+    wv_configured: bool,
+    wv_ok: bool,
+) -> bool {
+    let drained_match = match drained {
+        Some((e, g)) => {
+            *e == target_epoch && (g.is_empty() || target_gen.is_empty() || g == target_gen)
+        }
+        None => false,
+    };
+    if wv_configured {
+        // weights_version_file is authoritative confirmation that the new
+        // weights are loaded; a drain must still have occurred.
+        drained.is_some() && wv_ok
+    } else {
+        drained_match
+    }
+}
+
+/// Pick the next queued job to dispatch. Reads have no job-level active cap;
+/// object concurrency is enforced by get_sem/budget. Queued PUTs may start
+/// under continuous reads once aged, bounded by max_active_puts (R2-18/19).
+pub(crate) fn select_next_job(
+    inner: &Arc<EngineInner>,
+    q: &mut QueueState,
+    now: Instant,
+    read_breaker_closed: bool,
+    write_ready: bool,
+    write_gate: bool,
+) -> Option<Result<GetJob, PutJob>> {
+    let max_active_puts = inner.cfg.io.max_inflight_puts.max(1) * 2;
+    let mut best: Option<(usize, f64)> = None;
+    if read_breaker_closed {
+        for (i, j) in q.reads.iter().enumerate() {
+            let p = sched::priority(
+                j.remaining_bytes,
+                now.duration_since(j.submitted).as_secs_f64(),
+            );
+            if best.map(|(_, bp)| p < bp).unwrap_or(true) {
+                best = Some((i, p));
             }
         }
+    }
+    let oldest_wait = q
+        .puts
+        .front()
+        .map(|j| now.duration_since(j.submitted).as_secs_f64())
+        .unwrap_or(0.0);
+    let write_ok =
+        !q.puts.is_empty() && q.active_puts < max_active_puts && write_ready && write_gate;
+    let write_aged_ready = write_ok
+        && sched::should_start_write(q.reads.len(), q.puts.len(), oldest_wait)
+        && oldest_wait >= sched::WRITE_AGING_S;
+    if let Some((i, _)) = best {
+        if write_aged_ready {
+            let job = q.puts.pop_front().unwrap();
+            q.active_jobs += 1;
+            q.active_puts += 1;
+            return Some(Err(job));
+        }
+        let job = q.reads.remove(i);
+        q.active_jobs += 1;
+        q.active_reads += 1;
+        Some(Ok(job))
+    } else if write_ok && sched::should_start_write(q.reads.len(), q.puts.len(), oldest_wait) {
+        let job = q.puts.pop_front().unwrap();
+        q.active_jobs += 1;
+        q.active_puts += 1;
+        Some(Err(job))
+    } else {
+        None
     }
 }
 
@@ -959,47 +2144,46 @@ async fn dispatcher_loop(inner: Arc<EngineInner>) {
         if inner.closed.load(Ordering::Relaxed) {
             return;
         }
+        expire_queued(&inner, Instant::now());
+        if inner.draining.load(Ordering::Relaxed) {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(20),
+                inner.notify_dispatcher.notified(),
+            )
+            .await;
+            continue;
+        }
+        let read_breaker_closed = inner.read_breaker_closed();
+        if !read_breaker_closed {
+            // R2-35: when the read breaker is open, complete queued read jobs
+            // immediately instead of leaving them to expire.
+            fail_queued_reads(&inner, FAIL_CANCELLED);
+        }
+        let write_ready = inner.is_write_ready();
+        let write_gate = inner.write_gate_ready();
+        let q_puts = inner.queue.lock().unwrap().puts.len();
+        if q_puts > 0 && !write_gate {
+            // R2-37: fast-fail queued PUTs when writes are not ready.
+            fail_queued_puts(&inner, FAIL_SKIPPED);
+        }
         let next: Option<Result<GetJob, PutJob>> = {
             let mut q = inner.queue.lock().unwrap();
             let now = Instant::now();
-            let max_active_reads = (inner.cfg.io.max_inflight_reads / K_WAY).max(1);
-            let max_active_puts = inner.cfg.io.max_inflight_puts.max(1) * 2;
-            let mut best: Option<(usize, f64)> = None;
-            for (i, j) in q.reads.iter().enumerate() {
-                let p = sched::priority(
-                    j.remaining_bytes,
-                    now.duration_since(j.submitted).as_secs_f64(),
-                );
-                if best.map(|(_, bp)| p < bp).unwrap_or(true) {
-                    best = Some((i, p));
-                }
-            }
-            if let Some((i, _)) = best {
-                if q.active_reads < max_active_reads {
-                    let job = q.reads.remove(i);
-                    q.active_jobs += 1;
-                    q.active_reads += 1;
-                    Some(Ok(job))
-                } else {
-                    None
-                }
-            } else if q.active_reads == 0
-                && q.active_puts < max_active_puts
-                && sched::should_start_write(0, q.puts.len())
-            {
-                let job = q.puts.pop_front().unwrap();
-                q.active_jobs += 1;
-                q.active_puts += 1;
-                Some(Err(job))
-            } else {
-                None
-            }
+            select_next_job(
+                &inner,
+                &mut q,
+                now,
+                read_breaker_closed,
+                write_ready,
+                write_gate,
+            )
         };
         match next {
             Some(Ok(job)) => {
                 let inner2 = inner.clone();
                 let job_id = job.job_id;
                 let n = job.keys.len();
+                let submitted = job.submitted;
                 tokio::spawn(async move {
                     use futures::FutureExt;
                     let comp = std::panic::AssertUnwindSafe(get::run_get_job(inner2.clone(), job))
@@ -1010,8 +2194,8 @@ async fn dispatcher_loop(inner: Arc<EngineInner>) {
                             ok: vec![false; n],
                             failures: vec![FAIL_TRANSIENT; n],
                             bytes: 0,
-                            seconds: 0.0,
-                            finished_at: unix_secs_f64(),
+                            seconds: submitted.elapsed().as_secs_f64(),
+                            finished_at: mono_finished_at(),
                             release_token: 0,
                         });
                     inner2.push_completion(comp);
@@ -1028,6 +2212,7 @@ async fn dispatcher_loop(inner: Arc<EngineInner>) {
                 let inner2 = inner.clone();
                 let job_id = job.job_id;
                 let n = job.keys.len();
+                let submitted = job.submitted;
                 tokio::spawn(async move {
                     use futures::FutureExt;
                     let comp = std::panic::AssertUnwindSafe(put::run_put_job(inner2.clone(), job))
@@ -1038,8 +2223,8 @@ async fn dispatcher_loop(inner: Arc<EngineInner>) {
                             ok: vec![false; n],
                             failures: vec![FAIL_TRANSIENT; n],
                             bytes: 0,
-                            seconds: 0.0,
-                            finished_at: unix_secs_f64(),
+                            seconds: submitted.elapsed().as_secs_f64(),
+                            finished_at: mono_finished_at(),
                             release_token: 0,
                         });
                     inner2.push_completion(comp);
@@ -1053,7 +2238,18 @@ async fn dispatcher_loop(inner: Arc<EngineInner>) {
                 });
             }
             None => {
-                inner.notify_dispatcher.notified().await;
+                let sleep_ms = {
+                    let q = inner.queue.lock().unwrap();
+                    if !q.reads.is_empty() || !q.puts.is_empty() {
+                        10u64
+                    } else {
+                        100u64
+                    }
+                };
+                tokio::select! {
+                    _ = inner.notify_dispatcher.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(sleep_ms)) => {}
+                }
             }
         }
     }
@@ -1141,8 +2337,7 @@ impl Engine {
         let cfg = EngineConfig::parse(cfg_json, row_bytes)
             .map_err(pyo3::exceptions::PyValueError::new_err)?;
         let ns = NsInfo::parse(ns_json).map_err(pyo3::exceptions::PyValueError::new_err)?;
-        let mac_key = std::env::var("KVS3_MAC_KEY").ok().map(|s| s.into_bytes());
-        let initial_epoch = 0u64;
+        let mac_key = load_mac_key(&cfg).map_err(pyo3::exceptions::PyValueError::new_err)?;
         let fenced_cfg = cfg.namespace.weights_epoch.starts_with("fenced");
         let inner = Arc::new(EngineInner {
             cfg: cfg.clone(),
@@ -1167,9 +2362,7 @@ impl Engine {
             released: Mutex::new(VecDeque::new()),
             budget: Mutex::new(Budget::new(&cfg, mono_now_ms())),
             control: Mutex::new(ControlState {
-                local_epoch: initial_epoch,
                 fenced: fenced_cfg,
-                drain_fenced: false,
                 mac_key,
                 ..Default::default()
             }),
@@ -1181,6 +2374,8 @@ impl Engine {
             notify_dispatcher: tokio::sync::Notify::new(),
             notify_job_done: tokio::sync::Notify::new(),
             notify_budget: tokio::sync::Notify::new(),
+            notify_publish: tokio::sync::Notify::new(),
+            publish_mu: tokio::sync::Mutex::new(()),
             get_sem: tokio::sync::Semaphore::new(cfg.io.max_inflight_reads.max(1)),
             put_sem: tokio::sync::Semaphore::new(cfg.io.max_inflight_puts.max(1)),
         });
@@ -1223,6 +2418,7 @@ impl Engine {
                 if let Ok(cpus) = numa::parse_cpu_list(spec) {
                     let cpus = Arc::new(cpus);
                     rt_builder.on_thread_start(move || {
+                        // bind_current_thread logs and counts failures itself.
                         let _ = numa::bind_current_thread(&cpus);
                     });
                 }
@@ -1261,28 +2457,128 @@ impl Engine {
     }
 
     fn maybe_present(&self, key: &[u8]) -> bool {
-        let kid =
-            key_id_from_offload(key).unwrap_or_else(|_| String::from_utf8_lossy(key).to_string());
         let now = mono_now_ms();
-        self.inner.presence.read().unwrap().maybe_present(&kid, now)
+        with_key_id(key, |kid| {
+            self.inner.presence.read().unwrap().maybe_present(kid, now)
+        })
+        .unwrap_or(false)
     }
 
     fn maybe_present_for_write(&self, key: &[u8]) -> bool {
-        let kid =
-            key_id_from_offload(key).unwrap_or_else(|_| String::from_utf8_lossy(key).to_string());
         let now = mono_now_ms();
-        self.inner
-            .presence
-            .read()
-            .unwrap()
-            .maybe_present_for_write(&kid, now)
+        with_key_id(key, |kid| {
+            self.inner
+                .presence
+                .read()
+                .unwrap()
+                .maybe_present_for_write(kid, now)
+        })
+        .unwrap_or(false)
     }
 
     fn is_absent(&self, key: &[u8]) -> bool {
-        let kid =
-            key_id_from_offload(key).unwrap_or_else(|_| String::from_utf8_lossy(key).to_string());
         let now = mono_now_ms();
-        self.inner.presence.read().unwrap().is_absent(&kid, now)
+        with_key_id(key, |kid| {
+            self.inner.presence.read().unwrap().is_absent(kid, now)
+        })
+        .unwrap_or(false)
+    }
+
+    /// Batch zero-copy presence query: keys is a concatenated bytes blob and
+    /// offsets has n+1 monotonic offsets with offsets[n] == keys.len().
+    fn present_flags_packed<'py>(
+        &self,
+        py: Python<'py>,
+        keys: &Bound<'_, PyBytes>,
+        offsets: Vec<u32>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let blob = keys.as_bytes();
+        let now = mono_now_ms();
+        let p = self.inner.presence.read().unwrap();
+        let out = packed_present_flags(&p, blob, &offsets, now, false)
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        drop(p);
+        Ok(PyBytes::new(py, &out))
+    }
+
+    fn maybe_present_for_write_packed<'py>(
+        &self,
+        py: Python<'py>,
+        keys: &Bound<'_, PyBytes>,
+        offsets: Vec<u32>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let blob = keys.as_bytes();
+        let now = mono_now_ms();
+        let p = self.inner.presence.read().unwrap();
+        let out = packed_present_flags(&p, blob, &offsets, now, true)
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        drop(p);
+        Ok(PyBytes::new(py, &out))
+    }
+
+    fn is_absent_packed<'py>(
+        &self,
+        py: Python<'py>,
+        keys: &Bound<'_, PyBytes>,
+        offsets: Vec<u32>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let blob = keys.as_bytes();
+        let now = mono_now_ms();
+        let p = self.inner.presence.read().unwrap();
+        let out = packed_absent_flags(&p, blob, &offsets, now)
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        drop(p);
+        Ok(PyBytes::new(py, &out))
+    }
+
+    fn contiguous_present_packed(
+        &self,
+        keys: &Bound<'_, PyBytes>,
+        offsets: Vec<u32>,
+        start: usize,
+    ) -> PyResult<usize> {
+        let blob = keys.as_bytes();
+        let now = mono_now_ms();
+        let p = self.inner.presence.read().unwrap();
+        let count = packed_contiguous_present(&p, blob, &offsets, start, now)
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        Ok(count)
+    }
+
+    fn mark_absent_packed(
+        &self,
+        _py: Python<'_>,
+        keys: &Bound<'_, PyBytes>,
+        offsets: Vec<u32>,
+    ) -> PyResult<()> {
+        let blob = keys.as_bytes();
+        let n = validate_packed_offsets(blob.len(), &offsets)
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        for i in 0..n {
+            let seg = &blob[offsets[i] as usize..offsets[i + 1] as usize];
+            let _ = with_key_id(seg, |kid| {
+                self.inner.mark_absent_key(kid, "404", false);
+            });
+        }
+        Ok(())
+    }
+
+    fn note_frontier_packed(
+        &self,
+        keys: &Bound<'_, PyBytes>,
+        offsets: Vec<u32>,
+        req_tag: &str,
+    ) -> PyResult<()> {
+        let blob = keys.as_bytes();
+        let n = validate_packed_offsets(blob.len(), &offsets)
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        for i in 0..n {
+            let seg = &blob[offsets[i] as usize..offsets[i + 1] as usize];
+            if let Some(kid) = key_id_string(seg) {
+                self.inner.queue_frontier(kid, req_tag);
+            }
+        }
+        Ok(())
     }
 
     fn contiguous_present(&self, keys: Vec<Vec<u8>>, start: usize) -> usize {
@@ -1290,11 +2586,11 @@ impl Engine {
         let p = self.inner.presence.read().unwrap();
         let mut count = 0;
         for k in keys.iter().skip(start) {
-            let kid = match key_id_from_offload(k) {
-                Ok(kid) => kid,
-                Err(_) => break,
+            let present = match with_key_id(k, |kid| p.maybe_present(kid, now)) {
+                Some(v) => v,
+                None => break,
             };
-            if !p.maybe_present(&kid, now) {
+            if !present {
                 break;
             }
             count += 1;
@@ -1347,7 +2643,7 @@ impl Engine {
                 failures: vec![FAIL_TRANSIENT; n],
                 bytes: 0,
                 seconds: 0.0,
-                finished_at: unix_secs_f64(),
+                finished_at: mono_finished_at(),
                 release_token: 0,
             };
             self.inner.push_completion(comp);
@@ -1402,33 +2698,33 @@ impl Engine {
         let meta_items = Self::parse_put_meta(meta, keys.len())
             .map_err(pyo3::exceptions::PyValueError::new_err)?;
         let n = keys.len();
-        let pending_kids: Vec<String> = keys
-            .iter()
-            .map(|k| {
-                key_id_from_offload(k).unwrap_or_else(|_| String::from_utf8_lossy(k).to_string())
-            })
-            .collect();
+        let pending_kids: Vec<String> = keys.iter().filter_map(|k| key_id_string(k)).collect();
         let job_bytes = (n as u64).saturating_mul(self.inner.row_bytes as u64);
         let max_pending = self.inner.cfg.write_policy.max_pending_bytes;
         {
             let mut b = self.inner.budget.lock().unwrap();
             if max_pending > 0 && b.inflight_write_bytes.saturating_add(job_bytes) > max_pending {
+                drop(b);
+                // L5 pending budget rejection is a policy skip, not a layer error.
                 self.inner.push_completion(CompletionData {
                     job_id: job,
                     ok: vec![false; n],
-                    failures: vec![FAIL_TRANSIENT; n],
+                    failures: vec![FAIL_SKIPPED; n],
                     bytes: 0,
                     seconds: 0.0,
-                    finished_at: unix_secs_f64(),
+                    finished_at: mono_finished_at(),
                     release_token: 0,
                 });
                 return Ok(());
             }
             b.inflight_write_bytes = b.inflight_write_bytes.saturating_add(job_bytes);
         }
+        let now = Instant::now();
         let ns_id = self.inner.current_ns_id();
+        let deadline = now + Duration::from_millis(self.inner.cfg.io.put_timeout_ms);
         let mut q = self.inner.queue.lock().unwrap();
         if q.reads.len() + q.puts.len() >= 1024 {
+            drop(q);
             {
                 let mut b = self.inner.budget.lock().unwrap();
                 b.inflight_write_bytes = b.inflight_write_bytes.saturating_sub(job_bytes);
@@ -1439,7 +2735,7 @@ impl Engine {
                 failures: vec![FAIL_TRANSIENT; n],
                 bytes: 0,
                 seconds: 0.0,
-                finished_at: unix_secs_f64(),
+                finished_at: mono_finished_at(),
                 release_token: 0,
             };
             self.inner.push_completion(comp);
@@ -1457,6 +2753,8 @@ impl Engine {
             keys,
             meta: meta_items,
             ns_id,
+            deadline,
+            submitted: now,
         });
         drop(q);
         self.inner.notify_dispatcher.notify_one();
@@ -1475,9 +2773,9 @@ impl Engine {
 
     fn mark_absent(&self, keys: Vec<Vec<u8>>) {
         for key in &keys {
-            let kid = key_id_from_offload(key)
-                .unwrap_or_else(|_| String::from_utf8_lossy(key).to_string());
-            self.inner.mark_absent_key(&kid, "404", false);
+            if let Some(kid) = key_id_string(key) {
+                self.inner.mark_absent_key(&kid, "404", false);
+            }
         }
     }
 
@@ -1487,14 +2785,33 @@ impl Engine {
             return;
         }
         let fp = sha256_hex(nh);
-        let mut ns = self.inner.ns.write().unwrap();
+        let ns = self.inner.ns.write().unwrap();
         match ns.none_hash_fp() {
             Some(existing) => {
                 if existing != fp {
+                    // R2-06: mismatch keeps miss_only, warns and exports a gauge;
+                    // the stored fingerprint is never silently overwritten.
                     self.inner.miss_only.store(true, Ordering::Relaxed);
+                    let mut ctrl = self.inner.control.lock().unwrap();
+                    if !ctrl.none_hash_mismatch {
+                        ctrl.none_hash_mismatch = true;
+                        self.inner.metrics.verify_fail("none_hash_mismatch");
+                        eprintln!(
+                            "kvs3-engine: WARNING none_hash mismatch for ns {} (kept miss_only; existing fp != new fp)",
+                            ns.ns_id
+                        );
+                    }
+                } else {
+                    let mut ctrl = self.inner.control.lock().unwrap();
+                    if ctrl.none_hash_mismatch {
+                        ctrl.none_hash_mismatch = false;
+                        self.inner.miss_only.store(false, Ordering::Relaxed);
+                    }
                 }
             }
             None => {
+                drop(ns);
+                let mut ns = self.inner.ns.write().unwrap();
                 ns.set_none_hash_fp(&fp);
                 self.inner.nh_dirty.store(true, Ordering::SeqCst);
             }
@@ -1502,31 +2819,25 @@ impl Engine {
     }
 
     fn note_frontier(&self, keys: Vec<Vec<u8>>, req_tag: &str) {
-        let mut ctrl = self.inner.control.lock().unwrap();
         for key in &keys {
-            let kid = key_id_from_offload(key)
-                .unwrap_or_else(|_| String::from_utf8_lossy(key).to_string());
-            ctrl.report_buf.frontier.push((
-                Instant::now(),
-                FrontierReport {
-                    key: kid,
-                    req: req_tag.to_string(),
-                },
-            ));
+            if let Some(kid) = key_id_string(key) {
+                self.inner.queue_frontier(kid, req_tag);
+            }
         }
     }
 
     fn frontier_count(&self, key: &[u8]) -> u32 {
-        let kid =
-            key_id_from_offload(key).unwrap_or_else(|_| String::from_utf8_lossy(key).to_string());
-        self.inner
-            .control
-            .lock()
-            .unwrap()
-            .frontier_counts
-            .get(&kid)
-            .copied()
-            .unwrap_or(0)
+        with_key_id(key, |kid| {
+            self.inner
+                .control
+                .lock()
+                .unwrap()
+                .frontier_counts
+                .get(kid)
+                .copied()
+                .unwrap_or(0)
+        })
+        .unwrap_or(0)
     }
 
     fn drain(&self, py: Python<'_>, cancel_queued: bool) {
@@ -1534,50 +2845,8 @@ impl Engine {
         py.allow_threads(move || {
             inner.draining.store(true, Ordering::SeqCst);
             if cancel_queued {
-                let (reads, puts) = {
-                    let mut q = inner.queue.lock().unwrap();
-                    let reads = std::mem::take(&mut q.reads);
-                    let puts = std::mem::take(&mut q.puts);
-                    (reads, puts)
-                };
-                if !puts.is_empty() {
-                    let mut p = inner.presence.write().unwrap();
-                    let mut freed = 0u64;
-                    for j in &puts {
-                        freed =
-                            freed.saturating_add((j.keys.len() as u64) * inner.row_bytes as u64);
-                        for k in &j.keys {
-                            if let Ok(kid) = key_id_from_offload(k) {
-                                p.remove_pending_write(&kid);
-                            }
-                        }
-                    }
-                    drop(p);
-                    let mut b = inner.budget.lock().unwrap();
-                    b.inflight_write_bytes = b.inflight_write_bytes.saturating_sub(freed);
-                }
-                for j in reads {
-                    inner.push_completion(CompletionData {
-                        job_id: j.job_id,
-                        ok: vec![false; j.keys.len()],
-                        failures: vec![FAIL_CANCELLED; j.keys.len()],
-                        bytes: 0,
-                        seconds: 0.0,
-                        finished_at: unix_secs_f64(),
-                        release_token: 0,
-                    });
-                }
-                for j in puts {
-                    inner.push_completion(CompletionData {
-                        job_id: j.job_id,
-                        ok: vec![false; j.keys.len()],
-                        failures: vec![FAIL_CANCELLED; j.keys.len()],
-                        bytes: 0,
-                        seconds: 0.0,
-                        finished_at: unix_secs_f64(),
-                        release_token: 0,
-                    });
-                }
+                fail_queued_reads(&inner, FAIL_CANCELLED);
+                fail_queued_puts(&inner, FAIL_CANCELLED);
             }
             // Wait until every active job has finished or cancelled. Jobs are
             // bounded by their own deadlines; never return with in-flight slot I/O.
@@ -1589,7 +2858,7 @@ impl Engine {
                         if inner.queue.lock().unwrap().active_jobs == 0 {
                             break;
                         }
-                        if last_log.elapsed() >= Duration::from_secs(60) {
+                        if last_log.elapsed() >= Duration::from_secs(1) {
                             eprintln!(
                                 "kvs3-engine: drain waiting for {} active job(s)",
                                 inner.queue.lock().unwrap().active_jobs
@@ -1615,10 +2884,39 @@ impl Engine {
         });
     }
 
+    /// Called after drain when weights_epoch=fenced. Records the epoch/gen
+    /// observed at fence time; switching only happens when a newer epoch is
+    /// observed later (not sticky) — R2-28. Compatible with the existing
+    /// Python drain_jobs() call order.
     fn fence(&self) {
         let mut c = self.inner.control.lock().unwrap();
+        c.drain_counter = c.drain_counter.saturating_add(1);
         c.fenced = true;
-        c.drain_fenced = true;
+        c.drained_for = Some((c.observed_epoch, c.observed_generation.clone()));
+    }
+
+    /// Explicit confirmation after weights were loaded/reloaded: allow the
+    /// switch to (epoch, generation) without waiting for another heartbeat.
+    #[pyo3(signature = (epoch, generation=None))]
+    fn fence_for_epoch(&self, epoch: u64, generation: Option<&str>) {
+        let mut c = self.inner.control.lock().unwrap();
+        c.drain_counter = c.drain_counter.saturating_add(1);
+        c.fenced = true;
+        let g = generation.unwrap_or("").to_string();
+        if epoch >= c.observed_epoch {
+            c.observed_epoch = epoch;
+            if !g.is_empty() {
+                c.observed_generation = g.clone();
+            }
+        }
+        c.drained_for = Some((epoch, g));
+        drop(c);
+        self.inner.notify_dispatcher.notify_one();
+    }
+
+    fn observed_epoch(&self) -> (u64, String) {
+        let c = self.inner.control.lock().unwrap();
+        (c.observed_epoch, c.observed_generation.clone())
     }
 
     fn stats(&self, py: Python<'_>) -> PyResult<PyObject> {
@@ -1641,6 +2939,8 @@ impl Engine {
                 return;
             }
             inner.draining.store(true, Ordering::SeqCst);
+            fail_queued_reads(&inner, FAIL_CANCELLED);
+            fail_queued_puts(&inner, FAIL_CANCELLED);
             let handle = inner.rt_handle.lock().unwrap().clone();
             if let Some(handle) = handle {
                 handle.block_on(async {
@@ -1655,6 +2955,22 @@ impl Engine {
                         .await;
                     }
                 });
+                // Best-effort bounded flush of pending publishes/releases;
+                // anything not flushed stays in the bounded pending queues.
+                let _ = handle.block_on(async {
+                    tokio::time::timeout(Duration::from_secs(1), flush_pending_publishes(&inner))
+                        .await
+                });
+                let pending = {
+                    let c = inner.control.lock().unwrap();
+                    (c.pending_publishes.len(), c.pending_releases.len())
+                };
+                if pending.0 > 0 || pending.1 > 0 {
+                    eprintln!(
+                        "kvs3-engine: close with {} pending publish(es), {} pending release(s)",
+                        pending.0, pending.1
+                    );
+                }
             }
             *inner.slot_region.write().unwrap() = None;
             *inner.rt_handle.lock().unwrap() = None;
@@ -1666,9 +2982,1283 @@ impl Engine {
     }
 }
 
+#[pyfunction]
+fn __build_id__() -> &'static str {
+    env!("KVS3_BUILD_ID")
+}
+
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Engine>()?;
     m.add_class::<Completion>()?;
+    m.add_function(wrap_pyfunction!(__build_id__, m)?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kvs3_common::proto::Snapshot;
+    use kvs3_common::s3::sigv4::Credentials;
+    use kvs3_common::snapfmt::encode_snapshot_binary;
+    use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    fn offload_key(i: u8) -> Vec<u8> {
+        let mut v: Vec<u8> = (0..32).map(|j| i.wrapping_add(j as u8)).collect();
+        v.extend_from_slice(&(i as u32).to_be_bytes());
+        v
+    }
+
+    fn base_cfg() -> Value {
+        json!({
+            "endpoints": ["http://127.0.0.1:1"],
+            "bucket": "kv-test-bucket",
+            "region": "us-east-1",
+            "catalog_url": "http://127.0.0.1:2",
+            "catalog_meta_bucket": "kvcat-meta",
+            "startup_probe": "warn",
+            "instance_id": "inst-1",
+            "namespace": {
+                "model_fp": "aa",
+                "hash_algo": "sha256_cbor",
+                "weights_epoch": "static"
+            },
+            "io": {
+                "threads": 1,
+                "max_inflight_reads": 4,
+                "max_inflight_puts": 2,
+                "get_timeout_ms": 200,
+                "put_timeout_ms": 300,
+                "link_bytes_per_s": 1_000_000,
+                "fleet_size": 1
+            },
+            "breaker": {"error_rate": 0.05, "p99_s": 2.0, "open_s": 30.0},
+            "write_policy": {
+                "static_rate_bytes_s": 1000,
+                "max_pending_bytes": 1_000_000,
+                "write_burst_bytes": 1_000_000
+            },
+            "row_bytes": 8,
+            "tokens_per_chunk": 1,
+            "tp_size": 1
+        })
+    }
+
+    fn make_engine_v(cfg: Value) -> Engine {
+        let we = cfg["namespace"]["weights_epoch"]
+            .as_str()
+            .unwrap_or("static");
+        let ns = json!({
+            "ns_id": "ns-placeholder",
+            "fields": {
+                "model_fp": "aa",
+                "hash_algo": "sha256_cbor",
+                "weights_epoch": we
+            }
+        });
+        Engine::new(&cfg.to_string(), &ns.to_string(), 8).unwrap()
+    }
+
+    fn make_engine() -> Engine {
+        make_engine_v(base_cfg())
+    }
+
+    fn make_put_job(inner: &Arc<EngineInner>, keys: Vec<Vec<u8>>) -> PutJob {
+        let n = keys.len();
+        let now = Instant::now();
+        PutJob {
+            job_id: 11,
+            slots: (0..n as i32).collect(),
+            keys,
+            meta: (0..n)
+                .map(|i| PutMetaItem {
+                    key: String::new(),
+                    pos: i as u32,
+                    parent: "-".into(),
+                    class: "auto".into(),
+                })
+                .collect(),
+            ns_id: inner.current_ns_id(),
+            deadline: now + Duration::from_secs(1),
+            submitted: now,
+        }
+    }
+
+    fn make_get_job(inner: &Arc<EngineInner>, keys: Vec<Vec<u8>>) -> GetJob {
+        let n = keys.len();
+        let now = Instant::now();
+        GetJob {
+            job_id: 5,
+            slots: (0..n as i32).collect(),
+            keys,
+            pos: (0..n as u32).collect(),
+            parents: vec![Vec::new(); n],
+            deadline: now + Duration::from_secs(5),
+            submitted: now,
+            remaining_bytes: (n * inner.row_bytes) as f64,
+        }
+    }
+
+    #[derive(Clone)]
+    struct ReqRecord {
+        method: String,
+        path: String,
+        body: Vec<u8>,
+    }
+
+    async fn read_http_request(s: &mut TcpStream) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let mut need: Option<usize> = None;
+        loop {
+            let n: usize = s.read(&mut tmp).await.unwrap_or_default();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if need.is_none() {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&buf[..pos]);
+                    let cl = head
+                        .lines()
+                        .find_map(|l| {
+                            let lower = l.to_ascii_lowercase();
+                            lower
+                                .split_once(':')
+                                .filter(|(k, _)| k.trim() == "content-length")
+                                .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    need = Some(pos + 4 + cl);
+                }
+            }
+            if let Some(total) = need {
+                if buf.len() >= total {
+                    break;
+                }
+            }
+            if buf.len() > 2_000_000 {
+                break;
+            }
+        }
+        buf
+    }
+
+    async fn spawn_http_server<F>(handler: F) -> (String, Arc<Mutex<Vec<ReqRecord>>>)
+    where
+        F: Fn(&ReqRecord) -> (u16, Vec<u8>) + Send + Sync + 'static,
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        let handler = Arc::new(handler);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let handler = handler.clone();
+                let seen = seen2.clone();
+                tokio::spawn(async move {
+                    let bytes = read_http_request(&mut s).await;
+                    let text = String::from_utf8_lossy(&bytes);
+                    let first = text.lines().next().unwrap_or("");
+                    let mut parts = first.split(' ');
+                    let method = parts.next().unwrap_or("").to_string();
+                    let path = parts.next().unwrap_or("").to_string();
+                    let body_len = bytes
+                        .windows(4)
+                        .position(|w| w == b"\r\n\r\n")
+                        .map(|p| p + 4)
+                        .unwrap_or(bytes.len());
+                    let body = bytes[body_len.min(bytes.len())..].to_vec();
+                    let rec = ReqRecord { method, path, body };
+                    seen.lock().unwrap().push(rec.clone());
+                    let (status, resp) = handler(&rec);
+                    let reason = match status {
+                        200 => "OK",
+                        404 => "Not Found",
+                        409 => "Conflict",
+                        410 => "Gone",
+                        500 => "Internal Server Error",
+                        _ => "Status",
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        resp.len()
+                    );
+                    let _ = s.write_all(head.as_bytes()).await;
+                    let _ = s.write_all(&resp).await;
+                });
+            }
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    fn ns_from_path(path: &str, marker: &str) -> String {
+        // /v1/ns/<ns>/<marker>
+        let parts: Vec<&str> = path.split('/').collect();
+        if parts.len() >= 5 && parts[4] == marker {
+            parts.get(3).unwrap_or(&"").to_string()
+        } else {
+            String::new()
+        }
+    }
+
+    fn s3_creds() -> Credentials {
+        Credentials {
+            access_key_id: "ak".into(),
+            secret_access_key: "sk".into(),
+            session_token: None,
+        }
+    }
+
+    async fn spawn_hanging_server() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[test]
+    fn s3_http_config_uses_io_limits() {
+        let cfg = EngineConfig::parse(&base_cfg().to_string(), 8).unwrap();
+        let hc = s3_http_config(&cfg);
+        assert!(hc.max_idle_per_host >= cfg.io.max_inflight_reads + cfg.io.max_inflight_puts);
+        assert!(hc.max_idle_per_host >= 6);
+        assert_eq!(hc.max_hosts, hc.max_idle_per_host);
+        assert!(hc.read_timeout >= Duration::from_millis(100));
+        assert_eq!(
+            hc.read_timeout,
+            Duration::from_millis(cfg.io.get_timeout_ms)
+        );
+        assert_eq!(
+            hc.write_timeout,
+            Duration::from_millis(cfg.io.put_timeout_ms)
+        );
+        assert!(hc.connect_timeout <= Duration::from_secs(3));
+        assert!(hc.keepalive);
+        // io.connections is respected when it exceeds the inflight need.
+        let mut cfg2 = cfg.clone();
+        cfg2.io.connections = 64;
+        let hc2 = s3_http_config(&cfg2);
+        assert_eq!(hc2.max_idle_per_host, 64);
+        // ...but never smaller than max_inflight_reads + max_inflight_puts.
+        let mut cfg3 = cfg.clone();
+        cfg3.io.connections = 1;
+        cfg3.io.max_inflight_reads = 32;
+        cfg3.io.max_inflight_puts = 3;
+        let hc3 = s3_http_config(&cfg3);
+        assert_eq!(hc3.max_idle_per_host, 35);
+    }
+
+    #[tokio::test]
+    async fn store_timeout_is_transient_and_counts_into_breakers() {
+        let hang = spawn_hanging_server().await;
+        let (kv_url, _seen) = spawn_http_server(|req| {
+            if req.path.contains("/claim") {
+                (200, br#"{"results":["granted"]}"#.to_vec())
+            } else {
+                (404, b"{}".to_vec())
+            }
+        })
+        .await;
+        // GET timeout -> FAIL_TRANSIENT + read breaker error.
+        let mut cfg = base_cfg();
+        cfg["io"]["get_timeout_ms"] = json!(100);
+        cfg["io"]["put_timeout_ms"] = json!(200);
+        let engine = make_engine_v(cfg);
+        let inner = engine.inner.clone();
+        inner.ready.store(true, Ordering::SeqCst);
+        let hc = s3_http_config(&inner.cfg);
+        inner.control.lock().unwrap().s3 = Some(Arc::new(S3Store::with_http_config(
+            vec![hang.clone()],
+            "kv-test-bucket",
+            "us-east-1",
+            s3_creds(),
+            hc,
+        )));
+        let mut buf = vec![0u8; 8];
+        let region = Arc::new(unsafe { SlotRegion::new(buf.as_mut_ptr(), 1, 8) });
+        *inner.slot_region.write().unwrap() = Some(region);
+        let job = make_get_job(&inner, vec![offload_key(1)]);
+        let comp = get::run_get_job(inner.clone(), job).await;
+        assert_eq!(comp.failures, vec![FAIL_TRANSIENT]);
+        let now_s = mono_now_ms() as f64 / 1000.0;
+        assert!(inner.breaker.lock().unwrap().window_counts(now_s).1 >= 1);
+
+        // PUT timeout -> transient failure and write breaker error.
+        let engine2 = make_engine_v({
+            let mut c = base_cfg();
+            c["io"]["get_timeout_ms"] = json!(100);
+            c["io"]["put_timeout_ms"] = json!(250);
+            c
+        });
+        let inner2 = engine2.inner.clone();
+        inner2.ready.store(true, Ordering::SeqCst);
+        let hc2 = s3_http_config(&inner2.cfg);
+        {
+            let mut c = inner2.control.lock().unwrap();
+            c.kvcat = Some(Arc::new(KvcatClient::new(&kv_url, None)));
+            c.s3 = Some(Arc::new(S3Store::with_http_config(
+                vec![hang],
+                "kv-test-bucket",
+                "us-east-1",
+                s3_creds(),
+                hc2,
+            )));
+        }
+        let mut buf2 = vec![0u8; 8];
+        let region2 = Arc::new(unsafe { SlotRegion::new(buf2.as_mut_ptr(), 1, 8) });
+        *inner2.slot_region.write().unwrap() = Some(region2);
+        let job2 = make_put_job(&inner2, vec![offload_key(1)]);
+        let comp2 = put::run_put_job(inner2.clone(), job2).await;
+        assert!(
+            comp2.failures == vec![FAIL_TRANSIENT] || comp2.failures == vec![FAIL_CANCELLED],
+            "unexpected {:?}",
+            comp2.failures
+        );
+        let now_s2 = mono_now_ms() as f64 / 1000.0;
+        assert!(inner2.write_breaker.lock().unwrap().window_counts(now_s2).1 >= 1);
+    }
+
+    #[test]
+    fn build_id_is_exported() {
+        let id = __build_id__();
+        assert!(!id.is_empty());
+        assert_ne!(id, "unknown");
+    }
+
+    #[test]
+    fn packed_offsets_validation() {
+        assert_eq!(validate_packed_offsets(6, &[0, 2, 6]).unwrap(), 2);
+        assert_eq!(validate_packed_offsets(0, &[0]).unwrap(), 0);
+        assert!(validate_packed_offsets(6, &[]).is_err());
+        assert!(validate_packed_offsets(6, &[1, 6]).is_err());
+        assert!(validate_packed_offsets(6, &[0, 5, 4, 6]).is_err());
+        assert!(validate_packed_offsets(6, &[0, 5]).is_err());
+        assert!(validate_packed_offsets(6, &[0, 7]).is_err());
+    }
+
+    #[test]
+    fn packed_presence_flags_and_contiguous() {
+        let k0 = offload_key(1);
+        let k1 = offload_key(2);
+        let k2 = offload_key(3);
+        let kid0 = key_id_string(&k0).unwrap();
+        let kid1 = key_id_string(&k1).unwrap();
+        let kid2 = key_id_string(&k2).unwrap();
+        let mut p = Presence::new();
+        p.apply_add(&kid0, 1);
+        p.mark_absent(&kid1, 2, 10);
+        let mut blob = k0.clone();
+        blob.extend_from_slice(&k1);
+        let off2 = vec![0u32, k0.len() as u32, blob.len() as u32];
+        assert_eq!(
+            packed_present_flags(&p, &blob, &off2, 20, false).unwrap(),
+            vec![1, 0]
+        );
+        assert_eq!(
+            packed_present_flags(&p, &blob, &off2, 20, true).unwrap(),
+            vec![1, 0]
+        );
+        assert_eq!(
+            packed_absent_flags(&p, &blob, &off2, 20).unwrap(),
+            vec![0, 1]
+        );
+        // pending write counts only for write-side queries.
+        p.add_pending_write(&kid1);
+        assert_eq!(
+            packed_present_flags(&p, &blob, &off2, 20, false).unwrap(),
+            vec![1, 0]
+        );
+        assert_eq!(
+            packed_present_flags(&p, &blob, &off2, 20, true).unwrap(),
+            vec![1, 1]
+        );
+        assert_eq!(
+            packed_contiguous_present(&p, &blob, &off2, 0, 20).unwrap(),
+            1
+        );
+        assert_eq!(
+            packed_contiguous_present(&p, &blob, &off2, 1, 20).unwrap(),
+            0
+        );
+        // Three keys contiguous from 0.
+        let mut blob3 = blob.clone();
+        blob3.extend_from_slice(&k2);
+        let off3 = vec![
+            0u32,
+            k0.len() as u32,
+            (k0.len() + k1.len()) as u32,
+            blob3.len() as u32,
+        ];
+        p.apply_add(&kid1, 3);
+        p.apply_add(&kid2, 4);
+        assert_eq!(
+            packed_contiguous_present(&p, &blob3, &off3, 0, 20).unwrap(),
+            3
+        );
+        // Invalid offsets return Err (mapped to PyValueError at FFI).
+        assert!(packed_present_flags(&p, &blob3, &off3[..2], 20, false).is_err());
+        assert!(packed_absent_flags(&p, &blob3, &[0, 999], 20).is_err());
+        assert!(packed_contiguous_present(&p, &blob3, &[1, 2], 0, 20).is_err());
+        // Existing single-key APIs still work with stack formatting.
+        let engine = make_engine();
+        {
+            let mut pr = engine.inner.presence.write().unwrap();
+            pr.apply_add(&kid0, 1);
+        }
+        assert!(engine.maybe_present(&k0));
+        assert!(engine.maybe_present_for_write(&k0));
+        assert!(!engine.is_absent(&k0));
+        engine.mark_absent(vec![k0.clone()]);
+        assert!(engine.is_absent(&k0));
+        engine.note_frontier(vec![k0.clone()], "req");
+        assert_eq!(
+            engine
+                .inner
+                .control
+                .lock()
+                .unwrap()
+                .report_buf
+                .frontier
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn can_switch_requires_drain_after_new_epoch_and_version_confirmation() {
+        // Drained at epoch 1, target epoch 2: unrelated sleep+reset+bump must
+        // not switch (R2-28).
+        let drained_old = Some((1u64, "g1".to_string()));
+        assert!(!can_switch_to_target(2, "g2", &drained_old, false, true));
+        let drained_new = Some((2u64, "g2".to_string()));
+        assert!(can_switch_to_target(2, "g2", &drained_new, false, true));
+        // Generation mismatch on the same epoch is not a match.
+        assert!(!can_switch_to_target(2, "g3", &drained_new, false, true));
+        // With weights_version_file configured, version must confirm.
+        let some = Some((1u64, "g1".to_string()));
+        assert!(!can_switch_to_target(2, "g2", &some, true, false));
+        assert!(can_switch_to_target(2, "g2", &some, true, true));
+        assert!(!can_switch_to_target(2, "g2", &None, true, true));
+    }
+
+    #[test]
+    fn fence_records_observed_epoch_and_is_not_sticky() {
+        let mut cfg = base_cfg();
+        cfg["namespace"]["weights_epoch"] = json!("fenced");
+        let engine = make_engine_v(cfg);
+        {
+            let mut c = engine.inner.control.lock().unwrap();
+            c.observed_epoch = 1;
+            c.observed_generation = "g1".into();
+            c.local_epoch = 1;
+            c.local_generation = "g1".into();
+            c.fenced = true;
+        }
+        engine.fence();
+        {
+            let c = engine.inner.control.lock().unwrap();
+            assert!(c.fenced);
+            assert_eq!(c.drained_for, Some((1, "g1".to_string())));
+            assert_eq!(c.drain_counter, 1);
+        }
+        // New epoch observed after the drain is not permitted yet.
+        let c = engine.inner.control.lock().unwrap();
+        assert!(!can_switch_to_target(2, "g2", &c.drained_for, false, true));
+        drop(c);
+        engine.fence_for_epoch(2, Some("g2"));
+        {
+            let c = engine.inner.control.lock().unwrap();
+            assert_eq!(c.drained_for, Some((2, "g2".to_string())));
+            assert!(can_switch_to_target(2, "g2", &c.drained_for, false, true));
+        }
+        assert_eq!(engine.observed_epoch(), (2, "g2".to_string()));
+    }
+
+    #[test]
+    fn stats_map_exports_operator_gauges() {
+        let engine = make_engine();
+        let stats = engine.inner.stats_map();
+        for key in [
+            "breaker_state",
+            "breaker_write_state",
+            "fenced",
+            "miss_only",
+            "none_hash_mismatch",
+            "read_enabled",
+            "write_enabled",
+            "ready",
+            "mac_enabled",
+            "config_error",
+            "switch_pending",
+            "switch_attempts",
+            "frontier_counts_len",
+            "pending_publishes_len",
+            "pending_releases_len",
+            "report_buf_access_len",
+            "report_buf_absent_len",
+            "report_buf_corrupt_len",
+            "report_buf_frontier_len",
+            "key_cooldown",
+            "numa_bind_failures",
+            "read_demand_bytes_per_s",
+            "queued_read_bytes",
+        ] {
+            assert!(stats.contains_key(key), "missing stats key {key}");
+        }
+    }
+
+    #[test]
+    fn verify_nonehash_mismatch_keeps_miss_only_and_exports_gauge() {
+        let engine = make_engine();
+        engine.verify_nonehash(b"seed-one");
+        assert!(engine.inner.nh_dirty.load(Ordering::SeqCst));
+        let fp1 = engine.inner.ns.read().unwrap().none_hash_fp().unwrap();
+        engine.verify_nonehash(b"seed-two");
+        let ctrl = engine.inner.control.lock().unwrap();
+        assert!(ctrl.none_hash_mismatch);
+        assert!(engine.inner.miss_only.load(Ordering::Relaxed));
+        drop(ctrl);
+        assert_eq!(
+            engine.inner.stats_map().get("none_hash_mismatch"),
+            Some(&1.0)
+        );
+        // Existing fingerprint was not overwritten.
+        assert_eq!(engine.inner.ns.read().unwrap().none_hash_fp().unwrap(), fp1);
+        // Empty value keeps miss_only too.
+        engine.verify_nonehash(b"");
+        assert!(engine.inner.miss_only.load(Ordering::Relaxed));
+        // Matching again clears only the mismatch flag.
+        engine.verify_nonehash(b"seed-one");
+        let ctrl = engine.inner.control.lock().unwrap();
+        assert!(!ctrl.none_hash_mismatch);
+        assert!(!engine.inner.miss_only.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn epoch_recompute_clears_old_none_hash_fp_for_reconfirmation() {
+        let mut ns = NsInfo::parse(
+            r#"{"ns_id":"old","fields":{"weights_epoch":"fenced","model_fp":"aa","none_hash_fp":"ab"}}"#,
+        )
+        .unwrap();
+        assert_eq!(ns.none_hash_fp().as_deref(), Some("ab"));
+        let new_id = ns.recompute_for_epoch_gen(4, "gen-x");
+        assert_ne!(new_id, "old");
+        assert_eq!(ns.none_hash_fp(), None);
+        assert_eq!(ns.fields["weights_epoch"], json!("fenced:4"));
+        assert_eq!(ns.fields["kvcat_generation"], json!("gen-x"));
+        assert!(engine_epoch_field_ok(&ns));
+    }
+
+    fn engine_epoch_field_ok(ns: &NsInfo) -> bool {
+        ns.fields["weights_epoch"] == json!("fenced:4")
+    }
+
+    #[tokio::test]
+    async fn expire_queued_cancels_and_releases_accounting() {
+        let engine = make_engine();
+        let inner = engine.inner.clone();
+        let k = offload_key(1);
+        let kid = key_id_string(&k).unwrap();
+        {
+            let mut p = inner.presence.write().unwrap();
+            p.add_pending_write(&kid);
+        }
+        inner.budget.lock().unwrap().inflight_write_bytes = 8;
+        let mut put = make_put_job(&inner, vec![k.clone()]);
+        put.deadline = Instant::now() - Duration::from_millis(1);
+        let mut get = make_get_job(&inner, vec![k]);
+        get.deadline = Instant::now() - Duration::from_millis(1);
+        {
+            let mut q = inner.queue.lock().unwrap();
+            q.puts.push_back(put);
+            q.reads.push(get);
+        }
+        let n = expire_queued(&inner, Instant::now());
+        assert_eq!(n, 2);
+        assert_eq!(inner.budget.lock().unwrap().inflight_write_bytes, 0);
+        assert!(!inner
+            .presence
+            .read()
+            .unwrap()
+            .maybe_present_for_write(&kid, 0));
+        let comps: Vec<Completion> = engine.poll();
+        assert_eq!(comps.len(), 2);
+        for c in &comps {
+            assert!(!c.ok.iter().any(|b| *b));
+            assert!(c.failures.iter().all(|f| *f == FAIL_CANCELLED));
+            // I-2: finished_at is monotonic seconds from process start.
+            assert!(c.finished_at < 10_000.0, "finished_at={}", c.finished_at);
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatcher_selects_multiple_read_jobs_and_aged_writes() {
+        let engine = make_engine();
+        let inner = engine.inner.clone();
+        {
+            let mut q = inner.queue.lock().unwrap();
+            for i in 0..4u8 {
+                let mut j = make_get_job(&inner, vec![offload_key(i + 1)]);
+                j.remaining_bytes = 128.0 * 8.0;
+                q.reads.push(j);
+            }
+        }
+        let now = Instant::now();
+        // Four read jobs can all be dispatched concurrently (no job-level cap).
+        for _ in 0..4 {
+            let next = {
+                let mut q = inner.queue.lock().unwrap();
+                select_next_job(&inner, &mut q, now, true, true, true)
+            };
+            assert!(matches!(next, Some(Ok(_))));
+        }
+        assert_eq!(inner.queue.lock().unwrap().active_reads, 4);
+        // Fresh PUT yields to queued reads; aged PUT starts even with reads.
+        let put = make_put_job(&inner, vec![offload_key(9)]);
+        let mut read = make_get_job(&inner, vec![offload_key(10)]);
+        read.remaining_bytes = 8.0;
+        {
+            let mut q = inner.queue.lock().unwrap();
+            q.puts.push_back(put);
+            q.reads.push(read);
+        }
+        let next = {
+            let mut q = inner.queue.lock().unwrap();
+            select_next_job(&inner, &mut q, Instant::now(), true, true, true)
+        };
+        assert!(
+            matches!(next, Some(Ok(_))),
+            "fresh put must not starve reads"
+        );
+        {
+            let mut q = inner.queue.lock().unwrap();
+            q.puts.front_mut().unwrap().submitted = Instant::now() - Duration::from_secs(2);
+            let aged = select_next_job(&inner, &mut q, Instant::now(), true, true, true);
+            assert!(matches!(aged, Some(Err(_))), "aged put should start");
+        }
+        // Fresh read is still selected when write_gate is false.
+        {
+            let mut q = inner.queue.lock().unwrap();
+            let mut read2 = make_get_job(&inner, vec![offload_key(11)]);
+            read2.remaining_bytes = 8.0;
+            q.reads.push(read2);
+            let next = select_next_job(&inner, &mut q, Instant::now(), true, true, false);
+            assert!(matches!(next, Some(Ok(_))));
+        }
+    }
+
+    #[tokio::test]
+    async fn fail_queued_puts_skips_and_releases_budget() {
+        let engine = make_engine();
+        let inner = engine.inner.clone();
+        let k = offload_key(1);
+        let kid = key_id_string(&k).unwrap();
+        {
+            let mut p = inner.presence.write().unwrap();
+            p.add_pending_write(&kid);
+        }
+        inner.budget.lock().unwrap().inflight_write_bytes = 8;
+        {
+            let mut q = inner.queue.lock().unwrap();
+            q.puts.push_back(make_put_job(&inner, vec![k]));
+        }
+        assert_eq!(fail_queued_puts(&inner, FAIL_SKIPPED), 1);
+        assert_eq!(inner.budget.lock().unwrap().inflight_write_bytes, 0);
+        assert!(!inner
+            .presence
+            .read()
+            .unwrap()
+            .maybe_present_for_write(&kid, 0));
+        let comps = engine.poll();
+        assert_eq!(comps.len(), 1);
+        assert!(comps[0].failures.iter().all(|f| *f == FAIL_SKIPPED));
+        // Write gate is false until the engine is ready.
+        assert!(!inner.write_gate_ready());
+    }
+
+    #[tokio::test]
+    async fn run_get_job_stops_on_breaker_open_and_first_failure() {
+        let mut cfg = base_cfg();
+        cfg["io"]["max_inflight_reads"] = json!(1);
+        let engine = make_engine_v(cfg.clone());
+        let inner = engine.inner.clone();
+        inner
+            .breaker
+            .lock()
+            .unwrap()
+            .open(mono_now_ms() as f64 / 1000.0);
+        let job = make_get_job(&inner, vec![offload_key(1), offload_key(2), offload_key(3)]);
+        let comp = get::run_get_job(inner.clone(), job).await;
+        assert!(comp.failures.iter().all(|f| *f == FAIL_CANCELLED));
+
+        let engine2 = make_engine_v(cfg);
+        let inner2 = engine2.inner.clone();
+        let job2 = make_get_job(
+            &inner2,
+            vec![offload_key(1), offload_key(2), offload_key(3)],
+        );
+        let comp2 = get::run_get_job(inner2.clone(), job2).await;
+        // No slot region: first item fails locally, remaining items are never issued.
+        assert_eq!(comp2.failures[0], FAIL_LOCAL);
+        assert!(comp2.failures[1..].iter().all(|f| *f == FAIL_CANCELLED));
+        assert_eq!(comp2.bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn run_put_job_write_not_ready_skips_and_cancel_counts_write_breaker() {
+        let engine = make_engine();
+        let inner = engine.inner.clone();
+        let job = make_put_job(&inner, vec![offload_key(1)]);
+        let comp = put::run_put_job(inner.clone(), job).await;
+        assert_eq!(comp.failures, vec![FAIL_SKIPPED]);
+        let now_s = mono_now_ms() as f64 / 1000.0;
+        assert_eq!(
+            inner.write_breaker.lock().unwrap().window_counts(now_s).1,
+            0
+        );
+
+        let engine2 = make_engine();
+        let inner2 = engine2.inner.clone();
+        inner2.ready.store(true, Ordering::SeqCst);
+        inner2.closed.store(true, Ordering::SeqCst);
+        let job2 = make_put_job(&inner2, vec![offload_key(1)]);
+        let comp2 = put::run_put_job(inner2.clone(), job2).await;
+        assert_eq!(comp2.failures, vec![FAIL_CANCELLED]);
+        let now_s = mono_now_ms() as f64 / 1000.0;
+        assert!(inner2.write_breaker.lock().unwrap().window_counts(now_s).1 >= 1);
+    }
+
+    #[tokio::test]
+    async fn run_put_job_claim_busy_tombstoned_skips_and_granted_releases() {
+        let (url, _seen) = spawn_http_server(|req| {
+            if req.path.contains("/claim") {
+                (
+                    200,
+                    br#"{"results":["busy","tombstoned","granted"]}"#.to_vec(),
+                )
+            } else {
+                (404, b"{}".to_vec())
+            }
+        })
+        .await;
+        let engine = make_engine();
+        let inner = engine.inner.clone();
+        inner.ready.store(true, Ordering::SeqCst);
+        inner.control.lock().unwrap().kvcat = Some(Arc::new(KvcatClient::new(&url, None)));
+        let keys = vec![offload_key(1), offload_key(2), offload_key(3)];
+        let job = make_put_job(&inner, keys);
+        let comp = put::run_put_job(inner.clone(), job).await;
+        assert_eq!(comp.failures[0], FAIL_SKIPPED);
+        assert_eq!(comp.failures[1], FAIL_SKIPPED);
+        // Granted key had no slot region -> FAIL_LOCAL and must be queued for release.
+        assert_eq!(comp.failures[2], FAIL_LOCAL);
+        let now_s = mono_now_ms() as f64 / 1000.0;
+        assert_eq!(
+            inner.write_breaker.lock().unwrap().window_counts(now_s).1,
+            0
+        );
+        let pending = inner.control.lock().unwrap().pending_releases.len();
+        assert_eq!(pending, 1);
+    }
+
+    #[tokio::test]
+    async fn run_put_job_claim_unavailable_skipped_with_best_effort_release() {
+        let engine = make_engine();
+        let inner = engine.inner.clone();
+        inner.ready.store(true, Ordering::SeqCst);
+        inner.control.lock().unwrap().kvcat =
+            Some(Arc::new(KvcatClient::new("http://127.0.0.1:1", None)));
+        let keys = vec![offload_key(1), offload_key(2)];
+        let job = make_put_job(&inner, keys);
+        let comp = put::run_put_job(inner.clone(), job).await;
+        assert!(comp.failures.iter().all(|f| *f == FAIL_SKIPPED));
+        assert_eq!(inner.control.lock().unwrap().pending_releases.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn run_put_job_success_completes_before_async_publish() {
+        let (kv_url, _kvseen) = spawn_http_server(|req| {
+            if req.path.contains("/claim") {
+                (200, br#"{"results":["granted"]}"#.to_vec())
+            } else {
+                (404, b"{}".to_vec())
+            }
+        })
+        .await;
+        let (s3_url, s3seen) = spawn_http_server(|req| {
+            if req.method == "PUT" {
+                (200, Vec::new())
+            } else {
+                (404, b"{}".to_vec())
+            }
+        })
+        .await;
+        let engine = make_engine();
+        let inner = engine.inner.clone();
+        inner.ready.store(true, Ordering::SeqCst);
+        {
+            let mut c = inner.control.lock().unwrap();
+            c.kvcat = Some(Arc::new(KvcatClient::new(&kv_url, None)));
+            c.s3 = Some(Arc::new(S3Store::new(
+                vec![s3_url],
+                "kv-test-bucket",
+                "us-east-1",
+                s3_creds(),
+            )));
+        }
+        let mut buf = vec![0u8; 8];
+        let region = Arc::new(unsafe { SlotRegion::new(buf.as_mut_ptr(), 1, 8) });
+        *inner.slot_region.write().unwrap() = Some(region);
+        let job = make_put_job(&inner, vec![offload_key(1)]);
+        let comp = put::run_put_job(inner.clone(), job).await;
+        assert_eq!(comp.failures, vec![FAIL_OK]);
+        assert_eq!(comp.bytes, 8);
+        // The job returns its completion to the dispatcher (the sole pusher,
+        // preventing duplicate completions) while publish is deferred and
+        // queued for the background publish loop.
+        assert!(engine.poll().is_empty());
+        assert_eq!(inner.control.lock().unwrap().pending_publishes.len(), 1);
+        assert!(s3seen.lock().unwrap().iter().any(|r| r.method == "PUT"));
+    }
+
+    #[tokio::test]
+    async fn s3_startup_probe_warn_vs_fail_and_config_error() {
+        let (url, _seen) =
+            spawn_http_server(|_req| (403, b"<Error><Code>AccessDenied</Code></Error>".to_vec()))
+                .await;
+        let mut cfg = base_cfg();
+        cfg["startup_probe"] = json!("warn");
+        let engine = make_engine_v(cfg);
+        let inner = engine.inner.clone();
+        let s3 = Arc::new(S3Store::new(
+            vec![url.clone()],
+            "kv-test-bucket",
+            "us-east-1",
+            s3_creds(),
+        ));
+        assert!(run_startup_probe(&inner, &s3).await.is_ok());
+        assert!(inner.metrics.config_error_count() >= 1);
+
+        let (url2, _seen2) =
+            spawn_http_server(|_req| (403, b"<Error><Code>AccessDenied</Code></Error>".to_vec()))
+                .await;
+        let mut cfg2 = base_cfg();
+        cfg2["startup_probe"] = json!("fail");
+        let engine2 = make_engine_v(cfg2);
+        let inner2 = engine2.inner.clone();
+        let s3b = Arc::new(S3Store::new(
+            vec![url2],
+            "kv-test-bucket",
+            "us-east-1",
+            s3_creds(),
+        ));
+        assert!(run_startup_probe(&inner2, &s3b).await.is_err());
+    }
+
+    #[test]
+    fn mac_key_file_validation_and_stats_gauge() {
+        let base = std::path::PathBuf::from("/tmp/opencode");
+        let _ = std::fs::create_dir_all(&base);
+        let path = base.join(format!("kvs3-mac-{}.key", std::process::id()));
+        std::fs::write(
+            &path,
+            "secret-mac
+",
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut cfg = base_cfg();
+        cfg["mac_key_file"] = json!(path.to_string_lossy());
+        let engine = make_engine_v(cfg.clone());
+        assert_eq!(engine.inner.stats_map().get("mac_enabled"), Some(&1.0));
+        assert_eq!(
+            engine.inner.control.lock().unwrap().mac_key.as_deref(),
+            Some(b"secret-mac".as_slice())
+        );
+        // Invalid permissions rejected (no silent fallback).
+        let parsed = EngineConfig::parse(&cfg.to_string(), 8).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(load_mac_key(&parsed).is_err());
+        // Empty file rejected.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(&path, "   ").unwrap();
+        assert!(load_mac_key(&parsed).is_err());
+        // Missing file rejected.
+        let _ = std::fs::remove_file(&path);
+        assert!(load_mac_key(&parsed).is_err());
+        // Non-file rejected.
+        let dir = base.join(format!("kvs3-macdir-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut cfg_dir = cfg.clone();
+        cfg_dir["mac_key_file"] = json!(dir.to_string_lossy());
+        let parsed_dir = EngineConfig::parse(&cfg_dir.to_string(), 8).unwrap();
+        assert!(load_mac_key(&parsed_dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn credentials_file_reloads_from_disk() {
+        let base = std::path::PathBuf::from("/tmp/opencode");
+        let _ = std::fs::create_dir_all(&base);
+        let path = base.join(format!("kvs3-creds-{}.json", std::process::id()));
+        std::fs::write(
+            &path,
+            r#"{"access_key_id":"ak1","secret_access_key":"sk1","session_token":null}"#,
+        )
+        .unwrap();
+        let mut c = base_cfg();
+        c["credentials_file"] = json!(path.to_string_lossy());
+        let engine = make_engine_v(c);
+        let inner = engine.inner.clone();
+        let creds1 = load_credentials(&inner.cfg).unwrap();
+        assert_eq!(creds1.access_key_id, "ak1");
+        std::fs::write(
+            &path,
+            r#"{"access_key_id":"ak2","secret_access_key":"sk2","session_token":"tok"}"#,
+        )
+        .unwrap();
+        let creds2 = load_credentials(&inner.cfg).unwrap();
+        assert_eq!(creds2.access_key_id, "ak2");
+        assert_eq!(creds2.session_token.as_deref(), Some("tok"));
+        let s3 = refresh_s3_credentials(&inner).unwrap();
+        assert!(Arc::ptr_eq(
+            &s3,
+            inner.control.lock().unwrap().s3.as_ref().unwrap()
+        ));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn apply_decoded_snapshot_builds_fuse16_filter() {
+        let engine = make_engine();
+        let inner = engine.inner.clone();
+        let k = offload_key(7);
+        let kid = key_id_string(&k).unwrap();
+        let filter = Fuse16::build(&[kid.as_bytes().to_vec()]).unwrap();
+        let snap = Snapshot {
+            ns: inner.current_ns_id(),
+            seq: 42,
+            keys: 1,
+            filter: Some(filter.to_snapshot()),
+            built_at_ms: 0,
+        };
+        let bin = encode_snapshot_binary(&snap).unwrap();
+        let decoded = kvs3_common::snapfmt::decode_snapshot_bytes(&bin).unwrap();
+        inner.apply_decoded_snapshot(&decoded).unwrap();
+        assert_eq!(inner.control.lock().unwrap().seq, 42);
+        assert!(engine.maybe_present(&k));
+        // Legacy JSON snapshot path still works too.
+        let snap2 = Snapshot {
+            ns: inner.current_ns_id(),
+            seq: 43,
+            keys: 0,
+            filter: None,
+            built_at_ms: 0,
+        };
+        inner.apply_snapshot(&snap2);
+        assert_eq!(inner.control.lock().unwrap().seq, 43);
+        assert!(!engine.maybe_present(&k));
+    }
+
+    #[tokio::test]
+    async fn fetch_snapshot_prefers_kvcat_then_new_s3_partition() {
+        let ns_id = "ns-placeholder";
+        let k = offload_key(3);
+        let kid = key_id_string(&k).unwrap();
+        let filter = Fuse16::build(&[kid.as_bytes().to_vec()]).unwrap();
+        let snap = Snapshot {
+            ns: ns_id.into(),
+            seq: 9,
+            keys: 1,
+            filter: Some(filter.to_snapshot()),
+            built_at_ms: 0,
+        };
+        let bin = encode_snapshot_binary(&snap).unwrap();
+        let (kv_url, _kvseen) = spawn_http_server(|_| (404, b"{\"error\":\"no\"}".to_vec())).await;
+        let new_partition = format!("kvcat-meta/kv-test-bucket/{ns_id}/snap-latest");
+        let bin2 = bin.clone();
+        let partition2 = new_partition.clone();
+        let (s3_url, s3seen) = spawn_http_server(move |req| {
+            if req.path.contains(&partition2) {
+                (200, bin2.clone())
+            } else {
+                (404, b"{}".to_vec())
+            }
+        })
+        .await;
+        let engine = make_engine();
+        let inner = engine.inner.clone();
+        let kvcat = Arc::new(KvcatClient::new(&kv_url, None));
+        let s3 = Arc::new(S3Store::new(
+            vec![s3_url],
+            &inner.cfg.catalog_meta_bucket,
+            "us-east-1",
+            s3_creds(),
+        ));
+        let decoded = fetch_snapshot(&inner, &kvcat, &s3, ns_id, true)
+            .await
+            .unwrap();
+        assert_eq!(decoded.seq, 9);
+        inner.apply_decoded_snapshot(&decoded).unwrap();
+        assert!(engine.maybe_present(&k));
+        let seen = s3seen.lock().unwrap();
+        assert!(!seen.is_empty());
+        // New bucket-partitioned key is attempted first.
+        assert!(seen[0].path.contains(&new_partition));
+    }
+
+    #[tokio::test]
+    async fn initial_init_fenced_and_drain_fence_preservation() {
+        // Fenced init: fetches epoch+generation, recomputes ns, clears fenced.
+        let (kv_url, seen) = spawn_http_server(|req| {
+            if req.path.starts_with("/v1/epoch") {
+                return (200, br#"{"epoch":3,"generation":"gen3"}"#.to_vec());
+            }
+            if req.path.ends_with("/snapshot") {
+                let ns = ns_from_path(&req.path, "snapshot");
+                let body =
+                    format!(r#"{{"ns":"{ns}","seq":7,"keys":0,"filter":null,"built_at_ms":0}}"#);
+                return (200, body.into_bytes());
+            }
+            if req.path.ends_with("/register") {
+                return (200, br#"{"status":"ok"}"#.to_vec());
+            }
+            (404, b"{}".to_vec())
+        })
+        .await;
+        let (s3_url, _s3seen) =
+            spawn_http_server(|_| (200, b"<ListBucketResult></ListBucketResult>".to_vec())).await;
+        let mut cfg = base_cfg();
+        cfg["catalog_url"] = json!(kv_url);
+        cfg["endpoints"] = json!([s3_url.clone()]);
+        cfg["namespace"]["weights_epoch"] = json!("fenced");
+        let engine = make_engine_v(cfg.clone());
+        let inner = engine.inner.clone();
+        inner.control.lock().unwrap().s3 = Some(Arc::new(S3Store::new(
+            vec![s3_url],
+            "kv-test-bucket",
+            "us-east-1",
+            s3_creds(),
+        )));
+        initial_init(&inner).await.unwrap();
+        assert!(inner.ready.load(Ordering::SeqCst));
+        {
+            let c = inner.control.lock().unwrap();
+            assert_eq!(c.local_epoch, 3);
+            assert_eq!(c.local_generation, "gen3");
+            assert!(!c.fenced);
+            assert!(c.drained_for.is_none());
+        }
+        let expected_id = {
+            let mut ns = NsInfo::parse(
+                r#"{"ns_id":"ns-placeholder","fields":{"weights_epoch":"fenced","model_fp":"aa","hash_algo":"sha256_cbor"}}"#,
+            )
+            .unwrap();
+            ns.recompute_for_epoch_gen(3, "gen3")
+        };
+        assert_eq!(inner.current_ns_id(), expected_id);
+        {
+            let seen = seen.lock().unwrap();
+            assert!(seen.iter().any(|r| r.path.ends_with("/register")
+                && String::from_utf8_lossy(&r.body).contains("\"bucket\"")));
+        }
+
+        // Drain raised during init must be preserved (R2-05).
+        let (kv_url2, _seen2) = spawn_http_server(|req| {
+            if req.path.ends_with("/snapshot") {
+                let ns = ns_from_path(&req.path, "snapshot");
+                let body =
+                    format!(r#"{{"ns":"{ns}","seq":1,"keys":0,"filter":null,"built_at_ms":0}}"#);
+                return (200, body.into_bytes());
+            }
+            if req.path.ends_with("/register") {
+                return (200, br#"{"status":"ok"}"#.to_vec());
+            }
+            (404, b"{}".to_vec())
+        })
+        .await;
+        let (s3_url2, _s3seen2) =
+            spawn_http_server(|_| (200, b"<ListBucketResult></ListBucketResult>".to_vec())).await;
+        let mut cfg2 = base_cfg();
+        cfg2["catalog_url"] = json!(kv_url2);
+        cfg2["endpoints"] = json!([s3_url2.clone()]);
+        let engine2 = make_engine_v(cfg2);
+        let inner2 = engine2.inner.clone();
+        inner2.control.lock().unwrap().s3 = Some(Arc::new(S3Store::new(
+            vec![s3_url2],
+            "kv-test-bucket",
+            "us-east-1",
+            s3_creds(),
+        )));
+        {
+            let mut c = inner2.control.lock().unwrap();
+            c.drain_counter = 1;
+            c.drained_for = Some((0, String::new()));
+        }
+        initial_init(&inner2).await.unwrap();
+        assert!(inner2.ready.load(Ordering::SeqCst));
+        assert!(inner2.control.lock().unwrap().fenced);
+    }
+
+    #[tokio::test]
+    async fn attempt_switch_two_phase_failure_keeps_old_ns_then_retries() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls2 = calls.clone();
+        let (kv_url, _seen) = spawn_http_server(move |req| {
+            if req.path.ends_with("/register") {
+                let n = calls2.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    return (500, b"{}".to_vec());
+                }
+                return (200, br#"{"status":"ok"}"#.to_vec());
+            }
+            if req.path.ends_with("/snapshot") {
+                let ns = ns_from_path(&req.path, "snapshot");
+                let body =
+                    format!(r#"{{"ns":"{ns}","seq":9,"keys":0,"filter":null,"built_at_ms":0}}"#);
+                return (200, body.into_bytes());
+            }
+            (404, b"{}".to_vec())
+        })
+        .await;
+        let mut cfg = base_cfg();
+        cfg["namespace"]["weights_epoch"] = json!("fenced");
+        let engine = make_engine_v(cfg);
+        let inner = engine.inner.clone();
+        {
+            let mut ns = inner.ns.write().unwrap();
+            ns.recompute_for_epoch_gen(1, "g1");
+        }
+        {
+            let mut c = inner.control.lock().unwrap();
+            c.local_epoch = 1;
+            c.local_generation = "g1".into();
+            c.observed_epoch = 1;
+            c.observed_generation = "g1".into();
+            c.fenced = true;
+            c.drained_for = Some((2, "g2".into()));
+            c.kvcat = Some(Arc::new(KvcatClient::new(&kv_url, None)));
+            c.s3 = Some(Arc::new(S3Store::new(
+                vec!["http://127.0.0.1:1".into()],
+                "kv-test-bucket",
+                "us-east-1",
+                s3_creds(),
+            )));
+        }
+        let old_ns = inner.current_ns_id();
+        inner.control.lock().unwrap().none_hash_mismatch = true;
+        inner.miss_only.store(true, Ordering::SeqCst);
+        // First attempt fails at register: old ns/local epoch unchanged.
+        assert!(attempt_switch(&inner, 2, "g2").await.is_err());
+        assert_eq!(inner.current_ns_id(), old_ns);
+        {
+            let c = inner.control.lock().unwrap();
+            assert_eq!(c.local_epoch, 1);
+            assert_eq!(c.local_generation, "g1");
+            assert!(c.fenced);
+        }
+        // Next attempt retries and commits atomically.
+        let keep = attempt_switch(&inner, 2, "g2").await.unwrap();
+        assert!(!keep);
+        {
+            let c = inner.control.lock().unwrap();
+            assert_eq!(c.local_epoch, 2);
+            assert_eq!(c.local_generation, "g2");
+            assert!(!c.fenced);
+            assert!(c.drained_for.is_none());
+            assert_eq!(c.seq, 9);
+            assert!(!c.none_hash_mismatch);
+        }
+        assert!(!inner.miss_only.load(Ordering::SeqCst));
+        let expected_id = {
+            let mut ns = NsInfo::parse(
+                r#"{"ns_id":"ns-placeholder","fields":{"weights_epoch":"fenced","model_fp":"aa","hash_algo":"sha256_cbor"}}"#,
+            )
+            .unwrap();
+            ns.recompute_for_epoch_gen(2, "g2")
+        };
+        assert_eq!(inner.current_ns_id(), expected_id);
+        // Previous ns is gone; new ns allows re-confirming none_hash.
+        engine.verify_nonehash(b"new-seed");
+        assert!(!engine.inner.miss_only.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn current_ns_id_returns_actual_namespace_while_fenced() {
+        let mut cfg = base_cfg();
+        cfg["namespace"]["weights_epoch"] = json!("fenced");
+        let engine = make_engine_v(cfg);
+        let inner = engine.inner.clone();
+        inner.control.lock().unwrap().fenced = true;
+        let expected = {
+            let mut ns = inner.ns.write().unwrap();
+            ns.recompute_for_epoch(7)
+        };
+        assert_eq!(inner.current_ns_id(), expected);
+        assert_ne!(inner.current_ns_id(), "ns-placeholder");
+    }
+
+    #[tokio::test]
+    async fn st1_bounds_keep_control_maps_bounded() {
+        let engine = make_engine();
+        let inner = engine.inner.clone();
+        // frontier_counts bounded to 4096.
+        for i in 0..(FRONTIER_COUNTS_CAP + 10) {
+            inner.enqueue_frontier_count(format!("k{i}"), 1);
+        }
+        assert_eq!(
+            inner.control.lock().unwrap().frontier_counts.len(),
+            FRONTIER_COUNTS_CAP
+        );
+        // pending_publishes bounded to 4096 with dropped counter.
+        let objs: Vec<ObjMeta> = (0..(PENDING_PUBLISHES_CAP + 5))
+            .map(|i| ObjMeta {
+                key: format!("k{i}"),
+                len: 8,
+                pos: 0,
+                parent: "-".into(),
+                class: "auto".into(),
+                xxh3: "00".into(),
+            })
+            .collect();
+        inner.enqueue_publishes("ns-x", objs);
+        assert_eq!(
+            inner.control.lock().unwrap().pending_publishes.len(),
+            PENDING_PUBLISHES_CAP
+        );
+        assert_eq!(inner.metrics.dropped_publishes.load(Ordering::Relaxed), 5);
+        // report_buf bounded.
+        for i in 0..(REPORT_BUF_CAP + 10) {
+            inner.queue_access(&format!("k{i}"));
+            inner.queue_absent(&format!("k{i}"), "404");
+            inner.queue_corrupt(&format!("k{i}"), "len");
+            inner.queue_frontier(format!("k{i}"), "req");
+        }
+        let c = inner.control.lock().unwrap();
+        assert_eq!(c.report_buf.access.len(), REPORT_BUF_CAP);
+        assert_eq!(c.report_buf.absent.len(), REPORT_BUF_CAP);
+        assert_eq!(c.report_buf.corrupt.len(), REPORT_BUF_CAP);
+        assert_eq!(c.report_buf.frontier.len(), REPORT_BUF_CAP);
+    }
 }

@@ -204,6 +204,28 @@ impl Fuse16 {
         })
     }
 
+    pub fn from_raw(
+        seed: u64,
+        segment_length: u32,
+        fingerprints: Vec<u16>,
+    ) -> Result<Self, FuseError> {
+        if !segment_length.is_power_of_two() || segment_length < 2 {
+            return Err(FuseError::Invalid("bad segment_length".into()));
+        }
+        let expected = 3 * segment_length as usize + 8;
+        if fingerprints.len() != expected {
+            return Err(FuseError::Invalid(format!(
+                "expected {expected} fingerprints, got {}",
+                fingerprints.len()
+            )));
+        }
+        Ok(Self {
+            seed,
+            segment_length,
+            fingerprints,
+        })
+    }
+
     pub fn approx_bytes(&self) -> usize {
         self.fingerprints.len() * 2
     }

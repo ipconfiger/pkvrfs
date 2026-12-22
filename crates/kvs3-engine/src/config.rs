@@ -18,6 +18,7 @@ pub struct NamespaceFields {
     pub model_fp: String,
     pub hash_algo: String,
     pub weights_epoch: String,
+    pub weights_version_file: Option<String>,
     pub tenant_partition: Option<String>,
     pub none_hash_fp: Option<String>,
 }
@@ -65,6 +66,9 @@ pub struct WritePolicyCfg {
     pub max_pending_bytes: u64,
     #[serde(default)]
     pub allow_unclaimed_writes: bool,
+    /// Write burst bucket capacity / allowed overdraft. 0 selects
+    /// max(static_rate * 4, 4 GiB).
+    pub write_burst_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -74,6 +78,7 @@ pub struct EngineConfig {
     pub bucket: String,
     pub region: String,
     pub credentials_file: Option<String>,
+    pub mac_key_file: Option<String>,
     pub catalog_token_file: Option<String>,
     pub catalog_meta_bucket: String,
     pub catalog_url: String,
@@ -102,6 +107,9 @@ impl EngineConfig {
         if cfg.io.max_inflight_puts == 0 {
             cfg.io.max_inflight_puts = 3;
         }
+        if cfg.io.connections == 0 {
+            cfg.io.connections = 48;
+        }
         if cfg.io.get_timeout_ms == 0 {
             cfg.io.get_timeout_ms = 5000;
         }
@@ -117,9 +125,8 @@ impl EngineConfig {
         if cfg.write_policy.static_rate_bytes_s == 0 {
             cfg.write_policy.static_rate_bytes_s = 125_000_000;
         }
-        if cfg.write_policy.max_pending_bytes == 0 {
-            cfg.write_policy.max_pending_bytes = 8_589_934_592;
-        }
+        // max_pending_bytes == 0 means "unlimited" (Python and engine agree;
+        // R2-15). Keep 0 unchanged.
         if cfg.row_bytes == 0 {
             cfg.row_bytes = row_bytes;
         }
@@ -179,15 +186,45 @@ impl NsInfo {
     }
 
     pub fn recompute_for_epoch(&mut self, epoch: u64) -> String {
+        self.recompute_for_epoch_gen(epoch, "")
+    }
+
+    /// Recompute the fenced namespace id for a (epoch, kvcat generation) pair.
+    /// The old none_hash_fp is dropped so a new epoch/generation can re-confirm
+    /// it (R2-06: mismatch must not be silently carried across generations).
+    pub fn recompute_for_epoch_gen(&mut self, epoch: u64, generation: &str) -> String {
         if let Some(obj) = self.fields.as_object_mut() {
             obj.insert(
                 "weights_epoch".to_string(),
                 Value::String(format!("fenced:{epoch}")),
             );
+            if generation.is_empty() {
+                obj.remove("kvcat_generation");
+            } else {
+                obj.insert(
+                    "kvcat_generation".to_string(),
+                    Value::String(generation.to_string()),
+                );
+            }
+            obj.remove("none_hash_fp");
         }
         let new_id = kvs3_common::ns::ns_id_from_fields(&self.fields);
         self.ns_id = new_id.clone();
         new_id
+    }
+
+    pub fn clear_none_hash_fp(&mut self) -> bool {
+        match self.fields.as_object_mut() {
+            Some(obj) => obj.remove("none_hash_fp").is_some(),
+            None => false,
+        }
+    }
+
+    pub fn weights_version_file(&self) -> Option<&str> {
+        self.fields
+            .get("weights_version_file")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
     }
 }
 
@@ -207,7 +244,7 @@ mod tests {
         assert_eq!(cfg.io.link_bytes_per_s, 11_500_000_000);
         assert_eq!(cfg.io.fleet_size, 1);
         assert_eq!(cfg.write_policy.static_rate_bytes_s, 125_000_000);
-        assert_eq!(cfg.write_policy.max_pending_bytes, 8_589_934_592);
+        assert_eq!(cfg.write_policy.max_pending_bytes, 0);
         assert_eq!(cfg.row_bytes, 4096);
         assert_eq!(cfg.tp_size, 1);
         assert_eq!(cfg.region, "us-east-1");

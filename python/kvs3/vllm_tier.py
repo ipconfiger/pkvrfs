@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ctypes
+import logging
 import sys
 import threading
 import time
@@ -20,12 +21,44 @@ from vllm.v1.kv_offload.tiering.base import (
     SecondaryTierRequestContext,
 )
 
-from . import _native, compat, registry
+from . import _native, compat, packed, registry
 from .config import TierConfig
 from .metrics import Metrics, make_connector_stats, vllm_metric_definitions
 from .namespace import Namespace
 from .policies import ReadPolicy, WritePolicy
 from .request_state import ReqState
+
+logger = logging.getLogger("kvs3.tier")
+
+FAIL_OK = 0
+FAIL_NOT_FOUND = 1
+FAIL_CORRUPT = 2
+FAIL_TRANSIENT = 3
+FAIL_CANCELLED = 4
+FAIL_LOCAL = 5
+FAIL_CONFIG = 6
+FAIL_SKIPPED = 7
+_BAD_LAYER = (FAIL_CORRUPT, FAIL_TRANSIENT, FAIL_CONFIG)
+_FAILURE_REASON = {
+    FAIL_OK: "ok",
+    FAIL_NOT_FOUND: "not_found",
+    FAIL_CORRUPT: "corrupt",
+    FAIL_TRANSIENT: "transient",
+    FAIL_CANCELLED: "cancelled",
+    FAIL_LOCAL: "local",
+    FAIL_CONFIG: "config",
+    FAIL_SKIPPED: "skipped",
+}
+_FLAG_REASON = {
+    "ok": FAIL_OK,
+    "not_found": FAIL_NOT_FOUND,
+    "corrupt": FAIL_CORRUPT,
+    "transient": FAIL_TRANSIENT,
+    "cancelled": FAIL_CANCELLED,
+    "local": FAIL_LOCAL,
+    "config": FAIL_CONFIG,
+    "skipped": FAIL_SKIPPED,
+}
 
 
 @dataclass
@@ -34,6 +67,40 @@ class _Job:
     keys: list[bytes]
     ctx: Any
     first_pos: int = 0
+
+
+def _norm_failure(value: Any) -> int:
+    if isinstance(value, bool):
+        return FAIL_OK if value else FAIL_TRANSIENT
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        return _FLAG_REASON.get(value.strip().lower(), FAIL_TRANSIENT)
+    return FAIL_TRANSIENT
+
+
+def _completion_failures(c: Any, keys: list[bytes], ok: list[bool]) -> list[int]:
+    raw = getattr(c, "failures", None)
+    if isinstance(raw, (list, tuple)) and len(raw) == len(keys):
+        return [_norm_failure(x) for x in raw]
+    return [FAIL_OK if x else FAIL_TRANSIENT for x in ok]
+
+
+def _latency_parts(c: Any) -> tuple[float, float, float]:
+    service = getattr(c, "service_seconds", None)
+    if service is None:
+        total = float(c.seconds)
+        return total, total, 0.0
+    total = float(c.seconds)
+    queue = float(getattr(c, "queue_seconds", 0.0) or 0.0)
+    return total, float(service), queue
+
+
+def _deadline_outcome(c: Any) -> bool:
+    outcome = getattr(c, "outcome", None)
+    if isinstance(outcome, str):
+        return outcome.strip().lower() in ("timeout", "queue_expired", "transfer_timeout")
+    return bool(getattr(c, "deadline_exceeded", False))
 
 
 class RustFSKVTier(SecondaryTierManager):
@@ -61,26 +128,15 @@ class RustFSKVTier(SecondaryTierManager):
         full.setdefault("access_mode", access_mode)
         full.setdefault("enable_kv_events", enable_kv_events)
         if "backpressure" not in full:
-            bp = getattr(offloading_spec, "backpressure", None)
-            high = getattr(backpressure_detector, "high_water_s", None)
-            if high is None:
-                high = getattr(backpressure_detector, "_high", None)
-            low = getattr(backpressure_detector, "low_water_s", None)
-            if low is None:
-                low = getattr(backpressure_detector, "_low", None)
-            ft = getattr(backpressure_detector, "failure_threshold", None)
-            if ft is None:
-                ft = getattr(backpressure_detector, "_failure_threshold", None)
-            if isinstance(bp, dict):
-                full["backpressure"] = dict(bp)
-            else:
-                full["backpressure"] = {
+            bp = compat.backpressure_config(backpressure_detector)
+            if bp is None:
+                bp = {
                     "backpressure_cls": "EMABackpressureDetector",
                     "policy_cls": "ThrottledDropPolicy",
-                    "high_water_s": high if high is not None else 0.004,
-                    "low_water_s": low if low is not None else 0.002,
-                    "failure_threshold": ft if ft is not None else 3,
+                    "high_water_s": compat.DEFAULT_HIGH_WATER_S,
+                    "low_water_s": compat.DEFAULT_LOW_WATER_S,
                 }
+            full["backpressure"] = bp
         super().__init__(
             offloading_spec,
             tier_type=tier_type,
@@ -92,24 +148,33 @@ class RustFSKVTier(SecondaryTierManager):
         self._cfg = TierConfig.parse(full)
         row_bytes = int(self.block_size_bytes)
         self._cfg.row_bytes = row_bytes
-        self._cfg.tokens_per_chunk = self._resolve_tokens_per_chunk(offloading_spec)
+        self._cfg.tokens_per_chunk = compat.spec_tokens_per_chunk(offloading_spec)
+        groups = compat.spec_groups(offloading_spec)
+        self._cfg.sliding_groups = compat.spec_sliding_groups(offloading_spec)
+        self._cfg.tp_size = compat.spec_tp_size(offloading_spec)
+        self._cfg.mla_single_copy = compat.spec_mla_single_copy(offloading_spec)
+        if not self._cfg.instance_id:
+            self._cfg.instance_id = compat.spec_instance_id(offloading_spec)
         cfg_obj = getattr(offloading_spec, "config", None)
-        groups = getattr(cfg_obj, "groups", ()) or ()
-        self._cfg.sliding_groups = tuple(
-            int(g.group_id) for g in groups
-            if getattr(g, "sliding_window_size_in_chunks", None) is not None
-        )
-        self._cfg.tp_size = int(getattr(offloading_spec, "tp_size", 1))
-        self._cfg.mla_single_copy = bool(getattr(offloading_spec, "mla_single_copy", False))
-        self._cfg.instance_id = str(getattr(offloading_spec, "instance_id", f"inst-{id(self)}"))
         cache = getattr(cfg_obj, "cache", None)
         tph = int(getattr(cache, "tokens_per_hash", 0) or 0) or self._cfg.tokens_per_chunk
         bpc = int(getattr(offloading_spec, "blocks_per_chunk", 0) or 0) or 1
-        print(
-            f"RustFSKVTier layout tokens_per_chunk={self._cfg.tokens_per_chunk} "
-            f"tokens_per_hash={tph} blocks_per_chunk={bpc} tp_size={self._cfg.tp_size} "
-            f"mla_single_copy={str(self._cfg.mla_single_copy).lower()} row_bytes={row_bytes}",
-            file=sys.stderr, flush=True,
+        self._miss_only = bool((len(groups) > 1 or self._cfg.sliding_groups) and not self._cfg.allow_hybrid)
+        self._probe_group = 0
+        for g in groups:
+            if getattr(g, "sliding_window_size_in_chunks", None) is None:
+                gid = g.get("group_id", 0) if isinstance(g, dict) else getattr(g, "group_id", 0)
+                self._probe_group = int(gid)
+                break
+        if self._miss_only:
+            logger.warning(
+                "kvs3: multi-group/sliding model detected; running miss-only unless allow_hybrid=true"
+            )
+        logger.info(
+            "RustFSKVTier layout tokens_per_chunk=%s tokens_per_hash=%s blocks_per_chunk=%s "
+            "tp_size=%s mla_single_copy=%s row_bytes=%s instance_id=%s miss_only=%s",
+            self._cfg.tokens_per_chunk, tph, bpc, self._cfg.tp_size,
+            str(self._cfg.mla_single_copy).lower(), row_bytes, self._cfg.instance_id, self._miss_only,
         )
         self._ns = Namespace.build(offloading_spec, self._cfg)
         self._metrics = Metrics()
@@ -121,30 +186,34 @@ class RustFSKVTier(SecondaryTierManager):
         self._rel: dict[int, threading.Event] = {}
         self._nh_checked = False
         self._closed = False
+        self._reported_ns_id: Optional[str] = None
         self._read = ReadPolicy(self._cfg, self._eng)
         self._write = WritePolicy(self._cfg, self._eng, self._metrics)
         kv_events = getattr(offloading_spec, "kv_events_config", None)
         ev = bool(enable_kv_events and getattr(kv_events, "enable_kv_cache_events", False))
         self._events: Optional[list[Any]] = [] if ev else None
+        self._metrics.set_gauge("miss_only", None, 1.0 if self._miss_only else 0.0)
         registry.set_tier(self)
-        if not compat.HAS_BG_INIT_HOOK:
+        if not compat.HAS_BG_INIT_HOOK or not getattr(offloading_spec, "async_init", False):
             self.start_background_init()
-
-    @staticmethod
-    def _resolve_tokens_per_chunk(offloading_spec) -> int:
-        direct = getattr(offloading_spec, "tokens_per_chunk", None)
-        if direct is not None:
-            return int(direct)
-        cfg_obj = getattr(offloading_spec, "config", None)
-        cache = getattr(cfg_obj, "cache", None)
-        tph = getattr(cache, "tokens_per_hash", None) if cache is not None else None
-        if tph is not None:
-            return int(tph) * int(getattr(offloading_spec, "blocks_per_chunk", 1) or 1)
-        return int(getattr(offloading_spec, "tokens_per_hash", 64))
 
     @property
     def ns_id(self) -> str:
+        return self._current_ns_id()
+
+    def _current_ns_id(self) -> str:
+        cur_fn = getattr(self._eng, "current_ns_id", None)
+        if cur_fn is not None:
+            cur = cur_fn()
+            if cur:
+                return str(cur)
         return self._ns.ns_id
+
+    def _note_ns(self) -> None:
+        cur = self._current_ns_id()
+        if cur != self._reported_ns_id:
+            self._reported_ns_id = cur
+            logger.info("kvs3 tier active ns_id=%s", cur)
 
     def _can_write(self) -> bool:
         am = self.access_mode
@@ -181,6 +250,8 @@ class RustFSKVTier(SecondaryTierManager):
             self._nh_checked = True
             self._eng.verify_nonehash(compat.none_hash())
         st = ReqState.parse(ctx, self._cfg, self._metrics)
+        if self._miss_only:
+            st.store_enabled = False
         self._req[ctx.req_id] = st
         policy = OffloadPolicy.REQUEST_LEVEL if st.persist else OffloadPolicy.CHUNK_LEVEL
         return SecondaryTierRequestContext(
@@ -201,19 +272,22 @@ class RustFSKVTier(SecondaryTierManager):
         if not self._can_read():
             self._metrics.inc("lookup_decisions_total", {"decision": "not_ready"})
             return LookupResult.MISS
+        if self._miss_only:
+            self._metrics.inc("lookup_decisions_total", {"decision": "miss_only"})
+            return LookupResult.MISS
         if st is None or not st.load_enabled or not self._eng.read_ready():
             self._metrics.inc("lookup_decisions_total", {"decision": self._ready_denial_label()})
             return LookupResult.MISS
         pos = ctx.get_offload_key_position(key) or 0
         d = st.decided.get(key)
-        if d and self._eng.is_absent(key):
+        if d and packed.is_absent(self._eng, [key])[0]:
             d = None
             self._metrics.inc("lookup_decisions_total", {"decision": "absent"})
         if d is None:
             if st.cut_pos is not None and pos >= st.cut_pos:
                 d = False
             else:
-                if not self._eng.maybe_present(key):
+                if not packed.present_flags(self._eng, [key])[0]:
                     d = False
                 else:
                     d = self._read.admit(st, ctx, key)
@@ -254,6 +328,9 @@ class RustFSKVTier(SecondaryTierManager):
 
     def submit_store(self, job):
         st = self._req.get(job.req_context.req_id)
+        if self._miss_only:
+            self._done.append(compat.job_result(job_id=job.job_id, success=True, transfer_bytes=0))
+            return
         plan = self._write.plan(job, st)
         if not plan.keys:
             self._done.append(compat.job_result(job_id=job.job_id, success=True, transfer_bytes=0))
@@ -274,16 +351,37 @@ class RustFSKVTier(SecondaryTierManager):
         return ev
 
     def get_finished_jobs(self):
+        self._note_ns()
         for t in self._eng.released_tokens():
             ev = self._rel.pop(t, None)
             if ev is not None:
                 ev.set()
         out, self._done = self._done, []
         for c in self._eng.poll():
-            j = self._jobs.pop(c.job_id)
+            j = self._jobs.pop(c.job_id, None)
+            if j is None:
+                logger.warning("kvs3 tier: ignoring completion for unknown/duplicate job %s", c.job_id)
+                continue
             ok = [k for k, b in zip(j.keys, c.ok) if b]
             bad = [k for k, b in zip(j.keys, c.ok) if not b]
+            codes = _completion_failures(c, j.keys, list(c.ok))
+            total_s, service_s, queue_s = _latency_parts(c)
+            deadline_hit = _deadline_outcome(c)
+            if (not deadline_hit and j.load and bad and j.ctx is not None
+                    and all(code == FAIL_CANCELLED for code in codes)):
+                st_req = self._req.get(j.ctx.req_id)
+                if st_req is not None and st_req.deadline_s > 0 and total_s >= st_req.deadline_s - 0.1:
+                    deadline_hit = True
+            op = "get" if j.load else "put"
             if j.load:
+                if deadline_hit:
+                    self._metrics.inc("load_deadline_total")
+                for code in codes:
+                    if code != FAIL_OK:
+                        self._metrics.inc(
+                            "load_failure_total",
+                            {"reason": _FAILURE_REASON.get(code, "unknown")},
+                        )
                 if bad:
                     self._on_load_failed(j.ctx, bad)
                     if ok:
@@ -293,7 +391,7 @@ class RustFSKVTier(SecondaryTierManager):
                     job_id=c.job_id,
                     success=not bad,
                     successful_keys=tuple(ok) if (bad and ok) else None,
-                    transfer_time=c.seconds,
+                    transfer_time=service_s,
                     transfer_bytes=c.bytes,
                     finished_at=c.finished_at,
                     deferred_release=rel,
@@ -301,23 +399,30 @@ class RustFSKVTier(SecondaryTierManager):
                 tpc = self._cfg.tokens_per_chunk
                 L = len(j.keys) * tpc
                 cpos = max(0, j.first_pos - tpc)
-                self._read.observe_load(c.seconds, self._read.t_rec(L, cpos))
+                self._read.observe_load(total_s, self._read.t_rec(L, cpos), truncated=deadline_hit)
                 self._metrics.set_gauge("gamma", None, self._read.maybe_adjust_gamma(time.monotonic()))
                 self._metrics.inc("bytes_total", {"op": "get"}, c.bytes)
-                self._metrics.observe("request_seconds", {"op": "get"}, c.seconds)
+                self._metrics.observe("request_seconds", {"op": "get"}, total_s)
+                self._metrics.observe("queue_seconds", {"op": "get"}, queue_s)
+                self._metrics.observe("service_seconds", {"op": "get"}, service_s)
             else:
+                bad_layer = any(code in _BAD_LAYER for code in codes)
+                skipped = any(code in (FAIL_SKIPPED, FAIL_CANCELLED) for code in codes)
+                result = "failed" if bad_layer else ("skipped" if skipped else "ok")
+                self._metrics.inc("store_jobs_total", {"result": result})
                 if ok and self._events is not None:
                     self._events.append(compat.stored_event(ok, self.medium, self.locality, j.ctx))
                 out.append(compat.job_result(
                     job_id=c.job_id,
-                    success=not bad,
-                    transfer_time=c.seconds,
+                    success=not bad_layer,
+                    transfer_time=service_s,
                     transfer_bytes=c.bytes,
                     finished_at=c.finished_at,
                 ))
                 self._metrics.inc("bytes_total", {"op": "put"}, c.bytes)
-                self._metrics.observe("request_seconds", {"op": "put"}, c.seconds)
-            op = "get" if j.load else "put"
+                self._metrics.observe("request_seconds", {"op": "put"}, total_s)
+                self._metrics.observe("queue_seconds", {"op": "put"}, queue_s)
+                self._metrics.observe("service_seconds", {"op": "put"}, service_s)
             self._metrics.set_gauge("inflight", {"op": op}, self._count_inflight(j.load))
         return out
 
@@ -361,7 +466,10 @@ class RustFSKVTier(SecondaryTierManager):
             self.drain_jobs()
         except Exception:  # noqa: BLE001
             pass
-        self._eng.close()
+        try:
+            self._eng.close()
+        except BaseException:  # noqa: BLE001 - native close must not crash process teardown
+            logger.exception("kvs3 tier: engine close raised")
         v = getattr(self, "_primary_view", None)
         if v is not None:
             self._primary_view = None
@@ -372,6 +480,16 @@ class RustFSKVTier(SecondaryTierManager):
     def build_metric_definitions(cls, extra_config=None):
         return vllm_metric_definitions(extra_config)
 
+    def _fill_python_stats(self, eng_stats: dict) -> None:
+        if "miss_only" not in eng_stats:
+            eng_stats["miss_only"] = 1.0 if self._miss_only else 0.0
+        if "ready" not in eng_stats:
+            eng_stats["ready"] = 1.0 if self._eng.read_ready() else 0.0
+        if "read_enabled" not in eng_stats:
+            eng_stats["read_enabled"] = 1.0 if self._eng.read_ready() else 0.0
+        if "write_enabled" not in eng_stats:
+            eng_stats["write_enabled"] = 1.0 if self._eng.write_ready() else 0.0
+
     def get_stats(self):
         eng_stats = self._eng.stats() or {}
         for k in list(eng_stats):
@@ -380,6 +498,7 @@ class RustFSKVTier(SecondaryTierManager):
                 prev = self._verify_fail_reported.get(k, 0.0)
                 self._verify_fail_reported[k] = cur
                 eng_stats[k] = max(0.0, cur - prev)
+        self._fill_python_stats(eng_stats)
         snapshot = Metrics(
             counters=self._metrics.counters,
             gauges=dict(self._metrics.gauges),
@@ -395,20 +514,24 @@ class RustFSKVTier(SecondaryTierManager):
 
     def config_info(self):
         return {
-            "ns_id": self._ns.ns_id,
+            "ns_id": self._current_ns_id(),
             "bucket": self._cfg.bucket,
             "endpoints": len(self._cfg.endpoints),
             "weights_epoch": self._cfg.namespace.weights_epoch,
         }
 
     def likely_cold_hit(self, block_hashes, num_prompt_tokens) -> bool:
-        if not self._eng.read_ready():
+        if self._miss_only or not self._eng.read_ready():
             return False
         if num_prompt_tokens < self._cfg.read_policy.min_load_tokens:
             return False
         if not block_hashes:
             return False
-        first = block_hashes[0]
-        if not isinstance(first, (bytes, bytearray)) or len(first) < 4:
+        hpc = max(1, int(self._cfg.tokens_per_chunk) // 32)
+        if len(block_hashes) < hpc:
             return False
-        return bool(self._eng.maybe_present(bytes(first)))
+        first = block_hashes[hpc - 1]
+        if not isinstance(first, (bytes, bytearray, memoryview)) or len(first) < 32:
+            return False
+        key = bytes(first[:32]) + int(self._probe_group).to_bytes(4, "big")
+        return bool(packed.present_flags(self._eng, [key])[0])

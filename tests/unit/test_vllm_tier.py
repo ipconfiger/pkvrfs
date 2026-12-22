@@ -10,7 +10,7 @@ from kvs3.vllm_tier import RustFSKVTier, _Job
 from vllm.v1.kv_offload.base import LookupResult, OffloadPolicy
 from vllm.v1.kv_offload.tiering.base import Completion, MainReqContext
 from conftest import (FakeEngine, ROW_BYTES, TOKENS_PER_CHUNK, make_cfg, make_job, make_key,
-                      make_req_ctx, make_spec, tier_cfg_dict)
+                      make_req_ctx, make_spec, make_view, tier_cfg_dict)
 
 
 def build_tier(monkeypatch, creds_file, cfg_overrides=None, spec=None, view_rows=4,
@@ -22,15 +22,21 @@ def build_tier(monkeypatch, creds_file, cfg_overrides=None, spec=None, view_rows
         factory_instances.append(e)
         return e
     monkeypatch.setattr("kvs3.vllm_tier._native.Engine", factory)
-    full = tier_cfg_dict(creds_file, **(cfg_overrides or {}))
+    over = dict(cfg_overrides or {})
+    if "trust_client_hints" not in over:
+        over["trust_client_hints"] = "all"
+    full = tier_cfg_dict(creds_file, **over)
     kwargs = {k: v for k, v in full.items()
               if k not in ("type", "module_path", "locality", "access_mode", "enable_kv_events", "backpressure")}
     if extra_cfg:
         kwargs.update(extra_cfg)
     spec = spec or make_spec()
-    view = bytearray(view_rows * spec.block_size_bytes)
+    from conftest import make_view
+    cfg_obj = getattr(spec, "config", None)
+    row_bytes = int(getattr(cfg_obj, "worker_kv_bytes_per_block", ROW_BYTES) or ROW_BYTES)
+    view = make_view(view_rows, row_bytes)
     bp = bp_detector if bp_detector is not None else SimpleNamespace(
-        high_water_s=0.004, low_water_s=0.002, failure_threshold=3)
+        high_water_s=0.05, low_water_s=0.025, failure_threshold=3)
     kw = {}
     if with_view and parent_ctx is None:
         kw["primary_kv_view"] = view
@@ -50,9 +56,9 @@ def test_constructor_start_and_config_variants(monkeypatch, creds_file):
     tier, eng, view = build_tier(monkeypatch, creds_file)
     assert len(eng.started) == 1
     addr, rows, region_len = eng.started[0]
-    assert region_len == len(view)
+    assert region_len == view.nbytes
     assert addr != 0
-    assert rows == len(view) // ROW_BYTES
+    assert rows == view.shape[0]
     assert tier.is_ready() is True
     assert tier.medium.value == "STORAGE" or str(tier.medium).endswith("STORAGE")
     assert tier.tolerates_off_thread_polling is False
@@ -60,27 +66,27 @@ def test_constructor_start_and_config_variants(monkeypatch, creds_file):
     assert tier.locality.value == "REMOTE"
     assert tier.ns_id and len(tier.ns_id) == 16
     assert registry.get_tier() is tier
-    # main hook path: no auto start; manual start works.
-    monkeypatch.setattr(compat, "HAS_BG_INIT_HOOK", True)
-    tier2, eng2, view2 = build_tier(monkeypatch, creds_file)
+    # main hook path with async_init=True: no auto start; manual start works.
+    spec_async = make_spec(async_init=True)
+    tier2, eng2, view2 = build_tier(monkeypatch, creds_file, spec=spec_async)
     assert eng2.started == []
     tier2.start_background_init()
     assert len(eng2.started) == 1
-    assert eng2.started[0][1] == len(view2) // ROW_BYTES
+    assert eng2.started[0][1] == view2.shape[0]
     # parent_ctx fallback view (main shape).
-    parent = SimpleNamespace(primary_kv_view=bytearray(2 * ROW_BYTES))
+    parent = SimpleNamespace(primary_kv_view=make_view(2, ROW_BYTES))
     tier3, eng3, _ = build_tier(monkeypatch, creds_file, parent_ctx=parent)
     assert tier3.is_ready() is True
-    # spec.backpressure dict and missing detector attributes.
-    spec_bp = make_spec(backpressure={"backpressure_cls": "EMABackpressureDetector",
-                                      "policy_cls": "ThrottledDropPolicy",
-                                      "high_water_s": 0.01, "low_water_s": 0.005,
-                                      "failure_threshold": 5})
-    tier4, _, _ = build_tier(monkeypatch, creds_file, spec=spec_bp, bp_detector=object())
+    # Detector public attributes are used; missing attrs warn and fall back to defaults.
+    spec_bp = make_spec()
+    tier4, _, _ = build_tier(monkeypatch, creds_file, spec=spec_bp,
+                             bp_detector=SimpleNamespace(high_water_s=0.01, low_water_s=0.005,
+                                                         failure_threshold=5))
     assert tier4._cfg.backpressure.failure_threshold == 5
     tier5, _, _ = build_tier(monkeypatch, creds_file, bp_detector=object())
-    assert tier5._cfg.backpressure.high_water_s == 0.004
-    assert tier5._cfg.backpressure.failure_threshold == 3
+    assert tier5._cfg.backpressure.high_water_s == 0.05
+    assert tier5._cfg.backpressure.low_water_s == 0.025
+    assert tier5._cfg.backpressure.failure_threshold is None
     # kv events enabled vs disabled.
     spec_ev = make_spec(enable_kv_cache_events=True)
     tier6, _, _ = build_tier(monkeypatch, creds_file, spec=spec_ev, enable_kv_events=True)
@@ -123,7 +129,7 @@ def test_on_new_request_and_request_state(monkeypatch, creds_file):
     assert rc.receives_stores is True
     assert rc.policy == OffloadPolicy.REQUEST_LEVEL
     assert tier._nh_checked is True
-    assert len(eng.nonehash_checked) == 1 and eng.nonehash_checked[0] == bytes(32)
+    assert len(eng.nonehash_checked) == 1 and eng.nonehash_checked[0] == compat.none_hash()
     # Second request does not re-verify none hash.
     ctx2 = make_req_ctx("r2", positions={k1: 4}, num_prompt_tokens=20)
     rc2 = tier.on_new_request(ctx2)
@@ -147,16 +153,21 @@ def test_on_new_request_and_request_state(monkeypatch, creds_file):
         st = tier._req["rx"]
         assert st.store_enabled is store_ok
         assert st.load_enabled is load_ok
-    # max_load_tokens=0 disables loading.
-    tier.on_new_request(make_req_ctx("rml", num_prompt_tokens=100, max_load_tokens=0))
+    # max_load_tokens=0 disables loading (context with legacy attr).
+    tier.on_new_request(SimpleNamespace(req_id="rml", kv_transfer_params=None, num_prompt_tokens=100,
+                                        max_load_tokens=0, get_offload_key_position=lambda k: None))
     assert tier._req["rml"].load_enabled is False
-    # Invalid parse counted.
+    # Invalid parse counted (legacy trust mode for malformed hints).
+    tier._cfg.trust_client_hints = "all"
+    tier.on_new_request(make_req_ctx("rinv", kv_transfer_params={"kvs3": "bad"}, num_prompt_tokens=100))
     assert tier._metrics.counters.get(("requests_total", (("op", "parse"), ("result", "invalid")))) is not None
     # num_prompt_tokens wrong type treated as None; max_load_tokens non-int ignored.
-    c = make_req_ctx("ry", num_prompt_tokens="bad", max_load_tokens="x")
+    c = SimpleNamespace(req_id="ry", kv_transfer_params=None, num_prompt_tokens="bad", max_load_tokens="x",
+                        get_offload_key_position=lambda k: None)
     tier.on_new_request(c)
     assert tier._req["ry"].num_prompt_tokens is None
     assert tier._req["ry"].load_enabled is True
+    tier._cfg.trust_client_hints = "all"
 
 
 def test_lookup_full_flow_and_metrics(monkeypatch, creds_file):
@@ -424,23 +435,29 @@ def test_drain_shutdown_pending_and_metadata(monkeypatch, creds_file):
     names = set(defs.keys())
     assert "vllm:kv_offload_rustfs_requests_total" in names
     assert all("tier" not in d.labels for d in defs.values())
-    eng.stats_data = {"breaker_state": 0, "fenced": 0, "filter_keys": 42}
+    eng.stats_data = {"breaker_state": 0, "breaker_write_state": 0, "fenced": 0,
+                      "filter_keys": 42, "miss_only": 0, "ready": 1,
+                      "read_enabled": 1, "write_enabled": 1}
     tier._metrics.inc("requests_total", {"op": "x", "result": "ok"})
     st = tier.get_stats()
     assert st.metrics["filter_keys"] == 42
-    assert "requests_total{op=\"x\",result=\"ok\"}" in st.metrics
+    assert st.counters[("vllm:kv_offload_rustfs_requests_total", ("x", "ok"))] == 1
+    # R2-16 gauges reach the real stats collector.
+    for gname in ("breaker_state", "breaker_write_state", "fenced", "miss_only",
+                  "ready", "read_enabled", "write_enabled"):
+        assert ("vllm:kv_offload_rustfs_" + gname, ()) in st.gauges
     # Counters/histograms are drained per get_stats call; gauges persist.
     st2 = tier.get_stats()
-    assert "requests_total{op=\"x\",result=\"ok\"}" not in st2.metrics
+    assert ("vllm:kv_offload_rustfs_requests_total", ("x", "ok")) not in st2.counters
     assert tier._metrics.counters == {}
     # Engine cumulative verify_fail counters are converted to per-poll deltas.
     eng.stats_data = {"verify_fail:xxh3": 5}
-    assert tier.get_stats().metrics["verify_fail:xxh3"] == 5
-    assert tier.get_stats().metrics["verify_fail:xxh3"] == 0
+    assert tier.get_stats().counters[("vllm:kv_offload_rustfs_verify_fail_total", ("xxh3",))] == 5
+    assert tier.get_stats().counters.get(("vllm:kv_offload_rustfs_verify_fail_total", ("xxh3",))) == 0.0
     eng.stats_data = {"verify_fail:xxh3": 7}
-    assert tier.get_stats().metrics["verify_fail:xxh3"] == 2
+    assert tier.get_stats().counters[("vllm:kv_offload_rustfs_verify_fail_total", ("xxh3",))] == 2
     eng.stats_data = {"verify_fail:xxh3": 1}
-    assert tier.get_stats().metrics["verify_fail:xxh3"] == 0
+    assert tier.get_stats().counters.get(("vllm:kv_offload_rustfs_verify_fail_total", ("xxh3",))) == 0.0
     keys = tier.config_info_keys()
     assert keys == ("ns_id", "bucket", "endpoints", "weights_epoch")
     assert tier.config_info_keys({"type": "x"}) == keys
@@ -460,6 +477,10 @@ def test_drain_shutdown_pending_and_metadata(monkeypatch, creds_file):
     assert tier.likely_cold_hit([k1], 10000) is True
     eng.present = set()
     assert tier.likely_cold_hit([k1], 10000) is False
+    # tokens_per_chunk/32 determines which block hash forms the probe key.
+    tier._cfg.tokens_per_chunk = 64
+    assert tier.likely_cold_hit([b"x" * 32], 10000) is False
+    assert tier.likely_cold_hit([make_key(1)], 10000) is False  # only 1 of 2 hashes
 
     # _count_inflight counts jobs by kind.
     tier._jobs[1] = _Job(True, [k1], ctx)
@@ -470,21 +491,22 @@ def test_drain_shutdown_pending_and_metadata(monkeypatch, creds_file):
 
 def test_tokens_per_chunk_variants_and_2d_primary_view(monkeypatch, creds_file):
     from types import SimpleNamespace
-    from conftest import ROW_BYTES, FakeEngine, tier_cfg_dict
+    from conftest import ROW_BYTES, FakeEngine, make_view, tier_cfg_dict
+    from vllm.v1.kv_offload.tiering.base import (
+        CacheConfig, CacheGroupConfig, OffloadingConfig, ParallelConfig, TieringOffloadingSpec,
+    )
     from kvs3.vllm_tier import RustFSKVTier
 
-    # Real v0.35-shaped spec: config.cache.tokens_per_hash * blocks_per_chunk.
-    cache = SimpleNamespace(tokens_per_hash=16)
-    groups = [
-        SimpleNamespace(group_id=1, sliding_window_size_in_chunks=1),
-        SimpleNamespace(group_id=3, sliding_window_size_in_chunks=None),
-    ]
-    cfg_obj = SimpleNamespace(cache=cache, worker_kv_bytes_per_block=ROW_BYTES, kv_cache_layout="direct", groups=groups)
-    spec = SimpleNamespace(
-        blocks_per_chunk=2, model_name="m", kv_cache_groups=[], tp_size=1,
-        config=cfg_obj, kv_events_config=None, backpressure=None,
-    )
-    bp = SimpleNamespace(_high=0.01, _low=0.005, _failure_threshold=4)
+    # Real v0.35-shaped spec: unique group.tokens_per_block * blocks_per_chunk.
+    cache = CacheConfig(tokens_per_hash=16, groups=[
+        CacheGroupConfig(group_id=1, tokens_per_block=16, sliding_window_size_in_chunks=1),
+        CacheGroupConfig(group_id=3, tokens_per_block=16, sliding_window_size_in_chunks=None),
+    ])
+    cfg_obj = OffloadingConfig(parallel=ParallelConfig(tp_size=2), engine_id="eng-m",
+                               worker_kv_bytes_per_block=ROW_BYTES, kv_cache_layout="direct",
+                               cache=cache, model_name="m")
+    spec = TieringOffloadingSpec(cfg_obj, blocks_per_chunk=2, replicated_layout=True)
+    bp = SimpleNamespace(high_water_s=0.01, low_water_s=0.005, failure_threshold=4)
     instances = []
     def factory(cfg_json, ns_json, row_bytes):
         e = FakeEngine(cfg_json, ns_json, row_bytes)
@@ -494,26 +516,29 @@ def test_tokens_per_chunk_variants_and_2d_primary_view(monkeypatch, creds_file):
     full = tier_cfg_dict(creds_file)
     kw = {k: v for k, v in full.items()
           if k not in ("type", "module_path", "locality", "access_mode", "enable_kv_events", "backpressure")}
-    view = memoryview(bytearray(5 * ROW_BYTES)).cast("B", shape=(5, ROW_BYTES))
+    view = make_view(5, ROW_BYTES)
     tier = RustFSKVTier(spec, "RustFSKVTier", primary_kv_view=view, backpressure_detector=bp,
                         access_mode="readwrite", locality="REMOTE", enable_kv_events=False, **kw)
     assert tier._cfg.tokens_per_chunk == 32
     assert tier._cfg.sliding_groups == (1,)
+    assert tier._cfg.tp_size == 2 and tier._cfg.mla_single_copy is True
+    assert tier._cfg.instance_id == "eng-m"
+    assert tier._miss_only is True  # hybrid/sliding defaults to miss-only
     assert tier._cfg.backpressure.failure_threshold == 4
     assert tier._cfg.backpressure.high_water_s == 0.01
     assert instances[0].started[0][1] == 5
-    # Fallback to spec.tokens_per_hash when no config cache.
+    # Legacy spec shapes are adapted explicitly with warnings.
     spec2 = SimpleNamespace(
-        blocks_per_chunk=1, block_size_bytes=ROW_BYTES, tokens_per_hash=8,
-        model_name="m", kv_cache_groups=[], tp_size=1, kv_events_config=None,
+        blocks_per_chunk=1, tokens_per_hash=8, tp_size=1,
+        blocks_index=0, config=None, replicated_layout=False, async_init=False,
+        kv_events_config=None,
     )
-    monkeypatch.setattr("kvs3.compat.HAS_BG_INIT_HOOK", True)
     tier2, eng2, _ = build_tier(monkeypatch, creds_file, spec=spec2)
     assert tier2._cfg.tokens_per_chunk == 8
     # Last fallback default 64 when nothing is present.
     spec3 = SimpleNamespace(
-        blocks_per_chunk=1, block_size_bytes=ROW_BYTES,
-        model_name="m", kv_cache_groups=[], tp_size=1, kv_events_config=None,
+        blocks_per_chunk=1, config=None, replicated_layout=False, async_init=False,
+        kv_events_config=None, tp_size=1,
     )
     tier3, _, _ = build_tier(monkeypatch, creds_file, spec=spec3)
     assert tier3._cfg.tokens_per_chunk == 64

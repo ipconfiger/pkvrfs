@@ -18,9 +18,12 @@ _TOP_KEYS = {
     "backpressure", "endpoints", "bucket", "region", "credentials_file",
     "catalog_url", "startup_probe", "namespace", "io", "breaker",
     "read_policy", "write_policy", "catalog_token_file", "catalog_meta_bucket",
+    "instance_id", "trust_client_hints", "gateway_hmac_key_file",
+    "allow_hybrid", "mac_key_file",
 }
-_BP_KEYS = {"backpressure_cls", "policy_cls", "high_water_s", "low_water_s", "failure_threshold"}
-_NS_KEYS = {"model_fp", "hash_algo", "weights_epoch", "tenant_partition"}
+_BP_REQUIRED_KEYS = {"backpressure_cls", "policy_cls", "high_water_s", "low_water_s"}
+_BP_KEYS = _BP_REQUIRED_KEYS | {"failure_threshold"}
+_NS_KEYS = {"model_fp", "hash_algo", "weights_epoch", "weights_version_file", "tenant_partition"}
 _IO_KEYS = {
     "threads", "cpu_list", "connections", "max_inflight_reads", "max_inflight_puts",
     "get_timeout_ms", "put_timeout_ms", "link_bytes_per_s", "fleet_size",
@@ -35,7 +38,7 @@ _PREFILL_KEYS = {"a_s_per_tok", "b_s_per_tok2"}
 _WRITE_KEYS = {
     "admission", "min_store_prompt_tokens", "frontier_window_tokens",
     "session_decode_blocks", "prefix_closed", "static_rate_bytes_s",
-    "max_pending_bytes",
+    "max_pending_bytes", "allow_unclaimed_writes",
 }
 
 
@@ -95,6 +98,18 @@ def _get_str(obj: dict, key: str, default: Optional[str], prefix: str) -> Option
     return val
 
 
+def _backpressure_dict(bp: BackpressureConfig) -> dict:
+    out = {
+        "backpressure_cls": bp.backpressure_cls,
+        "policy_cls": bp.policy_cls,
+        "high_water_s": bp.high_water_s,
+        "low_water_s": bp.low_water_s,
+    }
+    if bp.failure_threshold is not None:
+        out["failure_threshold"] = bp.failure_threshold
+    return out
+
+
 def parse_cpu_list(spec: str) -> list[int]:
     """Parse a Linux cpu list such as '32-41' or '0-3,8,10-11'."""
     if not isinstance(spec, str) or not spec.strip():
@@ -130,7 +145,7 @@ class BackpressureConfig:
     policy_cls: str
     high_water_s: float
     low_water_s: float
-    failure_threshold: int
+    failure_threshold: Optional[int] = None
 
 
 @dataclass
@@ -139,6 +154,7 @@ class NamespaceConfig:
     hash_algo: str
     weights_epoch: str = "static"
     tenant_partition: Optional[str] = None
+    weights_version_file: Optional[str] = None
 
 
 @dataclass
@@ -190,6 +206,7 @@ class WritePolicyConfig:
     prefix_closed: bool = True
     static_rate_bytes_s: int = 125000000
     max_pending_bytes: int = 8589934592
+    allow_unclaimed_writes: bool = False
 
 
 @dataclass
@@ -213,6 +230,10 @@ class TierConfig:
     breaker: BreakerConfig
     read_policy: ReadPolicyConfig
     write_policy: WritePolicyConfig
+    mac_key_file: Optional[str] = None
+    trust_client_hints: str = "signed"
+    gateway_hmac_key_file: Optional[str] = None
+    allow_hybrid: bool = False
     # Runtime fields injected by RustFSKVTier (not part of config validation).
     tokens_per_chunk: int = 0
     tp_size: int = 1
@@ -232,13 +253,7 @@ class TierConfig:
             "locality": self.locality,
             "access_mode": self.access_mode,
             "enable_kv_events": self.enable_kv_events,
-            "backpressure": {
-                "backpressure_cls": self.backpressure.backpressure_cls,
-                "policy_cls": self.backpressure.policy_cls,
-                "high_water_s": self.backpressure.high_water_s,
-                "low_water_s": self.backpressure.low_water_s,
-                "failure_threshold": self.backpressure.failure_threshold,
-            },
+            "backpressure": _backpressure_dict(self.backpressure),
             "endpoints": list(self.endpoints),
             "bucket": self.bucket,
             "region": self.region,
@@ -251,6 +266,7 @@ class TierConfig:
                 "model_fp": self.namespace.model_fp,
                 "hash_algo": self.namespace.hash_algo,
                 "weights_epoch": self.namespace.weights_epoch,
+                "weights_version_file": self.namespace.weights_version_file,
                 "tenant_partition": self.namespace.tenant_partition,
             },
             "io": {
@@ -292,7 +308,9 @@ class TierConfig:
                 "prefix_closed": self.write_policy.prefix_closed,
                 "static_rate_bytes_s": self.write_policy.static_rate_bytes_s,
                 "max_pending_bytes": self.write_policy.max_pending_bytes,
+                "allow_unclaimed_writes": self.write_policy.allow_unclaimed_writes,
             },
+            "mac_key_file": self.mac_key_file,
             "tokens_per_chunk": self.tokens_per_chunk,
             "tp_size": self.tp_size,
             "instance_id": self.instance_id,
@@ -327,7 +345,7 @@ class TierConfig:
         if "backpressure" not in cfg:
             _fail("backpressure", "is required")
         bp_raw = _check_unknown(cfg["backpressure"], _BP_KEYS, "backpressure")
-        for k in _BP_KEYS:
+        for k in sorted(_BP_REQUIRED_KEYS):
             if k not in bp_raw:
                 _fail(f"backpressure.{k}", "is required")
         bp_cls = _get_str(bp_raw, "backpressure_cls", None, "backpressure")
@@ -340,7 +358,9 @@ class TierConfig:
         if high <= 0:
             _fail("backpressure.high_water_s", "must be > 0", high)
         low = _get_float(bp_raw, "low_water_s", 0.0, 0.0, None, "backpressure")
-        ft = _get_int(bp_raw, "failure_threshold", 1, 1, None, "backpressure")
+        ft = None
+        if "failure_threshold" in bp_raw and bp_raw["failure_threshold"] is not None:
+            ft = _get_int(bp_raw, "failure_threshold", 1, 1, None, "backpressure")
         if low > high:
             _fail("backpressure.low_water_s", "must be <= high_water_s", low)
         bp = BackpressureConfig(bp_cls, pol_cls, high, low, ft)
@@ -351,7 +371,7 @@ class TierConfig:
             _fail("endpoints", "must be a non-empty list", endpoints)
         for i, ep in enumerate(endpoints):
             if not isinstance(ep, str) or not _ENDPOINT_RE.match(ep):
-                _fail(f"endpoints[{i}]", "must look like http(s)://host[:port] without path", ep)
+                _fail(f"endpoints[{i}]", "must look like http://host[:port] without path (TLS/https is not supported)", ep)
         bucket = cfg.get("bucket")
         if not isinstance(bucket, str) or not _BUCKET_RE.match(bucket):
             _fail("bucket", "invalid S3 bucket name", bucket)
@@ -363,7 +383,7 @@ class TierConfig:
             _fail("credentials_file", "must be a non-empty string or null", credentials_file)
         catalog_url = cfg.get("catalog_url")
         if not isinstance(catalog_url, str) or not _CATALOG_RE.match(catalog_url):
-            _fail("catalog_url", "must look like http(s)://host:port without trailing slash", catalog_url)
+            _fail("catalog_url", "must look like http://host:port without trailing slash (TLS/https is not supported)", catalog_url)
         startup_probe = cfg.get("startup_probe", "warn")
         if startup_probe not in ("warn", "fail"):
             _fail("startup_probe", "must be warn or fail", startup_probe)
@@ -393,7 +413,11 @@ class TierConfig:
         tenant_partition = ns_raw.get("tenant_partition", None)
         if tenant_partition is not None and not isinstance(tenant_partition, str):
             _fail("namespace.tenant_partition", "must be string or null", tenant_partition)
-        ns = NamespaceConfig(model_fp, hash_algo, weights_epoch, tenant_partition)
+        weights_version_file = ns_raw.get("weights_version_file", None)
+        if weights_version_file is not None and (
+                not isinstance(weights_version_file, str) or not weights_version_file):
+            _fail("namespace.weights_version_file", "must be a non-empty string or null", weights_version_file)
+        ns = NamespaceConfig(model_fp, hash_algo, weights_epoch, tenant_partition, weights_version_file)
 
         # io
         io_raw = _check_unknown(cfg.get("io", {}), _IO_KEYS, "io")
@@ -467,7 +491,27 @@ class TierConfig:
             prefix_closed=_get_bool(wp_raw, "prefix_closed", True, "write_policy"),
             static_rate_bytes_s=_get_int(wp_raw, "static_rate_bytes_s", 125000000, 1, None, "write_policy"),
             max_pending_bytes=_get_int(wp_raw, "max_pending_bytes", 8589934592, 0, None, "write_policy"),
+            allow_unclaimed_writes=_get_bool(wp_raw, "allow_unclaimed_writes", False, "write_policy"),
         )
+
+        # Python-only trust/gateway compatibility settings.
+        trust_client_hints = cfg.get("trust_client_hints", "signed")
+        if trust_client_hints not in ("signed", "all", "none"):
+            _fail("trust_client_hints", "must be signed, all or none", trust_client_hints)
+        gateway_hmac_key_file = cfg.get("gateway_hmac_key_file", None)
+        if gateway_hmac_key_file is not None:
+            if not isinstance(gateway_hmac_key_file, str) or not gateway_hmac_key_file:
+                _fail("gateway_hmac_key_file", "must be a non-empty string or null", gateway_hmac_key_file)
+            if check_credentials_file:
+                _validate_secret_file(gateway_hmac_key_file, "gateway_hmac_key_file")
+        allow_hybrid = _get_bool(cfg, "allow_hybrid", False, "")
+        instance_id_cfg = _get_str(cfg, "instance_id", "", "") or ""
+        mac_key_file = cfg.get("mac_key_file", None)
+        if mac_key_file is not None:
+            if not isinstance(mac_key_file, str) or not mac_key_file:
+                _fail("mac_key_file", "must be a non-empty string or null", mac_key_file)
+            if check_credentials_file:
+                _validate_secret_file(mac_key_file, "mac_key_file")
 
         # 6. credentials: file or environment variables.
         env_ok = bool(os.environ.get("AWS_ACCESS_KEY_ID") and os.environ.get("AWS_SECRET_ACCESS_KEY"))
@@ -492,6 +536,9 @@ class TierConfig:
             catalog_meta_bucket=catalog_meta_bucket,
             namespace=ns, io=io, breaker=breaker,
             read_policy=read_policy, write_policy=write_policy,
+            mac_key_file=mac_key_file, trust_client_hints=trust_client_hints,
+            gateway_hmac_key_file=gateway_hmac_key_file, allow_hybrid=allow_hybrid,
+            instance_id=instance_id_cfg,
         )
 
 

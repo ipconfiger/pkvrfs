@@ -1,8 +1,14 @@
 from __future__ import annotations
 
 import dataclasses
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Optional
+
+try:
+    import numpy as _np
+except ImportError:  # pragma: no cover
+    _np = None
 
 from vllm.v1.kv_offload.base import OffloadingConnectorStats  # re-export for tests
 
@@ -52,37 +58,51 @@ class SecondaryTierRequestContext:
 class TransferJob:
     job_id: int
     keys: list
-    chunk_ids: list
+    chunk_ids: Any
     req_context: Any
-    materialized: bool = True
+    _materialized: bool = dataclasses.field(default=True, repr=False)
+
+    def __post_init__(self):
+        if _np is not None and not isinstance(self.chunk_ids, _np.ndarray):
+            self.chunk_ids = _np.asarray(self.chunk_ids, dtype=_np.int32)
+        elif _np is None:  # pragma: no cover
+            self.chunk_ids = list(self.chunk_ids)
 
     def materialize(self) -> bool:
-        return self.materialized
+        return bool(self._materialized)
 
 
 class Completion:
     def __init__(self, job_id: int, ok: list, bytes: int = 0, seconds: float = 0.0,
-                 finished_at: float = 0.0, release_token: int = 0):
+                 finished_at: float = 0.0, release_token: int = 0,
+                 failures: Optional[list] = None):
         self.job_id = job_id
         self.ok = ok
         self.bytes = bytes
         self.seconds = seconds
         self.finished_at = finished_at
         self.release_token = release_token
+        self.failures = list(failures) if failures is not None else []
 
 
+@dataclass(slots=True, init=False)
 class ReqContext:
-    """v0.35-shaped request context: private positions map + kv_transfer_params."""
+    req_id: str
+    _offload_key_positions: dict
+    kv_transfer_params: Optional[dict]
+    _num_prompt_tokens: Optional[int]
 
-    def __init__(self, req_id: str, positions: Optional[dict] = None,
+    def __init__(self, req_id: str, *, positions: Optional[dict] = None,
                  kv_transfer_params: Optional[dict] = None,
-                 num_prompt_tokens: Optional[int] = None,
-                 max_load_tokens: Optional[int] = None):
+                 num_prompt_tokens: Optional[int] = None):
         self.req_id = req_id
         self._offload_key_positions = dict(positions or {})
         self.kv_transfer_params = kv_transfer_params
-        self.num_prompt_tokens = num_prompt_tokens
-        self.max_load_tokens = max_load_tokens
+        self._num_prompt_tokens = num_prompt_tokens
+
+    @property
+    def num_prompt_tokens(self) -> Optional[int]:
+        return self._num_prompt_tokens
 
     def get_offload_key_position(self, key) -> Optional[int]:
         return self._offload_key_positions.get(key)
@@ -98,7 +118,11 @@ class MainReqContext:
         self._keys = list(keys)
         self._positions = dict(positions or {})
         self.kv_transfer_params = kv_transfer_params
-        self.num_prompt_tokens = num_prompt_tokens
+        self._num_prompt_tokens = num_prompt_tokens
+
+    @property
+    def num_prompt_tokens(self) -> Optional[int]:
+        return self._num_prompt_tokens
 
     def get_prefix_keys(self, _=None):
         return list(self._keys)
@@ -108,11 +132,10 @@ class MainReqContext:
 
 
 class SecondaryTierManager:
-    """Minimal mock base class mirroring v0.35.0 SecondaryTierManager."""
+    """Mock base class mirroring vLLM 0.35.0 SecondaryTierManager."""
 
     def __init__(self, offloading_spec, tier_type=None, *, primary_kv_view=None,
-                 parent_ctx=None, backpressure_detector=None, access_mode="readwrite",
-                 **kwargs: Any):
+                 parent_ctx=None, backpressure_detector=None, access_mode="readwrite"):
         self.offloading_spec = offloading_spec
         self.tier_type = tier_type
         self.backpressure_detector = backpressure_detector
@@ -120,40 +143,82 @@ class SecondaryTierManager:
         self.parent_ctx = parent_ctx
         if primary_kv_view is not None:
             self._primary_kv_view = primary_kv_view
-        for k, v in kwargs.items():
-            setattr(self, k, v)
+
+    def _view(self):
+        if hasattr(self, "_primary_kv_view"):
+            return self._primary_kv_view
+        parent = self.parent_ctx
+        if parent is not None:
+            for attr in ("primary_kv_view", "view", "kv_view"):
+                v = getattr(parent, attr, None)
+                if v is not None:
+                    return v
+        raise RuntimeError("SecondaryTierManager has no primary_kv_view")
 
     @property
     def block_size_bytes(self) -> int:
-        return int(getattr(self.offloading_spec, "block_size_bytes", 0))
+        view = self._view()
+        strides = getattr(view, "strides", None)
+        shape = getattr(view, "shape", None)
+        if strides is not None and shape is not None and len(shape) >= 2:
+            return int(strides[0])
+        raise RuntimeError("primary_kv_view must be a 2D memoryview with row stride")
+
+    def start_background_init(self):
+        return None
 
     def build_metric_definitions(self):
-        return []
+        return {}
 
     def get_stats(self):
         return OffloadingConnectorStats()
 
 
-class TieringOffloadingSpec:
-    """Mock offloading spec with fields used by Namespace/Tier."""
+@dataclass
+class ParallelConfig:
+    tp_size: int = 1
+    pp_size: int = 1
+    data_parallel_rank: int = 0
 
-    def __init__(self, blocks_per_chunk: int = 1, block_size_bytes: int = 4096,
-                 tokens_per_chunk: int = 64, tp_size: int = 1, model_name: str = "mock-model",
-                 kv_cache_layout: str = "direct", canonical_layout: bool = False,
-                 replicated_layout: bool = False, mla_single_copy: bool = False,
-                 instance_id: str = "inst-1", enable_kv_cache_events: bool = False,
-                 kv_cache_groups: Optional[list] = None,
-                 backpressure: Optional[dict] = None):
+
+@dataclass
+class CacheGroupConfig:
+    group_id: int = 0
+    tokens_per_block: int = 64
+    sliding_window_size_in_chunks: Optional[int] = None
+
+
+@dataclass
+class CacheConfig:
+    tokens_per_hash: int = 64
+    prefix_caching_hash_algo: str = "sha256_cbor"
+    groups: list = field(default_factory=lambda: [CacheGroupConfig()])
+
+
+@dataclass
+class KvEventsConfig:
+    enable_kv_cache_events: bool = False
+
+
+@dataclass
+class OffloadingConfig:
+    parallel: ParallelConfig = field(default_factory=ParallelConfig)
+    engine_id: str = "inst-1"
+    worker_kv_bytes_per_block: int = 4096
+    kv_cache_layout: str = "direct"
+    cache: CacheConfig = field(default_factory=CacheConfig)
+    model_name: str = "mock-model"
+    canonical_layout: bool = False
+
+
+class TieringOffloadingSpec:
+    """Real v0.35-shaped OffloadingSpec (attributes live on config, not on spec)."""
+
+    def __init__(self, config: OffloadingConfig, *, blocks_per_chunk: int = 1,
+                 replicated_layout: bool = False, async_init: bool = False,
+                 kv_events_config: Optional[KvEventsConfig] = None):
+        self.config = config
         self.blocks_per_chunk = blocks_per_chunk
-        self.block_size_bytes = block_size_bytes
-        self.tokens_per_chunk = tokens_per_chunk
-        self.tp_size = tp_size
-        self.model_name = model_name
-        self.kv_cache_layout = kv_cache_layout
-        self.canonical_layout = canonical_layout
         self.replicated_layout = replicated_layout
-        self.mla_single_copy = mla_single_copy
-        self.instance_id = instance_id
-        self.kv_events_config = type("KvEventsConfig", (), {"enable_kv_cache_events": enable_kv_cache_events})()
-        self.kv_cache_groups = kv_cache_groups or [{"id": 0}]
-        self.backpressure = backpressure
+        self.async_init = async_init
+        self.kv_events_config = kv_events_config or KvEventsConfig()

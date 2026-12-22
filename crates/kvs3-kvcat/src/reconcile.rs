@@ -6,7 +6,7 @@ use kvs3_common::key::{key_id, parse_object_key};
 use kvs3_common::proto::ObjMeta;
 use kvs3_common::s3::GetObject;
 
-use crate::state::{Class, KvcatState, Obj, ObjState};
+use crate::state::{KvcatState, ObjState};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReconcileReport {
@@ -70,15 +70,14 @@ pub async fn reconcile_ns(
         .store
         .clone()
         .ok_or_else(|| "no object store".to_string())?;
-    state.ensure_ns(ns);
     let bucket = state.cfg.s3_bucket.clone();
     let prefix = format!("kv/{ns}/");
     let mut report = ReconcileReport::default();
     let mut token: Option<String> = None;
     let mut invalid_keys: Vec<(String, String)> = Vec::new();
     loop {
-        let res = store
-            .list(&bucket, Some(&prefix), Some(1000), token.as_deref())
+        let res = state
+            .s3_timeout(store.list(&bucket, Some(&prefix), Some(1000), token.as_deref()))
             .await
             .map_err(|e| e.to_string())?;
         if res.status != 200 {
@@ -98,8 +97,8 @@ pub async fn reconcile_ns(
             if already_known {
                 continue;
             }
-            let head = store
-                .head(&bucket, obj_key)
+            let head = state
+                .s3_timeout(store.head(&bucket, obj_key))
                 .await
                 .map_err(|e| e.to_string())?;
             if head.status == 404 {
@@ -127,6 +126,7 @@ pub async fn reconcile_ns(
                     if active_claim {
                         continue;
                     }
+                    state.ensure_ns(ns);
                     let mut map = state.namespaces.write().unwrap();
                     if let Some(st) = map.get_mut(ns) {
                         if st.insert_present(&meta.key, &meta, now_ms, now_ms) {
@@ -135,24 +135,11 @@ pub async fn reconcile_ns(
                     }
                 }
                 None => {
+                    state.ensure_ns(ns);
                     {
                         let mut map = state.namespaces.write().unwrap();
                         if let Some(st) = map.get_mut(ns) {
-                            st.objs.insert(
-                                k_id.clone(),
-                                Obj {
-                                    len: 0,
-                                    pos: 0,
-                                    parent: "-".into(),
-                                    class: Class::Auto,
-                                    xxh3: String::new(),
-                                    t_store: now_ms,
-                                    t_access: now_ms,
-                                    hits: 0,
-                                    state: ObjState::Tomb { at_ms: now_ms },
-                                },
-                            );
-                            st.append_delta(vec![], vec![k_id.clone()]);
+                            st.insert_orphan_tomb(&k_id, now_ms);
                         }
                     }
                     invalid_keys.push((k_id, obj_key.clone()));
@@ -167,7 +154,10 @@ pub async fn reconcile_ns(
 
     for chunk in invalid_keys.chunks(1000) {
         let obj_keys: Vec<String> = chunk.iter().map(|(_, ok)| ok.clone()).collect();
-        match store.delete_objects(&bucket, &obj_keys).await {
+        match state
+            .s3_timeout(store.delete_objects(&bucket, &obj_keys))
+            .await
+        {
             Ok(r) if r.status == 200 => {
                 let deleted: std::collections::HashSet<String> =
                     r.deleted.iter().cloned().collect();
@@ -208,12 +198,10 @@ pub async fn reconcile_ns(
         let p: u64 = map.values().map(|s| s.present_count()).sum();
         state.metrics.objects.store(p, Ordering::Relaxed);
     }
-    state
-        .metrics
-        .reconcile_seconds
-        .lock()
-        .unwrap()
-        .push(t0.elapsed().as_secs_f64());
+    {
+        let mut v = state.metrics.reconcile_seconds.lock().unwrap();
+        crate::state::Metrics::record_window(&mut v, t0.elapsed().as_secs_f64());
+    }
     Ok(report)
 }
 
@@ -227,8 +215,8 @@ pub async fn discover_namespaces(state: &KvcatState) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut token: Option<String> = None;
     loop {
-        let res = match store
-            .list(&bucket, Some("kv/"), Some(1000), token.as_deref())
+        let res = match state
+            .s3_timeout(store.list(&bucket, Some("kv/"), Some(1000), token.as_deref()))
             .await
         {
             Ok(r) if r.status == 200 => r,
@@ -253,9 +241,15 @@ pub async fn discover_namespaces(state: &KvcatState) -> Vec<String> {
 pub async fn reconcile_all(state: &KvcatState, now_ms: u64) -> Vec<(String, ReconcileReport)> {
     let mut namespaces: Vec<String> = state.namespaces.read().unwrap().keys().cloned().collect();
     if let Some(store) = state.store.clone() {
-        for ns in
-            crate::snapshot::list_persisted_namespaces(&store, &state.cfg.kvcat_meta_bucket).await
-        {
+        let persisted = crate::snapshot::list_persisted_namespaces_checked(
+            &store,
+            &state.cfg.kvcat_meta_bucket,
+            &state.cfg.s3_bucket,
+            state.cfg.s3_timeout_ms,
+        )
+        .await
+        .unwrap_or_default();
+        for ns in persisted {
             if !namespaces.contains(&ns) {
                 namespaces.push(ns);
             }

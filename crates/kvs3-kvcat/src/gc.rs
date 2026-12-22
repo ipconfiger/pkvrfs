@@ -1,12 +1,15 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::Duration;
 
 use kvs3_common::key::{object_key, parse_key_id};
+use kvs3_common::s3::ObjectStore;
 use kvs3_common::xxh3::xxh3_hex;
 
 use crate::dwpd;
-use crate::state::{KvcatState, ObjState, PendingVerify, FRONTIER_TTL_MS};
+use crate::snapshot::{snap_key, state_key};
+use crate::state::{KvcatState, ObjState, PendingVerify, TrashEntry, FRONTIER_TTL_MS};
 
 fn object_key_for_kid(ns: &str, kid: &str) -> String {
     let Ok(ok) = parse_key_id(kid) else {
@@ -25,6 +28,8 @@ pub struct GcReport {
     pub delete_batches: u64,
     pub delete_errors: u64,
     pub grace_violations: u64,
+    pub trash_pending_phys: f64,
+    pub reclaimed_namespaces: u64,
 }
 
 pub async fn current_usage(state: &KvcatState) -> f64 {
@@ -50,7 +55,106 @@ async fn effective_total(state: &KvcatState, usage_is_mock: bool) -> u64 {
     }
 }
 
+fn update_trash_pending(state: &KvcatState, usage: f64, total: u64, now_ms: u64) -> f64 {
+    let grace_ms = state.cfg.trash_grace_s.saturating_mul(1000);
+    let mut q = state.trash_pending.lock().unwrap();
+    while let Some(front) = q.front() {
+        if now_ms.saturating_sub(front.purge_at_ms) >= grace_ms {
+            q.pop_front();
+        } else {
+            break;
+        }
+    }
+    let mut prev = state.last_usage.lock().unwrap();
+    if let Some(prev_usage) = *prev {
+        if usage + 1e-12 < prev_usage {
+            let mut dropped = (prev_usage - usage) * total as f64;
+            while dropped > 0.0 {
+                let Some(mut front) = q.pop_front() else {
+                    break;
+                };
+                if front.phys_bytes <= dropped {
+                    dropped -= front.phys_bytes;
+                } else {
+                    front.phys_bytes -= dropped;
+                    dropped = 0.0;
+                    q.push_front(front);
+                }
+            }
+        }
+    }
+    *prev = Some(usage);
+    q.iter().map(|e| e.phys_bytes).sum()
+}
+
+fn push_trash_pending(state: &KvcatState, at_ms: u64, phys_bytes: f64) {
+    if phys_bytes <= 0.0 {
+        return;
+    }
+    state.trash_pending.lock().unwrap().push_back(TrashEntry {
+        purge_at_ms: at_ms,
+        phys_bytes,
+    });
+}
+
+async fn verify_one(
+    store: Arc<dyn ObjectStore>,
+    bucket: String,
+    obj_key: String,
+    item: PendingVerify,
+    expected: Option<(u32, String)>,
+    timeout_ms: u64,
+) -> Option<bool> {
+    let ms = timeout_ms.max(1);
+    let head = tokio::time::timeout(Duration::from_millis(ms), store.head(&bucket, &obj_key)).await;
+    let h = match head {
+        Ok(Ok(h)) => h,
+        _ => return None,
+    };
+    if h.status == 404 {
+        return Some(true);
+    }
+    if h.status != 200 {
+        return None;
+    }
+    if !item.corrupt {
+        // An object exists under the key: never delete it based on an absent report.
+        return Some(false);
+    }
+    let Some((exp_len, exp_xx)) = expected else {
+        return Some(false);
+    };
+    // Prefer HEAD metadata: only GET when the headers disagree or are unavailable.
+    let hdr_len = h
+        .headers
+        .get("content-length")
+        .and_then(|v| v.parse::<u32>().ok());
+    let hdr_xx = h.headers.get("x-amz-meta-kv-xxh3").map(|s| s.as_str());
+    let meta_usable = hdr_len.is_some() && hdr_xx.map(|s| !s.is_empty()).unwrap_or(false);
+    if meta_usable {
+        let len_match = hdr_len == Some(exp_len);
+        let xx_match = hdr_xx
+            .map(|s| exp_xx.is_empty() || s.eq_ignore_ascii_case(&exp_xx))
+            .unwrap_or(false);
+        if len_match && xx_match {
+            return Some(false);
+        }
+    }
+    let g = tokio::time::timeout(Duration::from_millis(ms), store.get(&bucket, &obj_key)).await;
+    match g {
+        Ok(Ok(resp)) if resp.status == 200 => {
+            let len_bad = resp.body.len() as u32 != exp_len;
+            let xx_bad = !exp_xx.is_empty() && xxh3_hex(&resp.body) != exp_xx;
+            Some(len_bad || xx_bad)
+        }
+        Ok(Ok(resp)) if resp.status == 404 => Some(true),
+        _ => None,
+    }
+}
+
 /// Verify kvcat absent/corrupt reports before tombstoning.
+/// Runs as an independent background task, with bounded concurrency and its
+/// own timeout; never called from gc_tick.
 /// Returns (confirmed, rejected).
 pub async fn verify_pending_tombstones(state: &KvcatState, now_ms: u64) -> (u64, u64) {
     let Some(store) = state.store.clone() else {
@@ -59,54 +163,53 @@ pub async fn verify_pending_tombstones(state: &KvcatState, now_ms: u64) -> (u64,
     if !state.cfg.verify_enabled {
         return (0, 0);
     }
+    const BATCH: usize = 64;
     let batch: Vec<PendingVerify> = {
         let mut q = state.pending_verify.lock().unwrap();
-        let keys: Vec<(String, String)> = q.keys().take(64).cloned().collect();
+        let keys: Vec<(String, String)> = q.keys().take(BATCH).cloned().collect();
         keys.into_iter().filter_map(|k| q.remove(&k)).collect()
     };
+    if batch.is_empty() {
+        return (0, 0);
+    }
+    let bucket = state.cfg.s3_bucket.clone();
+    let timeout_ms = if state.cfg.verify_timeout_ms > 0 {
+        state.cfg.verify_timeout_ms
+    } else {
+        state.cfg.s3_timeout_ms
+    };
+    let concurrency = state.cfg.verify_concurrency.max(1);
+    let mut join = tokio::task::JoinSet::new();
+    let mut next_idx = 0usize;
+    let mut results: Vec<Option<Option<bool>>> = vec![None; batch.len()];
+    while next_idx < batch.len() || !join.is_empty() {
+        while next_idx < batch.len() && join.len() < concurrency {
+            let item = batch[next_idx].clone();
+            let obj_key = object_key_for_kid(&item.ns, &item.key);
+            let expected = {
+                let map = state.namespaces.read().unwrap();
+                map.get(&item.ns)
+                    .and_then(|st| st.objs.get(&item.key))
+                    .map(|o| (o.len, o.xxh3.clone()))
+            };
+            let store2 = store.clone();
+            let bucket2 = bucket.clone();
+            let idx = next_idx;
+            join.spawn(async move {
+                let outcome =
+                    verify_one(store2, bucket2, obj_key, item, expected, timeout_ms).await;
+                (idx, outcome)
+            });
+            next_idx += 1;
+        }
+        if let Some(Ok((idx, outcome))) = join.join_next().await {
+            results[idx] = Some(outcome);
+        }
+    }
     let mut confirmed = 0u64;
     let mut rejected = 0u64;
-    let bucket = state.cfg.s3_bucket.clone();
-    let timeout_ms = state.cfg.s3_timeout_ms.max(200);
-    for item in batch {
-        let obj_key = object_key_for_kid(&item.ns, &item.key);
-        let head = tokio::time::timeout(
-            Duration::from_millis(timeout_ms),
-            store.head(&bucket, &obj_key),
-        )
-        .await;
-        let outcome: Option<bool> = match head {
-            Ok(Ok(h)) if h.status == 404 => Some(true),
-            Ok(Ok(h)) if h.status == 200 => {
-                if !item.corrupt {
-                    Some(false)
-                } else {
-                    let expected = {
-                        let map = state.namespaces.read().unwrap();
-                        map.get(&item.ns)
-                            .and_then(|st| st.objs.get(&item.key))
-                            .map(|o| (o.len, o.xxh3.clone()))
-                    };
-                    let g = tokio::time::timeout(
-                        Duration::from_millis(timeout_ms),
-                        store.get(&bucket, &obj_key),
-                    )
-                    .await;
-                    match g {
-                        Ok(Ok(resp)) if resp.status == 200 => match expected {
-                            Some((len, xx)) => {
-                                let len_bad = resp.body.len() as u32 != len;
-                                let xx_bad = !xx.is_empty() && xxh3_hex(&resp.body) != xx;
-                                Some(len_bad || xx_bad)
-                            }
-                            None => Some(false),
-                        },
-                        _ => None,
-                    }
-                }
-            }
-            _ => None,
-        };
+    for (idx, item) in batch.into_iter().enumerate() {
+        let outcome = results[idx].flatten();
         match outcome {
             Some(true) => {
                 let mut map = state.namespaces.write().unwrap();
@@ -134,9 +237,16 @@ pub async fn verify_pending_tombstones(state: &KvcatState, now_ms: u64) -> (u64,
                 if attempts <= state.cfg.verify_max_attempts {
                     let mut q = state.pending_verify.lock().unwrap();
                     let id = (item.ns.clone(), item.key.clone());
-                    let mut next = item.clone();
-                    next.attempts = attempts;
-                    q.entry(id).or_insert(next);
+                    if q.len() < state.cfg.verify_max_queue || q.contains_key(&id) {
+                        let mut next = item.clone();
+                        next.attempts = attempts;
+                        q.entry(id).or_insert(next);
+                    } else {
+                        state
+                            .metrics
+                            .verify_queue_dropped_total
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                 } else {
                     state
                         .metrics
@@ -146,64 +256,142 @@ pub async fn verify_pending_tombstones(state: &KvcatState, now_ms: u64) -> (u64,
             }
         }
     }
+    if confirmed > 0 {
+        state.snapshot_notify.notify_waiters();
+    }
     (confirmed, rejected)
 }
 
-/// One GC round: usage update, hysteresis, one-pass leaf LRU eviction, grace deletes.
+async fn reclaim_namespaces(state: &KvcatState, now_ms: u64) -> u64 {
+    let idle_ms = state.cfg.ns_reclaim_idle_s.saturating_mul(1000);
+    let active_ns: HashSet<String> = {
+        let insts = state.instances.read().unwrap();
+        insts
+            .iter()
+            .filter(|(_, i)| now_ms.saturating_sub(i.last_heartbeat_ms) <= 300_000)
+            .map(|(_, i)| i.ns.clone())
+            .collect()
+    };
+    let pending_ns: HashSet<String> = {
+        let q = state.pending_verify.lock().unwrap();
+        q.values().map(|p| p.ns.clone()).collect()
+    };
+    let candidates: Vec<String> = {
+        let map = state.namespaces.read().unwrap();
+        map.iter()
+            .filter(|(ns, st)| {
+                st.objs.is_empty()
+                    && st.claims.is_empty()
+                    && st.frontier.is_empty()
+                    && st.last_active_ms > 0
+                    && now_ms.saturating_sub(st.last_active_ms) >= idle_ms
+                    && !active_ns.contains(*ns)
+                    && !pending_ns.contains(*ns)
+            })
+            .map(|(ns, _)| ns.clone())
+            .collect()
+    };
+    if candidates.is_empty() {
+        return 0;
+    }
+    let store = state.store.clone();
+    let mut reclaimed = 0u64;
+    for ns in candidates {
+        if let Some(store) = &store {
+            let keys = vec![
+                snap_key(&state.cfg.s3_bucket, &ns),
+                state_key(&state.cfg.s3_bucket, &ns),
+            ];
+            let res = state
+                .s3_timeout(store.delete_objects(&state.cfg.kvcat_meta_bucket, &keys))
+                .await;
+            match res {
+                Ok(r) if r.status == 200 => {}
+                Ok(r) => {
+                    eprintln!(
+                        "kvs3-kvcat warning: reclaim ns {ns} meta delete status {}",
+                        r.status
+                    );
+                    continue;
+                }
+                Err(e) => {
+                    eprintln!("kvs3-kvcat warning: reclaim ns {ns} meta delete failed: {e}");
+                    continue;
+                }
+            }
+        }
+        let removed = {
+            let mut map = state.namespaces.write().unwrap();
+            let removed = map.remove(&ns).is_some();
+            state
+                .metrics
+                .namespaces
+                .store(map.len() as u64, Ordering::Relaxed);
+            removed
+        };
+        if removed {
+            state.snapshot_caches.lock().unwrap().remove(&ns);
+            reclaimed += 1;
+            state
+                .metrics
+                .namespaces_reclaimed_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    reclaimed
+}
+
+/// One GC round: usage update, hysteresis latch, indexed leaf LRU eviction,
+/// single-delta tombstones, trash lag accounting, due purges, ns reclamation.
 pub async fn gc_tick(state: &KvcatState, now_ms: u64) -> GcReport {
-    let _ = verify_pending_tombstones(state, now_ms).await;
-    let usage = current_usage(state).await;
-    let usage_mock = state.mock_usage_override.lock().unwrap().is_some();
-    let total = effective_total(state, usage_mock).await;
-    *state.metrics.usage_ratio.lock().unwrap() = usage;
+    let usage_mock =
+        state.mock_usage_override.lock().unwrap().is_some() || state.cfg.usage_source == "mock";
     let grace_ms = state.cfg.grace_s.saturating_mul(1000);
     let ec = state.cfg.ec_factor();
+    let total = if state.cfg.usage_source == "accounted" && !usage_mock {
+        state
+            .cfg
+            .bucket_quota_bytes
+            .or(state.cfg.total_bytes)
+            .unwrap_or_else(|| state.cfg.total_capacity_bytes())
+    } else {
+        effective_total(state, usage_mock).await
+    };
+    let (present_count, tomb_count, present_bytes, tomb_bytes) = {
+        let map = state.namespaces.read().unwrap();
+        let mut pc = 0u64;
+        let mut tc = 0u64;
+        let mut pb = 0u64;
+        let mut tb = 0u64;
+        for st in map.values() {
+            pc += st.present_count;
+            tc += st.tomb_count;
+            pb = pb.saturating_add(st.present_bytes);
+            tb = tb.saturating_add(st.tomb_bytes);
+        }
+        (pc, tc, pb, tb)
+    };
+    let usage = if state.cfg.usage_source == "accounted" && !usage_mock {
+        if total > 0 {
+            (present_bytes.saturating_add(tomb_bytes)) as f64 * ec / total as f64
+        } else {
+            0.0
+        }
+    } else {
+        current_usage(state).await
+    };
+    *state.metrics.usage_ratio.lock().unwrap() = usage;
 
     let mut report = GcReport {
         usage,
         ..Default::default()
     };
 
-    struct Cand {
-        ns: String,
-        key: String,
-        order: u8,
-        t_access: u64,
-        len: u32,
-    }
-    let mut candidates: Vec<Cand> = Vec::new();
-    let mut total_len = 0u64;
-    let mut total_present = 0u64;
-    let mut total_tombs = 0u64;
-    let mut tomb_phys = 0.0f64;
-    {
-        let map = state.namespaces.read().unwrap();
-        for (ns, st) in map.iter() {
-            for (k, o) in st.objs.iter() {
-                match o.state {
-                    ObjState::Present => {
-                        total_len += o.len as u64;
-                        total_present += 1;
-                        if st.child_count.get(k).copied().unwrap_or(0) == 0 {
-                            candidates.push(Cand {
-                                ns: ns.clone(),
-                                key: k.clone(),
-                                order: o.class.order(),
-                                t_access: o.t_access,
-                                len: o.len,
-                            });
-                        }
-                    }
-                    ObjState::Tomb { .. } => {
-                        total_tombs += 1;
-                        tomb_phys += o.len as f64 * ec;
-                    }
-                }
-            }
-        }
-    }
+    let trash_pending_phys = update_trash_pending(state, usage, total, now_ms);
+    report.trash_pending_phys = trash_pending_phys;
+    let tomb_phys = tomb_bytes as f64 * ec;
     report.accounted_ratio = if total > 0 {
-        total_len as f64 * ec / total as f64
+        present_bytes as f64 * ec / total as f64
     } else {
         0.0
     };
@@ -217,11 +405,11 @@ pub async fn gc_tick(state: &KvcatState, now_ms: u64) -> GcReport {
     state
         .metrics
         .objects
-        .store(total_present, Ordering::Relaxed);
+        .store(present_count, Ordering::Relaxed);
     state
         .metrics
         .tombstones
-        .store(total_tombs, Ordering::Relaxed);
+        .store(tomb_count, Ordering::Relaxed);
 
     {
         let mut map = state.namespaces.write().unwrap();
@@ -234,35 +422,80 @@ pub async fn gc_tick(state: &KvcatState, now_ms: u64) -> GcReport {
         }
     }
 
+    let mut evicting = state.gc_evicting.load(Ordering::Relaxed);
+    if usage <= state.cfg.lw {
+        evicting = false;
+    }
     if usage > state.cfg.hw {
-        let target_phys = ((usage - state.cfg.lw) * total as f64).max(0.0);
-        let need = target_phys - tomb_phys;
-        if need > 0.0 {
-            candidates
-                .sort_by(|a, b| (a.order, a.t_access, &a.key).cmp(&(b.order, b.t_access, &b.key)));
-            let mut freed = 0.0f64;
+        evicting = true;
+    }
+    let target_phys = if evicting {
+        ((usage - state.cfg.lw).max(0.0) * total as f64).max(0.0)
+    } else {
+        0.0
+    };
+    let need = (target_phys - tomb_phys - trash_pending_phys).max(0.0);
+    if evicting && need > 0.0 {
+        let max_tombs = state.cfg.gc_max_tombstones_per_tick.max(1);
+        let mut freed = 0.0f64;
+        let mut tombstoned = 0u64;
+        let mut per_ns: HashMap<String, Vec<String>> = HashMap::new();
+        let mut exhausted = false;
+        {
             let mut map = state.namespaces.write().unwrap();
-            for c in candidates {
-                if freed >= need {
-                    break;
+            while freed + 1e-9 < need && tombstoned < max_tombs as u64 {
+                let mut best: Option<(String, (u8, u64, String))> = None;
+                for (ns, st) in map.iter() {
+                    if let Some(t) = st.leaf_index.iter().next() {
+                        let better = match &best {
+                            None => true,
+                            Some((bns, bt)) => {
+                                (t.0, t.1, t.2.as_str(), ns.as_str())
+                                    < (bt.0, bt.1, bt.2.as_str(), bns.as_str())
+                            }
+                        };
+                        if better {
+                            best = Some((ns.clone(), t.clone()));
+                        }
+                    }
                 }
-                if let Some(st) = map.get_mut(&c.ns) {
-                    let still_leaf = st
-                        .objs
-                        .get(&c.key)
-                        .map(|o| {
-                            matches!(o.state, ObjState::Present)
-                                && st.child_count.get(&c.key).copied().unwrap_or(0) == 0
-                        })
-                        .unwrap_or(false);
-                    if still_leaf && st.tombstone(&c.key, now_ms) {
-                        freed += c.len as f64 * ec;
-                        report.tombstoned += 1;
+                let Some((ns, (_order, _ta, key))) = best else {
+                    exhausted = true;
+                    break;
+                };
+                let len = match map.get_mut(&ns) {
+                    Some(st) => st.apply_tombstone(&key, now_ms),
+                    None => None,
+                };
+                match len {
+                    Some(len) => {
+                        freed += len as f64 * ec;
+                        tombstoned += 1;
+                        per_ns.entry(ns).or_default().push(key);
+                    }
+                    None => {
+                        if let Some(st) = map.get_mut(&ns) {
+                            st.leaf_index.remove(&(_order, _ta, key));
+                        }
                     }
                 }
             }
+            for (ns, removes) in per_ns {
+                if let Some(st) = map.get_mut(&ns) {
+                    st.append_delta(vec![], removes);
+                }
+            }
+        }
+        report.tombstoned = tombstoned;
+        if tombstoned > 0 {
+            state.snapshot_notify.notify_waiters();
+        }
+        if exhausted && tombstoned < max_tombs as u64 {
+            evicting = false;
         }
     }
+    let keep_evicting = evicting && usage > state.cfg.lw;
+    state.gc_evicting.store(keep_evicting, Ordering::Relaxed);
 
     {
         let mut map = state.namespaces.write().unwrap();
@@ -276,91 +509,112 @@ pub async fn gc_tick(state: &KvcatState, now_ms: u64) -> GcReport {
 
     let mut due: Vec<(String, String)> = Vec::new();
     {
+        let threshold = now_ms.saturating_sub(grace_ms);
         let mut map = state.namespaces.write().unwrap();
         for (ns, st) in map.iter_mut() {
-            for (k, o) in st.objs.iter_mut() {
-                if let ObjState::Tomb { at_ms } = o.state {
-                    if now_ms.saturating_sub(at_ms) < grace_ms {
-                        continue;
-                    }
-                    if o.t_access > at_ms && now_ms.saturating_sub(o.t_access) < grace_ms {
-                        o.state = ObjState::Tomb { at_ms: o.t_access };
-                        continue;
-                    }
-                    if now_ms.saturating_sub(at_ms) < grace_ms {
-                        state
-                            .metrics
-                            .grace_violation_total
-                            .fetch_add(1, Ordering::Relaxed);
-                        report.grace_violations += 1;
-                        continue;
-                    }
-                    due.push((ns.clone(), k.clone()));
+            while let Some((at_ms, key)) = st.due_index.iter().next().cloned() {
+                if at_ms > threshold {
+                    break;
                 }
+                st.due_index.remove(&(at_ms, key.clone()));
+                let Some(obj) = st.objs.get(&key) else {
+                    continue;
+                };
+                let ObjState::Tomb { at_ms: cur } = obj.state else {
+                    continue;
+                };
+                if cur != at_ms {
+                    continue;
+                }
+                let t_access = obj.t_access;
+                if t_access > at_ms && now_ms.saturating_sub(t_access) < grace_ms {
+                    if let Some(o) = st.objs.get_mut(&key) {
+                        o.state = ObjState::Tomb { at_ms: t_access };
+                    }
+                    st.due_index.insert((t_access, key));
+                    continue;
+                }
+                due.push((ns.clone(), key));
             }
         }
     }
 
-    let Some(store) = state.store.clone() else {
-        return report;
-    };
-
-    let bucket = state.cfg.s3_bucket.clone();
-    for chunk in due.chunks(1000) {
-        let keys: Vec<String> = chunk
-            .iter()
-            .map(|(ns, k)| object_key_for_kid(ns, k))
-            .collect();
-        report.delete_batches += 1;
-        match store.delete_objects(&bucket, &keys).await {
-            Ok(res) if res.status == 200 => {
-                let deleted: HashSet<String> = res.deleted.iter().cloned().collect();
-                let mut purged = 0u64;
-                let mut map = state.namespaces.write().unwrap();
-                for (ns, k) in chunk {
-                    let ok_obj = object_key_for_kid(ns, k);
-                    let no_such = res.errors.iter().any(|e| {
-                        e.key == ok_obj
-                            && (e.code.eq_ignore_ascii_case("NoSuchKey")
-                                || e.code.eq_ignore_ascii_case("NoSuchVersion"))
-                    });
-                    if !deleted.contains(&ok_obj) && !no_such {
-                        report.delete_errors += 1;
-                        continue;
-                    }
-                    if let Some(st) = map.get_mut(ns) {
-                        let still_tomb = st
-                            .objs
-                            .get(k)
-                            .map(|o| matches!(o.state, ObjState::Tomb { .. }))
-                            .unwrap_or(false);
-                        if still_tomb && st.purge(k) {
-                            report.purged += 1;
-                            purged += 1;
+    if let Some(store) = state.store.clone() {
+        let bucket = state.cfg.s3_bucket.clone();
+        for chunk in due.chunks(1000) {
+            let keys: Vec<String> = chunk
+                .iter()
+                .map(|(ns, k)| object_key_for_kid(ns, k))
+                .collect();
+            report.delete_batches += 1;
+            match state.s3_timeout(store.delete_objects(&bucket, &keys)).await {
+                Ok(res) if res.status == 200 => {
+                    let deleted: HashSet<String> = res.deleted.iter().cloned().collect();
+                    let mut purged = 0u64;
+                    let mut purged_phys: Vec<f64> = Vec::new();
+                    {
+                        let mut map = state.namespaces.write().unwrap();
+                        for (ns, k) in chunk {
+                            let ok_obj = object_key_for_kid(ns, k);
+                            let no_such = res.errors.iter().any(|e| {
+                                e.key == ok_obj
+                                    && (e.code.eq_ignore_ascii_case("NoSuchKey")
+                                        || e.code.eq_ignore_ascii_case("NoSuchVersion"))
+                            });
+                            if !deleted.contains(&ok_obj) && !no_such {
+                                report.delete_errors += 1;
+                                continue;
+                            }
+                            if let Some(st) = map.get_mut(ns) {
+                                let still_tomb = st
+                                    .objs
+                                    .get(k)
+                                    .map(|o| matches!(o.state, ObjState::Tomb { .. }))
+                                    .unwrap_or(false);
+                                if still_tomb {
+                                    let len = st.objs.get(k).map(|o| o.len).unwrap_or(0);
+                                    if st.purge(k) {
+                                        report.purged += 1;
+                                        purged += 1;
+                                        purged_phys.push(len as f64 * ec);
+                                    }
+                                }
+                            }
                         }
                     }
+                    for phys in purged_phys {
+                        push_trash_pending(state, now_ms, phys);
+                    }
+                    state
+                        .metrics
+                        .delete_objects_total
+                        .fetch_add(purged, Ordering::Relaxed);
                 }
-                state
-                    .metrics
-                    .delete_objects_total
-                    .fetch_add(purged, Ordering::Relaxed);
-            }
-            Ok(_) => {
-                report.delete_errors += 1;
-            }
-            Err(_) => {
-                report.delete_errors += 1;
+                Ok(_) => {
+                    report.delete_errors += 1;
+                }
+                Err(_) => {
+                    report.delete_errors += 1;
+                }
             }
         }
     }
 
-    {
+    // Namespace reclamation (empty, idle, not used by active instances).
+    report.reclaimed_namespaces = reclaim_namespaces(state, now_ms).await;
+
+    let (p, t) = {
         let map = state.namespaces.read().unwrap();
-        let p: u64 = map.values().map(|s| s.present_count()).sum();
-        let t: u64 = map.values().map(|s| s.tombstone_count()).sum();
-        state.metrics.objects.store(p, Ordering::Relaxed);
-        state.metrics.tombstones.store(t, Ordering::Relaxed);
-    }
+        let mut p = 0u64;
+        let mut t = 0u64;
+        for s in map.values() {
+            p += s.present_count;
+            t += s.tomb_count;
+        }
+        (p, t)
+    };
+    state.metrics.objects.store(p, Ordering::Relaxed);
+    state.metrics.tombstones.store(t, Ordering::Relaxed);
     report
 }
 
@@ -446,16 +700,21 @@ mod tests {
         .await;
         *state.mock_usage_override.lock().unwrap() = Some(0.86);
         let r = gc_tick(&state, 5000).await;
-        assert_eq!(r.tombstoned, 3);
+        // Parent becomes a leaf when its child is tombstoned and enters the
+        // same tick's heap; all four leaves are evicted in class/LRU order.
+        assert_eq!(r.tombstoned, 4);
         {
             let map = state.namespaces.read().unwrap();
             let ns = map.get("n").unwrap();
             assert!(matches!(ns.objs["child"].state, ObjState::Tomb { .. }));
-            assert!(matches!(ns.objs["root"].state, ObjState::Present));
+            assert!(matches!(ns.objs["root"].state, ObjState::Tomb { .. }));
+            // One merged delta for this tick.
+            let last = ns.log.back().unwrap();
+            assert_eq!(last.removes.len(), 4);
         }
-        // Next tick: root has become a leaf, pending-tomb bytes are excluded.
+        // Next tick: no leaves remain; pending-tomb bytes are excluded.
         let r2 = gc_tick(&state, 6000).await;
-        assert_eq!(r2.tombstoned, 1);
+        assert_eq!(r2.tombstoned, 0);
         let map = state.namespaces.read().unwrap();
         let ns = map.get("n").unwrap();
         assert!(matches!(ns.objs["root"].state, ObjState::Tomb { .. }));
@@ -465,10 +724,12 @@ mod tests {
             .flat_map(|d| d.removes.iter().cloned())
             .take(4)
             .collect();
+        // class order: auto (child, root) then session then shared; root enters
+        // the leaf index as soon as child is tombstoned within the same tick.
         assert_eq!(order[0], "child");
-        assert_eq!(order[1], "sess");
-        assert_eq!(order[2], "shared");
-        assert_eq!(order[3], "root");
+        assert_eq!(order[1], "root");
+        assert_eq!(order[2], "sess");
+        assert_eq!(order[3], "shared");
     }
 
     #[tokio::test]
@@ -676,5 +937,555 @@ mod tests {
             .objs
             .contains_key("k"));
         assert_eq!(Class::Auto.as_str(), "auto");
+    }
+    fn assert_ns_invariants(st: &crate::state::NsState) {
+        let mut pc = 0u64;
+        let mut tc = 0u64;
+        let mut pb = 0u64;
+        let mut tb = 0u64;
+        let mut present_keys = std::collections::BTreeSet::new();
+        let mut due = std::collections::BTreeSet::new();
+        let mut cc: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+        for (k, o) in &st.objs {
+            match o.state {
+                ObjState::Present => {
+                    pc += 1;
+                    pb += o.len as u64;
+                    present_keys.insert(k.clone());
+                    if !o.parent.is_empty() && o.parent != "-" {
+                        *cc.entry(o.parent.clone()).or_insert(0) += 1;
+                    }
+                }
+                ObjState::Tomb { at_ms } => {
+                    tc += 1;
+                    tb += o.len as u64;
+                    due.insert((at_ms, k.clone()));
+                }
+            }
+        }
+        let mut leaf = std::collections::BTreeSet::new();
+        for (k, o) in &st.objs {
+            if matches!(o.state, ObjState::Present) && cc.get(k).copied().unwrap_or(0) == 0 {
+                leaf.insert((o.class.order(), o.t_access, k.clone()));
+            }
+        }
+        assert_eq!(st.present_count, pc);
+        assert_eq!(st.tomb_count, tc);
+        assert_eq!(st.present_bytes, pb);
+        assert_eq!(st.tomb_bytes, tb);
+        assert_eq!(st.present_keys, present_keys);
+        assert_eq!(st.due_index, due);
+        assert_eq!(st.leaf_index, leaf);
+        assert_eq!(st.child_count, cc);
+    }
+
+    fn lcg_next(seed: &mut u64) -> u64 {
+        *seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (*seed >> 33) & 0x7fff_ffff
+    }
+
+    #[test]
+    fn random_operations_match_reference_invariants() {
+        for seed in 1u64..12 {
+            let s = KvcatState::new(cfg(1_000_000), None);
+            s.ensure_ns("n");
+            let mut r = seed;
+            for step in 0..200u64 {
+                let k = format!("k{}", lcg_next(&mut r) % 20);
+                let parent = {
+                    let p = lcg_next(&mut r) % 21;
+                    if p == 20 {
+                        "-".to_string()
+                    } else {
+                        let pk = format!("k{}", p);
+                        if pk == k {
+                            "-".to_string()
+                        } else {
+                            pk
+                        }
+                    }
+                };
+                let class = match lcg_next(&mut r) % 3 {
+                    0 => "auto",
+                    1 => "session",
+                    _ => "shared",
+                };
+                let len = (lcg_next(&mut r) % 500 + 1) as u32;
+                let op = lcg_next(&mut r) % 10;
+                let now = step * 10 + 1;
+                match op {
+                    0..=4 => {
+                        let mut m = meta(&k, &parent, len, class);
+                        m.xxh3 = format!("{:016x}", lcg_next(&mut r));
+                        let mut map = s.namespaces.write().unwrap();
+                        let st = map.get_mut("n").unwrap();
+                        st.insert_present(&k, &m, now, now);
+                        assert_ns_invariants(st);
+                    }
+                    5..=6 => {
+                        let mut map = s.namespaces.write().unwrap();
+                        let st = map.get_mut("n").unwrap();
+                        st.tombstone(&k, now);
+                        assert_ns_invariants(st);
+                    }
+                    7 => {
+                        let mut map = s.namespaces.write().unwrap();
+                        let st = map.get_mut("n").unwrap();
+                        st.purge(&k);
+                        assert_ns_invariants(st);
+                    }
+                    _ => {
+                        let rep = kvs3_common::proto::ReportRequest {
+                            access: vec![k],
+                            ..Default::default()
+                        };
+                        s.report("n", &rep, now);
+                        let map = s.namespaces.read().unwrap();
+                        assert_ns_invariants(map.get("n").unwrap());
+                    }
+                }
+            }
+        }
+    }
+
+    fn reference_evictions(
+        objs: &std::collections::HashMap<String, (u8, u64, u32, String, bool)>,
+        need: f64,
+        ec: f64,
+    ) -> Vec<String> {
+        // (class_order, t_access, len, parent, present)
+        let mut state = objs.clone();
+        let mut chosen = Vec::new();
+        let mut freed = 0.0;
+        while freed < need {
+            let mut child_count: std::collections::HashMap<String, u32> =
+                std::collections::HashMap::new();
+            for (_c, _t, _l, parent, present) in state.values() {
+                if *present && !parent.is_empty() && parent != "-" {
+                    *child_count.entry(parent.clone()).or_insert(0) += 1;
+                }
+            }
+            let mut best: Option<(u8, u64, String)> = None;
+            for (k, (c, t, _l, _p, present)) in state.iter() {
+                if *present && child_count.get(k).copied().unwrap_or(0) == 0 {
+                    let cand = (*c, *t, k.clone());
+                    if best.as_ref().map(|b| cand < *b).unwrap_or(true) {
+                        best = Some(cand);
+                    }
+                }
+            }
+            let Some((_, _, key)) = best else {
+                break;
+            };
+            let entry = state.get_mut(&key).unwrap();
+            entry.4 = false;
+            freed += entry.2 as f64 * ec;
+            chosen.push(key);
+        }
+        chosen
+    }
+
+    #[tokio::test]
+    async fn eviction_matches_reference_model_with_parent_heap() {
+        let store = Arc::new(MemoryStore::new());
+        let s = KvcatState::new(cfg(100_000), Some(store));
+        s.ensure_ns("n");
+        let mut r = 7u64;
+        let mut ref_objs: std::collections::HashMap<String, (u8, u64, u32, String, bool)> =
+            std::collections::HashMap::new();
+        // A small forest plus independent objects with random classes/times.
+        for i in 0..60u64 {
+            let key = format!("k{}", i);
+            let parent = if i >= 10 {
+                let p = lcg_next(&mut r) % i;
+                format!("k{}", p)
+            } else {
+                "-".to_string()
+            };
+            let class = (lcg_next(&mut r) % 3) as u8;
+            let t_access = 100 + (lcg_next(&mut r) % 500);
+            let len = 100u32;
+            let class_str = match class {
+                0 => "auto",
+                1 => "session",
+                _ => "shared",
+            };
+            let mut m = meta(&key, &parent, len, class_str);
+            m.xxh3 = format!("{:016x}", i);
+            {
+                let mut map = s.namespaces.write().unwrap();
+                map.get_mut("n")
+                    .unwrap()
+                    .insert_present(&key, &m, t_access, t_access);
+            }
+            ref_objs.insert(key, (class, t_access, len, parent, true));
+        }
+        *s.mock_usage_override.lock().unwrap() = Some(0.90);
+        let ec = s.cfg.ec_factor();
+        let need = (0.90 - s.cfg.lw) * 100_000.0;
+        let expected = reference_evictions(&ref_objs, need, ec);
+        let before: std::collections::HashSet<String> = {
+            let map = s.namespaces.read().unwrap();
+            map.get("n").unwrap().objs.keys().cloned().collect()
+        };
+        let report = gc_tick(&s, 1000).await;
+        // now_ms is far below t_access+grace, so nothing is purged in this tick.
+        let after_tomb: std::collections::HashSet<String> = {
+            let map = s.namespaces.read().unwrap();
+            map.get("n")
+                .unwrap()
+                .objs
+                .iter()
+                .filter(|(_, o)| matches!(o.state, ObjState::Tomb { .. }))
+                .map(|(k, _)| k.clone())
+                .collect()
+        };
+        let expected_set: std::collections::HashSet<String> = expected.into_iter().collect();
+        assert_eq!(after_tomb, expected_set);
+        assert_eq!(report.tombstoned as usize, after_tomb.len());
+        assert!(after_tomb.len() <= before.len());
+        let map = s.namespaces.read().unwrap();
+        assert_ns_invariants(map.get("n").unwrap());
+    }
+
+    #[tokio::test]
+    async fn gc_single_delta_purge_no_delta_and_capacity() {
+        let store = Arc::new(MemoryStore::new());
+        let cfg0 = cfg(1000);
+        let s = KvcatState::new(cfg0, Some(store.clone()));
+        let k1 = key_id(&[1u8; 32], 0).unwrap();
+        let k2 = key_id(&[2u8; 32], 0).unwrap();
+        let k3 = key_id(&[3u8; 32], 0).unwrap();
+        seed(
+            &s,
+            &[
+                meta(&k1, "-", 10, "auto"),
+                meta(&k2, "-", 10, "auto"),
+                meta(&k3, "-", 10, "auto"),
+            ],
+        )
+        .await;
+        for h in [1u8, 2u8, 3u8] {
+            let ok = object_key("n", &[h; 32], 0).unwrap();
+            let _ = store.put("kv", &ok, b"x", &BTreeMap::new()).await.unwrap();
+        }
+        let seq_before = s.namespaces.read().unwrap()["n"].seq;
+        *s.mock_usage_override.lock().unwrap() = Some(0.90);
+        let r = gc_tick(&s, 1000).await;
+        assert_eq!(r.tombstoned, 3);
+        {
+            let map = s.namespaces.read().unwrap();
+            let st = map.get("n").unwrap();
+            assert_eq!(st.seq, seq_before + 1);
+            assert_eq!(st.log.len(), 4); // 3 publish deltas + 1 merged remove delta
+            let last = st.log.back().unwrap();
+            assert_eq!(last.removes.len(), 3);
+        }
+        // After grace, purge does not append to the delta log.
+        *s.mock_usage_override.lock().unwrap() = Some(0.1);
+        let r2 = gc_tick(&s, 1000 + 61_000).await;
+        assert_eq!(r2.purged, 3);
+        {
+            let map = s.namespaces.read().unwrap();
+            let st = map.get("n").unwrap();
+            assert_eq!(st.seq, seq_before + 1);
+            assert_eq!(st.log.len(), 4);
+            assert_eq!(st.tombstone_count(), 0);
+        }
+
+        // delta_log_capacity is honored from config.
+        let mut c2 = cfg(1_000_000);
+        c2.delta_log_capacity = 4;
+        let s2 = KvcatState::new(c2, None);
+        seed(&s2, &[meta("a", "-", 1, "auto")]).await;
+        for i in 0..6 {
+            let mut m = meta(&format!("b{i}"), "-", 1, "auto");
+            m.xxh3 = format!("{:016x}", i + 1);
+            let _ = s2.publish("n", "i", &[m], 100 + i);
+        }
+        let st = &s2.namespaces.read().unwrap()["n"];
+        assert_eq!(st.log.len(), 4);
+        assert_eq!(s2.delta("n", 0).unwrap_err().error, "too_far_behind");
+    }
+
+    #[tokio::test]
+    async fn trash_lag_prevents_over_eviction() {
+        let store = Arc::new(MemoryStore::new());
+        let mut c = cfg(10_000);
+        c.grace_s = 1;
+        c.trash_grace_s = 300;
+        let s = KvcatState::new(c, Some(store.clone()));
+        let mut objs = Vec::new();
+        for i in 0..150u32 {
+            let hash = vec![(i % 250) as u8; 32];
+            let kid = key_id(&hash, i).unwrap();
+            let ok = object_key("n", &hash, i).unwrap();
+            store.put_sync("kv", &ok, b"0123456789".to_vec(), BTreeMap::new());
+            objs.push(meta(&kid, "-", 10, "auto"));
+        }
+        seed(&s, &objs).await;
+        *s.mock_usage_override.lock().unwrap() = Some(0.90);
+        let r = gc_tick(&s, 10_000).await;
+        assert!(r.tombstoned > 0);
+        let first_tombs = r.tombstoned;
+        // Next tick after grace purges the tombstoned objects; mock usage stays
+        // high because trash reclamation lags.
+        let r2 = gc_tick(&s, 12_000).await;
+        assert_eq!(r2.purged, first_tombs);
+        // Trash pending bytes are subtracted from need: no additional eviction.
+        let r3 = gc_tick(&s, 13_000).await;
+        assert!(r3.trash_pending_phys > 0.0);
+        assert_eq!(r3.tombstoned, 0);
+        assert_eq!(
+            s.namespaces.read().unwrap()["n"].present_count(),
+            150 - first_tombs
+        );
+        // Observed usage drop clears pending trash.
+        *s.mock_usage_override.lock().unwrap() = Some(0.10);
+        let r4 = gc_tick(&s, 14_000).await;
+        assert_eq!(r4.trash_pending_phys, 0.0);
+    }
+
+    #[tokio::test]
+    async fn verify_head_priority_and_gc_tick_independent() {
+        struct RecStore {
+            head_status: u16,
+            head_xxh3: String,
+            body: Vec<u8>,
+            gets: std::sync::atomic::AtomicUsize,
+            heads: std::sync::atomic::AtomicUsize,
+            list_fail: bool,
+        }
+        #[async_trait::async_trait]
+        impl ObjectStore for RecStore {
+            async fn get(
+                &self,
+                _: &str,
+                _: &str,
+            ) -> Result<kvs3_common::s3::GetObject, kvs3_common::s3::StoreError> {
+                self.gets.fetch_add(1, Ordering::SeqCst);
+                let mut headers = BTreeMap::new();
+                headers.insert("content-length".into(), self.body.len().to_string());
+                Ok(kvs3_common::s3::GetObject {
+                    status: 200,
+                    headers,
+                    body: self.body.clone(),
+                    chunked: false,
+                })
+            }
+            async fn put(
+                &self,
+                _: &str,
+                _: &str,
+                _: &[u8],
+                _: &BTreeMap<String, String>,
+            ) -> Result<kvs3_common::s3::PutObjectResult, kvs3_common::s3::StoreError> {
+                Err(kvs3_common::s3::StoreError::Http("x".into()))
+            }
+            async fn head(
+                &self,
+                _: &str,
+                _: &str,
+            ) -> Result<kvs3_common::s3::GetObject, kvs3_common::s3::StoreError> {
+                self.heads.fetch_add(1, Ordering::SeqCst);
+                let mut headers = BTreeMap::new();
+                headers.insert("content-length".into(), "100".into());
+                headers.insert("x-amz-meta-kv-xxh3".into(), self.head_xxh3.clone());
+                Ok(kvs3_common::s3::GetObject {
+                    status: self.head_status,
+                    headers,
+                    body: vec![],
+                    chunked: false,
+                })
+            }
+            async fn delete_objects(
+                &self,
+                _: &str,
+                _: &[String],
+            ) -> Result<kvs3_common::s3::DeleteResult, kvs3_common::s3::StoreError> {
+                Ok(kvs3_common::s3::DeleteResult {
+                    status: 200,
+                    deleted: vec![],
+                    errors: vec![],
+                })
+            }
+            async fn list(
+                &self,
+                _: &str,
+                _: Option<&str>,
+                _: Option<u32>,
+                _: Option<&str>,
+            ) -> Result<kvs3_common::s3::ListResult, kvs3_common::s3::StoreError> {
+                if self.list_fail {
+                    Err(kvs3_common::s3::StoreError::Http("list fail".into()))
+                } else {
+                    Ok(kvs3_common::s3::ListResult {
+                        status: 200,
+                        keys: vec![],
+                        next_token: None,
+                    })
+                }
+            }
+        }
+        let store = Arc::new(RecStore {
+            head_status: 200,
+            head_xxh3: "aa".into(),
+            body: b"abc".to_vec(),
+            gets: std::sync::atomic::AtomicUsize::new(0),
+            heads: std::sync::atomic::AtomicUsize::new(0),
+            list_fail: false,
+        });
+        let state = Arc::new(KvcatState::new(cfg(1_000_000), Some(store.clone())));
+        seed(&state, &[meta("k1", "-", 100, "auto")]).await;
+        let mut rep = kvs3_common::proto::ReportRequest::default();
+        rep.corrupt.push(kvs3_common::proto::AbsentReport {
+            key: "k1".into(),
+            reason: "xxh3".into(),
+        });
+        state.report("n", &rep, 1000);
+        assert_eq!(state.pending_verify.lock().unwrap().len(), 1);
+        // gc_tick must not run verification inline.
+        *state.mock_usage_override.lock().unwrap() = Some(0.1);
+        let _ = gc_tick(&state, 1000).await;
+        assert_eq!(state.pending_verify.lock().unwrap().len(), 1);
+        assert_eq!(store.gets.load(Ordering::SeqCst), 0);
+        // Matching HEAD metadata rejects the corrupt report without a GET.
+        let (confirmed, rejected) = verify_pending_tombstones(&state, 2000).await;
+        assert_eq!((confirmed, rejected), (0, 1));
+        assert_eq!(store.gets.load(Ordering::SeqCst), 0);
+        assert_eq!(store.heads.load(Ordering::SeqCst), 1);
+        // Header mismatch falls back to GET and confirms a corrupted body.
+        let store2 = Arc::new(RecStore {
+            head_status: 200,
+            head_xxh3: "ffffffffffffffff".into(),
+            body: b"xyz".to_vec(),
+            gets: std::sync::atomic::AtomicUsize::new(0),
+            heads: std::sync::atomic::AtomicUsize::new(0),
+            list_fail: false,
+        });
+        let state2 = Arc::new(KvcatState::new(cfg(1_000_000), Some(store2.clone())));
+        seed(&state2, &[meta("k1", "-", 100, "auto")]).await;
+        state2.report("n", &rep, 1000);
+        let (confirmed, rejected) = verify_pending_tombstones(&state2, 2000).await;
+        assert_eq!((confirmed, rejected), (1, 0));
+        assert_eq!(store2.gets.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            state2.namespaces.read().unwrap()["n"].objs["k1"].state,
+            ObjState::Tomb { .. }
+        ));
+        // HEAD 404 confirms without GET.
+        let store3 = Arc::new(RecStore {
+            head_status: 404,
+            head_xxh3: String::new(),
+            body: vec![],
+            gets: std::sync::atomic::AtomicUsize::new(0),
+            heads: std::sync::atomic::AtomicUsize::new(0),
+            list_fail: false,
+        });
+        let state3 = Arc::new(KvcatState::new(cfg(1_000_000), Some(store3.clone())));
+        seed(&state3, &[meta("k1", "-", 100, "auto")]).await;
+        let mut rep_abs = kvs3_common::proto::ReportRequest::default();
+        rep_abs.absent.push(kvs3_common::proto::AbsentReport {
+            key: "k1".into(),
+            reason: "404".into(),
+        });
+        state3.report("n", &rep_abs, 1000);
+        let (confirmed, _) = verify_pending_tombstones(&state3, 2000).await;
+        assert_eq!(confirmed, 1);
+        assert_eq!(store3.gets.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn namespace_reclaim_respects_activity_and_meta() {
+        let store = Arc::new(MemoryStore::new());
+        let mut c = cfg(1000);
+        c.ns_reclaim_idle_s = 1;
+        let s = KvcatState::new(c, Some(store.clone()));
+        s.ensure_ns("empty");
+        {
+            let mut map = s.namespaces.write().unwrap();
+            map.get_mut("empty").unwrap().last_active_ms = 1000;
+        }
+        store.put_sync(
+            "meta",
+            &crate::snapshot::snap_key("kv", "empty"),
+            b"snap".to_vec(),
+            BTreeMap::new(),
+        );
+        store.put_sync(
+            "meta",
+            &crate::snapshot::state_key("kv", "empty"),
+            b"state".to_vec(),
+            BTreeMap::new(),
+        );
+        *s.mock_usage_override.lock().unwrap() = Some(0.1);
+        let r = gc_tick(&s, 2000).await;
+        assert_eq!(r.reclaimed_namespaces, 1);
+        assert!(!s.namespaces.read().unwrap().contains_key("empty"));
+        assert!(store
+            .get_sync("meta", &crate::snapshot::snap_key("kv", "empty"))
+            .is_none());
+        assert!(store
+            .get_sync("meta", &crate::snapshot::state_key("kv", "empty"))
+            .is_none());
+        assert_eq!(
+            s.metrics.namespaces_reclaimed_total.load(Ordering::Relaxed),
+            1
+        );
+        // Active instance prevents reclamation even when empty/idle.
+        s.ensure_ns("busy");
+        {
+            let mut map = s.namespaces.write().unwrap();
+            map.get_mut("busy").unwrap().last_active_ms = 1000;
+        }
+        let hb = kvs3_common::proto::HeartbeatRequest {
+            ns: "busy".into(),
+            ..Default::default()
+        };
+        s.heartbeat("inst", &hb, 2000);
+        {
+            let mut map = s.namespaces.write().unwrap();
+            map.get_mut("busy").unwrap().last_active_ms = 1000;
+        }
+        let r2 = gc_tick(&s, 2500).await;
+        assert_eq!(r2.reclaimed_namespaces, 0);
+        assert!(s.namespaces.read().unwrap().contains_key("busy"));
+        // Non-empty namespace is never reclaimed.
+        s.ensure_ns("nonempty");
+        {
+            let mut map = s.namespaces.write().unwrap();
+            let st = map.get_mut("nonempty").unwrap();
+            st.last_active_ms = 1000;
+            st.insert_present("x", &meta("x", "-", 4, "auto"), 1000, 1000);
+        }
+        let r3 = gc_tick(&s, 3000).await;
+        assert_eq!(r3.reclaimed_namespaces, 0);
+        assert!(s.namespaces.read().unwrap().contains_key("nonempty"));
+    }
+
+    #[tokio::test]
+    async fn accounted_usage_source_uses_bucket_quota() {
+        let store = Arc::new(MemoryStore::new());
+        let mut c = cfg(0);
+        c.usage_source = "accounted".into();
+        c.bucket_quota_bytes = Some(1000);
+        c.total_bytes = None;
+        let s = KvcatState::new(c, Some(store));
+        seed(
+            &s,
+            &[
+                meta("a", "-", 300, "auto"),
+                meta("b", "-", 300, "auto"),
+                meta("c", "-", 300, "auto"),
+            ],
+        )
+        .await;
+        // 3 * 300 * 1.25 = 1125 physical accounted bytes / 1000 quota > hw.
+        let r = gc_tick(&s, 1000).await;
+        assert!(r.usage > s.cfg.hw, "usage={}", r.usage);
+        // target = (1.125 - 0.75) * 1000 = 375 physical bytes == one 300-byte object (x1.25).
+        assert_eq!(r.tombstoned, 1);
     }
 }

@@ -98,7 +98,7 @@ def test_gamma_auto_adjust(creds_file):
     clock.t = 400.0
     assert rp.maybe_adjust_gamma() == 1.2
     assert len(rp._samples) == 0
-    # 50 samples with high ratio -> gamma * 0.9.
+    # 50 samples with high per-sample ratio -> gamma * 0.9.
     for i in range(50):
         rp.observe_load(2.0 + i * 0.001, 1.0)
     clock.t = 800.0
@@ -111,15 +111,25 @@ def test_gamma_auto_adjust(creds_file):
         clock.t += 400.0
         rp.maybe_adjust_gamma()
     assert rp.gamma == 0.8
-    # Samples within ratio do not adjust; zero t_rec no adjust.
+    # Healthy per-sample ratios allow gamma to rise towards configured.
     clock.t += 400.0
     for i in range(50):
         rp.observe_load(1.0, 1.0)
-    assert rp.maybe_adjust_gamma() == 0.8
+    assert rp.maybe_adjust_gamma() == pytest.approx(0.84)
+    # Mid ratio neither pushes down nor recovers; zero t_rec ratio is 0.
+    clock.t += 400.0
+    for i in range(50):
+        rp.observe_load(1.05, 1.0)
+    assert rp.maybe_adjust_gamma() == pytest.approx(0.84)
     clock.t += 400.0
     for i in range(50):
         rp.observe_load(1.0, 0.0)
-    assert rp.maybe_adjust_gamma() == 0.8
+    assert rp.maybe_adjust_gamma() == pytest.approx(min(1.2, 0.84 * 1.05))
+    # Truncated samples are censored as timeout events.
+    clock.t += 400.0
+    for i in range(50):
+        rp.observe_load(0.01, 1.0, truncated=True)
+    assert rp.maybe_adjust_gamma() < 1.0
 
 
 def test_p99_helper():
@@ -158,11 +168,11 @@ def test_write_policy_l0_l1_l3_l5_and_plan(creds_file):
     st.store_enabled = False
     assert wp.plan(job, st).keys == []
     st.store_enabled = True
-    # L3 precondition.
+    # store_frontier_ok is diagnostic only; no permanent closure.
     st.store_frontier_ok = False
-    assert wp.plan(job, st).keys == []
+    assert wp.plan(job, st).keys == [k1, k2, k3]
     st.store_frontier_ok = True
-    # L5 pending bytes.
+    # L5 pending bytes (whole-job rejection; 0 means unlimited).
     eng.inflight_write = 950
     assert wp.plan(job, st).keys == []
     eng.inflight_write = 0
@@ -195,14 +205,20 @@ def test_write_policy_l0_l1_l3_l5_and_plan(creds_file):
     eng.present = set()
     eng.contiguous_map = {}
 
-    # L5 token failure truncates this job without permanently closing the chain.
+    # Write tokens are paced by the engine; Python does not truncate per key.
     eng.write_tokens_ok = False
     plan3 = wp.plan(job, st)
-    assert plan3.keys == []
+    assert plan3.keys == [k1, k2, k3]
     assert st.store_frontier_ok is True
     eng.write_tokens_ok = True
+    # max_pending_bytes=0 means unlimited.
+    cfg.write_policy.max_pending_bytes = 0
+    eng.inflight_write = 10**12
+    assert wp.plan(job, st).keys == [k1, k2, k3]
+    eng.inflight_write = 0
+    cfg.write_policy.max_pending_bytes = 1000
 
-    # L3 break: first key admitted, second parent missing -> closure fails, third dropped.
+    # L3 break: missing parent rejects only the current job and never closes the request.
     ctx_gap = make_req_ctx("rg", positions={k1: 4, k2: 8, k3: 12}, kv_transfer_params={"kvs3": {"class": "shared"}})
     st_gap = ReqState("rg", cls="shared", store_enabled=True)
     class FlakyEngine(FakeEngine):
@@ -250,8 +266,10 @@ def test_write_policy_l0_l1_l3_l5_and_plan(creds_file):
     eng_mg2 = FakeEngine()
     wp_mg2 = WritePolicy(cfg, eng_mg2, metrics)
     # Drop g1a from the offered job but keep it in the prefix so g1b's parent is missing.
-    plan_gap1 = wp_mg2.plan(make_write_job([g0a, g1b], ctx_gap1), ReqState("rmg1", cls="shared", store_enabled=True))
-    assert plan_gap1.keys == [g0a]
+    st_gap1 = ReqState("rmg1", cls="shared", store_enabled=True)
+    plan_gap1 = wp_mg2.plan(make_write_job([g0a, g1b], ctx_gap1), st_gap1)
+    assert plan_gap1.keys == []
+    assert st_gap1.store_frontier_ok is True
     # Sliding-window/recurrent groups skip prefix-closure parent checks.
     cfg.sliding_groups = (1,)
     eng_mg3 = FakeEngine()
