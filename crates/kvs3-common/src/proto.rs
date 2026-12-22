@@ -1,0 +1,284 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::fuse16::FilterSnapshot;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct ErrorBody {
+    pub error: String,
+    pub message: String,
+}
+
+impl ErrorBody {
+    pub fn new(error: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            error: error.into(),
+            message: message.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct Snapshot {
+    pub ns: String,
+    pub seq: u64,
+    pub keys: u64,
+    pub filter: Option<FilterSnapshot>,
+    #[serde(default)]
+    pub built_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ObjMeta {
+    pub key: String,
+    pub len: u32,
+    pub pos: u32,
+    pub parent: String,
+    pub class: String,
+    #[serde(default)]
+    pub xxh3: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct Delta {
+    pub seq: u64,
+    #[serde(default)]
+    pub adds: Vec<ObjMeta>,
+    #[serde(default)]
+    pub removes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TooFarBehind {
+    pub error: String,
+    pub oldest_seq: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ClaimRequest {
+    pub owner: String,
+    #[serde(default = "default_ttl")]
+    pub ttl_s: u64,
+    pub keys: Vec<String>,
+}
+fn default_ttl() -> u64 {
+    60
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ClaimResponse {
+    pub results: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PublishRequest {
+    pub owner: String,
+    pub objs: Vec<ObjMeta>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PublishResponse {
+    pub published: u64,
+    pub skipped: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AbsentReport {
+    pub key: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FrontierReport {
+    pub key: String,
+    pub req: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct ReportRequest {
+    #[serde(default)]
+    pub instance: String,
+    #[serde(default)]
+    pub applied_seq: u64,
+    #[serde(default)]
+    pub access: Vec<String>,
+    #[serde(default)]
+    pub absent: Vec<AbsentReport>,
+    #[serde(default)]
+    pub corrupt: Vec<AbsentReport>,
+    #[serde(default)]
+    pub frontier: Vec<FrontierReport>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FrontierCount {
+    pub key: String,
+    pub count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct ReportResponse {
+    #[serde(default)]
+    pub frontier_counts: Vec<FrontierCount>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RegisterRequest {
+    pub instance: String,
+    pub descriptor: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RegisterResponse {
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct HeartbeatRequest {
+    #[serde(default)]
+    pub ns: String,
+    #[serde(default)]
+    pub epoch: Option<u64>,
+    #[serde(default)]
+    pub read_demand_bytes_per_s: f64,
+    #[serde(default)]
+    pub write_demand_bytes_per_s: f64,
+    #[serde(default = "default_weight")]
+    pub read_weight: f64,
+    #[serde(default = "default_weight")]
+    pub write_weight: f64,
+    #[serde(default)]
+    pub applied_seq: u64,
+}
+fn default_weight() -> f64 {
+    1.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HeartbeatResponse {
+    pub read_grant_bytes_per_s: f64,
+    pub write_grant_bytes_per_s: f64,
+    pub read_enabled: bool,
+    pub write_enabled: bool,
+    pub epoch: u64,
+    pub epoch_ok: bool,
+    pub share_ttl_s: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct FlagsRequest {
+    pub read_enabled: Option<bool>,
+    pub write_enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EpochResponse {
+    pub epoch: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct RetireResponse {
+    pub tombstoned: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn unknown_fields_ignored_and_missing_fails() {
+        let snap: Snapshot =
+            serde_json::from_str(r#"{"ns":"n","seq":1,"keys":2,"filter":null,"extra":true}"#)
+                .unwrap();
+        assert_eq!(snap.ns, "n");
+        assert_eq!(snap.seq, 1);
+        assert!(serde_json::from_str::<ObjMeta>(r#"{"key":"k"}"#).is_err());
+    }
+
+    #[test]
+    fn request_defaults_and_roundtrip() {
+        let claim: ClaimRequest = serde_json::from_str(r#"{"owner":"i","keys":["k"]}"#).unwrap();
+        assert_eq!(claim.ttl_s, 60);
+        let hb: HeartbeatRequest = serde_json::from_str(r#"{"ns":"n"}"#).unwrap();
+        assert_eq!(hb.read_weight, 1.0);
+        assert_eq!(hb.epoch, None);
+        let flags: FlagsRequest = serde_json::from_str(r#"{}"#).unwrap();
+        assert_eq!(flags.read_enabled, None);
+        let req = ReportRequest::default();
+        assert!(req.frontier.is_empty());
+        let resp = RegisterResponse {
+            status: "ok".into(),
+            fields: vec![],
+        };
+        assert!(!serde_json::to_string(&resp).unwrap().contains("fields"));
+        let err = ErrorBody::new("bad", "x");
+        assert_eq!(err.error, "bad");
+        assert_eq!(ErrorBody::default().message, "");
+    }
+
+    #[test]
+    fn object_meta_serialization_shape() {
+        let o = ObjMeta {
+            key: "k".into(),
+            len: 10,
+            pos: 128,
+            parent: "-".into(),
+            class: "auto".into(),
+            xxh3: "00".into(),
+        };
+        let v = serde_json::to_value(&o).unwrap();
+        assert_eq!(v["key"], json!("k"));
+        assert_eq!(o.clone(), serde_json::from_value(v).unwrap());
+        let d = Delta::default();
+        assert_eq!(d.seq, 0);
+        let s = Snapshot::default();
+        assert!(s.filter.is_none());
+        let t = TooFarBehind {
+            error: "too_far_behind".into(),
+            oldest_seq: 1,
+        };
+        assert_eq!(t.oldest_seq, 1);
+        let pr = PublishResponse {
+            published: 1,
+            skipped: 0,
+        };
+        assert_eq!(pr.published, 1);
+        let fr = FrontierCount {
+            key: "k".into(),
+            count: 2,
+        };
+        assert_eq!(fr.count, 2);
+        let rr = RetireResponse::default();
+        assert_eq!(rr.tombstoned, 0);
+        let er = EpochResponse { epoch: 3 };
+        assert_eq!(er.epoch, 3);
+        let hr = HeartbeatResponse {
+            read_grant_bytes_per_s: 1.0,
+            write_grant_bytes_per_s: 2.0,
+            read_enabled: true,
+            write_enabled: false,
+            epoch: 3,
+            epoch_ok: true,
+            share_ttl_s: 5,
+        };
+        assert!(hr.epoch_ok);
+        let _ = AbsentReport {
+            key: "k".into(),
+            reason: "404".into(),
+        };
+        let _ = FrontierReport {
+            key: "k".into(),
+            req: "r".into(),
+        };
+        let _ = RegisterRequest {
+            instance: "i".into(),
+            descriptor: json!({}),
+        };
+        let _ = ClaimResponse { results: vec![] };
+        let _ = ReportResponse::default();
+    }
+}

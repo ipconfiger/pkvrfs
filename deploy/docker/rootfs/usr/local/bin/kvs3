@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""kvs3 image CLI: run configure tools, vLLM with kvs3 tier config, and hold/check."""
+from __future__ import annotations
+
+import importlib.metadata
+import os
+import signal
+import subprocess
+import sys
+import time
+import urllib.request
+
+SITE = os.environ.get("KVS3_SITE", "/opt/kvs3/site")
+if SITE not in sys.path:
+    sys.path.insert(0, SITE)
+
+USAGE = """kvs3 <command> [args...]
+
+Commands:
+  configure plan|generate|check ...   run python -m kvs3.tools.configure (transparent)
+  plan|generate|check ...             shorthand for configure <subcommand>
+  check [configure-check args...]     wait for /health, then run configure check with image defaults
+  serve [vllm serve args...]          start vLLM with --kv-transfer-config and prefix caching
+  lint|fingerprint|warmup ...         run kvs3 tools
+  hold                                PID1 idle loop for docker exec workflows
+  kvcat|mocks3 ...                    run bundled binaries
+  version                             show versions and provenance path
+"""
+
+def _module(module, args):
+    env = os.environ.copy()
+    pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = SITE + (":" + pp if pp else "")
+    os.execvpe(sys.executable, [sys.executable, "-m", module, *args], env)
+
+def _version(name):
+    try:
+        return importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        try:
+            return importlib.import_module(name).__version__
+        except Exception:
+            return "unknown"
+
+def _tail_log(path, lines=40):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            data = fh.readlines()
+        sys.stderr.write("".join(data[-lines:]))
+    except OSError:
+        pass
+
+def _has_flag(args, flag):
+    return any(a == flag or a.startswith(flag + "=") for a in args)
+
+def _cmd_check(rest):
+    if rest and rest[0] in ("-h", "--help"):
+        return _module("kvs3.tools.configure", ["check", *rest])
+    if os.environ.get("KVS3_CHECK_WAIT_HEALTH", "1") != "0":
+        port = os.environ.get("KVS3_VLLM_PORT") or os.environ.get("VLLM_PORT")
+        if not port:
+            try:
+                port = open("/run/kvs3/vllm.port", encoding="utf-8").read().strip()
+            except OSError:
+                port = "8000"
+        host = os.environ.get("KVS3_CHECK_HOST", "127.0.0.1")
+        timeout = float(os.environ.get("KVS3_CHECK_TIMEOUT", "30"))
+        url = f"http://{host}:{port}/health"
+        deadline = time.time() + timeout
+        while True:
+            try:
+                with urllib.request.urlopen(url, timeout=2) as resp:
+                    if 200 <= getattr(resp, "status", 200) < 300:
+                        break
+            except Exception:
+                pass
+            if time.time() >= deadline:
+                print(f"kvs3 check: health not ready at {url} after {timeout:g}s", file=sys.stderr)
+                _tail_log(os.environ.get("KVS3_VLLM_LOG", "/var/log/kvs3/vllm.log"))
+                return 1
+            time.sleep(0.5)
+    args = list(rest)
+    defaults = [
+        ("--config", os.environ.get("KVS3_VLLM_CONFIG", "/etc/kvs3/vllm-config.json")),
+        ("--model-dir", os.environ.get("KVS3_MODEL_DIR", "/models")),
+        ("--revision", os.environ.get("KVS3_REVISION", "local")),
+        ("--quant", os.environ.get("KVS3_QUANT", "bf16")),
+        ("--runtime-log", os.environ.get("KVS3_VLLM_LOG", "/var/log/kvs3/vllm.log")),
+    ]
+    for flag, value in defaults:
+        if value and not _has_flag(args, flag):
+            args.extend([flag, value])
+    env = os.environ.copy()
+    pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = SITE + (":" + pp if pp else "")
+    rc = subprocess.call([sys.executable, "-m", "kvs3.tools.configure", "check", *args], env=env)
+    if rc != 0:
+        print("kvs3 check: configure check failed; recent runtime log:", file=sys.stderr)
+        _tail_log(os.environ.get("KVS3_VLLM_LOG", "/var/log/kvs3/vllm.log"))
+    return rc
+
+def _cmd_hold():
+    stop = {"flag": False}
+
+    def _handle(_signum, _frame):
+        stop["flag"] = True
+
+    signal.signal(signal.SIGTERM, _handle)
+    signal.signal(signal.SIGINT, _handle)
+    me = os.getpid()
+    while not stop["flag"]:
+        try:
+            pid, _ = os.waitpid(-1, os.WNOHANG)
+            if pid == 0:
+                time.sleep(0.2)
+        except ChildProcessError:
+            time.sleep(0.2)
+    # Propagate termination to any vLLM/background process in this container.
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid == me:
+            continue
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        try:
+            pid, _ = os.waitpid(-1, os.WNOHANG)
+            if pid == 0:
+                time.sleep(0.1)
+        except ChildProcessError:
+            break
+    return 0
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(USAGE)
+        return 0
+    cmd, rest = argv[0], argv[1:]
+    if cmd == "configure":
+        if not rest:
+            print("kvs3 configure: missing subcommand (plan|generate|check)", file=sys.stderr)
+            return 2
+        _module("kvs3.tools.configure", rest)
+    if cmd in ("plan", "generate"):
+        _module("kvs3.tools.configure", [cmd, *rest])
+    if cmd == "check":
+        return _cmd_check(rest)
+    if cmd in ("lint", "fingerprint", "warmup", "smoke-keyname"):
+        _module("kvs3.tools." + cmd.replace("-", "_"), rest)
+    if cmd == "serve":
+        os.execv("/opt/kvs3/bin/kvs3-serve", ["/opt/kvs3/bin/kvs3-serve", *rest])
+    if cmd in ("hold", "idle"):
+        return _cmd_hold()
+    if cmd == "kvcat":
+        os.execv("/opt/kvs3/bin/kvcat", ["kvcat", *rest])
+    if cmd == "mocks3":
+        os.execv("/opt/kvs3/bin/mocks3", ["mocks3", *rest])
+    if cmd == "version":
+        print(f"kvs3 {_version('kvs3')}; vllm {_version('vllm')}; "
+              f"python {sys.version.split()[0]}; site {SITE}; provenance /opt/kvs3/provenance/manifest.json")
+        return 0
+    print(f"kvs3: unknown command {cmd!r}\n{USAGE}", file=sys.stderr)
+    return 2
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

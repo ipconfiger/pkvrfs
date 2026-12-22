@@ -1,0 +1,368 @@
+# kvs3 配置参考（Configuration Reference）
+
+> 本文档对应当前代码的严格校验实现：python/kvs3/config.py（TierConfig）、crates/kvs3-kvcat/src/config.rs（kvcat）、
+> python/kvs3/request_state.py（请求级参数）与 python/kvs3/tools/*。
+> 安装/部署步骤见 docs/install-deploy.md；部署模板见 deploy/。
+> 所有校验在构造阶段完成，不进行网络 I/O；未知键会被拒绝（fail closed）。
+
+## 1. vLLM kv-transfer-config 外层结构
+
+~~~json
+{
+  "kv_connector": "OffloadingConnector",
+  "kv_role": "kv_both",
+  "kv_load_failure_policy": "recompute",
+  "kv_connector_extra_config": {
+    "spec_name": "TieringOffloadingSpec",
+    "cpu_bytes_to_use": 536870912,
+    "block_size": 64,
+    "eviction_policy": "arc",
+    "offload_prompt_only": true,
+    "sync_load_budget_bytes": 134217728,
+    "canonical_layout": false,
+    "secondary_tiers": [
+      {
+        "type": "RustFSKVTier",
+        "module_path": "kvs3.vllm_tier"
+      }
+    ]
+  }
+}
+~~~
+
+| 字段 | 说明 |
+|---|---|
+| kv_connector | 必须为 OffloadingConnector（vLLM 原生 offloading connector） |
+| kv_role | 通常为 kv_both |
+| kv_load_failure_policy | 必须为 recompute；加载失败回退重算 |
+| kv_connector_extra_config.spec_name | 固定为 TieringOffloadingSpec |
+| cpu_bytes_to_use | vLLM CPU 主层容量（字节，全部 worker 共享；会 pin 住真实内存并在 /dev/shm 建 mmap） |
+| block_size | vLLM 卸载块大小（与 vLLM 启动参数/模型相关；实际 chunk 粒度由运行时 tokens_per_chunk 决定） |
+| eviction_policy | 通常为 arc |
+| offload_prompt_only | 是否仅卸载 prompt；session-pool 模板可设 false |
+| sync_load_budget_bytes | 同步加载预算（vLLM 原生字段） |
+| canonical_layout | 跨 TP 共享 KV 时应为 true；否则保持 false；见 vLLM 警告 |
+| secondary_tiers | kvs3 tier 列表；本层为 type=RustFSKVTier 的项（模板中位于 [0]） |
+
+> deploy/vllm/ 模板中上述值按目标模型（8B/32B/70B/DSV3/session-pool）给出；真实 1.5B 测试环境使用
+> cpu_bytes_to_use=536870912、block_size=64、offload_prompt_only=true、sync_load_budget_bytes=134217728、
+> canonical_layout=false，并在模板基础上替换 endpoints/bucket/model_fp/credentials_file/catalog_url。
+
+## 2. RustFSKVTier（secondary_tiers[]）字段完整表
+
+字段路径均相对单个 RustFSKVTier 对象。标“必填”的字段缺失会报错；其余有默认值，但部分对象/字段组合必须提供完整子键。
+
+### 2.1 顶层
+
+| 字段 | 类型 / 默认 | 校验与说明 |
+|---|---|---|
+| type | string / 默认 RustFSKVTier | 必须为 RustFSKVTier |
+| module_path | string / 默认 kvs3.vllm_tier | 必须为 kvs3.vllm_tier |
+| locality | string / REMOTE | LOCAL 或 REMOTE |
+| access_mode | string / readwrite | read / write / readwrite；read 关闭 store，write 关闭 load |
+| enable_kv_events | bool / false | 是否向 vLLM 发出 OffloadingEvent（需全局 KV events 开启） |
+| backpressure | object / 必填 | 5 个子键全部必填，见 2.2 |
+| endpoints | list[string] / 必填 | 非空；元素形如 http(s)://host[:port]，不能带路径；当前 HTTP/1.1 客户端仅支持 http:// |
+| bucket | string / 必填 | S3 桶名，正则 ^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$ |
+| region | string / us-east-1 | 非空字符串 |
+| credentials_file | string 或 null / 无默认（模板必填） | 指向 JSON 凭据文件；可配置为 null 并改用 AWS 环境变量；见第 5 节 |
+| catalog_url | string / 必填 | kvcat 地址，形如 http(s)://host:port，不能带尾部斜杠 |
+| startup_probe | string / warn | warn：启动探测失败仅告警并重试后台初始化；fail：启动探测失败使构造失败 |
+| namespace | object / 必填 | 见 2.3 |
+| io | object / {} | 缺省字段用默认值，未知键拒绝；见 2.4 |
+| breaker | object / {} | 见 2.5 |
+| read_policy | object / {} | 见 2.6 |
+| write_policy | object / {} | 见 2.7 |
+
+### 2.2 backpressure（5 个子键全部必填）
+
+| 字段 | 类型 / 约束 |
+|---|---|
+| backpressure_cls | string，必须为 EMABackpressureDetector |
+| policy_cls | string，必须为 ThrottledDropPolicy |
+| high_water_s | float > 0 |
+| low_water_s | float >= 0 且 <= high_water_s |
+| failure_threshold | int >= 1 |
+
+模板值：high_water_s=0.004、low_water_s=0.002、failure_threshold=3。
+
+### 2.3 namespace
+
+| 字段 | 类型 / 默认 | 约束 |
+|---|---|---|
+| model_fp | string / 必填 | 16 位十六进制（kvs3.tools.fingerprint 输出） |
+| hash_algo | string / 必填 | 必须为 sha256_cbor（与 vLLM --prefix-caching-hash-algo sha256_cbor 一致） |
+| weights_epoch | string / static | static 或 fenced |
+| tenant_partition | string 或 null / null | 多租户命名空间隔离使用 |
+
+### 2.4 io
+
+| 字段 | 默认 | 范围/约束 |
+|---|---|---|
+| threads | 10 | [1, 64] |
+| cpu_list | null | null 或 Linux CPU 列表如 32-41 / 0-3,8；解析后核数必须 >= threads |
+| connections | 48 | [1, 4096]（keep-alive 连接数配置） |
+| max_inflight_reads | 32 | [1, 256] |
+| max_inflight_puts | 3 | [1, 28]，且必须 <= floor(28 / fleet_size) |
+| get_timeout_ms | 5000 | [100, 60000] |
+| put_timeout_ms | 20000 | [100, 120000] |
+| link_bytes_per_s | 11500000000 | >= 1；链路有效容量 C；kvcat 不可达时 B_share 回退为 C/fleet_size；heartbeat 将其作为 read_demand 上报参与 max-min |
+| fleet_size | 1 | >= 1；单实例也可以配置为实际 fleet 规模；影响 C/N 回退与并发上限 |
+
+### 2.5 breaker
+
+| 字段 | 默认 | 约束/说明 |
+|---|---|---|
+| error_rate | 0.05 | [0.0, 1.0] |
+| p99_s | 2.0 | > 0；延迟阈值（慢测试链路会误开，测试覆盖值 120 仅用于 benchmark） |
+| open_s | 30.0 | > 0；熔断打开时间 |
+
+### 2.6 read_policy
+
+| 字段 | 默认 | 约束/说明 |
+|---|---|---|
+| mode | ttft | ttft 或 throughput；ttft 用 ETA <= gamma*T_rec，throughput 用 ETA <= ttft_budget_s |
+| gamma | 1.2 | >= 0.8；ttft 模式准入系数；自动衰减下限 0.8 |
+| min_load_tokens | 2048 | >= 0；小于该长度不加载 |
+| deadline_beta | 1.0 | > 0；晋升作业截止期 = max(floor, min(cap, beta*T_rec)) |
+| deadline_floor_ms | 300 | >= 0；<= deadline_cap_ms |
+| deadline_cap_ms | 20000 | [1, 50000]；floor <= cap |
+| ttft_budget_s | 10.0 | > 0；throughput 模式预算 |
+| t_fixed_s | 0.05 | >= 0；ETA 固定开销 |
+| h2d_bytes_per_s_per_gpu | 25000000000 | >= 1；CPU→GPU 每卡带宽假设（实测大块约 15–24 GB/s） |
+| prefill_cost | 对象 / 必填 | 必须包含 a_s_per_tok >= 0 与 b_s_per_tok2 >= 0（T_rec(L,c)=a*L+b*((c+L)^2-c^2)） |
+
+### 2.7 write_policy
+
+| 字段 | 默认 | 约束/说明 |
+|---|---|---|
+| admission | second_hit | second_hit 或 always；second_hit 需 frontier 二次命中，always 立即允许写 |
+| min_store_prompt_tokens | 2048 | >= 0；小于该值的 prompt 不写冷层 |
+| frontier_window_tokens | 32768 | >= 0 |
+| session_decode_blocks | false | bool；仅 session 类请求允许 decode 块 |
+| prefix_closed | true | bool；前缀链闭包（父块缺失则停止后续写入） |
+| static_rate_bytes_s | 125000000 | >= 1；写令牌桶静态速率 |
+| max_pending_bytes | 8589934592 | >= 0；全局在途写字节上限（约 8 GiB） |
+
+## 3. 完整最小配置示例（请替换尖括号占位）
+
+~~~json
+{
+  "kv_connector": "OffloadingConnector",
+  "kv_role": "kv_both",
+  "kv_load_failure_policy": "recompute",
+  "kv_connector_extra_config": {
+    "spec_name": "TieringOffloadingSpec",
+    "cpu_bytes_to_use": 536870912,
+    "block_size": 64,
+    "eviction_policy": "arc",
+    "offload_prompt_only": true,
+    "sync_load_budget_bytes": 134217728,
+    "canonical_layout": false,
+    "secondary_tiers": [
+      {
+        "type": "RustFSKVTier",
+        "module_path": "kvs3.vllm_tier",
+        "locality": "REMOTE",
+        "access_mode": "readwrite",
+        "enable_kv_events": false,
+        "backpressure": {
+          "backpressure_cls": "EMABackpressureDetector",
+          "policy_cls": "ThrottledDropPolicy",
+          "high_water_s": 0.004,
+          "low_water_s": 0.002,
+          "failure_threshold": 3
+        },
+        "endpoints": ["http://<rustfs-host>:9000"],
+        "bucket": "kv-<model>",
+        "credentials_file": "/etc/kvs3/creds.json",
+        "catalog_url": "http://<kvcat-host>:7070",
+        "startup_probe": "warn",
+        "namespace": {
+          "model_fp": "<16-hex-fingerprint>",
+          "hash_algo": "sha256_cbor",
+          "weights_epoch": "static",
+          "tenant_partition": null
+        },
+        "io": {
+          "threads": 10,
+          "cpu_list": "32-41",
+          "connections": 48,
+          "max_inflight_reads": 32,
+          "max_inflight_puts": 3,
+          "get_timeout_ms": 5000,
+          "put_timeout_ms": 20000,
+          "link_bytes_per_s": 11500000000,
+          "fleet_size": 8
+        },
+        "breaker": {
+          "error_rate": 0.05,
+          "p99_s": 2.0,
+          "open_s": 30.0
+        },
+        "read_policy": {
+          "mode": "ttft",
+          "gamma": 1.2,
+          "min_load_tokens": 2048,
+          "deadline_beta": 1.0,
+          "deadline_floor_ms": 300,
+          "deadline_cap_ms": 20000,
+          "ttft_budget_s": 10.0,
+          "t_fixed_s": 0.05,
+          "h2d_bytes_per_s_per_gpu": 25000000000,
+          "prefill_cost": {
+            "a_s_per_tok": 0.0000505,
+            "b_s_per_tok2": 4.73e-10
+          }
+        },
+        "write_policy": {
+          "admission": "second_hit",
+          "min_store_prompt_tokens": 2048,
+          "frontier_window_tokens": 32768,
+          "session_decode_blocks": false,
+          "prefix_closed": true,
+          "static_rate_bytes_s": 125000000,
+          "max_pending_bytes": 8589934592
+        }
+      }
+    ]
+  }
+}
+~~~
+
+真实 1.5B 测试环境的差异（仅测试用）：cpu_bytes_to_use=536870912、block_size=64、write_policy.admission="always"、
+min_store_prompt_tokens=16、min_load_tokens=16、read_policy.mode="throughput"、fleet_size=2、
+io.threads=4；benchmark 期间另有 deadline_floor_ms=30000、deadline_cap_ms=50000、ttft_budget_s=60、breaker.p99_s=120。
+
+## 4. kvcat 配置（/etc/kvs3/kvcat.toml）
+
+字段定义见 crates/kvs3-kvcat/src/config.rs（全部 serde 默认）。
+
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| listen | 0.0.0.0:7070 | kvcat HTTP 监听；跨主机需要绑定内网可达地址 |
+| s3_endpoint | 无（必填） | 数据桶与 meta 桶共用的 RustFS endpoint |
+| s3_bucket | 无（必填） | KV 数据桶（kv/ 前缀存放对象） |
+| kvcat_meta_bucket | 无（必填） | 持久化状态/快照桶 |
+| usage_source | statvfs | 容量使用率来源；Tier-1 为 mock；Tier-2 为 statvfs（按 volumes） |
+| write_meter_source | smart_log | 写量/DWPD 计量来源；Tier-1 为 mock；Tier-2 为 smart_log |
+| volumes | [] | 数据盘挂载点列表（usage_source=statvfs/smart_log 时需要） |
+| hw | 0.85 | 高水位（GC 启动阈值） |
+| lw | 0.75 | 低水位（GC 目标） |
+| ew | 0.92 | 紧急水位（停写阈值） |
+| grace_s | 60 | 删除宽限（秒） |
+| link_bytes_per_s | 11500000000 | 共享读链路容量（max-min 总容量） |
+| auth_token | null | 可选文档/管理 token |
+| region | us-east-1 | SigV4 region |
+| access_key | null | 可选；缺省读取环境变量 AWS_ACCESS_KEY_ID |
+| secret_key | null | 可选；缺省读取环境变量 AWS_SECRET_ACCESS_KEY |
+| w_avg_bytes_per_s | null | 可选；缺省按容量、dwpd_budget 与 86400s 估算（默认约 1.0 GB/s） |
+| write_burst_bytes | 2000000000000 | 写突发上限（2 TB） |
+| total_bytes | null | 可选；缺省 20*7.68e12 字节（用于容量/usage 估算） |
+| write_static_rate_bytes_s | 125000000 | 静态写速率（字节/秒） |
+| dwpd_budget | 1.0 | 每日全盘写入预算 |
+
+校验：s3_endpoint/s3_bucket/kvcat_meta_bucket 非空；hw/lw/ew 在 [0,1] 且 lw <= hw <= ew；link_bytes_per_s > 0。
+session_token 通过环境变量 AWS_SESSION_TOKEN 传入（TOML 中无此字段）。
+
+kvcat HTTP 接口（实现参考 crates/kvs3-kvcat/src/api.rs）：
+
+- GET /v1/healthz
+- GET /metrics
+- GET /v1/ns/<ns_id>/snapshot
+- POST /v1/ns/<ns_id>/register、/publish、/report、/delta 等实例协议
+- POST /v1/instances/<id>/heartbeat
+- POST /v1/admin/instances/<id>/flags（read_enabled/write_enabled）
+- POST /v1/admin/epoch/bump
+- POST /v1/admin/ns/<ns>/retire
+
+## 5. 凭据、环境变量与文件权限
+
+| 名称 | 说明 |
+|---|---|
+| credentials_file JSON | {"access_key_id": "...", "secret_access_key": "...", "session_token": null}；普通文件、权限必须恰好 0600、属主必须为运行进程 euid；否则构造失败 |
+| AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY | credentials_file=null 时使用；AWS_SESSION_TOKEN 可选 |
+| kvcat access_key/secret_key | TOML 优先；否则用 AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY；AWS_SESSION_TOKEN 仅从环境读 |
+| PYTHONPATH | vLLM 实例设为 /opt/kvs3/site（或已安装 kvs3 的 Python 路径）；测试 mock 可设 tests/mock_vllm |
+| HF_HUB_OFFLINE=1 / VLLM_USE_MODELSCOPE=false | 离线模型测试环境常用 env |
+| /run/kvs3/disable | 实例级开关文件（引擎 1s 轮询；仅本地运维开关，不替代 kvcat flags） |
+| Tier-1 测试 env（tests/env/tier1.sh） | KVS3_MOCKS3、KVS3_KVCAT、KVS3_MOCKS3_LISTEN、KVS3_KVCAT_LISTEN |
+| Tier-2 测试 env（tests/env/tier2.sh） | KVS3_TIER2_ENDPOINT、KVS3_TIER2_BUCKET、KVS3_TIER2_CREDS_FILE、KVS3_TIER2_CATALOG_URL、KVS3_LOCKLESS_BUCKETS |
+| SSH 中继 env（测试环境 relay_client.py） | KVS3_RELAY_SSH、KVS3_RELAY_LISTEN、KVS3_RELAY_DEST_HOST、KVS3_RELAY_DEST_PORT |
+
+凭据安全要求：
+
+- 不得把 access_key/secret_key 写进 vllm-config.json；kvs3-lint 会扫描 access_key_id/secret_key/aws_* 等键并拒绝。
+- 实例账号与 kvcat 账号分离（deploy/iam/instance-policy.json 与 kvcat-policy.json）；真实凭据只存 0600 文件或生产密钥管理环境。
+- 中继/测试环境的真实存储凭据见 dev-docs/rustfs-host245.md（权限 600，勿外传）。
+
+## 6. 请求级开关（kv_transfer_params / 请求上下文）
+
+vLLM 请求可通过 kv_transfer_params 控制单请求行为：
+
+| 字段 | 取值 | 说明 |
+|---|---|---|
+| kvs3.class | auto / session / shared / never / prefetch（默认 auto） | shared/session 允许写；never/prefetch 禁止写；auto 按 frontier/second_hit 规则；无效值记 requests_total{op="parse",result="invalid"} 并回落 auto |
+| kvs3.tenant | string/null | 写入 metadata/tenant 维度 |
+| kvs3.persist | bool | true 时策略为 REQUEST_LEVEL，否则 CHUNK_LEVEL |
+| max_offload_tokens | int >= 0（请求级或 vLLM 提供） | 超过该位置不卸载/不写 |
+| max_load_tokens | int（0 表示禁用加载） | 0 时 load_enabled=false，cold tier 不参与该请求 |
+| kv_load_tiers | []（按 vLLM/方案约定） | 空列表表示不使用外部 tier（ops-runbook 的请求级开关） |
+
+注意：只有完整 64-token（当前 1.5B 实测 tokens_per_chunk=64）chunk 会被写入/复用；余数 tokens 需重算。
+请求 prompt 低于 min_store_prompt_tokens 时不会写冷层；低于 min_load_tokens 时不会加载。
+
+## 7. 快速静态校验
+
+~~~bash
+export PYTHONPATH=/opt/kvs3/site
+python -m kvs3.tools.lint --config /etc/kvs3/vllm-config.json \
+  --fleet /etc/kvs3/vllm-config-b.json
+python -m kvs3.tools.fingerprint --model /path/to/model --revision local \
+  --quant bf16 --attn-backend FLASH_ATTN
+python -m kvs3.tools.smoke_keyname 'kv/ns/ab/cd/hash-g0.kv'
+~~~
+
+验证通过后，按 docs/install-deploy.md 第 7 节执行 tier2 门禁、kvcat/vLLM 健康检查和真实 e2e 请求。
+
+
+## 8. kvs3-configure 工具、标定文件与风险报告
+
+工具：python -m kvs3.tools.configure（plan / generate / check；标准库、离线、无网络；复用 TierConfig / lint_config / check_fleet / compute_fingerprint）。
+完整用法与工作流见 docs/model-adaptation.md 第 0 节。
+
+### 8.1 标定 JSON（--calibration，schema_version=1）
+
+~~~json
+{
+  "schema_version": 1,
+  "t0_7": {
+    "samples": [
+      {"length_tokens": 2048, "ttft_s": 0.105},
+      {"length_tokens": 8192, "ttft_s": 0.445}
+    ]
+  },
+  "h2d_bytes_per_s": 25000000000,
+  "write_rate_bytes_s": 125000000,
+  "t_fixed_s": 0.05
+}
+~~~
+
+- t0_7.samples：每个样本是纯 prefill TTFT（关闭冷层，max_tokens=1）；按 length_tokens 分组取中位数后，要求 >=3 个不同长度、每个长度 >=20 样本（--allow-low-samples 可降级为 assumed + LOW_SAMPLE_COUNT 警告），拟合 T_rec(L)=a*L+b*L^2，要求 R2>=0.95 且 a,b>=0；否则报错（generate 需 --prefill-cost A,B 或 --allow-draft）。
+- 可选字段 h2d_bytes_per_s / write_rate_bytes_s / t_fixed_s：缺失时使用保守回退/模板值并标记 assumed（H2D_ASSUMED / WRITE_RATE_UNMEASURED / T_FIXED_ASSUMED）；write_rate_bytes_s 进入配置时乘 0.8 留余量（WRITE_RATE_SCALED）。
+- --prefill-cost A,B 直接提供系数，无 R2 证据，状态记为 assumed（NO_R2_EVIDENCE）。
+
+### 8.2 运行时日志（--runtime-log）
+
+解析 vLLM 日志中的 Registering full CPU offload region rank=0 (row=..., slot=... bytes)、tokens_per_chunk=N 或 tokens_per_hash=N + blocks_per_chunk=M、tp_size=N、mla_single_copy=true|false。runtime row 在 tokens_per_chunk 已知（日志或 --tokens-per-chunk）时为权威值，与公式 b_tok 不一致会告警 RUNTIME_ROW_MISMATCH 并采用 runtime；缺少 tokens_per_chunk 时若 row 与估算不符提示 RUNTIME_ROW_MISMATCH_TCP_UNKNOWN（未完全核对）。
+
+### 8.3 状态、退出码与报告字段
+
+- status：ok（calibration fit + 标定 h2d/write/t_fixed + 模板拓扑完整）；assumed（使用 CLI prefill-cost/H2D/写速率、低样本、缺标定控件、默认拓扑、runtime 未核对等）；draft（generate --allow-draft 且缺标定：prefill_cost={a_s_per_tok:0,b_s_per_tok2:0} 且 mode=ttft，冷读准入失败关闭）；invalid（校验错误）。
+- 退出码：plan 0 查看成功 / 2 输入错误；generate 0 成功 / 1 校验错误或 blockers（不写配置）/ 2 输入 IO 用法错误 / 3 draft 已写出但未就绪；check 0 通过（可有 warning）/ 1 校验错误 / 2 输入 IO 错误。
+- 风险报告 JSON 主要字段：schema_version、status、model{arch,b_tok_bytes,source,fields_used,kv_dtype,tp_size,mla_single_copy}、fingerprint{value,source}、layout{tokens_per_chunk,block_size,row_bytes,target_range,source,runtime_checked}、fit{a,b,r2,n_samples,n_lengths,source}、cost{b_share,tp_eff,points[{L,chunks,bytes,t_rec_s,eta_s,b_star_faster,b_star_admit,ttft_viable,budget_viable}],target_context,recommendation}、policy（派生字段）、warnings[{code,field,message}]、blockers、validation{lint_errors,structural_only,errors}。
+- 生成的配置不包含运行期注入键（row_bytes/tokens_per_chunk/tp_size/instance_id/mla_single_copy）、凭据、或报告元数据；检测到 benchmark 覆盖值（floor>=30000 且 budget>=60 或 breaker.p99_s>=120）时 generate 会重置并告警 BENCHMARK_VALUES_RESET。
+
+### 8.4 内部 API 兼容说明
+
+TierConfig.parse 与 lint.lint_config 新增向后兼容关键字参数 require_credentials_file/check_credentials_file（默认值保持原行为）；工具在凭据文件不在本机或 credentials_file=null 且无 AWS 环境变量时使用结构校验并给出 CREDENTIALS_* 警告，部署机必须再跑原 lint（完整 0600/属主检查）。

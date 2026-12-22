@@ -1,0 +1,34 @@
+{
+  "kv_connector": "OffloadingConnector",
+  "kv_role": "kv_both",
+  "kv_load_failure_policy": "recompute",
+  "kv_connector_extra_config": {
+    "spec_name": "TieringOffloadingSpec",
+    "cpu_bytes_to_use": 515396075520,
+    "block_size": 128,
+    "eviction_policy": "arc",
+    "offload_prompt_only": true,
+    "sync_load_budget_bytes": 134217728,
+    "canonical_layout": false,
+    "secondary_tiers": [
+      {
+        "type": "obj",
+        "module_path": "",
+        "client": "nixl-obj",
+        "store_config": {
+          "bucket": "kv-baseline",
+          "endpoint_override": "10.10.0.10:9000",
+          "scheme": "http",
+          "access_key": "",
+          "secret_key": "",
+          "backend_params": {}
+        },
+        "prefix": "",
+        "io_threads": 16,
+        "locality": "REMOTE",
+        "access_mode": "write",
+        "enable_kv_events": false
+      }
+    ]
+  }
+}

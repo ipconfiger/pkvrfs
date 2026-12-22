@@ -1,0 +1,83 @@
+{
+  "kv_connector": "OffloadingConnector",
+  "kv_role": "kv_both",
+  "kv_load_failure_policy": "recompute",
+  "kv_connector_extra_config": {
+    "spec_name": "TieringOffloadingSpec",
+    "cpu_bytes_to_use": 515396075520,
+    "block_size": 64,
+    "eviction_policy": "arc",
+    "offload_prompt_only": true,
+    "sync_load_budget_bytes": 134217728,
+    "canonical_layout": false,
+    "secondary_tiers": [
+      {
+        "type": "RustFSKVTier",
+        "module_path": "kvs3.vllm_tier",
+        "locality": "REMOTE",
+        "access_mode": "readwrite",
+        "enable_kv_events": false,
+        "backpressure": {
+          "backpressure_cls": "EMABackpressureDetector",
+          "policy_cls": "ThrottledDropPolicy",
+          "high_water_s": 0.004,
+          "low_water_s": 0.002,
+          "failure_threshold": 3
+        },
+        "endpoints": [
+          "http://10.10.0.10:9000"
+        ],
+        "bucket": "kv-llama31-70b",
+        "credentials_file": "/etc/kvs3/creds.json",
+        "catalog_url": "http://10.10.0.10:7070",
+        "startup_probe": "warn",
+        "namespace": {
+          "model_fp": "0123456789abcdef",
+          "hash_algo": "sha256_cbor",
+          "weights_epoch": "static",
+          "tenant_partition": null
+        },
+        "io": {
+          "threads": 10,
+          "cpu_list": "32-41",
+          "connections": 48,
+          "max_inflight_reads": 32,
+          "max_inflight_puts": 3,
+          "get_timeout_ms": 5000,
+          "put_timeout_ms": 20000,
+          "link_bytes_per_s": 11500000000,
+          "fleet_size": 8
+        },
+        "breaker": {
+          "error_rate": 0.05,
+          "p99_s": 2,
+          "open_s": 30
+        },
+        "read_policy": {
+          "mode": "ttft",
+          "gamma": 1.2,
+          "min_load_tokens": 2048,
+          "deadline_beta": 1,
+          "deadline_floor_ms": 300,
+          "deadline_cap_ms": 20000,
+          "ttft_budget_s": 10,
+          "t_fixed_s": 0.05,
+          "h2d_bytes_per_s_per_gpu": 25000000000,
+          "prefill_cost": {
+            "a_s_per_tok": 0.0000505,
+            "b_s_per_tok2": 4.73e-10
+          }
+        },
+        "write_policy": {
+          "admission": "second_hit",
+          "min_store_prompt_tokens": 2048,
+          "frontier_window_tokens": 32768,
+          "session_decode_blocks": false,
+          "prefix_closed": true,
+          "static_rate_bytes_s": 125000000,
+          "max_pending_bytes": 8589934592
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+set -euo pipefail
+AUTO_KV="${KVS3_AUTO_KV_CONFIG:-1}"
+CFG="${KVS3_VLLM_CONFIG:-/etc/kvs3/vllm-config.json}"
+LOG="${KVS3_VLLM_LOG:-/var/log/kvs3/vllm.log}"
+if [ "$#" -eq 0 ]; then
+  echo "usage: kvs3 serve <vllm serve args...>" >&2
+  exit 2
+fi
+args=("$@")
+has_kv=0; has_prefix=0; has_hash=0
+for a in "${args[@]}"; do
+  case "$a" in
+    --kv-transfer-config|--kv-transfer-config=*) has_kv=1 ;;
+    --enable-prefix-caching) has_prefix=1 ;;
+    --prefix-caching-hash-algo|--prefix-caching-hash-algo=*) has_hash=1 ;;
+  esac
+done
+if [ "$AUTO_KV" = "1" ]; then
+  if [ "$has_kv" -eq 0 ]; then
+    if [ ! -r "$CFG" ]; then
+      echo "kvs3-serve: cannot read $CFG (run 'kvs3 configure generate' first)" >&2
+      exit 2
+    fi
+    if [ "${KVS3_PREFLIGHT_LINT:-1}" = "1" ]; then
+      python3 -m kvs3.tools.lint --config "$CFG"
+    fi
+    args+=(--kv-transfer-config "$(cat "$CFG")")
+  fi
+  if [ "$has_prefix" -eq 0 ]; then args+=(--enable-prefix-caching); fi
+  if [ "$has_hash" -eq 0 ]; then args+=(--prefix-caching-hash-algo sha256_cbor); fi
+fi
+port="${VLLM_PORT:-8000}"
+prev=""
+for a in "${args[@]}"; do
+  if [ "$prev" = "--port" ]; then port="$a"; fi
+  case "$a" in
+    --port=*) port="${a#*=}" ;;
+  esac
+  prev="$a"
+done
+mkdir -p /run/kvs3 /var/log/kvs3
+printf '%s\n' "$port" > /run/kvs3/vllm.port
+if [ -n "$LOG" ]; then
+  mkdir -p "$(dirname "$LOG")"
+  : > "$LOG"
+  exec > >(tee -a "$LOG") 2>&1
+fi
+exec vllm serve "${args[@]}"

@@ -1,0 +1,510 @@
+"""TierConfig schema parsing and construction-time validation (zero network I/O)."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import stat
+from dataclasses import dataclass, field
+from typing import Any, Optional
+
+_BUCKET_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$")
+_ENDPOINT_RE = re.compile(r"^https?://[^/\s]+$")
+_CATALOG_RE = re.compile(r"^https?://[^/\s]+:\d+$")
+_HEX16_RE = re.compile(r"^[0-9a-fA-F]{16}$")
+
+_TOP_KEYS = {
+    "type", "module_path", "locality", "access_mode", "enable_kv_events",
+    "backpressure", "endpoints", "bucket", "region", "credentials_file",
+    "catalog_url", "startup_probe", "namespace", "io", "breaker",
+    "read_policy", "write_policy",
+}
+_BP_KEYS = {"backpressure_cls", "policy_cls", "high_water_s", "low_water_s", "failure_threshold"}
+_NS_KEYS = {"model_fp", "hash_algo", "weights_epoch", "tenant_partition"}
+_IO_KEYS = {
+    "threads", "cpu_list", "connections", "max_inflight_reads", "max_inflight_puts",
+    "get_timeout_ms", "put_timeout_ms", "link_bytes_per_s", "fleet_size",
+}
+_BREAKER_KEYS = {"error_rate", "p99_s", "open_s"}
+_READ_KEYS = {
+    "mode", "gamma", "min_load_tokens", "deadline_beta", "deadline_floor_ms",
+    "deadline_cap_ms", "ttft_budget_s", "t_fixed_s", "h2d_bytes_per_s_per_gpu",
+    "prefill_cost",
+}
+_PREFILL_KEYS = {"a_s_per_tok", "b_s_per_tok2"}
+_WRITE_KEYS = {
+    "admission", "min_store_prompt_tokens", "frontier_window_tokens",
+    "session_decode_blocks", "prefix_closed", "static_rate_bytes_s",
+    "max_pending_bytes",
+}
+
+
+class ConfigError(ValueError):
+    """Raised when TierConfig validation fails."""
+
+
+def _fail(key: str, msg: str, value: Any = None) -> None:
+    if value is None:
+        raise ConfigError(f"{key}: {msg}")
+    raise ConfigError(f"{key}: {msg} (got {value!r})")
+
+
+def _check_unknown(obj: Any, allowed: set[str], prefix: str) -> dict:
+    if not isinstance(obj, dict):
+        _fail(prefix, "expected object", obj)
+    for k in obj:
+        if k not in allowed:
+            _fail(f"{prefix}.{k}" if prefix else str(k), "unknown key", obj[k])
+    return obj
+
+
+def _get_int(obj: dict, key: str, default: int, lo: int, hi: Optional[int], prefix: str) -> int:
+    val = obj.get(key, default)
+    full = f"{prefix}.{key}" if prefix else key
+    if isinstance(val, bool) or not isinstance(val, int):
+        _fail(full, "expected int", val)
+    if val < lo or (hi is not None and val > hi):
+        rng = f"[{lo}, {hi}]" if hi is not None else f">= {lo}"
+        _fail(full, f"out of range {rng}", val)
+    return val
+
+
+def _get_float(obj: dict, key: str, default: float, lo: float, hi: Optional[float], prefix: str) -> float:
+    val = obj.get(key, default)
+    full = f"{prefix}.{key}" if prefix else key
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        _fail(full, "expected number", val)
+    val = float(val)
+    if val < lo or (hi is not None and val > hi):
+        rng = f"[{lo}, {hi}]" if hi is not None else f">= {lo}"
+        _fail(full, f"out of range {rng}", val)
+    return val
+
+
+def _get_bool(obj: dict, key: str, default: bool, prefix: str) -> bool:
+    val = obj.get(key, default)
+    if not isinstance(val, bool):
+        _fail(f"{prefix}.{key}" if prefix else key, "expected bool", val)
+    return val
+
+
+def _get_str(obj: dict, key: str, default: Optional[str], prefix: str) -> Optional[str]:
+    val = obj.get(key, default)
+    if val is not None and not isinstance(val, str):
+        _fail(f"{prefix}.{key}" if prefix else key, "expected string", val)
+    return val
+
+
+def parse_cpu_list(spec: str) -> list[int]:
+    """Parse a Linux cpu list such as '32-41' or '0-3,8,10-11'."""
+    if not isinstance(spec, str) or not spec.strip():
+        raise ConfigError(f"io.cpu_list: invalid cpu list (got {spec!r})")
+    cpus: list[int] = []
+    seen: set[int] = set()
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            raise ConfigError(f"io.cpu_list: invalid cpu list (got {spec!r})")
+        if "-" in part:
+            bits = part.split("-")
+            if len(bits) != 2 or not bits[0].isdigit() or not bits[1].isdigit():
+                raise ConfigError(f"io.cpu_list: invalid range {part!r} (got {spec!r})")
+            a, b = int(bits[0]), int(bits[1])
+            if a > b:
+                raise ConfigError(f"io.cpu_list: descending range {part!r} (got {spec!r})")
+            values = range(a, b + 1)
+        elif part.isdigit():
+            values = [int(part)]
+        else:
+            raise ConfigError(f"io.cpu_list: invalid entry {part!r} (got {spec!r})")
+        for c in values:
+            if c not in seen:
+                seen.add(c)
+                cpus.append(c)
+    return cpus
+
+
+@dataclass
+class BackpressureConfig:
+    backpressure_cls: str
+    policy_cls: str
+    high_water_s: float
+    low_water_s: float
+    failure_threshold: int
+
+
+@dataclass
+class NamespaceConfig:
+    model_fp: str
+    hash_algo: str
+    weights_epoch: str = "static"
+    tenant_partition: Optional[str] = None
+
+
+@dataclass
+class IoConfig:
+    threads: int = 10
+    cpu_list: Optional[str] = None
+    connections: int = 48
+    max_inflight_reads: int = 32
+    max_inflight_puts: int = 3
+    get_timeout_ms: int = 5000
+    put_timeout_ms: int = 20000
+    link_bytes_per_s: int = 11500000000
+    fleet_size: int = 1
+
+
+@dataclass
+class BreakerConfig:
+    error_rate: float = 0.05
+    p99_s: float = 2.0
+    open_s: float = 30.0
+
+
+@dataclass
+class PrefillCost:
+    a_s_per_tok: float
+    b_s_per_tok2: float
+
+
+@dataclass
+class ReadPolicyConfig:
+    mode: str = "ttft"
+    gamma: float = 1.2
+    min_load_tokens: int = 2048
+    deadline_beta: float = 1.0
+    deadline_floor_ms: int = 300
+    deadline_cap_ms: int = 20000
+    ttft_budget_s: float = 10.0
+    t_fixed_s: float = 0.05
+    h2d_bytes_per_s_per_gpu: int = 25000000000
+    prefill_cost: PrefillCost = field(default_factory=lambda: PrefillCost(0.0, 0.0))
+
+
+@dataclass
+class WritePolicyConfig:
+    admission: str = "second_hit"
+    min_store_prompt_tokens: int = 2048
+    frontier_window_tokens: int = 32768
+    session_decode_blocks: bool = False
+    prefix_closed: bool = True
+    static_rate_bytes_s: int = 125000000
+    max_pending_bytes: int = 8589934592
+
+
+@dataclass
+class TierConfig:
+    type: str
+    module_path: str
+    locality: str
+    access_mode: str
+    enable_kv_events: bool
+    backpressure: BackpressureConfig
+    endpoints: list[str]
+    bucket: str
+    region: str
+    credentials_file: Optional[str]
+    catalog_url: str
+    startup_probe: str
+    namespace: NamespaceConfig
+    io: IoConfig
+    breaker: BreakerConfig
+    read_policy: ReadPolicyConfig
+    write_policy: WritePolicyConfig
+    # Runtime fields injected by RustFSKVTier (not part of config validation).
+    tokens_per_chunk: int = 0
+    tp_size: int = 1
+    instance_id: str = ""
+    row_bytes: int = 0
+    mla_single_copy: bool = False
+    sliding_groups: tuple[int, ...] = ()
+
+    @property
+    def deadline_cap_s(self) -> float:
+        return self.read_policy.deadline_cap_ms / 1000.0
+
+    def to_json(self) -> str:
+        data = {
+            "type": self.type,
+            "module_path": self.module_path,
+            "locality": self.locality,
+            "access_mode": self.access_mode,
+            "enable_kv_events": self.enable_kv_events,
+            "backpressure": {
+                "backpressure_cls": self.backpressure.backpressure_cls,
+                "policy_cls": self.backpressure.policy_cls,
+                "high_water_s": self.backpressure.high_water_s,
+                "low_water_s": self.backpressure.low_water_s,
+                "failure_threshold": self.backpressure.failure_threshold,
+            },
+            "endpoints": list(self.endpoints),
+            "bucket": self.bucket,
+            "region": self.region,
+            "credentials_file": self.credentials_file,
+            "catalog_url": self.catalog_url,
+            "startup_probe": self.startup_probe,
+            "namespace": {
+                "model_fp": self.namespace.model_fp,
+                "hash_algo": self.namespace.hash_algo,
+                "weights_epoch": self.namespace.weights_epoch,
+                "tenant_partition": self.namespace.tenant_partition,
+            },
+            "io": {
+                "threads": self.io.threads,
+                "cpu_list": self.io.cpu_list,
+                "connections": self.io.connections,
+                "max_inflight_reads": self.io.max_inflight_reads,
+                "max_inflight_puts": self.io.max_inflight_puts,
+                "get_timeout_ms": self.io.get_timeout_ms,
+                "put_timeout_ms": self.io.put_timeout_ms,
+                "link_bytes_per_s": self.io.link_bytes_per_s,
+                "fleet_size": self.io.fleet_size,
+            },
+            "breaker": {
+                "error_rate": self.breaker.error_rate,
+                "p99_s": self.breaker.p99_s,
+                "open_s": self.breaker.open_s,
+            },
+            "read_policy": {
+                "mode": self.read_policy.mode,
+                "gamma": self.read_policy.gamma,
+                "min_load_tokens": self.read_policy.min_load_tokens,
+                "deadline_beta": self.read_policy.deadline_beta,
+                "deadline_floor_ms": self.read_policy.deadline_floor_ms,
+                "deadline_cap_ms": self.read_policy.deadline_cap_ms,
+                "ttft_budget_s": self.read_policy.ttft_budget_s,
+                "t_fixed_s": self.read_policy.t_fixed_s,
+                "h2d_bytes_per_s_per_gpu": self.read_policy.h2d_bytes_per_s_per_gpu,
+                "prefill_cost": {
+                    "a_s_per_tok": self.read_policy.prefill_cost.a_s_per_tok,
+                    "b_s_per_tok2": self.read_policy.prefill_cost.b_s_per_tok2,
+                },
+            },
+            "write_policy": {
+                "admission": self.write_policy.admission,
+                "min_store_prompt_tokens": self.write_policy.min_store_prompt_tokens,
+                "frontier_window_tokens": self.write_policy.frontier_window_tokens,
+                "session_decode_blocks": self.write_policy.session_decode_blocks,
+                "prefix_closed": self.write_policy.prefix_closed,
+                "static_rate_bytes_s": self.write_policy.static_rate_bytes_s,
+                "max_pending_bytes": self.write_policy.max_pending_bytes,
+            },
+            "tokens_per_chunk": self.tokens_per_chunk,
+            "tp_size": self.tp_size,
+            "instance_id": self.instance_id,
+            "row_bytes": self.row_bytes,
+            "mla_single_copy": self.mla_single_copy,
+        }
+        return json.dumps(data, sort_keys=True)
+
+    @staticmethod
+    def parse(cfg: dict, *, require_credentials_file: bool = True,
+              check_credentials_file: bool = True) -> "TierConfig":
+        if not isinstance(cfg, dict):
+            _fail("config", "expected object", cfg)
+        # 1. Unknown keys first.
+        _check_unknown(cfg, _TOP_KEYS, "")
+
+        ctype = cfg.get("type", "RustFSKVTier")
+        if ctype != "RustFSKVTier":
+            _fail("type", "must be RustFSKVTier", ctype)
+        module_path = cfg.get("module_path", "kvs3.vllm_tier")
+        if module_path != "kvs3.vllm_tier":
+            _fail("module_path", "must be kvs3.vllm_tier", module_path)
+        locality = cfg.get("locality", "REMOTE")
+        if locality not in ("LOCAL", "REMOTE"):
+            _fail("locality", "must be LOCAL or REMOTE", locality)
+        access_mode = cfg.get("access_mode", "readwrite")
+        if access_mode not in ("read", "write", "readwrite"):
+            _fail("access_mode", "must be read, write or readwrite", access_mode)
+        enable_kv_events = _get_bool(cfg, "enable_kv_events", False, "")
+
+        # backpressure
+        if "backpressure" not in cfg:
+            _fail("backpressure", "is required")
+        bp_raw = _check_unknown(cfg["backpressure"], _BP_KEYS, "backpressure")
+        for k in _BP_KEYS:
+            if k not in bp_raw:
+                _fail(f"backpressure.{k}", "is required")
+        bp_cls = _get_str(bp_raw, "backpressure_cls", None, "backpressure")
+        if bp_cls != "EMABackpressureDetector":
+            _fail("backpressure.backpressure_cls", "must be EMABackpressureDetector", bp_cls)
+        pol_cls = _get_str(bp_raw, "policy_cls", None, "backpressure")
+        if pol_cls != "ThrottledDropPolicy":
+            _fail("backpressure.policy_cls", "must be ThrottledDropPolicy", pol_cls)
+        high = _get_float(bp_raw, "high_water_s", 0.0, 0.0, None, "backpressure")
+        if high <= 0:
+            _fail("backpressure.high_water_s", "must be > 0", high)
+        low = _get_float(bp_raw, "low_water_s", 0.0, 0.0, None, "backpressure")
+        ft = _get_int(bp_raw, "failure_threshold", 1, 1, None, "backpressure")
+        if low > high:
+            _fail("backpressure.low_water_s", "must be <= high_water_s", low)
+        bp = BackpressureConfig(bp_cls, pol_cls, high, low, ft)
+
+        # endpoints
+        endpoints = cfg.get("endpoints")
+        if not isinstance(endpoints, list) or not endpoints:
+            _fail("endpoints", "must be a non-empty list", endpoints)
+        for i, ep in enumerate(endpoints):
+            if not isinstance(ep, str) or not _ENDPOINT_RE.match(ep):
+                _fail(f"endpoints[{i}]", "must look like http(s)://host[:port] without path", ep)
+        bucket = cfg.get("bucket")
+        if not isinstance(bucket, str) or not _BUCKET_RE.match(bucket):
+            _fail("bucket", "invalid S3 bucket name", bucket)
+        region = cfg.get("region", "us-east-1")
+        if not isinstance(region, str) or not region:
+            _fail("region", "must be a non-empty string", region)
+        credentials_file = cfg.get("credentials_file")
+        if credentials_file is not None and (not isinstance(credentials_file, str) or not credentials_file):
+            _fail("credentials_file", "must be a non-empty string or null", credentials_file)
+        catalog_url = cfg.get("catalog_url")
+        if not isinstance(catalog_url, str) or not _CATALOG_RE.match(catalog_url):
+            _fail("catalog_url", "must look like http(s)://host:port without trailing slash", catalog_url)
+        startup_probe = cfg.get("startup_probe", "warn")
+        if startup_probe not in ("warn", "fail"):
+            _fail("startup_probe", "must be warn or fail", startup_probe)
+
+        # namespace
+        ns_raw = _check_unknown(cfg.get("namespace"), _NS_KEYS, "namespace")
+        if "model_fp" not in ns_raw:
+            _fail("namespace.model_fp", "is required")
+        model_fp = ns_raw["model_fp"]
+        if not isinstance(model_fp, str) or not _HEX16_RE.match(model_fp):
+            _fail("namespace.model_fp", "must be 16 hex characters", model_fp)
+        hash_algo = ns_raw.get("hash_algo")
+        if hash_algo != "sha256_cbor":
+            _fail("namespace.hash_algo", "must be sha256_cbor", hash_algo)
+        weights_epoch = ns_raw.get("weights_epoch", "static")
+        if weights_epoch not in ("static", "fenced"):
+            _fail("namespace.weights_epoch", "must be static or fenced", weights_epoch)
+        tenant_partition = ns_raw.get("tenant_partition", None)
+        if tenant_partition is not None and not isinstance(tenant_partition, str):
+            _fail("namespace.tenant_partition", "must be string or null", tenant_partition)
+        ns = NamespaceConfig(model_fp, hash_algo, weights_epoch, tenant_partition)
+
+        # io
+        io_raw = _check_unknown(cfg.get("io", {}), _IO_KEYS, "io")
+        io = IoConfig(
+            threads=_get_int(io_raw, "threads", 10, 1, 64, "io"),
+            cpu_list=_get_str(io_raw, "cpu_list", None, "io"),
+            connections=_get_int(io_raw, "connections", 48, 1, 4096, "io"),
+            max_inflight_reads=_get_int(io_raw, "max_inflight_reads", 32, 1, 256, "io"),
+            max_inflight_puts=_get_int(io_raw, "max_inflight_puts", 3, 1, 28, "io"),
+            get_timeout_ms=_get_int(io_raw, "get_timeout_ms", 5000, 100, 60000, "io"),
+            put_timeout_ms=_get_int(io_raw, "put_timeout_ms", 20000, 100, 120000, "io"),
+            link_bytes_per_s=_get_int(io_raw, "link_bytes_per_s", 11500000000, 1, None, "io"),
+            fleet_size=_get_int(io_raw, "fleet_size", 1, 1, None, "io"),
+        )
+        if io.max_inflight_puts > 28 // io.fleet_size:
+            _fail("io.max_inflight_puts", "must be <= floor(28 / io.fleet_size)", io.max_inflight_puts)
+
+        # breaker
+        br_raw = _check_unknown(cfg.get("breaker", {}), _BREAKER_KEYS, "breaker")
+        breaker = BreakerConfig(
+            error_rate=_get_float(br_raw, "error_rate", 0.05, 0.0, 1.0, "breaker"),
+            p99_s=_get_float(br_raw, "p99_s", 2.0, 0.0, None, "breaker"),
+            open_s=_get_float(br_raw, "open_s", 30.0, 0.0, None, "breaker"),
+        )
+        if breaker.p99_s <= 0 or breaker.open_s <= 0:
+            _fail("breaker", "p99_s and open_s must be > 0")
+
+        # read_policy
+        rp_raw = _check_unknown(cfg.get("read_policy", {}), _READ_KEYS, "read_policy")
+        mode = rp_raw.get("mode", "ttft")
+        if mode not in ("ttft", "throughput"):
+            _fail("read_policy.mode", "must be ttft or throughput", mode)
+        gamma = _get_float(rp_raw, "gamma", 1.2, 0.8, None, "read_policy")
+        min_load = _get_int(rp_raw, "min_load_tokens", 2048, 0, None, "read_policy")
+        beta = _get_float(rp_raw, "deadline_beta", 1.0, 0.0, None, "read_policy")
+        if beta <= 0:
+            _fail("read_policy.deadline_beta", "must be > 0", beta)
+        floor_ms = _get_int(rp_raw, "deadline_floor_ms", 300, 0, None, "read_policy")
+        cap_ms = _get_int(rp_raw, "deadline_cap_ms", 20000, 1, None, "read_policy")
+        if cap_ms > 50000:
+            _fail("read_policy.deadline_cap_ms", "must be <= 50000", cap_ms)
+        if floor_ms > cap_ms:
+            _fail("read_policy.deadline_floor_ms", "must be <= deadline_cap_ms", floor_ms)
+        budget = _get_float(rp_raw, "ttft_budget_s", 10.0, 0.0, None, "read_policy")
+        if budget <= 0:
+            _fail("read_policy.ttft_budget_s", "must be > 0", budget)
+        t_fixed = _get_float(rp_raw, "t_fixed_s", 0.05, 0.0, None, "read_policy")
+        h2d = _get_int(rp_raw, "h2d_bytes_per_s_per_gpu", 25000000000, 1, None, "read_policy")
+        if "prefill_cost" not in rp_raw:
+            _fail("read_policy.prefill_cost", "is required")
+        pc_raw = _check_unknown(rp_raw["prefill_cost"], _PREFILL_KEYS, "read_policy.prefill_cost")
+        for k in _PREFILL_KEYS:
+            if k not in pc_raw:
+                _fail(f"read_policy.prefill_cost.{k}", "is required")
+        pc = PrefillCost(
+            a_s_per_tok=_get_float(pc_raw, "a_s_per_tok", 0.0, 0.0, None, "read_policy.prefill_cost"),
+            b_s_per_tok2=_get_float(pc_raw, "b_s_per_tok2", 0.0, 0.0, None, "read_policy.prefill_cost"),
+        )
+        read_policy = ReadPolicyConfig(mode, gamma, min_load, beta, floor_ms, cap_ms, budget, t_fixed, h2d, pc)
+
+        # write_policy
+        wp_raw = _check_unknown(cfg.get("write_policy", {}), _WRITE_KEYS, "write_policy")
+        admission = wp_raw.get("admission", "second_hit")
+        if admission not in ("second_hit", "always"):
+            _fail("write_policy.admission", "must be second_hit or always", admission)
+        write_policy = WritePolicyConfig(
+            admission=admission,
+            min_store_prompt_tokens=_get_int(wp_raw, "min_store_prompt_tokens", 2048, 0, None, "write_policy"),
+            frontier_window_tokens=_get_int(wp_raw, "frontier_window_tokens", 32768, 0, None, "write_policy"),
+            session_decode_blocks=_get_bool(wp_raw, "session_decode_blocks", False, "write_policy"),
+            prefix_closed=_get_bool(wp_raw, "prefix_closed", True, "write_policy"),
+            static_rate_bytes_s=_get_int(wp_raw, "static_rate_bytes_s", 125000000, 1, None, "write_policy"),
+            max_pending_bytes=_get_int(wp_raw, "max_pending_bytes", 8589934592, 0, None, "write_policy"),
+        )
+
+        # 6. credentials: file or environment variables.
+        env_ok = bool(os.environ.get("AWS_ACCESS_KEY_ID") and os.environ.get("AWS_SECRET_ACCESS_KEY"))
+        if credentials_file is None and not (env_ok or not require_credentials_file):
+            _fail("credentials_file", "credentials_file or AWS credential environment variables required")
+        if credentials_file is not None and check_credentials_file:
+            _validate_credentials_file(credentials_file)
+
+        # 8. cpu_list parse and core count.
+        if io.cpu_list is not None:
+            cpus = parse_cpu_list(io.cpu_list)
+            if len(cpus) < io.threads:
+                _fail("io.cpu_list", "must contain at least io.threads cores", io.cpu_list)
+
+        return TierConfig(
+            type=ctype, module_path=module_path, locality=locality,
+            access_mode=access_mode, enable_kv_events=enable_kv_events,
+            backpressure=bp, endpoints=list(endpoints), bucket=bucket,
+            region=region, credentials_file=credentials_file,
+            catalog_url=catalog_url, startup_probe=startup_probe,
+            namespace=ns, io=io, breaker=breaker,
+            read_policy=read_policy, write_policy=write_policy,
+        )
+
+
+def _validate_credentials_file(path: str) -> None:
+    try:
+        st = os.stat(path)
+    except OSError as exc:
+        raise ConfigError(f"credentials_file: cannot stat {path!r}: {exc}") from exc
+    if not stat.S_ISREG(st.st_mode):
+        _fail("credentials_file", "must be a regular file", path)
+    if (st.st_mode & 0o777) != 0o600:
+        _fail("credentials_file", "permissions must be 0600", oct(st.st_mode & 0o777))
+    if st.st_uid != os.geteuid():
+        _fail("credentials_file", "must be owned by the running user", st.st_uid)
+
+
+def load_credentials(cfg: TierConfig) -> dict:
+    """Load credentials: credentials_file takes priority over environment variables."""
+    if cfg.credentials_file is not None:
+        with open(cfg.credentials_file, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return {
+            "access_key_id": data["access_key_id"],
+            "secret_access_key": data["secret_access_key"],
+            "session_token": data.get("session_token"),
+        }
+    ak = os.environ.get("AWS_ACCESS_KEY_ID")
+    sk = os.environ.get("AWS_SECRET_ACCESS_KEY")
+    if not ak or not sk:
+        raise ConfigError("credentials_file: no credentials available")
+    return {"access_key_id": ak, "secret_access_key": sk, "session_token": os.environ.get("AWS_SESSION_TOKEN")}

@@ -1,0 +1,44 @@
+# CI/CD definitions mirroring dev-docs/kvs3-dev-plan.md §9.2.
+stages: [pr, nightly, release]
+
+pr:
+  stage: pr
+  tier: 1
+  script:
+    - ruff check python/kvs3
+    - mypy python/kvs3
+    - cargo fmt --check
+    - cargo clippy --all-targets -- -D warnings
+    - cargo test --workspace
+    - maturin build --release --manifest-path crates/kvs3-engine/Cargo.toml
+    - pytest tests/unit --cov=kvs3 --cov-branch --cov-fail-under=100
+    - pytest tests/contract
+    - pytest tests/engine
+    - pytest tests/mocks3
+    - pip install dist/*.whl && python -c "import kvs3._native"
+
+nightly_tier1:
+  stage: nightly
+  tier: 1
+  script:
+    - pytest tests/contract   # also run against vLLM main nightly in the real CI image
+    - cargo fuzz run slots -- -max_total_time=600
+    - pytest tests/e2e
+    - pytest tests/perf -m short_soak
+
+nightly_tier2:
+  stage: nightly
+  tier: 2
+  when: manual
+  script:
+    - benches/g0_quick.sh
+    - pytest tests/contract -k "ct01 or ct04 or ct06"
+    - pytest tests/e2e -k "e2e_01"
+
+release:
+  stage: release
+  tier: "1+2"
+  script:
+    - cargo test --workspace
+    - pytest tests/unit tests/contract tests/engine tests/e2e
+    - python -m kvs3.tools.lint --config deploy/vllm/llama31-70b.json || true

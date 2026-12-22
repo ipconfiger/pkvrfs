@@ -1,0 +1,14 @@
+[build-system]
+requires = ["maturin>=1.0,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "kvs3"
+version = "0.1.0"
+description = "RustFS(S3) cold KV tier for vLLM multi-instance deployments"
+requires-python = ">=3.10"
+
+[tool.maturin]
+python-source = "python"
+module-name = "kvs3._native"
+features = ["extension-module"]

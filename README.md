@@ -1,0 +1,104 @@
+# kvs3 — RustFS(S3) cold KV tier for vLLM multi-instance deployments
+
+Implementation of the plan in dev-docs/kvs3-dev-plan.md and the design in
+dev-docs/vLLM-KV-FINAL_PLAN.md.
+
+## Documentation
+
+- docs/install-deploy.md — 安装、构建、部署、配置速查、Tier-1/Tier-2、现网测试环境映射、验证、升级/回滚/故障排查
+- docs/config-reference.md — TierConfig / kvcat / 请求级参数 / 凭据与环境变量完整字段、默认值、校验规则
+- docs/model-adaptation.md — 不同模型/TP/量化/MLA 的适应性配置、T0.7 标定流程、B* 计算与配置模板对照
+- docs/architecture.md — 组件与数据布局
+- docs/protocol.md — 键格式、元数据、kvcat/引擎协议
+- docs/ops-runbook.md — 运维开关、故障处理、升级/回滚演练
+- deploy/README.md — deploy/ 模板到目标路径映射与部署前必改项
+- deploy/docker/README.md — vLLM 0.35.0 + kvs3 单镜像构建/打包脚本与 docker exec 全流程
+- dev-docs/kvs3-docker-design-review.md — Docker 打包方案多代理评审与评分记录
+- dev-docs/rustfs-host245.md — 当前真实 RustFS 测试实例凭据与 e2e/benchmark 记录（权限 600，勿外传）
+
+## Layout
+
+- crates/kvs3-common — keys, namespace hashing, fuse16 filter, S3 protocol types,
+  minimal HTTP/1.1 client, SigV4 signer/verifier, memory store, xxh3.
+- crates/kvs3-engine — PyO3 + tokio data-plane engine (kvs3._native.Engine):
+  presence filter, SRPT scheduler, deadline/cancel, slot safety, breaker, budget, kvcat client.
+- crates/kvs3-kvcat — directory service: snapshots/deltas, claim/publish/report,
+  frontier counts, weighted max-min shares, DWPD token bucket, leaf-first LRU GC, epoch/fence,
+  persistence and reconciliation.
+- crates/kvs3-mocks3 — tier-1 mock S3 backend with fault rules and admin API.
+- python/kvs3 — RustFSKVTier, config, namespace, policies, metrics,
+  gateway plugin, tools (python -m kvs3.tools.configure/fingerprint/lint/warmup/smoke_keyname).
+- deploy/, tests/, benches/, ci/, docs/.
+
+## Build & test
+
+~~~bash
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+
+python3 -m venv .venv && . .venv/bin/activate && pip install pytest pytest-cov maturin
+maturin develop --manifest-path crates/kvs3-engine/Cargo.toml
+PYTHONPATH=tests/mock_vllm pytest tests/unit --cov=kvs3 --cov-branch --cov-report=term-missing
+pytest tests/contract tests/engine tests/e2e
+~~~
+
+vLLM is mocked by tests/mock_vllm (v0.35.0 shape) for unit/contract/CI tests; both
+real vLLM 0.35.0 e2e (Qwen1.5B on RTX 4090) and real RustFS deployment (tested 1.0.7,
+baseline 1.1.0) paths are documented in docs/install-deploy.md.
+
+## Quick start: Tier-1 local mock environment
+
+~~~bash
+cargo build -p kvs3-mocks3 -p kvs3-kvcat
+tests/env/tier1.sh up
+tests/env/tier1.sh status
+tests/env/tier1.sh down
+~~~
+
+## Quick start: Docker image (vLLM 0.35.0 + kvs3)
+
+~~~bash
+# One-command image build/pack (default writes dist/kvs3-0.1.0-vllm0.35.0-linux-amd64.tar.gz + .sha256)
+deploy/docker/build-image.sh
+
+# Or use prebuilt artifacts (offline, no builder stage)
+deploy/docker/build-image.sh --prebuilt --offline \
+  --wheel dist/kvs3-0.1.0-cp312-abi3-manylinux_2_34_x86_64.whl \
+  --kvcat target/release/kvcat --mocks3 target/release/mocks3 --no-save
+~~~
+
+The image runs as an idle toolbox (kvs3 hold), and all model operations are direct
+docker exec commands: kvs3 configure plan, kvs3 configure generate --out /etc/kvs3/vllm-config.json,
+kvs3 serve <vllm serve args>, kvs3 configure check --runtime-log /var/log/kvs3/vllm.log
+(or convenience kvs3 check). See deploy/docker/README.md for two-host runbook.
+
+## Quick start: Tier-2 / production deployment
+
+Generate/validate a model-adapted config with the offline tool:
+
+~~~bash
+python -m kvs3.tools.configure plan --model-dir /path/to/model --revision r --quant bf16 --base site.json
+python -m kvs3.tools.configure generate --base site.json --model-dir /path/to/model \
+  --revision r --quant bf16 --calibration calibration.json --out vllm-config.json
+python -m kvs3.tools.configure check --config vllm-config.json --model-dir /path/to/model \
+  --revision r --quant bf16 --calibration calibration.json
+~~~
+
+See docs/install-deploy.md, docs/model-adaptation.md and deploy/README.md. Typical order:
+
+1. Build binaries (kvcat, mocks3) and wheel (maturin build --release --manifest-path crates/kvs3-engine/Cargo.toml).
+2. Initialize RustFS buckets (deploy/rustfs/*, deploy/iam/*) and deploy kvcat (deploy/kvcat/*).
+3. Install kvs3 wheel/site on GPU nodes, prepare 0600 credentials file, generate model_fp,
+   fill deploy/vllm template or config JSON, pass --kv-transfer-config to vLLM.
+4. Verify: python -m kvs3.tools.lint, tests/env/tier2.sh check, kvcat/vLLM health+metrics, A→B e2e.
+5. Tier-2 quick gate: tests/env/tier2.sh check (KVS3_TIER2_ENDPOINT/BUCKET/CREDS_FILE/CATALOG_URL).
+
+## Key configuration requirements
+
+- vLLM config JSON must not contain plaintext AK/SK; credentials_file must be 0600 owned by service user.
+- kv_load_failure_policy=recompute; namespace.hash_algo=sha256_cbor; model_fp 16-hex matches fingerprint tool.
+- Current minimal S3 HTTP client supports http:// only (no HTTPS).
+- Shared kvcat: all instances use the same bucket/namespace; catalog_url points to reachable kvcat.
+- cpu_bytes_to_use consumes real pinned memory and /dev/shm; size host memory/limits accordingly.
+- Full schema and constraints: docs/config-reference.md.

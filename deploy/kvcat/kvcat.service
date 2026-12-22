@@ -1,0 +1,13 @@
+[Unit]
+Description=kvs3 kvcat directory service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/kvcat --config /etc/kvs3/kvcat.toml
+EnvironmentFile=-/etc/kvs3/kvcat.env
+Restart=always
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,13 @@
+[Unit]
+Description=RustFS 1.1.0
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=/etc/default/rustfs
+ExecStart=/usr/local/bin/rustfs /mnt
+LimitNOFILE=1048576
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,496 @@
+use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
+use std::time::Instant;
+
+use kvs3_common::key::{key_id, parse_object_key};
+use kvs3_common::proto::ObjMeta;
+use kvs3_common::s3::GetObject;
+
+use crate::state::{Class, KvcatState, Obj, ObjState};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReconcileReport {
+    pub scanned: u64,
+    pub adopted: u64,
+    pub isolated: u64,
+    pub deleted: u64,
+}
+
+fn hdr<'a>(obj: &'a GetObject, name: &str) -> Option<&'a str> {
+    obj.headers
+        .get(&format!("x-amz-meta-{name}"))
+        .map(|s| s.as_str())
+}
+
+fn key_id_from_object_key(object_key: &str) -> Option<String> {
+    let (_ns, hash, group) = parse_object_key(object_key).ok()?;
+    Some(format!("{}-g{}", hex::encode(&hash), group))
+}
+
+fn parse_adopt_meta(ns: &str, object_key: &str, head: &GetObject) -> Option<ObjMeta> {
+    let (ns2, hash, group) = parse_object_key(object_key).ok()?;
+    if ns2 != ns {
+        return None;
+    }
+    let expected_k = key_id(&hash, group).ok()?;
+    let meta_ns = hdr(head, "kv-ns")?;
+    if meta_ns != ns {
+        return None;
+    }
+    let meta_key = hdr(head, "kv-key")?;
+    if meta_key != expected_k {
+        return None;
+    }
+    let xxh3 = hdr(head, "kv-xxh3")?;
+    if xxh3.is_empty() {
+        return None;
+    }
+    let len: u32 = hdr(head, "kv-len")?.parse().ok()?;
+    let pos: u32 = hdr(head, "kv-pos")?.parse().ok()?;
+    let parent = hdr(head, "kv-parent").unwrap_or("-").to_string();
+    let class = hdr(head, "kv-class").unwrap_or("auto").to_string();
+    Some(ObjMeta {
+        key: expected_k,
+        len,
+        pos,
+        parent,
+        class,
+        xxh3: xxh3.to_string(),
+    })
+}
+
+/// Reconcile one namespace: adopt valid orphan objects and isolate/delete invalid ones.
+pub async fn reconcile_ns(
+    state: &KvcatState,
+    ns: &str,
+    now_ms: u64,
+) -> Result<ReconcileReport, String> {
+    let t0 = Instant::now();
+    let store = state
+        .store
+        .clone()
+        .ok_or_else(|| "no object store".to_string())?;
+    state.ensure_ns(ns);
+    let bucket = state.cfg.s3_bucket.clone();
+    let prefix = format!("kv/{ns}/");
+    let mut report = ReconcileReport::default();
+    let mut token: Option<String> = None;
+    let mut invalid_keys: Vec<(String, String)> = Vec::new();
+    loop {
+        let res = store
+            .list(&bucket, Some(&prefix), Some(1000), token.as_deref())
+            .await
+            .map_err(|e| e.to_string())?;
+        if res.status != 200 {
+            return Err(format!("list status {}", res.status));
+        }
+        for entry in &res.keys {
+            report.scanned += 1;
+            let obj_key = &entry.key;
+            let k_id = key_id_from_object_key(obj_key).unwrap_or_else(|| obj_key.clone());
+            let already_present = {
+                let map = state.namespaces.read().unwrap();
+                map.get(ns)
+                    .and_then(|st| st.objs.get(&k_id))
+                    .map(|o| matches!(o.state, ObjState::Present))
+                    .unwrap_or(false)
+            };
+            if already_present {
+                continue;
+            }
+            let head = store
+                .head(&bucket, obj_key)
+                .await
+                .map_err(|e| e.to_string())?;
+            if head.status != 200 {
+                invalid_keys.push((k_id, obj_key.clone()));
+                continue;
+            }
+            match parse_adopt_meta(ns, obj_key, &head) {
+                Some(meta) => {
+                    let active_claim = {
+                        let map = state.namespaces.read().unwrap();
+                        map.get(ns)
+                            .map(|st| {
+                                st.claims
+                                    .get(&meta.key)
+                                    .map(|c| c.exp_ms > now_ms)
+                                    .unwrap_or(false)
+                            })
+                            .unwrap_or(false)
+                    };
+                    if active_claim {
+                        continue;
+                    }
+                    let mut map = state.namespaces.write().unwrap();
+                    if let Some(st) = map.get_mut(ns) {
+                        if st.insert_present(&meta.key, &meta, now_ms, now_ms) {
+                            report.adopted += 1;
+                        }
+                    }
+                }
+                None => {
+                    {
+                        let mut map = state.namespaces.write().unwrap();
+                        if let Some(st) = map.get_mut(ns) {
+                            st.objs.insert(
+                                k_id.clone(),
+                                Obj {
+                                    len: 0,
+                                    pos: 0,
+                                    parent: "-".into(),
+                                    class: Class::Auto,
+                                    xxh3: String::new(),
+                                    t_store: now_ms,
+                                    t_access: now_ms,
+                                    hits: 0,
+                                    state: ObjState::Tomb { at_ms: now_ms },
+                                },
+                            );
+                            st.append_delta(vec![], vec![k_id.clone()]);
+                        }
+                    }
+                    invalid_keys.push((k_id, obj_key.clone()));
+                }
+            }
+        }
+        match res.next_token {
+            Some(t) => token = Some(t),
+            None => break,
+        }
+    }
+
+    for chunk in invalid_keys.chunks(1000) {
+        let obj_keys: Vec<String> = chunk.iter().map(|(_, ok)| ok.clone()).collect();
+        match store.delete_objects(&bucket, &obj_keys).await {
+            Ok(r) if r.status == 200 => {
+                report.isolated += obj_keys.len() as u64;
+                report.deleted += obj_keys.len() as u64;
+                state
+                    .metrics
+                    .delete_objects_total
+                    .fetch_add(obj_keys.len() as u64, Ordering::Relaxed);
+                state
+                    .metrics
+                    .orphans
+                    .fetch_add(obj_keys.len() as u64, Ordering::Relaxed);
+                let mut map = state.namespaces.write().unwrap();
+                if let Some(st) = map.get_mut(ns) {
+                    for (k, _) in chunk {
+                        if st
+                            .objs
+                            .get(k)
+                            .map(|o| matches!(o.state, ObjState::Tomb { .. }))
+                            .unwrap_or(false)
+                        {
+                            st.purge(k);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    {
+        let map = state.namespaces.read().unwrap();
+        let p: u64 = map.values().map(|s| s.present_count()).sum();
+        state.metrics.objects.store(p, Ordering::Relaxed);
+    }
+    state
+        .metrics
+        .reconcile_seconds
+        .lock()
+        .unwrap()
+        .push(t0.elapsed().as_secs_f64());
+    Ok(report)
+}
+
+/// Reconcile every known namespace (or a single one if provided).
+/// Discover namespaces present in the data bucket by listing the kv/ prefix.
+pub async fn discover_namespaces(state: &KvcatState) -> Vec<String> {
+    let Some(store) = state.store.clone() else {
+        return Vec::new();
+    };
+    let bucket = state.cfg.s3_bucket.clone();
+    let mut out: Vec<String> = Vec::new();
+    let mut token: Option<String> = None;
+    loop {
+        let res = match store
+            .list(&bucket, Some("kv/"), Some(1000), token.as_deref())
+            .await
+        {
+            Ok(r) if r.status == 200 => r,
+            _ => break,
+        };
+        for e in &res.keys {
+            if let Ok((ns, _, _)) = parse_object_key(&e.key) {
+                if !ns.is_empty() && !out.contains(&ns) {
+                    out.push(ns);
+                }
+            }
+        }
+        match res.next_token {
+            Some(t) => token = Some(t),
+            None => break,
+        }
+    }
+    out.sort();
+    out
+}
+
+pub async fn reconcile_all(state: &KvcatState, now_ms: u64) -> Vec<(String, ReconcileReport)> {
+    let mut namespaces: Vec<String> = state.namespaces.read().unwrap().keys().cloned().collect();
+    if let Some(store) = state.store.clone() {
+        for ns in
+            crate::snapshot::list_persisted_namespaces(&store, &state.cfg.kvcat_meta_bucket).await
+        {
+            if !namespaces.contains(&ns) {
+                namespaces.push(ns);
+            }
+        }
+    }
+    for ns in discover_namespaces(state).await {
+        if !namespaces.contains(&ns) {
+            namespaces.push(ns);
+        }
+    }
+    namespaces.sort();
+    let mut out = Vec::new();
+    for ns in namespaces {
+        if let Ok(r) = reconcile_ns(state, &ns, now_ms).await {
+            out.push((ns, r));
+        }
+    }
+    out
+}
+
+pub fn valid_meta_map(ns: &str, key: &str) -> BTreeMap<String, String> {
+    let mut m = BTreeMap::new();
+    m.insert("kv-ns".into(), ns.into());
+    m.insert("kv-key".into(), key.into());
+    m
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    use kvs3_common::key::object_key;
+    use kvs3_common::s3::memory::MemoryStore;
+    use kvs3_common::s3::ObjectStore;
+
+    use crate::config::Config;
+
+    fn cfg() -> Config {
+        Config {
+            s3_endpoint: "http://127.0.0.1:9100".into(),
+            s3_bucket: "kv".into(),
+            kvcat_meta_bucket: "meta".into(),
+            ..Default::default()
+        }
+    }
+
+    fn object_key_for(ns: &str, n: u8) -> (String, String) {
+        let hash: Vec<u8> = (0..32).map(|i| n.wrapping_add(i)).collect();
+        let obj = object_key(ns, &hash, 0).unwrap();
+        let k = format!("{}-g0", hex::encode(&hash));
+        (obj, k)
+    }
+
+    fn valid_meta(ns: &str, k: &str) -> BTreeMap<String, String> {
+        let mut m = BTreeMap::new();
+        m.insert("kv-fmt".into(), "1".into());
+        m.insert("kv-ns".into(), ns.into());
+        m.insert("kv-key".into(), k.into());
+        m.insert("kv-len".into(), "4".into());
+        m.insert("kv-xxh3".into(), "abcd".into());
+        m.insert("kv-pos".into(), "128".into());
+        m.insert("kv-parent".into(), "-".into());
+        m.insert("kv-class".into(), "auto".into());
+        m
+    }
+
+    #[tokio::test]
+    async fn adopt_valid_and_isolate_invalid() {
+        let store = Arc::new(MemoryStore::new());
+        let state = KvcatState::new(cfg(), Some(store.clone()));
+        let (ok_obj, ok_k) = object_key_for("ns", 1);
+        store.put_sync("kv", &ok_obj, b"data".to_vec(), valid_meta("ns", &ok_k));
+        // Invalid: wrong ns metadata.
+        let (bad_obj, bad_k) = object_key_for("ns", 2);
+        store.put_sync(
+            "kv",
+            &bad_obj,
+            b"data".to_vec(),
+            valid_meta("other", &bad_k),
+        );
+        // Invalid: missing metadata.
+        let (bad2_obj, _bad2_k) = object_key_for("ns", 3);
+        store.put_sync("kv", &bad2_obj, b"data".to_vec(), BTreeMap::new());
+        let r = reconcile_ns(&state, "ns", 1000).await.unwrap();
+        assert_eq!(r.scanned, 3);
+        assert_eq!(r.adopted, 1);
+        assert_eq!(r.isolated, 2);
+        assert_eq!(r.deleted, 2);
+        {
+            let map = state.namespaces.read().unwrap();
+            let ns = map.get("ns").unwrap();
+            assert!(ns.objs.contains_key(&ok_k));
+            assert!(!ns.objs.contains_key(&bad_k));
+            assert!(!ns.objs.values().any(|o| o.xxh3.is_empty()));
+            assert_eq!(ns.objs[&ok_k].len, 4);
+        }
+        assert_eq!(state.metrics.objects.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            state.metrics.delete_objects_total.load(Ordering::Relaxed),
+            2
+        );
+        // Objects deleted from store.
+        assert_eq!(store.get_sync("kv", &bad_obj), None);
+        assert_eq!(store.get_sync("kv", &bad2_obj), None);
+        assert!(store.get_sync("kv", &ok_obj).is_some());
+        // Second reconcile skips already present object.
+        let r2 = reconcile_ns(&state, "ns", 2000).await.unwrap();
+        assert_eq!(r2.scanned, 1);
+        assert_eq!(r2.adopted, 0);
+        assert_eq!(state.metrics.reconcile_seconds.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn claim_blocks_adoption_and_errors() {
+        let store = Arc::new(MemoryStore::new());
+        let state = KvcatState::new(cfg(), Some(store.clone()));
+        let (obj, k) = object_key_for("ns", 9);
+        store.put_sync("kv", &obj, b"data".to_vec(), valid_meta("ns", &k));
+        state.claim("ns", "owner", 60, &[k], 1000);
+        let r = reconcile_ns(&state, "ns", 2000).await.unwrap();
+        assert_eq!(r.adopted, 0);
+        // After claim expiry it is adopted.
+        state
+            .namespaces
+            .write()
+            .unwrap()
+            .get_mut("ns")
+            .unwrap()
+            .claims
+            .clear();
+        let r = reconcile_ns(&state, "ns", 2000).await.unwrap();
+        assert_eq!(r.adopted, 1);
+        // No store -> error.
+        let state2 = KvcatState::new(cfg(), None);
+        assert!(reconcile_ns(&state2, "ns", 0).await.is_err());
+        // Error from list -> error.
+        struct ListFail;
+        #[async_trait::async_trait]
+        impl ObjectStore for ListFail {
+            async fn get(
+                &self,
+                _: &str,
+                _: &str,
+            ) -> Result<kvs3_common::s3::GetObject, kvs3_common::s3::StoreError> {
+                Err(kvs3_common::s3::StoreError::Http("x".into()))
+            }
+            async fn put(
+                &self,
+                _: &str,
+                _: &str,
+                _: &[u8],
+                _: &BTreeMap<String, String>,
+            ) -> Result<kvs3_common::s3::PutObjectResult, kvs3_common::s3::StoreError> {
+                Err(kvs3_common::s3::StoreError::Http("x".into()))
+            }
+            async fn head(
+                &self,
+                _: &str,
+                _: &str,
+            ) -> Result<kvs3_common::s3::GetObject, kvs3_common::s3::StoreError> {
+                Err(kvs3_common::s3::StoreError::Http("x".into()))
+            }
+            async fn delete_objects(
+                &self,
+                _: &str,
+                _: &[String],
+            ) -> Result<kvs3_common::s3::DeleteResult, kvs3_common::s3::StoreError> {
+                Err(kvs3_common::s3::StoreError::Http("x".into()))
+            }
+            async fn list(
+                &self,
+                _: &str,
+                _: Option<&str>,
+                _: Option<u32>,
+                _: Option<&str>,
+            ) -> Result<kvs3_common::s3::ListResult, kvs3_common::s3::StoreError> {
+                Err(kvs3_common::s3::StoreError::Http("x".into()))
+            }
+        }
+        let state3 = KvcatState::new(cfg(), Some(Arc::new(ListFail)));
+        assert!(reconcile_ns(&state3, "ns", 0).await.is_err());
+        // reconcile_all runs for known ns.
+        let store2 = Arc::new(MemoryStore::new());
+        let state4 = KvcatState::new(cfg(), Some(store2));
+        state4.ensure_ns("a");
+        let all = reconcile_all(&state4, 10).await;
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].0, "a");
+        // valid_meta_map helper
+        let m = valid_meta_map("ns", "k");
+        assert_eq!(m.get("kv-ns").unwrap(), "ns");
+    }
+}
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::*;
+    use kvs3_common::key::object_key;
+    use kvs3_common::s3::memory::MemoryStore;
+    use std::sync::Arc;
+
+    use crate::config::Config;
+
+    #[tokio::test]
+    async fn reconcile_all_discovers_namespace_from_bucket_objects() {
+        let store = Arc::new(MemoryStore::new());
+        let cfg = Config {
+            s3_endpoint: "http://127.0.0.1:9100".into(),
+            s3_bucket: "kv".into(),
+            kvcat_meta_bucket: "meta".into(),
+            ..Default::default()
+        };
+        let state = KvcatState::new(cfg, Some(store.clone()));
+        let hash = vec![9u8; 32];
+        let obj = object_key("discns", &hash, 0).unwrap();
+        let kid = kvs3_common::key::key_id(&hash, 0).unwrap();
+        let mut meta = BTreeMap::new();
+        meta.insert("kv-fmt".into(), "1".into());
+        meta.insert("kv-ns".into(), "discns".into());
+        meta.insert("kv-key".into(), kid);
+        meta.insert("kv-len".into(), "4".into());
+        meta.insert("kv-xxh3".into(), "abcd".into());
+        meta.insert("kv-pos".into(), "64".into());
+        meta.insert("kv-parent".into(), "-".into());
+        meta.insert("kv-class".into(), "auto".into());
+        store.put_sync("kv", &obj, b"data".to_vec(), meta);
+        store.put_sync("kv", "kv/not-an-object", b"x".to_vec(), BTreeMap::new());
+        let discovered = discover_namespaces(&state).await;
+        assert_eq!(discovered, vec!["discns".to_string()]);
+        let all = reconcile_all(&state, 1000).await;
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].0, "discns");
+        assert_eq!(all[0].1.adopted, 1);
+        assert_eq!(
+            state.namespaces.read().unwrap()["discns"].present_count(),
+            1
+        );
+        let state2 = KvcatState::new(
+            Config {
+                s3_endpoint: "http://x".into(),
+                s3_bucket: "kv".into(),
+                kvcat_meta_bucket: "meta".into(),
+                ..Default::default()
+            },
+            None,
+        );
+        assert!(discover_namespaces(&state2).await.is_empty());
+    }
+}

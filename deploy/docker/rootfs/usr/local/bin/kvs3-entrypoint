@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if [ "$#" -eq 0 ]; then
+  set -- hold
+fi
+if [ "$1" = "kvs3" ]; then
+  shift
+  exec /usr/local/bin/kvs3 "$@"
+fi
+case "$1" in
+  configure|plan|generate|check|lint|fingerprint|warmup|smoke-keyname|serve|hold|idle|kvcat|mocks3|version|help|--help|-h)
+    exec /usr/local/bin/kvs3 "$@"
+    ;;
+  *)
+    if command -v -- "$1" >/dev/null 2>&1; then
+      exec "$@"
+    fi
+    exec /usr/local/bin/kvs3 serve "$@"
+    ;;
+esac

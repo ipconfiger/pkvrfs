@@ -1,0 +1,215 @@
+//! RustFS-compatible object name validation and error response shapes.
+pub fn validate_object_name(key: &str) -> Result<(), (u16, String)> {
+    if key.is_empty() {
+        return Err((400, "InvalidObjectName".to_string()));
+    }
+    if key.starts_with('/') || key.contains("//") {
+        return Err((400, "InvalidObjectName".to_string()));
+    }
+    if key.contains('\0') {
+        return Err((400, "InvalidObjectName".to_string()));
+    }
+    Ok(())
+}
+
+pub fn error_code_for_status(status: u16) -> &'static str {
+    match status {
+        400 => "InvalidRequest",
+        403 => "AccessDenied",
+        404 => "NoSuchKey",
+        409 => "Conflict",
+        500 => "InternalError",
+        503 => "SlowDown",
+        _ => "Error",
+    }
+}
+
+pub fn error_message(code: &str, _key: &str) -> String {
+    match code {
+        "NoSuchKey" => "The specified key does not exist.".to_string(),
+        "InvalidObjectName" => "The object name is invalid.".to_string(),
+        "AccessDenied" => "Access Denied".to_string(),
+        "SlowDown" => "Please reduce your request rate.".to_string(),
+        "InvalidRequest" => "Invalid Request".to_string(),
+        other => format!("Error: {other}"),
+    }
+}
+
+pub fn error_xml(code: &str, message: &str, key: Option<&str>) -> String {
+    let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error>");
+    out.push_str(&format!("<Code>{}</Code>", xml_escape(code)));
+    out.push_str(&format!("<Message>{}</Message>", xml_escape(message)));
+    if let Some(k) = key {
+        out.push_str(&format!("<Key>{}</Key>", xml_escape(k)));
+    }
+    out.push_str("<RequestId>mocks3</RequestId></Error>");
+    out
+}
+
+pub fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+pub fn list_xml(
+    bucket: &str,
+    entries: &[(String, u64, String)],
+    next_token: Option<&str>,
+    prefix: &str,
+    max_keys: usize,
+) -> String {
+    let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult>");
+    out.push_str(&format!(
+        "<Name>{}</Name><Prefix>{}</Prefix><KeyCount>{}</KeyCount>",
+        xml_escape(bucket),
+        xml_escape(prefix),
+        entries.len()
+    ));
+    out.push_str(&format!(
+        "<MaxKeys>{}</MaxKeys><IsTruncated>{}</IsTruncated>",
+        max_keys,
+        next_token.is_some()
+    ));
+    for (key, size, etag) in entries {
+        out.push_str(&format!(
+            "<Contents><Key>{}</Key><Size>{}</Size><ETag>&quot;{}&quot;</ETag></Contents>",
+            xml_escape(key),
+            size,
+            xml_escape(etag)
+        ));
+    }
+    if let Some(t) = next_token {
+        out.push_str(&format!(
+            "<NextContinuationToken>{}</NextContinuationToken>",
+            xml_escape(t)
+        ));
+    }
+    out.push_str("</ListBucketResult>");
+    out
+}
+
+pub fn delete_result_xml(deleted: &[String]) -> String {
+    let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?><DeleteResult>");
+    for k in deleted {
+        out.push_str(&format!("<Deleted><Key>{}</Key></Deleted>", xml_escape(k)));
+    }
+    out.push_str("</DeleteResult>");
+    out
+}
+
+pub fn strip_meta_prefix(name: &str) -> Option<String> {
+    let lower = name.to_ascii_lowercase();
+    lower.strip_prefix("x-amz-meta-").map(|s| s.to_string())
+}
+
+/// Fixture sample matching real RustFS 1.1.0 collected in T0.4/T0.5.
+pub const SAMPLE_404_BODY: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>NoSuchKey</Code><Message>The specified key does not exist.</Message><Key>kv/ns/a/b/k.kv</Key><RequestId>mocks3</RequestId></Error>";
+pub const SAMPLE_BAD_NAME_BODY: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>InvalidObjectName</Code><Message>The object name is invalid.</Message><Key>/bad//key</Key><RequestId>mocks3</RequestId></Error>";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn object_name_rules() {
+        assert!(validate_object_name("kv/ns/aa/bb/key-g0.kv").is_ok());
+        assert_eq!(
+            validate_object_name("/leading"),
+            Err((400, "InvalidObjectName".into()))
+        );
+        assert_eq!(
+            validate_object_name("a//b"),
+            Err((400, "InvalidObjectName".into()))
+        );
+        assert_eq!(
+            validate_object_name("a\0b"),
+            Err((400, "InvalidObjectName".into()))
+        );
+        assert_eq!(
+            validate_object_name(""),
+            Err((400, "InvalidObjectName".into()))
+        );
+    }
+
+    #[test]
+    fn ms06_fidelity_fixtures() {
+        assert_eq!(
+            SAMPLE_404_BODY,
+            include_str!("../../../tests/mocks3/fixtures/sample_404.xml")
+        );
+        assert_eq!(
+            SAMPLE_BAD_NAME_BODY,
+            include_str!("../../../tests/mocks3/fixtures/sample_bad_name.xml")
+        );
+    }
+
+    #[test]
+    fn error_xml_and_samples() {
+        assert_eq!(error_code_for_status(404), "NoSuchKey");
+        assert_eq!(error_code_for_status(403), "AccessDenied");
+        assert_eq!(error_code_for_status(400), "InvalidRequest");
+        assert_eq!(error_code_for_status(409), "Conflict");
+        assert_eq!(error_code_for_status(500), "InternalError");
+        assert_eq!(error_code_for_status(503), "SlowDown");
+        assert_eq!(error_code_for_status(418), "Error");
+        assert_eq!(
+            error_message("NoSuchKey", "k"),
+            "The specified key does not exist."
+        );
+        assert_eq!(
+            error_message("InvalidObjectName", "k"),
+            "The object name is invalid."
+        );
+        assert_eq!(error_message("AccessDenied", "k"), "Access Denied");
+        assert_eq!(
+            error_message("SlowDown", "k"),
+            "Please reduce your request rate."
+        );
+        assert_eq!(error_message("InvalidRequest", "k"), "Invalid Request");
+        assert_eq!(error_message("Weird", "k"), "Error: Weird");
+        assert_eq!(
+            error_xml(
+                "NoSuchKey",
+                "The specified key does not exist.",
+                Some("kv/ns/a/b/k.kv")
+            ),
+            SAMPLE_404_BODY
+        );
+        assert_eq!(
+            error_xml(
+                "InvalidObjectName",
+                "The object name is invalid.",
+                Some("/bad//key")
+            ),
+            SAMPLE_BAD_NAME_BODY
+        );
+        assert!(error_xml("X", "m", None).contains("<Code>X</Code>"));
+        assert_eq!(xml_escape("a&b<c>\"d\""), "a&amp;b&lt;c&gt;&quot;d&quot;");
+    }
+
+    #[test]
+    fn xml_builders() {
+        let x = list_xml(
+            "b",
+            &[("kv/a".into(), 3, "e".into())],
+            Some("kv/a"),
+            "kv/",
+            1000,
+        );
+        assert!(x.contains("<Key>kv/a</Key><Size>3</Size><ETag>&quot;e&quot;</ETag>"));
+        assert!(x.contains("<IsTruncated>true</IsTruncated>"));
+        assert!(x.contains("<NextContinuationToken>kv/a</NextContinuationToken>"));
+        let x = list_xml("b", &[], None, "", 10);
+        assert!(x.contains("<IsTruncated>false</IsTruncated>"));
+        assert!(!x.contains("NextContinuationToken"));
+        let d = delete_result_xml(&["a".into()]);
+        assert!(d.contains("<Deleted><Key>a</Key></Deleted>"));
+        assert_eq!(
+            strip_meta_prefix("X-Amz-Meta-Kv-Ns").as_deref(),
+            Some("kv-ns")
+        );
+        assert_eq!(strip_meta_prefix("Content-Type"), None);
+    }
+}

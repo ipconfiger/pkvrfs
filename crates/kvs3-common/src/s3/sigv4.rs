@@ -1,0 +1,824 @@
+use hmac::{Hmac, Mac};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use thiserror::Error;
+
+type HmacSha256 = Hmac<Sha256>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Credentials {
+    pub access_key_id: String,
+    pub secret_access_key: String,
+    pub session_token: Option<String>,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum SigError {
+    #[error("missing header: {0}")]
+    MissingHeader(String),
+    #[error("invalid authorization header: {0}")]
+    InvalidAuth(String),
+    #[error("signature mismatch")]
+    SignatureMismatch,
+    #[error("clock skew too large: {0}s")]
+    ClockSkew(i64),
+    #[error("invalid timestamp: {0}")]
+    InvalidTimestamp(String),
+    #[error("payload hash mismatch")]
+    PayloadMismatch,
+}
+
+pub fn amz_date_from_epoch(secs: u64) -> String {
+    let days = (secs / 86400) as i64;
+    let rem = secs % 86400;
+    let hh = rem / 3600;
+    let mm = (rem % 3600) / 60;
+    let ss = rem % 60;
+    let (y, m, d) = civil_from_days(days);
+    format!("{y:04}{m:02}{d:02}T{hh:02}{mm:02}{ss:02}Z")
+}
+
+pub fn epoch_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn amz_date_now() -> String {
+    amz_date_from_epoch(epoch_now())
+}
+
+pub fn parse_amz_date(s: &str) -> Result<u64, SigError> {
+    // YYYYMMDDTHHMMSSZ
+    if s.len() != 16 || !s.ends_with('Z') || &s[8..9] != "T" {
+        return Err(SigError::InvalidTimestamp(s.to_string()));
+    }
+    let num = |a: usize, b: usize| -> Result<u64, SigError> {
+        s[a..b]
+            .parse::<u64>()
+            .map_err(|_| SigError::InvalidTimestamp(s.to_string()))
+    };
+    let y = num(0, 4)?;
+    let mo = num(4, 6)?;
+    let d = num(6, 8)?;
+    let h = num(9, 11)?;
+    let mi = num(11, 13)?;
+    let sec = num(13, 15)?;
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || sec > 60 {
+        return Err(SigError::InvalidTimestamp(s.to_string()));
+    }
+    let days = days_from_civil(y as i64, mo as i64, d as i64);
+    Ok((days.max(0) as u64) * 86400 + h * 3600 + mi * 60 + sec)
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let mp = if m > 2 { m - 3 } else { m + 9 } as u64;
+    let doy = (153 * mp + 2) / 5 + d as u64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe as i64 - 719468
+}
+
+/// RFC 3986 encoding; when encode_slash is false '/' is preserved.
+pub fn uri_encode(input: &str, encode_slash: bool) -> String {
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        let ch = b as char;
+        let unreserved = ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '~');
+        if unreserved || (!encode_slash && b == b'/') {
+            out.push(ch);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+pub fn canonical_uri(path: &str) -> String {
+    if path.is_empty() {
+        return "/".to_string();
+    }
+    let encoded = uri_encode(path, false);
+    if encoded.starts_with('/') {
+        encoded
+    } else {
+        format!("/{encoded}")
+    }
+}
+
+/// Canonicalize a raw query string (already percent-encoded or not; decoded and re-encoded).
+pub fn canonical_query(query: &str) -> String {
+    if query.is_empty() {
+        return String::new();
+    }
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for part in query.split('&') {
+        if part.is_empty() {
+            continue;
+        }
+        let (k, v) = match part.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => (part, ""),
+        };
+        let kd = percent_decode(k);
+        let vd = percent_decode(v);
+        pairs.push((uri_encode(&kd, true), uri_encode(&vd, true)));
+    }
+    pairs.sort();
+    pairs
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+pub fn build_query(params: &[(&str, String)]) -> String {
+    let raw = params
+        .iter()
+        .map(|(k, v)| format!("{}={}", uri_encode(k, true), uri_encode(v, true)))
+        .collect::<Vec<_>>()
+        .join("&");
+    canonical_query(&raw)
+}
+
+pub fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts any key length");
+    mac.update(data);
+    mac.finalize().into_bytes().to_vec()
+}
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    hex::encode(Sha256::digest(data))
+}
+
+pub fn signing_key(secret: &str, date: &str, region: &str, service: &str) -> Vec<u8> {
+    let k_date = hmac_sha256(format!("AWS4{secret}").as_bytes(), date.as_bytes());
+    let k_region = hmac_sha256(&k_date, region.as_bytes());
+    let k_service = hmac_sha256(&k_region, service.as_bytes());
+    hmac_sha256(&k_service, b"aws4_request")
+}
+
+fn canonical_headers_string(headers: &BTreeMap<String, String>, signed_names: &[String]) -> String {
+    let mut out = String::new();
+    for name in signed_names {
+        let value = headers.get(name).map(|s| s.as_str()).unwrap_or("");
+        let collapsed = value.split_whitespace().collect::<Vec<_>>().join(" ");
+        out.push_str(name);
+        out.push(':');
+        out.push_str(&collapsed);
+        out.push('\n');
+    }
+    out
+}
+
+pub fn signed_header_names(headers: &BTreeMap<String, String>) -> Vec<String> {
+    let mut names: Vec<String> = headers
+        .keys()
+        .map(|k| k.to_ascii_lowercase())
+        .filter(|k| k != "authorization")
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_signature(
+    method: &str,
+    path: &str,
+    query: &str,
+    headers: &BTreeMap<String, String>,
+    signed_names: &[String],
+    payload_hash: &str,
+    secret: &str,
+    date: &str,
+    region: &str,
+    service: &str,
+    amz_date: &str,
+) -> String {
+    let lower: BTreeMap<String, String> = headers
+        .iter()
+        .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
+        .collect();
+    let canonical_headers = canonical_headers_string(&lower, signed_names);
+    let signed_headers = signed_names.join(";");
+    let canonical_request = format!(
+        "{}\n{}\n{}\n{}\n{}\n{}",
+        method,
+        canonical_uri(path),
+        canonical_query(query),
+        canonical_headers,
+        signed_headers,
+        payload_hash
+    );
+    let scope = format!("{date}/{region}/{service}/aws4_request");
+    let string_to_sign = format!(
+        "AWS4-HMAC-SHA256\n{}\n{}\n{}",
+        amz_date,
+        scope,
+        sha256_hex(canonical_request.as_bytes())
+    );
+    let key = signing_key(secret, date, region, service);
+    hex::encode(hmac_sha256(&key, string_to_sign.as_bytes()))
+}
+
+/// Sign a request in place, adding x-amz-date, x-amz-content-sha256 (if absent),
+/// x-amz-security-token (when a session token is present) and Authorization.
+#[allow(clippy::too_many_arguments)]
+pub fn sign_request(
+    method: &str,
+    path: &str,
+    query: &str,
+    headers: &mut BTreeMap<String, String>,
+    payload_hash: &str,
+    creds: &Credentials,
+    region: &str,
+    service: &str,
+    amz_date: &str,
+) {
+    let date = &amz_date[..8];
+    headers
+        .entry("x-amz-date".to_string())
+        .or_insert_with(|| amz_date.to_string());
+    headers
+        .entry("x-amz-content-sha256".to_string())
+        .or_insert_with(|| payload_hash.to_string());
+    if let Some(tok) = &creds.session_token {
+        headers.insert("x-amz-security-token".to_string(), tok.clone());
+    }
+    headers.remove("Authorization");
+    headers.remove("authorization");
+    let signed_names = signed_header_names(headers);
+    let signature = compute_signature(
+        method,
+        path,
+        query,
+        headers,
+        &signed_names,
+        payload_hash,
+        &creds.secret_access_key,
+        date,
+        region,
+        service,
+        amz_date,
+    );
+    let auth = format!(
+        "AWS4-HMAC-SHA256 Credential={}/{}/{}/{}/aws4_request, SignedHeaders={}, Signature={}",
+        creds.access_key_id,
+        date,
+        region,
+        service,
+        signed_names.join(";"),
+        signature
+    );
+    headers.insert("Authorization".to_string(), auth);
+}
+
+#[derive(Debug, Clone)]
+pub struct ParsedAuth {
+    pub access_key: String,
+    pub date: String,
+    pub region: String,
+    pub service: String,
+    pub signed_headers: Vec<String>,
+    pub signature: String,
+}
+
+pub fn parse_auth_header(value: &str) -> Result<ParsedAuth, SigError> {
+    let rest = value
+        .strip_prefix("AWS4-HMAC-SHA256 ")
+        .ok_or_else(|| SigError::InvalidAuth("bad algorithm".into()))?;
+    let mut cred = None;
+    let mut signed = None;
+    let mut sig = None;
+    for part in rest.split(',') {
+        let part = part.trim();
+        if let Some(v) = part.strip_prefix("Credential=") {
+            cred = Some(v.to_string());
+        } else if let Some(v) = part.strip_prefix("SignedHeaders=") {
+            signed = Some(v.to_string());
+        } else if let Some(v) = part.strip_prefix("Signature=") {
+            sig = Some(v.to_string());
+        }
+    }
+    let cred = cred.ok_or_else(|| SigError::InvalidAuth("missing Credential".into()))?;
+    let signed = signed.ok_or_else(|| SigError::InvalidAuth("missing SignedHeaders".into()))?;
+    let sig = sig.ok_or_else(|| SigError::InvalidAuth("missing Signature".into()))?;
+    let parts: Vec<&str> = cred.split('/').collect();
+    if parts.len() != 5 || parts[4] != "aws4_request" {
+        return Err(SigError::InvalidAuth("bad credential scope".into()));
+    }
+    Ok(ParsedAuth {
+        access_key: parts[0].to_string(),
+        date: parts[1].to_string(),
+        region: parts[2].to_string(),
+        service: parts[3].to_string(),
+        signed_headers: signed.split(';').map(|s| s.to_string()).collect(),
+        signature: sig,
+    })
+}
+
+/// Verify a SigV4 signed request. Header keys must be lowercase. Body is used
+/// when x-amz-content-sha256 is not UNSIGNED-PAYLOAD. now_epoch allows tests to
+/// pin the clock.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_request(
+    method: &str,
+    path: &str,
+    query: &str,
+    headers: &BTreeMap<String, String>,
+    body: &[u8],
+    creds: &Credentials,
+    expected_region: &str,
+    now_epoch: u64,
+    max_skew_s: u64,
+) -> Result<ParsedAuth, SigError> {
+    let lower: BTreeMap<String, String> = headers
+        .iter()
+        .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
+        .collect();
+    let auth_header = lower
+        .get("authorization")
+        .ok_or_else(|| SigError::MissingHeader("authorization".into()))?;
+    let parsed = parse_auth_header(auth_header)?;
+    if parsed.access_key != creds.access_key_id {
+        return Err(SigError::InvalidAuth("unknown access key".into()));
+    }
+    if parsed.region != expected_region {
+        return Err(SigError::InvalidAuth("region mismatch".into()));
+    }
+    if parsed.service != "s3" {
+        return Err(SigError::InvalidAuth("service mismatch".into()));
+    }
+    let amz_date = lower
+        .get("x-amz-date")
+        .ok_or_else(|| SigError::MissingHeader("x-amz-date".into()))?;
+    if !amz_date.starts_with(&parsed.date) {
+        return Err(SigError::InvalidAuth("credential date mismatch".into()));
+    }
+    let ts = parse_amz_date(amz_date)?;
+    let skew = (now_epoch as i64) - (ts as i64);
+    if skew.unsigned_abs() > max_skew_s {
+        return Err(SigError::ClockSkew(skew));
+    }
+    let payload_hash = lower
+        .get("x-amz-content-sha256")
+        .ok_or_else(|| SigError::MissingHeader("x-amz-content-sha256".into()))?;
+    if payload_hash != "UNSIGNED-PAYLOAD" && payload_hash != &sha256_hex(body) {
+        return Err(SigError::PayloadMismatch);
+    }
+    for name in &parsed.signed_headers {
+        if !lower.contains_key(name) {
+            return Err(SigError::MissingHeader(name.clone()));
+        }
+    }
+    let expected = compute_signature(
+        method,
+        path,
+        query,
+        &lower,
+        &parsed.signed_headers,
+        payload_hash,
+        &creds.secret_access_key,
+        &parsed.date,
+        &parsed.region,
+        &parsed.service,
+        amz_date,
+    );
+    if constant_time_eq(expected.as_bytes(), parsed.signature.as_bytes()) {
+        Ok(parsed)
+    } else {
+        Err(SigError::SignatureMismatch)
+    }
+}
+
+/// Split http(s) URL into (authority, path, query). Returns None for malformed URLs.
+pub fn parse_url_parts(url: &str) -> Option<(String, String, String)> {
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))?;
+    let (authority, path_query) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    if authority.is_empty() {
+        return None;
+    }
+    let (path, query) = match path_query.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (path_query.to_string(), String::new()),
+    };
+    Some((authority.to_string(), path, query))
+}
+
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn creds() -> Credentials {
+        Credentials {
+            access_key_id: "AKIAIOSFODNN7EXAMPLE".into(),
+            secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(),
+            session_token: None,
+        }
+    }
+
+    #[test]
+    fn aws_docs_get_object_vector() {
+        let mut headers = BTreeMap::new();
+        headers.insert(
+            "host".to_string(),
+            "examplebucket.s3.amazonaws.com".to_string(),
+        );
+        headers.insert("range".to_string(), "bytes=0-9".to_string());
+        headers.insert(
+            "x-amz-content-sha256".to_string(),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_string(),
+        );
+        headers.insert("x-amz-date".to_string(), "20130524T000000Z".to_string());
+        let payload = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        sign_request(
+            "GET",
+            "/test.txt",
+            "",
+            &mut headers,
+            payload,
+            &creds(),
+            "us-east-1",
+            "s3",
+            "20130524T000000Z",
+        );
+        let auth = headers.get("Authorization").unwrap();
+        assert!(
+            auth.contains(
+                "Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+            ),
+            "{auth}"
+        );
+        assert!(auth.contains("SignedHeaders=host;range;x-amz-content-sha256;x-amz-date"));
+    }
+
+    #[test]
+    fn dates_roundtrip_and_format() {
+        assert_eq!(amz_date_from_epoch(0), "19700101T000000Z");
+        assert_eq!(amz_date_from_epoch(1369353600), "20130524T000000Z");
+        assert_eq!(parse_amz_date("20130524T000000Z").unwrap(), 1369353600);
+        assert_eq!(
+            amz_date_from_epoch(parse_amz_date("20261220T235959Z").unwrap()),
+            "20261220T235959Z"
+        );
+        for bad in [
+            "",
+            "20130524",
+            "20130524X000000Z",
+            "20131324T000000Z",
+            "20130524T250000Z",
+            "a30524T000000Z",
+        ] {
+            assert!(
+                matches!(parse_amz_date(bad), Err(SigError::InvalidTimestamp(_))),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn uri_and_query_encoding() {
+        assert_eq!(uri_encode("a b/c~d", true), "a%20b%2Fc~d");
+        assert_eq!(uri_encode("/a b/c", false), "/a%20b/c");
+        assert_eq!(canonical_uri(""), "/");
+        assert_eq!(canonical_uri("a/b"), "/a/b");
+        assert_eq!(canonical_query("b=2&a=1&a=0&flag"), "a=0&a=1&b=2&flag=");
+        assert_eq!(canonical_query(""), "");
+        assert_eq!(canonical_query("x=%2F%20&y=1"), "x=%2F%20&y=1");
+        assert_eq!(canonical_query("z=%zz"), "z=%25zz");
+        assert_eq!(
+            build_query(&[("list-type", "2".into()), ("prefix", "kv/".into())]),
+            "list-type=2&prefix=kv%2F"
+        );
+    }
+
+    #[test]
+    fn sign_then_verify_roundtrip() {
+        let now = 1797000000u64;
+        let amz = amz_date_from_epoch(now);
+        let mut headers = BTreeMap::new();
+        headers.insert("host".to_string(), "127.0.0.1:9100".to_string());
+        headers.insert("x-amz-meta-kv-ns".to_string(), "abc".to_string());
+        headers.insert(
+            "content-type".to_string(),
+            "application/octet-stream".to_string(),
+        );
+        sign_request(
+            "PUT",
+            "/bucket/kv/key",
+            "x=1",
+            &mut headers,
+            "UNSIGNED-PAYLOAD",
+            &creds(),
+            "us-east-1",
+            "s3",
+            &amz,
+        );
+        let body = b"hello";
+        let parsed = verify_request(
+            "PUT",
+            "/bucket/kv/key",
+            "x=1",
+            &headers,
+            body,
+            &creds(),
+            "us-east-1",
+            now + 10,
+            900,
+        )
+        .unwrap();
+        assert_eq!(parsed.access_key, creds().access_key_id);
+        let mut bad = headers.clone();
+        bad.insert("x-amz-meta-kv-ns".into(), "evil".into());
+        assert_eq!(
+            verify_request(
+                "PUT",
+                "/bucket/kv/key",
+                "x=1",
+                &bad,
+                body,
+                &creds(),
+                "us-east-1",
+                now,
+                900
+            )
+            .unwrap_err(),
+            SigError::SignatureMismatch
+        );
+        assert_eq!(
+            verify_request(
+                "PUT",
+                "/bucket/kv/other",
+                "x=1",
+                &headers,
+                body,
+                &creds(),
+                "us-east-1",
+                now,
+                900
+            )
+            .unwrap_err(),
+            SigError::SignatureMismatch
+        );
+        assert!(matches!(
+            verify_request(
+                "PUT",
+                "/bucket/kv/key",
+                "x=1",
+                &headers,
+                body,
+                &creds(),
+                "us-east-1",
+                now + 1000,
+                900
+            ),
+            Err(SigError::ClockSkew(_))
+        ));
+        let other = Credentials {
+            access_key_id: "AKIAOTHER".into(),
+            ..creds()
+        };
+        assert!(matches!(
+            verify_request(
+                "PUT",
+                "/bucket/kv/key",
+                "x=1",
+                &headers,
+                body,
+                &other,
+                "us-east-1",
+                now,
+                900
+            ),
+            Err(SigError::InvalidAuth(_))
+        ));
+        let sc = Credentials {
+            session_token: Some("tok".into()),
+            ..creds()
+        };
+        let mut h2 = BTreeMap::new();
+        h2.insert("host".into(), "h".into());
+        sign_request(
+            "GET",
+            "/b/k",
+            "",
+            &mut h2,
+            "UNSIGNED-PAYLOAD",
+            &sc,
+            "us-east-1",
+            "s3",
+            &amz,
+        );
+        assert_eq!(h2.get("x-amz-security-token").unwrap(), "tok");
+        verify_request("GET", "/b/k", "", &h2, b"", &sc, "us-east-1", now, 900).unwrap();
+    }
+
+    #[test]
+    fn verify_payload_hash_and_errors() {
+        let now = 1797000000u64;
+        let amz = amz_date_from_epoch(now);
+        let body = b"body";
+        let hash = sha256_hex(body);
+        let mut headers = BTreeMap::new();
+        headers.insert("Host".into(), "h".into());
+        sign_request(
+            "PUT",
+            "/b/k",
+            "",
+            &mut headers,
+            &hash,
+            &creds(),
+            "us-east-1",
+            "s3",
+            &amz,
+        );
+        let lower: BTreeMap<String, String> = headers
+            .iter()
+            .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
+            .collect();
+        verify_request(
+            "PUT",
+            "/b/k",
+            "",
+            &lower,
+            body,
+            &creds(),
+            "us-east-1",
+            now,
+            900,
+        )
+        .unwrap();
+        assert_eq!(
+            verify_request(
+                "PUT",
+                "/b/k",
+                "",
+                &lower,
+                b"tampered",
+                &creds(),
+                "us-east-1",
+                now,
+                900
+            )
+            .unwrap_err(),
+            SigError::PayloadMismatch
+        );
+        let mut h = lower.clone();
+        h.remove("authorization");
+        assert!(matches!(
+            verify_request("PUT", "/b/k", "", &h, body, &creds(), "us-east-1", now, 900),
+            Err(SigError::MissingHeader(_))
+        ));
+        let mut h = lower.clone();
+        h.remove("x-amz-date");
+        assert!(matches!(
+            verify_request("PUT", "/b/k", "", &h, body, &creds(), "us-east-1", now, 900),
+            Err(SigError::MissingHeader(_))
+        ));
+        let mut h = lower.clone();
+        h.remove("x-amz-content-sha256");
+        assert!(matches!(
+            verify_request("PUT", "/b/k", "", &h, body, &creds(), "us-east-1", now, 900),
+            Err(SigError::MissingHeader(_))
+        ));
+        let mut h = lower.clone();
+        h.insert(
+            "authorization".into(),
+            "AWS4-HMAC-SHA256 Credential=a, SignedHeaders=host, Signature=b".into(),
+        );
+        assert!(matches!(
+            verify_request("PUT", "/b/k", "", &h, body, &creds(), "us-east-1", now, 900),
+            Err(SigError::InvalidAuth(_))
+        ));
+    }
+
+    #[test]
+    fn auth_parse_errors() {
+        for bad in [
+            "Basic x",
+            "AWS4-HMAC-SHA256 Credential=a, SignedHeaders=host",
+            "AWS4-HMAC-SHA256 Credential=bad, SignedHeaders=host, Signature=x",
+            "AWS4-HMAC-SHA256 Credential=a/b/c/d/e/f, SignedHeaders=host, Signature=x",
+        ] {
+            assert!(parse_auth_header(bad).is_err(), "{bad}");
+        }
+        let mut headers = BTreeMap::new();
+        headers.insert("host".into(), "h".into());
+        let amz = amz_date_from_epoch(1797000000);
+        sign_request(
+            "GET",
+            "/",
+            "",
+            &mut headers,
+            "UNSIGNED-PAYLOAD",
+            &creds(),
+            "eu-west-1",
+            "s3",
+            &amz,
+        );
+        assert!(matches!(
+            verify_request(
+                "GET",
+                "/",
+                "",
+                &headers,
+                b"",
+                &creds(),
+                "us-east-1",
+                1797000000,
+                900
+            ),
+            Err(SigError::InvalidAuth(_))
+        ));
+        let mut h = headers.clone();
+        h.insert("authorization".into(), "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130101/eu-west-1/s3/aws4_request, SignedHeaders=host, Signature=x".into());
+        assert!(matches!(
+            verify_request(
+                "GET",
+                "/",
+                "",
+                &h,
+                b"",
+                &creds(),
+                "eu-west-1",
+                1797000000,
+                900
+            ),
+            Err(SigError::InvalidAuth(_))
+        ));
+        let mut h = headers.clone();
+        h.insert("authorization".into(), "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/19700101/eu-west-1/sqs/aws4_request, SignedHeaders=host, Signature=x".into());
+        assert!(matches!(
+            verify_request(
+                "GET",
+                "/",
+                "",
+                &h,
+                b"",
+                &creds(),
+                "eu-west-1",
+                1797000000,
+                900
+            ),
+            Err(SigError::InvalidAuth(_))
+        ));
+    }
+
+    #[test]
+    fn constant_time_eq_works() {
+        assert!(constant_time_eq(b"abc", b"abc"));
+        assert!(!constant_time_eq(b"abc", b"abd"));
+        assert!(!constant_time_eq(b"abc", b"ab"));
+    }
+}

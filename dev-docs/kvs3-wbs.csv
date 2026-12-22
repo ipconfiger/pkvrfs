@@ -1,0 +1,54 @@
+﻿id,phase,task,output,owner,person_days,weeks,deps,acceptance
+T0.1,P0,存储服务器硬件与 OS 基线,"每盘独立 XFS（`noatime,inode64,logbsize=256k`）、I/O 调度器 `none`；PCIe/NUMA 拓扑记录；chronyd、`ulimit -n 1048576`、调频 performance",SRE,2.0,W1,—,`lsblk`、`lspci`、`numactl -H` 输出归档；每块盘 `fio` 顺序读预检 ≥ 标称值的 90%
+T0.2,P0,RustFS 1.1.0 部署与桶初始化,`deploy/rustfs/*`；`/etc/default/rustfs`；桶 `kv-<model>`；IAM 用户与策略；cosign 验签记录,SRE,2.0,W1,T0.1,admin API 的配置快照与方案 §8.2 逐项一致；20 MiB 对象 PUT/GET 成功；键名无 `//`；版本、对象锁、配额、复制均未开启
+T0.3,P0,网络调优（两端）,`sysctl.conf`、`irq.sh`、MTU 与网卡队列设置记录,SRE,1.0,W1,T0.1,MTU 9000；`ethtool -G`/`-L` 生效；IRQ 绑定到 NIC 所在 NUMA；sysctl 与方案 §8.3 一致；ECN/DCTCP 仅在交换机已配置标记时启用并记录
+T0.4,P0,G0 基准（档位 2）,`benches/` 脚本；G0-1…G0-7、G0-9、G0-10 原始数据与报告；RustFS 真实响应样本（GET、PUT、HEAD 的响应头，以及 404、503 的错误响应体）,QA 1 / SRE 1,2.0,W2,T0.2、T0.3,§8.2 门槛表逐项给出通过/不通过；不通过项附排查记录；响应样本存入 `tests/mocks3/fixtures/`
+T0.5,P0,Day-1 键名冒烟（G0-8）,`kvs3-smoke-keyname` 工具；结论记录；键名被拒时的错误响应样本,QA,0.5,W1,T0.2,"经内置 obj 层写入后 `aws s3 ls --recursive` 的键中无 `//`、无前导 `/`；否则登记""启用 NormalizedObjTier""的决策"
+T0.6,P0,内置 obj 基线与 NormalizedObjTier,`python/kvs3/baseline.py`；`deploy/vllm/obj-baseline.json`（按 §4.1 的官方配置键）；基线 TTFT 与步时；启动耗时记录,ENG-P 1 / QA 0.5,1.5,W1–W2,T0.5,8B（TP1）单实例以内置 obj 层跑通 store→load；基线配置的键名与 v0.35.0 的文档一致；记录有/无冷层的 TTFT 与调度步 p50/p99；`NormalizedObjTier` 的单元测试通过
+T0.7,P0,标定 a、b、S_i、DMA 带宽与 CPU 层容量,8B、70B、DSV3 的 `prefill_cost` 与背压水位；各节点型号的 GPU↔CPU DMA 带宽；两档 `cpu_bytes_to_use` 下的 CPU 层命中率与冷层加载率,QA 1.5 / ENG-P 0.5,2.0,W2,T0.2,"L ∈ {2K, 8K, 32K, 64K, 128K} 的纯预填充 TTFT（关闭冷层，`max_tokens=1`，每组 ≥20 次）最小二乘拟合 R² ≥0.95；S_i 由单实例只写压测得出；DMA 带宽用 vLLM 博客提到的 `gpu_cpu_benchmark` 或等价的 cudaMemcpyAsync 压测测得，并回填 `h2d_bytes_per_s_per_gpu`；CPU 层容量扫描给出 `cpu_bytes_to_use` 的取值建议"
+T0.8,P0,kv-cache 引擎 spike（并行，不计入合计）,"SRE：自建 RustFS（`--features bucket-engines,nixl`）及其部署与基准脚本；ENG-R：批量读客户端；评估报告",SRE 3 / ENG-R 2,5.0,W1–W2,T0.2,"给出""单客户端批量读 ≥10 GB/s、故障注入下零错误 KV、淘汰期间读不报错""三项的达标情况；达标则提交 P2 变更提案，不达标则关闭"
+T0.9,P0,仓库脚手架与 CI,Cargo workspace、Python 包、`maturin` 构建、lint、CI 骨架,ENG-R,1.0,W1,—,空实现的 `cargo test`、`pytest`、`maturin build` 在 CI 上通过；依赖版本锁定
+T0.10,P0,待验证项实测,〔待验证〕1–5、9 的结论表（§13.2）,SRE 0.5 / ENG-R 0.5,1.0,W2,T0.2,"每项有""成立/不成立/部分成立""结论与证据；不成立项在 §13.2 登记处置；确认 v0.35.0 的抢占模式与 `--swap-space` 的实际作用（〔待验证〕12）"
+T1.1,P1,kvs3-common,`crates/kvs3-common`,ENG-R,4.0,W2,T0.9,键编解码、ns 哈希、fuse16 的单元测试通过；`ObjectStore` 的内存实现与最小 HTTP 客户端的往返测试通过；SigV4 签名与 `aws` CLI 对同一请求的签名一致
+T1.2,P1,引擎 GET 路径,`slots.rs`、`get.rs`、`verify.rs`,ENG-R,5.0,W3–W4,T1.1、T1.14,对 mocks3 回放 20 MiB 对象时，引擎客户端路径的回环聚合 ≥10 GB/s（10 线程、48 连接；该数值只说明客户端路径不是瓶颈，PER-01 另在档位 2 判定）；`slots.rs` 的边界测试与 fuzz 通过；EN-01…EN-11、EN-19 通过
+T1.3,P1,引擎 PUT 路径,`put.rs`,ENG-R,1.5,W4,T1.1,PUT 的对象与槽位内容逐字节一致；并发受 `max_inflight_puts` 约束；503 SlowDown 的单次重排有测试；EN-12 通过
+T1.4,P1,存在性过滤器,`presence.rs`,ENG-R,3.0,W4–W5,T1.1,快照替换、adds/removes 清理、absent 过期与重写解除、410 重拉各有测试；600 万键快照加载 ≤2 s、单键查询 ≤200 ns；假阳性率实测 ≤0.002%；EN-10、EN-11、EN-23 通过
+T1.5,P1,SRPT、截止期与部分成功,`sched.rs`,ENG-R,3.0,W5,T1.2,EN-13…EN-17 通过：出队顺序符合 SRPT + 老化；`Q_max` 生效；截止期到达后的四步动作顺序正确；上报的 ok 位图只含已校验键；截止期后无槽位写入
+T1.6,P1,熔断、后台初始化、开关、绑核,`breaker.rs`、`flags.rs`、`numa.rs`,ENG-R,2.0,W5,T1.2,EN-18 通过（熔断三次状态转换）；RustFS 与 kvcat 都不可达时 `start()` 不抛异常；创建 `/run/kvs3/disable` 后 1 s 内 `read_ready`/`write_ready` 为假；线程绑定在 `cpu_list` 指定的核上
+T1.7,P1,kvcat-lite,`crates/kvs3-kvcat`：publish、delta、snapshot、register,ENG-R,4.0,W5–W6,T1.1,四个路由的集成测试通过；快照持久化到 `kvcat-meta`，kvcat 停机时引擎可读取；kvcat 重启后从 `state-latest.zst` 恢复
+T1.8,P1,compat.py 与双形态契约测试,`python/kvs3/compat.py`；替身对象测试,ENG-P,2.0,W1–W2,T0.9,"7 个函数对""v0.35.0 形态""与""main 形态""的替身全部通过；对真实 v0.35.0 的契约测试通过；UT-09、UT-14、CT-11 通过"
+T1.9,P1,TierConfig、Namespace、描述符,`config.py`、`namespace.py`,ENG-P,2.0,W2–W3,T0.9,§4.3 的 8 条校验各有正反用例；同一组字段两次计算的 ns_id 相同，任一字段变化则不同；UT-11、UT-17 通过
+T1.10,P1,RustFSKVTier 主体,`vllm_tier.py`、`request_state.py`,ENG-P,3.0,W3–W4,T1.8、T1.9,用假引擎驱动的 UT-01…UT-10、UT-13、UT-15 通过；§3.2 契约映射表的每一行都有对应测试
+T1.11,P1,写准入 L0–L3 与 L5 静态值,`policies.py::WritePolicy`,ENG-P,2.0,W4–W5,T1.10,"L0–L3、L5 各有通过的单元测试（UT-12）；全部键被过滤时返回 `success=True, transfer_bytes=0`；令牌不足时不排队"
+T1.12,P1,读准入与截止期,`policies.py::ReadPolicy`,ENG-P,2.0,W5,T1.10,准入公式与截止期公式有手工算例；`min_load_tokens`、两种模式、γ 自动调节各有用例（UT-16）
+T1.13,P1,指标、事件与配置信息,`metrics.py`,ENG-P,1.5,W6,T1.10,§11.1 的全部指标出现在 `/metrics`；未声明 `tier` 标签（CT-12）；`enable_kv_events` 为真时产生 STORAGE/REMOTE 事件
+T1.14,P1,mock 存储后端与假 kvcat,`crates/kvs3-mocks3`；`tests/env/tier1.sh`；`tests/engine/fake_kvcat`,ENG-R 3 / QA 2,5.0,W2–W3,T0.5、T1.1,MS-01…MS-06 通过（MS-06 使用的样本由 T0.4、T0.5 提供）；故障规则覆盖 §5.8 的全部字段；`tier1.sh up` 一条命令拉起 mocks3 与 kvcat 并生成配置；假 kvcat 实现 §6.4 的全部路由，可注入 410 与超时
+T1.15,P1,单元与契约测试（真实 manager）,`tests/unit`、`tests/contract`,QA,3.0,W4–W5,T1.10、T1.14,UT-01…UT-12、CT-01…CT-10、CT-13 在 v0.35.0 上通过（档位 1）；活锁回归测试通过
+T1.16,P1,灰度阶梯与 P1 验收,阶梯执行记录；G1 验收报告,QA 2 / SRE 1,3.0,W5–W6,T1.15,按 §10.3 的阶梯在档位 2 执行，进入前档位 1 的 G1 用例全部通过；G1 的全部条件按 §8.1.4 的档位划分逐项给出数据
+T1.17,P1,RustFS 调优落地、IAM、部署清单,更新后的 `deploy/rustfs/*`、`deploy/iam/*`；`tests/env/tier2.sh`；`benches/g0_quick.sh`,SRE,2.0,W3–W4,T0.4,G0-9 的 A/B 结论落到 `/etc/default/rustfs`；实例账号只有 `kv/*` 的 Get/Put 与 `_ns/*`、`kvcat-meta/*` 的 Get；kvcat 账号有 List/Delete；部署清单可重复执行；`tier2.sh check` 在 5 min 内完成连通性、键名、20 MiB GET/PUT 与 lockless 配置检查
+T2.1,P2,claim、墓碑 GC、叶优先 LRU,`gc.rs`、claim 路由,ENG-R,4.0,W7–W8,T1.7,claim 的四种返回值各有用例；GC 只淘汰叶子且类别顺序正确；宽限期内有访问上报的墓碑不被删除；`DeleteObjects` 每批 ≤1000 且带校验和；`grace_violation_total` 的计算有用例
+T2.2,P2,前沿计数,前沿计数与 `report.frontier`,ENG-R,1.0,W8,T1.7,"同一 `(key, req)` 重复上报只计一次；6 h 过期；回执返回当前计数"
+T2.3,P2,心跳与加权 max-min 份额,`shares.rs`,ENG-R,3.0,W8,T1.7,注水结果有数值用例（需求小于份额、权重为 0、实例过期）；份额 5 s 过期后回退 C/N_active
+T2.4,P2,DWPD 令牌桶与 smart-log 校准,`dwpd.rs`,ENG-R,1.5,W9,T2.3,长期速率、突发额度、超限下调的用例通过；`nvme smart-log` 解析有测试向量
+T2.5,P2,注册、epoch 栅栏、admin API、实例开关,`admin.rs`,ENG-R,1.5,W9,T1.7,首个注册者写入、后来者比对、`none_hash_fp` 补填与不符三类用例通过；epoch 递增后栅栏实例在 2 个心跳周期内恢复；实例开关 ≤5 s 生效
+T2.6,P2,快照持久化、重启对账、孤儿清扫,`snapshot.rs`、`reconcile.rs`,ENG-R,2.5,W9,T2.1,kvcat 重启后收编未 publish 的对象；元数据缺失或 ns 不符的对象被隔离删除；600 万键规模的对账耗时记录在案
+T2.7,P2,引擎侧 claim、动态预算、fence、括号探测降级,`kvcat_client.rs`、`budget.rs`,ENG-R,3.0,W9–W10,T2.1、T2.3、T2.5,claim 为 exists/busy/tombstoned 时跳过 PUT；kvcat 不可达时降级为本地去重；份额变化在 2 s 内反映到令牌桶；目录与快照都不可用时括号探测可用（≤3 轮 × 16 HEAD，结果只按 key 缓存）；EN-20…EN-22 通过
+T2.8,P2,网关插件与 warm-up 工具,`kvs3/gateway/*`、`kvs3-warmup`,ENG-P,3.0,W7–W8,T1.9,"剥离客户端自带的 `cache_salt` 与 `kv_transfer_params`；注入的 salt 等于 `HMAC(tenant_key, ""kvs3/v1"")`；三类请求的 class 判定有用例；warm-up 请求字段正确"
+T2.9,P2,kvs3-fingerprint 与 kvs3-lint,`kvs3/tools/*`,ENG-P,1.5,W8,T1.9,同一模型目录两次指纹相同；revision、量化、overrides 任一变化则指纹不同；lint 的每条规则与舰队一致性检查各有正反用例
+T2.10,P2,main 兼容与双版本 CI,`compat.primary_view`；nightly 流水线,ENG-P,2.0,W9,T1.8、T1.15,`primary_view` 对 main 的取法对照源码确定；CT 用例在 v0.35.0 与 main nightly 上都通过；main 上 `commit_hits` 复查时已命中的前缀不被判为 MISS
+T2.11,P2,Python 侧前沿二次命中接线,`WritePolicy` 的 L2,ENG-P,1.0,W9,T1.11、T2.2,"`auto` 类请求在回执计数 <2 时不写；≥2 时只写 `[p_f, p_f + W)`；`shared`/`session` 不受影响"
+T2.12,P2,8 实例争用测试（档位 2）,争用测试报告,QA,3.0,W10,T2.7,8 实例同时加载时 S2 成立；Jain ≥0.9；无请求失败；数据写入 §8.6 的报告
+T2.13,P2,72 h soak（档位 2）,soak 报告,QA,2.0,W10,代码冻结,70% 负载、每小时一次故障注入，72 h 内容量始终在水位内；写入量 ≤ DWPD 预算且比全写降低 ≥50%；宽限违例为 0；请求失败数为 0
+T2.14,P2,soak 环境与故障注入,注入脚本与时间线,SRE,1.0,W10,T2.13,注入脚本按时自动执行并记录时间线
+T2.15,P2,tc HTB、看板、手册初稿、IAM 分离,存储端 tc 配置；Grafana 看板；手册初稿；分离后的 IAM,SRE,5.0,W7–W10,T1.17,tc HTB 按客户端 IP 生效并有 A/B 数据；看板覆盖 §11.1 的全部分组；运维手册 RB-1…RB-6 有初稿；kvcat 与实例的账号权限分离并验证
+T4.1,P4,混沌测试套件,`tests/chaos`,QA 3 / ENG-R 1,4.0,W11,T2.13,§8.7 的全部场景在两档上执行通过（CH-02 只在档位 2 执行）：请求失败数为 0；TTFT ≤ (1+β)·T_rec；调度步 p99 升幅 ≤5%
+T4.2,P4,升级金丝雀,金丝雀流程与记录,QA 1 / ENG-P 0.5,1.5,W12,T2.10,"固定探针 prompt 的贪心输出在""复用旧 ns""与""重算""两种方式下逐 token 一致才判定可复用；流程写入 RB-5"
+T4.3,P4,告警、看板、手册定稿,告警规则；看板；运维手册,SRE,2.5,W11–W12,T2.15,§11.3 的 P1/P2 级告警全部上线并有触发演练记录；看板与手册评审通过
+T4.4,P4,四级开关演练与回滚计时,演练记录,SRE 1 / QA 0.5,1.5,W12,T4.3,四级开关逐级触发并记录生效时间（请求级秒级、实例级 ≤5 s、配置级 ≤15 min）；写入 RB-6
+T4.5,P4,安全加固,IAM 复核记录；cosign 验签脚本；kTLS 开销测量；`kv-mac` 启用文档,SRE,2.0,W11,T1.17,IAM 最小权限复核通过；cosign 验签纳入部署脚本；kTLS 的 CPU 开销有测量记录并写入预算；`kv-mac` 的启用流程有文档
+T4.6,P4,文档与培训,架构、配置参考、协议规范、升级与回滚手册；培训记录,ENG-P 1 / ENG-R 0.5,1.5,W12,全部,文档齐全；运维与值班培训完成
+T4.7,P4,缺陷修复缓冲,缺陷关闭记录,ENG-R,2.0,W11–W12,T2.13,soak 与混沌发现的缺陷全部关闭或登记为已知限制
+T3.1,P3,RDMA GET,`rdma.rs`（feature `rdma`）,ENG-R 8 / SRE 2,10.0,W13–W15,T4.1,〔待验证 #6〕先成立；吞吐不低于 HTTP；客户端与 RustFS CPU 降低 ≥30%；RDMA 被拒时回退为读 HTTP 体；不确定态使用 `deferred_release` 且 drain 有界；混沌测试通过
+T3.2,P3,kv-cache 桶引擎评估,决策文档,ENG-R 3 / QA 2,5.0,W13–W14,T0.8,"在真实负载画像下复核 T0.8 的三项标准；输出""替换 / 不替换""的结论"
+T3.3,P3,排队期预取连接器,`python/kvs3/connector.py`、`registry.py`,ENG-P 4 / QA 2,6.0,W14–W15,T2.10,〔待验证 #7〕成立；批满场景 TTFT p50 改善 ≥15%；无队头阻塞告警；ITL p99 退化 ≤5%
+T3.4,P3,门控验收与决策,G4 验收报告,QA 2 / SRE 1 / ENG-R 1,4.0,W16,T3.1–T3.3,"G4 的各项给出数据与""上线 / 不上线""结论"

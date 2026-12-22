@@ -1,0 +1,389 @@
+# kvs3 安装、部署与配置指南
+
+> 适用范围：当前仓库实现（含 2026-12-21 的真实 vLLM e2e / benchmark 验证）。
+> 测试基线：vLLM 0.35.0 + DeepSeek-R1-Distill-Qwen-1.5B（bf16 / RTX 4090）+ RustFS 1.0.7 真实实例；
+> 生产参考基线见 dev-docs/vLLM-KV-FINAL_PLAN.md（RustFS 1.1.0）。
+> 相关文档：docs/config-reference.md（完整字段/校验规则）、docs/model-adaptation.md（不同模型/TP/量化的适应性配置与标定）、
+> docs/architecture.md、docs/ops-runbook.md、deploy/README.md（部署文件映射）、
+> dev-docs/rustfs-host245.md（当前测试存储凭据，权限 0600，勿外传）。
+
+## 1. 组件与目录布局
+
+| 组件 | 产物/安装路径 | 说明 |
+|---|---|---|
+| kvs3 Python 包 | /opt/kvs3/site 或 site-packages | RustFSKVTier、策略/指标/配置校验、工具模块 |
+| kvs3 engine | wheel 内 kvs3/_native.abi3.so | PyO3 + tokio 数据面：S3 GET/PUT、校验、读准入、写准入、调度、kvcat 客户端 |
+| kvcat | /usr/local/bin/kvcat（测试环境 /opt/kvs3/bin/kvcat） | 目录服务：快照/增量、claim/publish/report、份额、GC、持久化/对账 |
+| mocks3 | /usr/local/bin/mocks3（测试环境 /opt/kvs3/bin/mocks3） | Tier-1 的 S3 mock + 故障注入 |
+| vLLM connector 配置 | /etc/kvs3/vllm-config.json 或 /opt/kvs3/env/vllm-config.json | 通过 --kv-transfer-config 传入 |
+| kvcat 配置 | /etc/kvs3/kvcat.toml | 见第 4 节与 docs/config-reference.md |
+| 实例凭据 | /etc/kvs3/creds.json 或 /opt/kvs3/env/rustfs-creds.json | 必须 0600，属主为启动 vLLM 的用户；格式 {access_key_id, secret_access_key, session_token} |
+| 运行目录（测试环境） | /opt/kvs3/{bin,site,env,logs,data} | env/ 放配置/凭据/pid；logs/ 放 vLLM/kvcat/mocks3 日志 |
+
+端口约定：
+
+| 端口 | 组件 | 默认/测试值 |
+|---|---|---|
+| 9000 | RustFS S3 | http://<rustfs-host>:9000（host245 测试实例 http://172.16.29.245:9000） |
+| 9001 | RustFS Console（测试 host245） | http://172.16.29.245:9001 |
+| 7070 | kvcat | 默认 0.0.0.0:7070；测试环境曾用 127.0.0.1:7070 / 0.0.0.0:17070 |
+| 9100 | mocks3 | 默认 127.0.0.1:9100；测试主机 9100 被 node_exporter 占用，改用 19100 |
+| 8001 / 8002 | vLLM 实例 A / B | 测试环境 A=127.0.0.1:8001，B=127.0.0.1:8002 |
+| 19200 | SSH 中继远端监听 | 仅无存储直连路由的测试环境使用（见第 7 节） |
+
+## 2. 前置条件
+
+- Linux x86_64；当前 wheel 在 CPython 3.12（abi3，manylinux_2_34_x86_64）上构建/验证；仓库元数据 requires-python >=3.10。
+- 构建机：Rust 工具链（cargo）、Python 3.12 + venv、maturin>=1.0、pytest/pytest-cov（测试用）。
+- 运行机（GPU 节点）：vLLM 0.35.0（当前验证环境 /opt/deepseek/venv/bin/vllm，Python 3.12）、PyTorch + CUDA；同一模型/TP/量化/并行配置的实例共享同一 namespace.model_fp。
+- 存储机：RustFS 服务（1.0.7 实测通过 SigV4/GET/PUT/HEAD/LIST/Delete 与 x-amz-meta-*；1.1.0 为方案基线）、admin/S3 账号、桶初始化命令依赖 aws CLI（或手工创建桶）。
+- kvcat：Rust 编译的二进制，需能访问 S3（读写数据对象、kv/ LIST、meta 桶）；GPU 节点需能访问 kvcat HTTP 端口与 RustFS S3 端口（或通过测试用 SSH 中继）。
+- 当前实现的最小 HTTP/1.1 客户端只支持 http://，不支持 HTTPS（虽然配置正则接受 https://，实际会返回 HttpsUnsupported）。生产请将 RustFS/kvcat 放在受信任的内网/VLAN，或计划替换传输层后再启用 TLS。
+
+## 3. 构建与打包
+
+### 3.1 Rust 测试与二进制
+
+~~~bash
+cd /home/alex/Projects/KVS3
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+
+# 需要部署的二进制（产物在 target/release/）
+cargo build --release -p kvs3-kvcat -p kvs3-mocks3
+# 产物：target/release/kvcat、target/release/mocks3
+~~~
+
+### 3.2 Python wheel（含 native engine）
+
+~~~bash
+cd /home/alex/Projects/KVS3
+rm -rf dist && mkdir -p dist
+python3 -m venv .venv && . .venv/bin/activate
+pip install maturin
+maturin build --release --manifest-path crates/kvs3-engine/Cargo.toml --out dist
+# 产物示例：dist/kvs3-0.1.0-cp312-abi3-manylinux_2_34_x86_64.whl
+~~~
+
+测试环境中部署 wheel 的方式（不修改 vLLM venv，只解包到独立目录）：
+
+~~~bash
+mkdir -p /opt/kvs3/site
+python3 -c 'import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall("/opt/kvs3/site")' dist/kvs3-*.whl
+# 启动 vLLM 前设置：export PYTHONPATH=/opt/kvs3/site
+~~~
+
+本地开发/测试也可用：
+
+~~~bash
+maturin develop --manifest-path crates/kvs3-engine/Cargo.toml
+# 如果只替换了 wheel 而本地直接跑 pytest，请同步 python/kvs3/_native.abi3.so 或重新 maturin develop
+PYTHONPATH=tests/mock_vllm pytest tests/unit --cov=kvs3 --cov-branch --cov-report=term
+pytest tests/contract tests/engine tests/e2e
+~~~
+
+注意：python/kvs3/_native.abi3.so 是本地测试/打包产物的一部分。修改 Rust engine 后若只更新 /opt/kvs3/site 而未更新本地 .so，本地集成测试仍会运行旧 native；请同步更新或执行 maturin develop。
+
+### 3.3 Docker 镜像打包（vLLM 0.35.0 + kvs3）
+
+~~~bash
+# 默认：在 digest 固定的 vllm/vllm-openai:v0.35.0 镜像内构建 kvs3 wheel/kvcat/mocks3，
+# 生成 runtime 镜像并输出 dist/kvs3-0.1.0-vllm0.35.0-linux-amd64.tar.gz + .sha256
+deploy/docker/build-image.sh
+~~~
+
+GPU 主机只需拉取/load 镜像，随后通过 docker exec <container> kvs3 ... 完成
+configure plan / configure generate / serve / configure check。
+运行需 --gpus all --ipc=host（或足够 shm），模型只读挂载；凭据文件 0600 且属主与容器 euid 一致。
+完整两机流程与参数见 deploy/docker/README.md。离线/无构建工具链的主机可用 --prebuilt。
+
+### 3.4 工具模块
+
+仓库当前没有在 pyproject.toml 声明 console_scripts；统一用 python -m 调用（prog 名仅用于 --help 展示）：
+
+~~~bash
+export PYTHONPATH=/opt/kvs3/site
+PY=/opt/deepseek/venv/bin/python   # 换成目标 venv 的 python
+
+# 计算 16-hex model_fp（用于 namespace.model_fp）
+$PY -m kvs3.tools.fingerprint --model /path/to/model --revision local \
+    --quant bf16 --attn-backend FLASH_ATTN
+
+# 校验 kv-transfer-config（及多实例 fleet 一致性）
+$PY -m kvs3.tools.lint --config /opt/kvs3/env/vllm-config.json \
+    --fleet /opt/kvs3/env/vllm-config-b.json
+
+# 键名 Day-1 冒烟（不应出现 // 或前导 /）
+$PY -m kvs3.tools.smoke_keyname 'kv/ns/ab/cd/hash-g0.kv'
+
+# 发送预取/暖身请求（class=prefetch, max_offload_tokens=0）
+$PY -m kvs3.tools.warmup --url http://127.0.0.1:8001/v1/chat/completions \
+    --model qwen-kvs3 --prompt 'shared system prompt...'
+
+# 不同模型适应性配置：计划（只读）→ 生成 → 校验（详见 docs/model-adaptation.md 第 0 节）
+$PY -m kvs3.tools.configure plan --model-dir /path/to/model --revision r --quant bf16 --base site.json
+$PY -m kvs3.tools.configure generate --base site.json --model-dir /path/to/model \
+    --revision r --quant bf16 --calibration calibration.json --out vllm-config.json --report report.json
+$PY -m kvs3.tools.configure check --config vllm-config.json --model-dir /path/to/model \
+    --revision r --quant bf16 --calibration calibration.json [--runtime-log /opt/kvs3/logs/vllm.log]
+~~~
+
+## 4. 配置说明（速查）
+
+完整字段、默认值、取值范围与反例校验见 docs/config-reference.md。关键规则：
+
+- vLLM 配置 JSON 顶层：kv_connector=OffloadingConnector、kv_role=kv_both、kv_load_failure_policy=recompute、kv_connector_extra_config.spec_name=TieringOffloadingSpec。
+- secondary_tiers[i] 为 type=RustFSKVTier，module_path=kvs3.vllm_tier；构造阶段进行零网络 I/O 的严格校验（未知键会拒绝）。
+- 凭据优先级：credentials_file（必须 0600 且属主为当前进程用户）优先，否则使用 AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY/可选 AWS_SESSION_TOKEN；配置 JSON 中不得出现明文 AK/SK（kvs3-lint 会拒绝）。
+- namespace.model_fp 必须与 kvs3-fingerprint 一致；同一 fleet 必须共享 endpoints、bucket、model_fp（kvs3-lint --fleet 检查）。
+- 共享 kvcat 时，A/B 两份配置仅 catalog_url（各自可达地址）及必要的 endpoints 不同；两者必须写同一 bucket、namespace、kvcat_meta_bucket 对应目录。
+- 当前实现只支持 HTTP S3；endpoints 不要写路径；catalog_url 必须是 http(s)://host:port 且不带尾部斜杠。
+- read_policy.mode=ttft 用 gamma × T_rec 准入；throughput 用 ttft_budget_s 准入（GPU 饱和时用）。deadline_floor_ms <= deadline_cap_ms <= 50000，prefill_cost 必填。
+- 测试环境的 benchmark 覆盖值（deadline_floor_ms=30000、deadline_cap_ms=50000、ttft_budget_s=60、breaker.p99_s=120）是为约 5–6 MiB/s 的 SSH 中继慢链路临时放宽的，不要直接照搬到生产直连网络。
+
+kvcat 配置 /etc/kvs3/kvcat.toml 最少需要：
+
+~~~toml
+listen = "0.0.0.0:7070"
+s3_endpoint = "http://<rustfs-host>:9000"
+s3_bucket = "kv-<model>"
+kvcat_meta_bucket = "kvcat-meta"
+usage_source = "statvfs"          # 或 "mock"（Tier-1）
+write_meter_source = "smart_log"  # 或 "mock"（Tier-1）
+access_key = "<kvcat-account-ak>" # 或使用环境变量 AWS_ACCESS_KEY_ID
+secret_key = "<kvcat-account-sk>" # 或使用环境变量 AWS_SECRET_ACCESS_KEY
+volumes = ["/mnt/nvme0", "..."]   # usage_source=statvfs/smart_log 需要
+hw = 0.85
+lw = 0.75
+ew = 0.92
+grace_s = 60
+link_bytes_per_s = 11500000000
+~~~
+
+kvcat 各字段、默认值及 systemd 环境文件见 docs/config-reference.md；kvcat.service 模板在 deploy/kvcat/kvcat.service。
+
+## 5. 部署拓扑 A：Tier-1 本地 mock 环境（开发/CI/功能验证）
+
+适用于无真实 RustFS 的机器，使用 mocks3 模拟 S3 + 故障注入，kvcat 使用 usage_source=mock / write_meter_source=mock。
+
+~~~bash
+cargo build -p kvs3-mocks3 -p kvs3-kvcat
+tests/env/tier1.sh up        # 默认 mocks3=127.0.0.1:9100, kvcat=127.0.0.1:7070
+tests/env/tier1.sh status
+# 或在已构建二进制/自定义端口下：
+KVS3_MOCKS3=target/release/mocks3 KVS3_KVCAT=target/release/kvcat \
+  KVS3_MOCKS3_LISTEN=127.0.0.1:9100 KVS3_KVCAT_LISTEN=127.0.0.1:7070 \
+  tests/env/tier1.sh up
+tests/env/tier1.sh down
+~~~
+
+tier1 脚本会生成：
+
+- tests/env/tier1/creds.json（0600，mock 凭据 kvs3tier1/kvs3tier1secret）
+- tests/env/tier1/kvcat.toml
+- tests/env/tier1/tier1-keys.json（endpoints/bucket/catalog/credentials 提示）
+- mocks3 数据/日志/pid 与 kvcat pid/日志
+
+与 vLLM 联调时，将 tier1-keys.json 的值合入 vllm-config.json 的 secondary_tiers[0]，bucket 使用 kv-tier1，并设置 PYTHONPATH 指向已安装的 kvs3。mocks3 管理接口：
+
+~~~bash
+curl -fsS http://127.0.0.1:9100/_mock/healthz
+curl -fsS http://127.0.0.1:9100/_mock/faults
+curl -fsS -X POST -H 'Content-Type: application/json' --data-binary @rules.json \
+  http://127.0.0.1:9100/_mock/faults
+curl -fsS -X DELETE http://127.0.0.1:9100/_mock/faults
+~~~
+
+## 6. 部署拓扑 B：真实 RustFS（Tier-2 / 生产参考）
+
+### 6.1 RustFS 客户端快速门禁
+
+~~~bash
+# 凭据文件格式：{"access_key_id":"...","secret_access_key":"...","session_token":null}
+chmod 600 /etc/kvs3/creds.json
+KVS3_TIER2_ENDPOINT=http://<rustfs-host>:9000 \
+KVS3_TIER2_BUCKET=kv-<model> \
+KVS3_TIER2_CREDS_FILE=/etc/kvs3/creds.json \
+KVS3_TIER2_CATALOG_URL=http://<kvcat-host>:7070 \
+tests/env/tier2.sh check
+~~~
+
+tier2_check.py 会检查 TCP 连通、拒绝 kv//bad 与 /kv/leading-bad、20 MiB PUT/GET、lockless 桶配置（可选 env KVS3_LOCKLESS_BUCKETS）与 kvcat healthz。也可直接用环境变量 AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY 替代凭据文件。
+
+### 6.2 RustFS 存储机
+
+仓库模板：deploy/rustfs/（基线 RustFS 1.1.0，实际测试实例为 1.0.7，凭据来源见 dev-docs/rustfs-host245.md）：
+
+- rustfs.env -> /etc/default/rustfs：卷路径、erasure、durability、线程、lockless 桶列表等
+- rustfs.service -> /etc/systemd/system/rustfs.service
+- sysctl.conf、limits.conf、irq.sh：网络/句柄/NUMA IRQ
+- bucket-init.sh：创建数据桶与 kvcat-meta，设置 bucket durability/etag/lifecycle（需要 aws CLI 与管理员账号）；环境变量：
+  RUSTFS_ENDPOINT、RUSTFS_ADMIN_AK、RUSTFS_ADMIN_SK、KVS3_BUCKETS
+
+~~~bash
+sudo cp deploy/rustfs/rustfs.env /etc/default/rustfs
+sudo cp deploy/rustfs/rustfs.service /etc/systemd/system/rustfs.service
+sudo systemctl daemon-reload && sudo systemctl enable --now rustfs
+# 桶初始化（管理员凭据）：
+RUSTFS_ENDPOINT=http://<rustfs-host>:9000 RUSTFS_ADMIN_AK=... RUSTFS_ADMIN_SK=... \
+  KVS3_BUCKETS="kv-llama31-70b kvcat-meta" deploy/rustfs/bucket-init.sh
+~~~
+
+IAM：deploy/iam/instance-policy.json（实例账号只允许 kv/* GET/PUT 与 _ns/*、kvcat-meta/* GET），deploy/iam/kvcat-policy.json（kvcat 账号含 kv/* GET/PUT/Delete、kv/ LIST、meta 桶读写 LIST）。请用真实 IAM 管理工具创建对应账号，不要把密钥写入仓库。
+
+### 6.3 kvcat 节点
+
+~~~bash
+sudo cp target/release/kvcat /usr/local/bin/kvcat
+sudo mkdir -p /etc/kvs3
+sudo cp deploy/kvcat/kvcat.toml /etc/kvs3/kvcat.toml
+sudo cp deploy/kvcat/kvcat.service /etc/systemd/system/kvcat.service
+# 可选：/etc/kvs3/kvcat.env 写入 AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY
+sudo systemctl daemon-reload
+sudo systemctl enable --now kvcat
+journalctl -u kvcat -f
+# 预期启动日志：
+# kvcat loaded N persisted namespace(s)
+# kvcat startup reconcile: M namespace(s)
+# kvcat listening on 0.0.0.0:7070
+~~~
+
+- kvcat 启动时加载持久化命名空间，并扫描数据桶 kv/ 前缀对账，自动发现/收编已有对象（当前代码 reconcile_all 会 discover_namespaces）。
+- 若 GPU 节点与 kvcat 不在同一主机，将 listen 绑定到内网可达地址（如 0.0.0.0:7070），并限制安全组/防火墙只允许 GPU 节点访问。
+- 健康与指标：/v1/healthz、/metrics、/v1/ns/<ns_id>/snapshot；kvcat-meta 桶保存状态/快照，需持久化且不要与数据桶混淆。
+
+### 6.4 GPU 节点（vLLM）
+
+以当前实测的 1.5B / RTX 4090 为例（生产按模型/显存调整 --block-size、--max-model-len、--gpu-memory-utilization）：
+
+~~~bash
+# 1) 解包 wheel 到 /opt/kvs3/site（或 pip install 到 vLLM venv）
+# 2) 准备凭据（0600，属主=vLLM 运行用户）
+install -m 0600 -o root -g root /path/to/creds.json /opt/kvs3/env/rustfs-creds.json
+# 3) 准备共享 vllm-config.json（复制 deploy/vllm/*.json 模板，替换 endpoint/bucket/model_fp/credentials_file）
+# 4) 启动
+export PYTHONPATH=/opt/kvs3/site
+export PATH=/opt/deepseek/venv/bin:$PATH
+export HF_HUB_OFFLINE=1
+export VLLM_USE_MODELSCOPE=false
+CFG=$(cat /opt/kvs3/env/vllm-config.json)
+nohup /opt/deepseek/venv/bin/vllm serve /opt/deepseek/models/DeepSeek-R1-Distill-Qwen-1.5B \
+  --served-model-name qwen-kvs3 \
+  --host 127.0.0.1 --port 8001 \
+  --max-model-len 4096 \
+  --block-size 16 \
+  --gpu-memory-utilization 0.45 \
+  --enforce-eager \
+  --enable-prefix-caching \
+  --prefix-caching-hash-algo sha256_cbor \
+  --kv-transfer-config "$CFG" \
+  --trust-remote-code > /opt/kvs3/logs/vllm-a.log 2>&1 &
+~~~
+
+关键点：
+
+- model_fp 先用 python -m kvs3.tools.fingerprint 生成；同一模型的所有实例必须一致。
+- cpu_bytes_to_use 是 vLLM 主层实际占用的内存（跨 worker/进程共享），并会在 /dev/shm 创建 mmap（约等于该值 + 元数据开销）；确保容器/主机内存与 /dev/shm 足够，否则可能通过 health 后被 OOM。
+- PYTHONPATH=/opt/kvs3/site 必须让 EngineCore 进程也能 import kvs3.vllm_tier（vLLM 多进程启动会继承 env）。
+- 各实例 kv_connector_extra_config.secondary_tiers[0] 的 catalog_url 必须指向可达 kvcat；共享同一 bucket 与 namespace 才能跨实例复用。
+- 真实 vLLM 0.35.0 适配（已在当前代码包含）：2D primary view 行数、tokens_per_chunk = tokens_per_hash * blocks_per_chunk、OffloadingConfig 字段、OffloadingMetricMetadata/OffloadingConnectorStats、config_info_keys classmethod、job.chunk_ids numpy 转 int、backpressure detector 属性读取；kv_load_failure_policy=recompute 必须保留。
+- 如果需要放行更大的 prompt/慢链路，才调大 read_policy.deadline_floor_ms/ttft_budget_s/breaker.p99_s；生产按实际 T0.7 标定值，不要沿用 benchmark 覆盖值。
+
+### 6.5 现网测试环境（两主机 + 真实 RustFS）具体映射
+
+当前 e2e/benchmark 验证环境（凭据不在公开配置中）：
+
+| 项 | 当前值 |
+|---|---|
+| 实例 A | vm-000000000006m，内网 192.168.189.21，vLLM A 127.0.0.1:8001，kvcat 0.0.0.0:17070 |
+| 实例 B | vm-000000000006q，内网 192.168.189.105，vLLM B 127.0.0.1:8002 |
+| RustFS | host245（172.16.29.245:9000，1.0.7）；GPU 主机无直连路由 |
+| SSH 中继 | 本机运行两条 relay_client.py，远端监听 127.0.0.1:19200，转发到 172.16.29.245:9000 |
+| 当前配置目录 | 两主机 /opt/kvs3/env/；vllm-config.json、kvcat-real.toml、rustfs-creds.json（0600）、vllm-config.mock.json（回滚用） |
+| 当前 benchmark 桶 | kv-kvs3-bench4 / kvcat-meta-bench4（104 对象，190,840,832 B）；旧 e2e 桶 kv-kvs3-2host-final 保留 |
+| 当前运行脚本 | /opt/kvs3/{start_vllm_a.sh,start_vllm_b.sh,stop_vllm.sh,start_backends.sh,stop_backends.sh,relay_agent.py}；/opt/kvs3/README.txt 记录状态 |
+| 当前 B 主机原服务 | deepseek-r1.service（端口 80）已 stop 以释放 GPU，仍 enabled；恢复用 systemctl start deepseek-r1.service（先停 vLLM B） |
+
+中继注意事项（非常重要）：
+
+- relay_client.py 必须使用当前修复版：socket.create_connection(..., timeout=10) 后要执行 s.settimeout(None)；否则空闲 10s 会断开转发连接，vLLM 连接池复用 stale 连接会触发 verify_fail(len) 并误墓碑化。
+- 中继重启顺序：先 kill 本机 relay_client 和远端占用 19200/tcp 的旧 relay_agent.py（如 fuser -k 19200/tcp），再启动新 client/agent，避免端口争抢。
+- 该链路实测约 5–6 MiB/s，仅用于功能 e2e/受限 benchmark；评估大模型收益必须按生产直连网络（100GbE/RDMA）假设与 T0.7 标定，见 dev-docs/rustfs-host245.md 的 benchmark 记录。
+
+## 7. 验证与健康检查
+
+### 7.1 启动后检查
+
+~~~bash
+# kvcat
+curl -fsS http://<kvcat-host>:7070/v1/healthz
+curl -fsS http://<kvcat-host>:7070/metrics | grep -E 'kvs3_kvcat_(objects|instances_active|tombstones|claim_conflicts_total|orphans|grace_violation_total) '
+curl -fsS http://<kvcat-host>:7070/v1/ns/<ns_id>/snapshot | head -c 200
+
+# vLLM 实例
+curl -fsS http://127.0.0.1:8001/health
+curl -fsS http://127.0.0.1:8001/metrics | grep -E 'kv_offload_(rustfs|tiering)'
+# 重点指标：kv_offload_tiering_chunk_hits_total / read_bytes_total /
+# promotion_latency_seconds / rustfs_request_seconds / bytes_total /
+# verify_fail_total / absent_keys / breaker_state / catalog_lag_seconds
+# kvcat: objects / instances_active / tombstones / claim_conflicts_total / grace_violation_total
+~~~
+
+- 配置静态校验：python -m kvs3.tools.lint --config ... [--fleet ...]
+- 键名冒烟：python -m kvs3.tools.smoke_keyname ...
+- 存储门禁：tests/env/tier2.sh check（或 python tests/env/tier2_check.py）
+- 真实 e2e 请求样例（需 prompt 覆盖至少 1 个完整 chunk 且 >= min_store_prompt_tokens）：
+
+~~~bash
+curl -sS http://127.0.0.1:8001/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "model":"qwen-kvs3",
+  "messages":[{"role":"user","content":"long prompt ..."}],
+  "max_tokens":16,"temperature":0.0,"seed":1,
+  "kv_transfer_params":{"kvs3":{"class":"shared"}}
+}'
+# A store 完成后（kvcat snapshot/对象出现）等待 delta（真实 e2e 约 2s），再向 B 发同一请求；
+# 期望：B 指标 tiering_chunk_hits_total 增加、read_bytes_total 增加、输出与 A 逐 token 一致。
+~~~
+
+- 真实环境的 A/B 当前脚本参考：/opt/kvs3/start_vllm_a.sh、/opt/kvs3/start_vllm_b.sh、/opt/kvs3/stop_vllm.sh、/opt/kvs3/start_backends.sh、/opt/kvs3/stop_backends.sh；日志 /opt/kvs3/logs/。
+- 重启 kvcat 后观察 loaded ... persisted namespace(s) 与 startup reconcile: ... namespace(s)；若只有已存在对象而 kvcat 是空白状态，引擎发布的新对象可通过 kv/ 前缀 LIST 被发现/收编（依赖当前代码的 discover_namespaces）。
+
+## 8. 升级、回滚与故障排查
+
+### 8.1 升级顺序
+
+1. 构建并测试 Rust/wheel：cargo fmt --check、clippy -D warnings、cargo test --workspace、Python unit（100% 行/分支覆盖）与 contract/engine/e2e。
+2. 部署二进制/wheel：kvcat、mocks3、/opt/kvs3/site（或 venv）；确保 kvcat 与 engine wheel 版本匹配（本轮新增 read_demand、pending_writes 等行为修复，需同时升级）。
+3. 停/启顺序建议：先停 vLLM 实例（stop_vllm.sh），必要时升级 kvcat 并重启，再启动 vLLM A/B；确认 kvcat instances_active、B filter_keys、catalog_lag_seconds。
+4. RustFS 升级按 docs/ops-runbook.md 的 P0 门禁执行；升级模型权重必须更换 model_fp/namespace（weights_epoch=fenced 时走 epoch 栅栏）。
+
+### 8.2 回滚
+
+- 实例级：kvcat POST /v1/admin/instances/<id>/flags 设置 read_enabled/write_enabled=false，或 vLLM 主机 /run/kvs3/disable 开关文件（引擎 1s 轮询）。
+- 请求级：请求 kv_transfer_params.kvs3.class="never" 或 max_load_tokens=0。
+- 配置级：测试环境备份 /opt/kvs3/env/vllm-config.mock.json + /opt/kvs3/env/kvcat.toml；停真实 RustFS 配置后覆盖 vllm-config.json，启动 mocks3 + kvcat（mock）；或移除 secondary_tiers（重启 vLLM）。
+- 数据级：切换 tenant_partition 或 weights_epoch/namespace，旧数据退役；不要跨模型复用旧桶/旧 namespace。
+- 测试主机：先停 vLLM B，再 systemctl start deepseek-r1.service 可恢复原 DeepSeek 服务（端口 80）。
+
+### 8.3 常见问题
+
+| 现象 | 原因/处理 |
+|---|---|
+| credentials_file: permissions must be 0600 / must be owned by the running user | chmod 600 并确认属主为启动 vLLM 的用户；不要把 AK/SK 写进 JSON（kvs3-lint 会报） |
+| ConfigError: deadline_cap_ms must be <= 50000 / floor <= cap / prefill_cost is required | 按 docs/config-reference.md 修正；benchmark 覆盖值不可超校验上限 |
+| HttpsUnsupported | 最小 HTTP/1.1 客户端仅支持 http://；改用内网 HTTP endpoint 或实现/代理 TLS 后再启用 |
+| vLLM 启动成功但随后 OOM | cpu_bytes_to_use 占用真实内存并生成 /dev/shm/vllm_offload_*.mmap；增加主机内存与 /dev/shm 或降低该值；调大就绪探针超时 |
+| 端口冲突（9100 已被 node_exporter 占用等） | mocks3 改用 19100，kvcat 改用 17070；同步修改 vLLM 配置 endpoint/catalog_url 与 kvcat.toml |
+| 冷读 decision="admission" 拒绝 | 检查 read_share_bytes_per_s/b_share 与 ttft_budget_s、deadline_floor_ms；慢链路仅用于测试时放宽，生产按 T0.7 标定；本轮已修复 heartbeat read_demand 反馈坍缩 |
+| 空闲 10s 后 verify_fail{reason="len"} / 误墓碑化 | 检查是否使用修复版 relay_client.py（settimeout(None)）以及 engine wheel 包含 stale-pool 重试修复；无中继直连时检查 RustFS 是否关闭 idle keep-alive |
+| 超过 32 chunk 的 prompt 尾部未落盘 | 确认 engine/Python 包含 pending_writes / maybe_present_for_write 修复（写侧 L3/L4 跨异步 PUT job 的 prefix closure） |
+| kvcat 重启后对象数/墓碑变化 | kvcat 启动会 LIST kv/ 发现 namespace 并对账收编 bucket 对象（包括历史墓碑对象）；引擎读时仍会重新 xxh3 校验并再次墓碑化 |
+| kvcat 不可达时 vLLM 启动成功但读/写降级 | 预期行为：日志会出现 background init failed: snapshot unavailable / lookup not_ready / L0 drop，请求重算；kvcat 恢复后自动重连，等待 delta/snapshot 同步 |
+| 测试环境 start_vllm_* 脚本卡住/旧进程残留 | 脚本会匹配端口进程；先 stop_vllm.sh，必要时手动清理 VLLM::EngineCore；不要用会匹配到 SSH 命令自身的 pkill -f 写法 |
+
+## 9. 敏感信息与运维记录
+
+- 真实 AK/SK 只保存在权限 600 的凭据文件（当前测试环境 /opt/kvs3/env/rustfs-creds.json、dev-docs/rustfs-host245.md、两主机 /opt/kvs3/env/rustfs-host245.md）；公开仓库文档不记录明文凭据。
+- 当前测试机 mount/脚本状态、benchmark 原始结论见 dev-docs/rustfs-host245.md 与两主机 /opt/kvs3/README.txt。
+- 生产上线前请按 dev-docs/kvs3-dev-plan.md 的 G0/G1 门禁完成 T0.7 标定、kvs3-lint、tier2 门禁与真实 vLLM e2e/benchmark 回归。

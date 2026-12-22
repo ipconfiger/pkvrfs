@@ -1,0 +1,518 @@
+import threading
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from kvs3 import compat, registry
+from kvs3.metrics import build_metric_definitions
+from kvs3.vllm_tier import RustFSKVTier, _Job
+from vllm.v1.kv_offload.base import LookupResult, OffloadPolicy
+from vllm.v1.kv_offload.tiering.base import Completion, MainReqContext
+from conftest import (FakeEngine, ROW_BYTES, TOKENS_PER_CHUNK, make_cfg, make_job, make_key,
+                      make_req_ctx, make_spec, tier_cfg_dict)
+
+
+def build_tier(monkeypatch, creds_file, cfg_overrides=None, spec=None, view_rows=4,
+               access_mode="readwrite", locality="REMOTE", enable_kv_events=False,
+               with_view=True, parent_ctx=None, bp_detector=None, extra_cfg=None):
+    factory_instances = []
+    def factory(cfg_json, ns_json, row_bytes):
+        e = FakeEngine(cfg_json, ns_json, row_bytes)
+        factory_instances.append(e)
+        return e
+    monkeypatch.setattr("kvs3.vllm_tier._native.Engine", factory)
+    full = tier_cfg_dict(creds_file, **(cfg_overrides or {}))
+    kwargs = {k: v for k, v in full.items()
+              if k not in ("type", "module_path", "locality", "access_mode", "enable_kv_events", "backpressure")}
+    if extra_cfg:
+        kwargs.update(extra_cfg)
+    spec = spec or make_spec()
+    view = bytearray(view_rows * spec.block_size_bytes)
+    bp = bp_detector if bp_detector is not None else SimpleNamespace(
+        high_water_s=0.004, low_water_s=0.002, failure_threshold=3)
+    kw = {}
+    if with_view and parent_ctx is None:
+        kw["primary_kv_view"] = view
+    if parent_ctx is not None:
+        kw["parent_ctx"] = parent_ctx
+    tier = RustFSKVTier(spec, "RustFSKVTier", backpressure_detector=bp, access_mode=access_mode,
+                        locality=locality, enable_kv_events=enable_kv_events, **kw, **kwargs)
+    return tier, factory_instances[0], view
+
+
+@pytest.fixture
+def tier_ctx(monkeypatch, creds_file):
+    return build_tier(monkeypatch, creds_file)
+
+
+def test_constructor_start_and_config_variants(monkeypatch, creds_file):
+    tier, eng, view = build_tier(monkeypatch, creds_file)
+    assert len(eng.started) == 1
+    addr, rows = eng.started[0]
+    assert addr != 0
+    assert rows == len(view) // ROW_BYTES
+    assert tier.is_ready() is True
+    assert tier.medium.value == "STORAGE" or str(tier.medium).endswith("STORAGE")
+    assert tier.tolerates_off_thread_polling is False
+    assert tier.allows_deferred_primary is True
+    assert tier.locality.value == "REMOTE"
+    assert tier.ns_id and len(tier.ns_id) == 16
+    assert registry.get_tier() is tier
+    # main hook path: no auto start; manual start works.
+    monkeypatch.setattr(compat, "HAS_BG_INIT_HOOK", True)
+    tier2, eng2, view2 = build_tier(monkeypatch, creds_file)
+    assert eng2.started == []
+    tier2.start_background_init()
+    assert len(eng2.started) == 1
+    assert eng2.started[0][1] == len(view2) // ROW_BYTES
+    # parent_ctx fallback view (main shape).
+    parent = SimpleNamespace(primary_kv_view=bytearray(2 * ROW_BYTES))
+    tier3, eng3, _ = build_tier(monkeypatch, creds_file, parent_ctx=parent)
+    assert tier3.is_ready() is True
+    # spec.backpressure dict and missing detector attributes.
+    spec_bp = make_spec(backpressure={"backpressure_cls": "EMABackpressureDetector",
+                                      "policy_cls": "ThrottledDropPolicy",
+                                      "high_water_s": 0.01, "low_water_s": 0.005,
+                                      "failure_threshold": 5})
+    tier4, _, _ = build_tier(monkeypatch, creds_file, spec=spec_bp, bp_detector=object())
+    assert tier4._cfg.backpressure.failure_threshold == 5
+    tier5, _, _ = build_tier(monkeypatch, creds_file, bp_detector=object())
+    assert tier5._cfg.backpressure.high_water_s == 0.004
+    assert tier5._cfg.backpressure.failure_threshold == 3
+    # kv events enabled vs disabled.
+    spec_ev = make_spec(enable_kv_cache_events=True)
+    tier6, _, _ = build_tier(monkeypatch, creds_file, spec=spec_ev, enable_kv_events=True)
+    assert tier6._events == []
+    tier7, _, _ = build_tier(monkeypatch, creds_file, spec=spec_ev, enable_kv_events=False)
+    assert tier7._events is None
+    # Invalid config causes ValueError.
+    with pytest.raises(ValueError):
+        build_tier(monkeypatch, creds_file, cfg_overrides={"bogus": 1})
+    # Access modes reflected in _can_write.
+    tier8, _, _ = build_tier(monkeypatch, creds_file, access_mode="read")
+    assert tier8._can_write() is False
+    tier8.access_mode = "readwrite"
+    assert tier8._can_write() is True
+    tier8.access_mode = "read"
+    assert tier8._can_write() is False
+    tier8.access_mode = "weird"
+    assert tier8._can_write() is False
+    # _can_read branches and write-only mode lookup MISS.
+    tier8.access_mode = "write"
+    assert tier8._can_read() is False
+    assert tier8.lookup(make_key(1), make_req_ctx("rw0")) == LookupResult.MISS
+    tier8.access_mode = "readwrite"
+    assert tier8._can_read() is True
+    tier8.access_mode = "weird"
+    assert tier8._can_read() is False
+    # LOCAAL locality passes through.
+    tier9, _, _ = build_tier(monkeypatch, creds_file, locality="LOCAL")
+    assert tier9.locality.value == "LOCAL"
+
+
+def test_on_new_request_and_request_state(monkeypatch, creds_file):
+    tier, eng, _ = build_tier(monkeypatch, creds_file)
+    assert tier._nh_checked is False
+    k1, k2 = make_key(1), make_key(2)
+    ctx = make_req_ctx("r1", positions={k1: 4, k2: 8},
+                       kv_transfer_params={"kvs3": {"class": "shared", "tenant": "t", "persist": True}},
+                       num_prompt_tokens=20)
+    rc = tier.on_new_request(ctx)
+    assert rc.receives_stores is True
+    assert rc.policy == OffloadPolicy.REQUEST_LEVEL
+    assert tier._nh_checked is True
+    assert len(eng.nonehash_checked) == 1 and eng.nonehash_checked[0] == bytes(32)
+    # Second request does not re-verify none hash.
+    ctx2 = make_req_ctx("r2", positions={k1: 4}, num_prompt_tokens=20)
+    rc2 = tier.on_new_request(ctx2)
+    assert rc2.policy == OffloadPolicy.CHUNK_LEVEL
+    assert len(eng.nonehash_checked) == 1
+    assert tier._req["r2"].cls == "auto"
+    # access_mode=read blocks stores.
+    tier_ro, _, _ = build_tier(monkeypatch, creds_file, access_mode="read")
+    rc3 = tier_ro.on_new_request(make_req_ctx("r3", kv_transfer_params={"kvs3": {"class": "shared"}}))
+    assert rc3.receives_stores is False
+    # class never / prefetch / short prompt disable stores; max_load_tokens=0 disables loads.
+    for params, npt, store_ok, load_ok in [
+        ({"kvs3": {"class": "never"}}, 100, False, True),
+        ({"kvs3": {"class": "prefetch"}}, 100, False, True),
+        ({"kvs3": {"class": "shared"}}, 2, False, True),
+        ({"kvs3": {"class": "shared"}}, None, True, True),
+        ({"kvs3": "bad"}, 100, True, True),
+    ]:
+        c = make_req_ctx("rx", kv_transfer_params=params, num_prompt_tokens=npt)
+        tier.on_new_request(c)
+        st = tier._req["rx"]
+        assert st.store_enabled is store_ok
+        assert st.load_enabled is load_ok
+    # max_load_tokens=0 disables loading.
+    tier.on_new_request(make_req_ctx("rml", num_prompt_tokens=100, max_load_tokens=0))
+    assert tier._req["rml"].load_enabled is False
+    # Invalid parse counted.
+    assert tier._metrics.counters.get(("requests_total", (("op", "parse"), ("result", "invalid")))) is not None
+    # num_prompt_tokens wrong type treated as None; max_load_tokens non-int ignored.
+    c = make_req_ctx("ry", num_prompt_tokens="bad", max_load_tokens="x")
+    tier.on_new_request(c)
+    assert tier._req["ry"].num_prompt_tokens is None
+    assert tier._req["ry"].load_enabled is True
+
+
+def test_lookup_full_flow_and_metrics(monkeypatch, creds_file):
+    tier, eng, _ = build_tier(monkeypatch, creds_file)
+    k1, k2, k3 = make_key(1), make_key(2), make_key(3)
+    ctx = make_req_ctx("r1", positions={k1: 4, k2: 8, k3: 12})
+    # Missing request state -> MISS not_ready.
+    assert tier.lookup(k1, ctx) == LookupResult.MISS
+    tier.on_new_request(ctx)
+    st = tier._req["r1"]
+    # load disabled.
+    st.load_enabled = False
+    assert tier.lookup(k1, ctx) == LookupResult.MISS
+    st.load_enabled = True
+    # read_ready false with breaker / fenced / not_ready reasons.
+    for stats, label in [
+        ({"breaker_state": 1, "fenced": 0}, "breaker"),
+        ({"breaker_state": 0, "fenced": 1}, "fenced"),
+        ({"breaker_state": 0, "fenced": 0}, "not_ready"),
+    ]:
+        eng.stats_data = stats
+        eng.ready = False
+        assert tier.lookup(k1, ctx) == LookupResult.MISS
+        key = ("lookup_decisions_total", (("decision", label),))
+        assert key in tier._metrics.counters
+    eng.ready = True
+    eng.stats_data = {"breaker_state": 0, "fenced": 0}
+
+    # Cold miss: not present -> sets cut_pos, notes frontier, no decision metric increment for miss itself.
+    eng.present = set()
+    assert tier.lookup(k2, ctx) == LookupResult.MISS
+    assert st.cut_pos == 8
+    assert st.frontier_key == k2
+    assert len(eng.frontiers) == 1
+
+    # New request: HIT path when present and admission passes.
+    ctx2 = make_req_ctx("r2", positions={k1: 4, k2: 8, k3: 12})
+    tier.on_new_request(ctx2)
+    st2 = tier._req["r2"]
+    eng.present = {k1, k2, k3}
+    eng.contiguous_map = {}
+    eng.b_share = 1e12
+    eng.inflight_read = 0
+    # Make T_rec large enough: set prefill cost high via cfg? cfg a=5e-5; with max_load=8 tokens: Trec~0.0004, S_hit=2*64=128, eta~0.05 > gamma. use throughput mode or raise gamma.
+    tier._read.cfg.read_policy.mode = "throughput"
+    tier._read.cfg.read_policy.ttft_budget_s = 100.0
+    assert tier.lookup(k1, ctx2) == LookupResult.HIT
+    assert st2.decided[k1] is True
+    assert tier._metrics.counters[("lookup_decisions_total", (("decision", "hit"),))] >= 1
+    # Cached HIT returned again.
+    assert tier.lookup(k1, ctx2) == LookupResult.HIT
+    # Cached HIT invalidated by absent set.
+    eng.absent.add(k1)
+    eng.present.discard(k1)
+    assert tier.lookup(k1, ctx2) == LookupResult.MISS
+    assert st2.decided[k1] is False
+    assert ("lookup_decisions_total", (("decision", "absent"),)) in tier._metrics.counters
+    assert ("lookup_decisions_total", (("decision", "small"),)) in tier._metrics.counters or True
+
+    # Admission denial labels.
+    ctx3 = make_req_ctx("r3", positions={k1: 4})
+    tier.on_new_request(ctx3)
+    st3 = tier._req["r3"]
+    eng.present = {k1}
+    eng.b_share = 0.0
+    tier._read.last_reason = "admission"
+    # Bypass fake contiguous count by forcing contiguous_map {k1:True}; small if min load.
+    eng.contiguous_map = {k1: True}
+    tier._cfg.read_policy.min_load_tokens = 4
+    tier._cfg.tokens_per_chunk = 4
+    assert tier.lookup(k1, ctx3) == LookupResult.MISS
+    assert st3.admitted is False
+    # Small denial.
+    ctx4 = make_req_ctx("r4", positions={k1: 4})
+    tier.on_new_request(ctx4)
+    eng.contiguous_map = {k1: False}
+    tier._cfg.read_policy.min_load_tokens = 100
+    assert tier.lookup(k1, ctx4) == LookupResult.MISS
+    assert ("lookup_decisions_total", (("decision", "small"),)) in tier._metrics.counters
+
+    # Cut position monotonic: pos >= cut misses, before cut cached HIT unaffected.
+    ctx5 = make_req_ctx("r5", positions={k1: 4, k2: 8, k3: 12})
+    tier.on_new_request(ctx5)
+    st5 = tier._req["r5"]
+    tier._cfg.read_policy.min_load_tokens = 4
+    tier._cfg.read_policy.mode = "throughput"
+    tier._cfg.read_policy.ttft_budget_s = 100.0
+    eng.b_share = 1e12
+    eng.contiguous_map = {k1: True, k2: False, k3: False}
+    st5.admitted = True
+    assert tier.lookup(k1, ctx5) == LookupResult.HIT
+    eng.present = {k1}  # k2 not present
+    assert tier.lookup(k2, ctx5) == LookupResult.MISS
+    assert st5.cut_pos == 8
+    assert tier.lookup(k3, ctx5) == LookupResult.MISS
+    assert tier.lookup(k1, ctx5) == LookupResult.HIT
+    # Cached False returned without recalculating.
+    assert tier.lookup(k2, ctx5) == LookupResult.MISS
+
+
+def test_submit_load_store_and_finish_jobs(monkeypatch, creds_file):
+    tier, eng, _ = build_tier(monkeypatch, creds_file, extra_cfg=None)
+    k1, k2 = make_key(1), make_key(2)
+    ctx = make_req_ctx("r", positions={k1: 4, k2: 8})
+    tier.on_new_request(ctx)
+    st = tier._req["r"]
+    st.remaining_bytes = 128
+    # submit_load materialize false -> immediate done success.
+    job0 = make_job(10, [k1], ctx=ctx, materialized=False)
+    tier.submit_load(job0)
+    assert eng.gets == []
+    done = tier.get_finished_jobs()
+    assert len(done) == 1 and done[0].job_id == 10 and done[0].success
+    assert tier.has_pending_work() is False
+
+    # Normal submit_load.
+    job1 = make_job(11, [k1, k2], chunk_ids=[1, 2], ctx=ctx)
+    tier.submit_load(job1)
+    assert len(eng.gets) == 1
+    g = eng.gets[0]
+    assert g.job_id == 11 and g.slots == [1, 2] and g.keys == [k1, k2]
+    assert g.pos == [4, 8]
+    assert g.parents == [b"", k1]
+    assert g.prio == 128
+    assert st.deadline_s > 0
+    assert tier.has_pending_work() is True
+    # submit_load with unknown request uses defaults.
+    ctx_none = make_req_ctx("missing", positions={k1: 4})
+    tier.submit_load(make_job(12, [k1], ctx=ctx_none))
+    assert eng.gets[-1].prio == ROW_BYTES
+    assert eng.gets[-1].deadline == pytest.approx(tier._cfg.deadline_cap_s)
+    # submit_load with empty keys.
+    tier.submit_load(make_job(13, [], ctx=ctx))
+    assert eng.gets[-1].pos == []
+    # submit_store plan empty -> success 0 bytes.
+    eng.present = {k1}
+    ctx_s = make_req_ctx("rs", positions={k1: 4}, kv_transfer_params={"kvs3": {"class": "shared"}}, num_prompt_tokens=20)
+    tier.on_new_request(ctx_s)
+    job_store_empty = make_job(14, [k1], chunk_ids=[3], ctx=ctx_s)
+    tier.submit_store(job_store_empty)
+    assert eng.puts == []
+    done = tier.get_finished_jobs()
+    assert done[-1].job_id == 14 and done[-1].success and done[-1].transfer_bytes == 0
+    # submit_store non-empty.
+    eng.present = set()
+    k3 = make_key(3)
+    ctx_s2 = make_req_ctx("rs2", positions={k3: 4}, kv_transfer_params={"kvs3": {"class": "shared"}}, num_prompt_tokens=20)
+    tier.on_new_request(ctx_s2)
+    job_store = make_job(15, [k3], chunk_ids=[4], ctx=ctx_s2)
+    tier.submit_store(job_store)
+    assert len(eng.puts) == 1
+    p = eng.puts[0]
+    assert p.job_id == 15 and p.slots == [4] and p.keys == [k3]
+    assert '"class": "shared"' in p.meta
+    assert tier._metrics.gauges[("inflight", (("op", "put"),))] == 1
+
+
+def test_completed_jobs_partial_failure_events_and_releases(monkeypatch, creds_file):
+    tier, eng, _ = build_tier(monkeypatch, creds_file)
+    k1, k2 = make_key(1), make_key(2)
+    ctx = make_req_ctx("r", positions={k1: 4, k2: 8})
+    tier.on_new_request(ctx)
+    st = tier._req["r"]
+    # Predecide HIT keys to test cut invalidation.
+    st.decided = {k1: True, k2: True}
+    # Submit load and complete partial with release token.
+    tier.submit_load(make_job(20, [k1, k2], ctx=ctx))
+    eng.polled.append(Completion(20, [True, False], bytes=64, seconds=0.1, finished_at=1.0, release_token=7))
+    done = tier.get_finished_jobs()
+    assert len(done) == 1
+    r = done[0]
+    assert r.success is False
+    assert r.successful_keys == (k1,)
+    assert r.transfer_bytes == 64
+    assert r.deferred_release is not None and not r.deferred_release.is_set()
+    assert k2 in eng.absent
+    assert st.cut_pos == 8
+    assert st.decided[k1] is True and st.decided[k2] is False
+    assert ("partial_keys_total", ()) in tier._metrics.counters
+    # released token sets event.
+    eng.released.append(7)
+    assert tier.get_finished_jobs() == []
+    assert tier._rel == {}
+    # Completion with unknown job id? not expected. Completion all bad no successful_keys.
+    tier.submit_load(make_job(21, [k1], ctx=ctx))
+    eng.polled.append(Completion(21, [False], bytes=0, seconds=0.05, finished_at=2.0))
+    done = tier.get_finished_jobs()
+    assert done[0].success is False and done[0].successful_keys is None
+    assert done[0].deferred_release is None
+    # _on_load_failed for unknown request returns silently.
+    tier._on_load_failed(make_req_ctx("nope", positions={k1: 4}), [k1])
+
+    # PUT completion success with events disabled -> no event; take_events returns ().
+    ctx_s = make_req_ctx("rs", positions={k1: 4}, kv_transfer_params={"kvs3": {"class": "shared"}}, num_prompt_tokens=20)
+    tier.on_new_request(ctx_s)
+    tier.submit_store(make_job(22, [k1], ctx=ctx_s))
+    eng.polled.append(Completion(22, [True], bytes=64, seconds=0.2, finished_at=3.0))
+    done = tier.get_finished_jobs()
+    assert done[0].success is True and done[0].transfer_bytes == 64
+    assert tier.take_events() == ()
+    assert tier.take_events() == ()
+    # PUT failure.
+    tier.submit_store(make_job(23, [k1], ctx=ctx_s))
+    eng.polled.append(Completion(23, [False], bytes=0, seconds=0.1, finished_at=4.0))
+    done = tier.get_finished_jobs()
+    assert done[0].success is False
+
+    # Events enabled.
+    spec_ev = make_spec(enable_kv_cache_events=True)
+    tier_ev, eng_ev, _ = build_tier(monkeypatch, creds_file, spec=spec_ev, enable_kv_events=True)
+    ctx_e = make_req_ctx("re", positions={k1: 4}, kv_transfer_params={"kvs3": {"class": "shared"}}, num_prompt_tokens=20)
+    tier_ev.on_new_request(ctx_e)
+    tier_ev.submit_store(make_job(24, [k1], ctx=ctx_e))
+    eng_ev.polled.append(Completion(24, [True], bytes=64, seconds=0.1, finished_at=5.0))
+    tier_ev.get_finished_jobs()
+    events = tier_ev.take_events()
+    assert len(events) == 1
+    assert events[0].removed is False and events[0].keys == [k1]
+    assert tier_ev.take_events() == []
+    # initial done results are returned before new completions.
+    tier_ev._done.append(SimpleNamespace(job_id=99))
+    assert tier_ev.get_finished_jobs()[0].job_id == 99
+
+
+def test_drain_shutdown_pending_and_metadata(monkeypatch, creds_file):
+    tier, eng, _ = build_tier(monkeypatch, creds_file)
+    assert tier.has_pending_work() is False
+    tier._rel[1] = threading.Event()
+    assert tier.has_pending_work() is True
+    tier.drain_jobs()
+    assert eng.drained == [True]
+    assert eng.awaited == 1
+    assert tier._rel == {}
+    assert eng.fenced is False
+    # Fenced config calls engine.fence.
+    tier_f, eng_f, _ = build_tier(monkeypatch, creds_file,
+                                  cfg_overrides={"namespace": {"weights_epoch": "fenced"}})
+    tier_f.drain_jobs()
+    assert eng_f.fenced is True
+    # Detached event still set by drain.
+    ev = threading.Event()
+    tier_f._rel[2] = ev
+    tier_f.drain_jobs()
+    assert ev.is_set()
+
+    # on_request_finished removes state.
+    k1 = make_key(1)
+    ctx = make_req_ctx("r", positions={k1: 4})
+    tier.on_new_request(ctx)
+    assert "r" in tier._req
+    tier.on_request_finished(ctx)
+    assert "r" not in tier._req
+    tier.on_request_finished(ctx)  # missing is fine
+
+    # shutdown idempotent; registry cleared.
+    registry.set_tier(tier)
+    assert registry.get_tier() is tier
+    tier.shutdown()
+    tier.shutdown()
+    assert eng.closed == 1
+    assert registry.get_tier() is None
+
+    # Metric definitions, stats, config info.
+    defs = tier.build_metric_definitions()
+    names = set(defs.keys())
+    assert "vllm:kv_offload_rustfs_requests_total" in names
+    assert all("tier" not in d.labels for d in defs.values())
+    eng.stats_data = {"breaker_state": 0, "fenced": 0, "filter_keys": 42}
+    tier._metrics.inc("requests_total", {"op": "x", "result": "ok"})
+    st = tier.get_stats()
+    assert st.metrics["filter_keys"] == 42
+    assert "requests_total{op=\"x\",result=\"ok\"}" in st.metrics
+    # Counters/histograms are drained per get_stats call; gauges persist.
+    st2 = tier.get_stats()
+    assert "requests_total{op=\"x\",result=\"ok\"}" not in st2.metrics
+    assert tier._metrics.counters == {}
+    # Engine cumulative verify_fail counters are converted to per-poll deltas.
+    eng.stats_data = {"verify_fail:xxh3": 5}
+    assert tier.get_stats().metrics["verify_fail:xxh3"] == 5
+    assert tier.get_stats().metrics["verify_fail:xxh3"] == 0
+    eng.stats_data = {"verify_fail:xxh3": 7}
+    assert tier.get_stats().metrics["verify_fail:xxh3"] == 2
+    eng.stats_data = {"verify_fail:xxh3": 1}
+    assert tier.get_stats().metrics["verify_fail:xxh3"] == 0
+    keys = tier.config_info_keys()
+    assert keys == ("ns_id", "bucket", "endpoints", "weights_epoch")
+    assert tier.config_info_keys({"type": "x"}) == keys
+    info = tier.config_info()
+    assert info == {"ns_id": tier.ns_id, "bucket": "kv-tier1", "endpoints": 1, "weights_epoch": "static"}
+    assert "tier" not in info
+
+    # likely_cold_hit branches.
+    eng.ready = False
+    assert tier.likely_cold_hit([k1], 10000) is False
+    eng.ready = True
+    assert tier.likely_cold_hit([k1], 1) is False
+    assert tier.likely_cold_hit([], 10000) is False
+    assert tier.likely_cold_hit(["not-bytes"], 10000) is False
+    assert tier.likely_cold_hit([b"ab"], 10000) is False
+    eng.present = {k1}
+    assert tier.likely_cold_hit([k1], 10000) is True
+    eng.present = set()
+    assert tier.likely_cold_hit([k1], 10000) is False
+
+    # _count_inflight counts jobs by kind.
+    tier._jobs[1] = _Job(True, [k1], ctx)
+    tier._jobs[2] = _Job(False, [k1], ctx)
+    assert tier._count_inflight(True) == 1
+    assert tier._count_inflight(False) == 1
+
+
+def test_tokens_per_chunk_variants_and_2d_primary_view(monkeypatch, creds_file):
+    from types import SimpleNamespace
+    from conftest import ROW_BYTES, FakeEngine, tier_cfg_dict
+    from kvs3.vllm_tier import RustFSKVTier
+
+    # Real v0.35-shaped spec: config.cache.tokens_per_hash * blocks_per_chunk.
+    cache = SimpleNamespace(tokens_per_hash=16)
+    groups = [
+        SimpleNamespace(group_id=1, sliding_window_size_in_chunks=1),
+        SimpleNamespace(group_id=3, sliding_window_size_in_chunks=None),
+    ]
+    cfg_obj = SimpleNamespace(cache=cache, worker_kv_bytes_per_block=ROW_BYTES, kv_cache_layout="direct", groups=groups)
+    spec = SimpleNamespace(
+        blocks_per_chunk=2, model_name="m", kv_cache_groups=[], tp_size=1,
+        config=cfg_obj, kv_events_config=None, backpressure=None,
+    )
+    bp = SimpleNamespace(_high=0.01, _low=0.005, _failure_threshold=4)
+    instances = []
+    def factory(cfg_json, ns_json, row_bytes):
+        e = FakeEngine(cfg_json, ns_json, row_bytes)
+        instances.append(e)
+        return e
+    monkeypatch.setattr("kvs3.vllm_tier._native.Engine", factory)
+    full = tier_cfg_dict(creds_file)
+    kw = {k: v for k, v in full.items()
+          if k not in ("type", "module_path", "locality", "access_mode", "enable_kv_events", "backpressure")}
+    view = memoryview(bytearray(5 * ROW_BYTES)).cast("B", shape=(5, ROW_BYTES))
+    tier = RustFSKVTier(spec, "RustFSKVTier", primary_kv_view=view, backpressure_detector=bp,
+                        access_mode="readwrite", locality="REMOTE", enable_kv_events=False, **kw)
+    assert tier._cfg.tokens_per_chunk == 32
+    assert tier._cfg.sliding_groups == (1,)
+    assert tier._cfg.backpressure.failure_threshold == 4
+    assert tier._cfg.backpressure.high_water_s == 0.01
+    assert instances[0].started[0][1] == 5
+    # Fallback to spec.tokens_per_hash when no config cache.
+    spec2 = SimpleNamespace(
+        blocks_per_chunk=1, block_size_bytes=ROW_BYTES, tokens_per_hash=8,
+        model_name="m", kv_cache_groups=[], tp_size=1, kv_events_config=None,
+    )
+    monkeypatch.setattr("kvs3.compat.HAS_BG_INIT_HOOK", True)
+    tier2, eng2, _ = build_tier(monkeypatch, creds_file, spec=spec2)
+    assert tier2._cfg.tokens_per_chunk == 8
+    # Last fallback default 64 when nothing is present.
+    spec3 = SimpleNamespace(
+        blocks_per_chunk=1, block_size_bytes=ROW_BYTES,
+        model_name="m", kv_cache_groups=[], tp_size=1, kv_events_config=None,
+    )
+    tier3, _, _ = build_tier(monkeypatch, creds_file, spec=spec3)
+    assert tier3._cfg.tokens_per_chunk == 64

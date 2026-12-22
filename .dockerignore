@@ -1,0 +1,18 @@
+# never send credentials, local artifacts, caches, or build outputs to a Docker context
+.git
+.build
+.coverage
+.pytest_cache
+__pycache__
+*.pyc
+*.whl
+target
+dist
+dev-docs
+tests/env
+tests/unit
+tests/contract
+tests/engine
+tests/e2e
+tests/mock_vllm
+benches

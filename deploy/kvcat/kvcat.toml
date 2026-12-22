@@ -1,0 +1,18 @@
+# /etc/kvs3/kvcat.toml -- kvs3 directory service
+listen = "0.0.0.0:7070"
+s3_endpoint = "http://10.10.0.10:9000"
+s3_bucket = "kv-llama31-70b"
+kvcat_meta_bucket = "kvcat-meta"
+usage_source = "statvfs"
+write_meter_source = "smart_log"
+volumes = ["/mnt/nvme0", "/mnt/nvme1", "/mnt/nvme2", "/mnt/nvme3", "/mnt/nvme4",
+           "/mnt/nvme5", "/mnt/nvme6", "/mnt/nvme7", "/mnt/nvme8", "/mnt/nvme9",
+           "/mnt/nvme10", "/mnt/nvme11", "/mnt/nvme12", "/mnt/nvme13", "/mnt/nvme14",
+           "/mnt/nvme15", "/mnt/nvme16", "/mnt/nvme17", "/mnt/nvme18", "/mnt/nvme19"]
+hw = 0.85
+lw = 0.75
+ew = 0.92
+grace_s = 60
+link_bytes_per_s = 11500000000
+region = "us-east-1"
+# auth_token is optional; credentials come from AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY.
