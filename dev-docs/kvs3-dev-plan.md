@@ -2053,3 +2053,14 @@ warp mixed --host 10.10.0.10:9000 --bucket bench --obj.size 20MiB --get-distrib 
 - vLLM 官方博客《KV Offloading Connector》：https://vllm.ai/blog/2026-01-08-kv-offloading-connector
 - vLLM 官方博客《Tiered KV Offloading》：https://vllm.ai/blog/2026-09-10-tiered-kv-offloading
 - vLLM 自带的二级层参考实现：`vllm/v1/kv_offload/tiering/example/`（T1.10 的骨架参照）
+
+## 2026-12-22 评审整改修订（覆盖上文冲突条款）
+
+- 失败上报：读失败按 not_found/corrupt/transient/cancelled/config/local 分类；只有 404 NoSuchKey 与完整 200 响应上的内容校验失败才进入本地 absent 并上报 kvcat；截止期、超时、5xx、传输截断、4xx、cancel 一律不上报，kvcat 在墓碑前还会 HEAD/GET 复核（见 §5.3.5，取代旧的“全部失败键 mark_absent”规则）。
+- 读预算：Q_max 不低于 K_WAY×row_bytes，窗口空时回到 grant；许可与字节预算顺序调整为先预算后许可（§5.2 相关描述以此为准）。
+- 写策略 L5：令牌不足只截断当前作业，不再永久关闭请求写链（§5.2.12/§6.2 相关描述以此为准）。
+- drain：drain 必须等到 active_jobs==0，作业内部有界（PUT 总 deadline、put_sem 超时、503 退避），不再用 21 s 截断等待（§drain 相关描述以此为准）。
+- fenced epoch：kvcat 持久化 epoch（_epoch.json），bump 先落盘；实例启动先从 kvcat 取 epoch 后才 ready；仅已 drain/fence 的实例采纳新 epoch；ns_id 计算排除 none_hash_fp。
+- 锁与状态：kvcat 禁止同时持有 namespaces 与 instances；report 的 absent/corrupt 先入有界队列由后台 HEAD/GET 复核；GC 使用物理字节、扣除 pending tomb 字节、单轮一次候选排序；DeleteObjects 只 purge 已确认删除或 NoSuchKey 的键。
+- 鉴权：kvcat 默认监听 127.0.0.1，必须配置 data/admin token 文件（测试可用 insecure=true）；引擎用 catalog_token_file 发送 Bearer；https:// 被配置校验拒绝。
+- 数据面：本轮实现 PUT 先拿许可后借用槽位切片（去整行拷贝）、GET body 预分配；完整 GET 直写槽位/流式 xxh3、二进制快照、FFI 零拷贝留待下一轮。

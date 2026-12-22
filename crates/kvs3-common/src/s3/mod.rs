@@ -45,9 +45,16 @@ pub struct PutObjectResult {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeleteError {
+    pub key: String,
+    pub code: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DeleteResult {
     pub status: u16,
     pub deleted: Vec<String>,
+    pub errors: Vec<DeleteError>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

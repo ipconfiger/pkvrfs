@@ -8,6 +8,8 @@ htmlcov/
 tests/env/tier1/
 benches/results/
 *.whl
+*.so
+dist/
 
 .build/
 dev-docs/rustfs-host245.md

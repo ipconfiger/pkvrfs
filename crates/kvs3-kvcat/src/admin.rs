@@ -12,8 +12,8 @@ pub fn set_instance_flags(
         .ok_or_else(|| format!("unknown instance {id}"))
 }
 
-pub fn bump_epoch(state: &KvcatState) -> u64 {
-    state.bump_epoch()
+pub async fn bump_epoch(state: &KvcatState) -> Result<u64, String> {
+    state.bump_epoch_persisted().await
 }
 
 pub fn retire_ns(state: &KvcatState, ns: &str, now_ms: u64) -> RetireResponse {
@@ -41,8 +41,8 @@ mod tests {
         )
     }
 
-    #[test]
-    fn admin_wrappers() {
+    #[tokio::test]
+    async fn admin_wrappers() {
         let s = state();
         let hb = HeartbeatRequest {
             ns: "n".into(),
@@ -59,7 +59,7 @@ mod tests {
         );
         assert_eq!(r, Ok((false, false)));
         assert!(set_instance_flags(&s, "missing", &FlagsRequest::default()).is_err());
-        assert_eq!(bump_epoch(&s), 1);
+        assert_eq!(bump_epoch(&s).await.unwrap(), 1);
         let ret = retire_ns(&s, "n", 1000);
         assert_eq!(ret.tombstoned, 0);
     }

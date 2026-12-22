@@ -14,10 +14,33 @@
     {
       "Effect": "Allow",
       "Action": [
+        "s3:ListBucket"
+      ],
+      "Resource": [
+        "arn:aws:s3:::kv-*"
+      ],
+      "Condition": {
+        "StringLike": {
+          "s3:prefix": ["kv/*"]
+        }
+      }
+    },
+    {
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject",
+        "s3:PutObject"
+      ],
+      "Resource": [
+        "arn:aws:s3:::kv-*/_ns/*"
+      ]
+    },
+    {
+      "Effect": "Allow",
+      "Action": [
         "s3:GetObject"
       ],
       "Resource": [
-        "arn:aws:s3:::kv-*/_ns/*",
         "arn:aws:s3:::kvcat-meta/*"
       ]
     }

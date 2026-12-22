@@ -281,6 +281,7 @@ impl ObjectStore for MemoryStore {
         Ok(DeleteResult {
             status: 200,
             deleted,
+            errors: vec![],
         })
     }
 

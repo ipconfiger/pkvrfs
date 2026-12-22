@@ -190,7 +190,7 @@ impl NsState {
                 removes: vec![],
             });
         }
-        while self.log.len() > 1200 {
+        while self.log.len() > 8000 {
             self.log.pop_front();
         }
         self.last_snapshot_adds = self.last_snapshot_adds.saturating_add(added);
@@ -217,10 +217,15 @@ impl NsState {
         let parent = obj.parent.clone();
         obj.state = ObjState::Tomb { at_ms: now_ms };
         if !parent.is_empty() && parent != "-" {
+            let mut remove = false;
             if let Some(c) = self.child_count.get_mut(&parent) {
                 if *c > 0 {
                     *c -= 1;
                 }
+                remove = *c == 0;
+            }
+            if remove {
+                self.child_count.remove(&parent);
             }
         }
         self.append_delta(vec![], vec![key.to_string()]);
@@ -229,6 +234,8 @@ impl NsState {
 
     pub fn purge(&mut self, key: &str) -> bool {
         if self.objs.remove(key).is_some() {
+            self.child_count.remove(key);
+            self.claims.remove(key);
             self.append_delta(vec![], vec![key.to_string()]);
             true
         } else {
@@ -342,6 +349,10 @@ pub struct Metrics {
     pub instances_active: AtomicU64,
     pub snapshot_build_seconds: Mutex<Vec<f64>>,
     pub reconcile_seconds: Mutex<Vec<f64>>,
+    pub verify_confirmed_total: AtomicU64,
+    pub verify_rejected_total: AtomicU64,
+    pub verify_errors_total: AtomicU64,
+    pub verify_queue_dropped_total: AtomicU64,
 }
 
 impl Metrics {
@@ -417,6 +428,30 @@ impl Metrics {
             "gauge",
             self.instances_active.load(Ordering::Relaxed) as f64,
         );
+        add(
+            &mut out,
+            "verify_confirmed_total",
+            "counter",
+            self.verify_confirmed_total.load(Ordering::Relaxed) as f64,
+        );
+        add(
+            &mut out,
+            "verify_rejected_total",
+            "counter",
+            self.verify_rejected_total.load(Ordering::Relaxed) as f64,
+        );
+        add(
+            &mut out,
+            "verify_errors_total",
+            "counter",
+            self.verify_errors_total.load(Ordering::Relaxed) as f64,
+        );
+        add(
+            &mut out,
+            "verify_queue_dropped_total",
+            "counter",
+            self.verify_queue_dropped_total.load(Ordering::Relaxed) as f64,
+        );
         {
             let v = self.snapshot_build_seconds.lock().unwrap();
             out.push_str("# TYPE kvs3_kvcat_snapshot_build_seconds histogram\n");
@@ -442,11 +477,24 @@ impl Metrics {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct PendingVerify {
+    pub ns: String,
+    pub key: String,
+    pub corrupt: bool,
+    pub reason: String,
+    pub instance: String,
+    pub at_ms: u64,
+    pub attempts: u32,
+}
+
 pub struct KvcatState {
     pub cfg: Config,
     pub namespaces: RwLock<HashMap<String, NsState>>,
     pub instances: RwLock<HashMap<String, Instance>>,
     pub epoch: AtomicU64,
+    pub epoch_bump_lock: tokio::sync::Mutex<()>,
+    pub pending_verify: Mutex<HashMap<(String, String), PendingVerify>>,
     pub metrics: Metrics,
     pub store: Option<Arc<dyn ObjectStore>>,
     pub dwpd_tracker: Mutex<DwpdTracker>,
@@ -471,6 +519,8 @@ impl KvcatState {
             namespaces: RwLock::new(HashMap::new()),
             instances: RwLock::new(HashMap::new()),
             epoch: AtomicU64::new(0),
+            epoch_bump_lock: tokio::sync::Mutex::new(()),
+            pending_verify: Mutex::new(HashMap::new()),
             metrics: Metrics::default(),
             store,
             dwpd_tracker: Mutex::new(DwpdTracker::new()),
@@ -481,36 +531,61 @@ impl KvcatState {
     }
 
     pub fn ensure_ns(&self, ns: &str) {
+        if self.namespaces.read().unwrap().contains_key(ns) {
+            return;
+        }
         let mut map = self.namespaces.write().unwrap();
         map.entry(ns.to_string()).or_default();
     }
 
     pub fn snapshot(&self, ns: &str, now_ms: u64) -> Snapshot {
         self.ensure_ns(ns);
-        let mut map = self.namespaces.write().unwrap();
-        let st = map.get_mut(ns).unwrap();
-        st.ensure_filter();
-        let needs = match &st.snapshot {
-            Some(s) => s.seq != st.seq,
-            None => true,
-        };
-        if needs {
-            let t0 = std::time::Instant::now();
-            let snap = st
-                .rebuild_snapshot(ns, now_ms)
-                .unwrap_or_else(|_| Snapshot {
-                    ns: ns.to_string(),
-                    seq: st.seq,
-                    keys: st.present_count(),
-                    filter: None,
-                    built_at_ms: now_ms,
-                });
-            let dt = t0.elapsed().as_secs_f64();
-            self.metrics.snapshot_build_seconds.lock().unwrap().push(dt);
-            snap
-        } else {
-            st.snapshot.clone().unwrap()
+        {
+            let map = self.namespaces.read().unwrap();
+            if let Some(st) = map.get(ns) {
+                if let Some(s) = &st.snapshot {
+                    if s.seq == st.seq {
+                        return s.clone();
+                    }
+                }
+            }
         }
+        let (seq, keys) = {
+            let map = self.namespaces.read().unwrap();
+            let st = map.get(ns).unwrap();
+            let mut keys: Vec<Vec<u8>> = st
+                .present_keys()
+                .into_iter()
+                .map(|k| k.into_bytes())
+                .collect();
+            keys.sort();
+            (st.seq, keys)
+        };
+        let t0 = std::time::Instant::now();
+        let filter = Fuse16::build(&keys).ok();
+        let snap = Snapshot {
+            ns: ns.to_string(),
+            seq,
+            keys: keys.len() as u64,
+            filter: filter.as_ref().map(|f| f.to_snapshot()),
+            built_at_ms: now_ms,
+        };
+        {
+            let mut map = self.namespaces.write().unwrap();
+            if let Some(st) = map.get_mut(ns) {
+                if st.seq == seq {
+                    st.snapshot = Some(snap.clone());
+                    st.filter = filter;
+                    st.last_snapshot_adds = 0;
+                }
+            }
+        }
+        self.metrics
+            .snapshot_build_seconds
+            .lock()
+            .unwrap()
+            .push(t0.elapsed().as_secs_f64());
+        snap
     }
 
     pub fn delta(&self, ns: &str, since: u64) -> Result<Delta, TooFarBehind> {
@@ -611,6 +686,7 @@ impl KvcatState {
                 _ => {}
             }
             let inserted = st.insert_present(&meta.key, meta, now_ms, now_ms);
+            st.claims.remove(&meta.key);
             if inserted {
                 published += 1;
             } else {
@@ -622,43 +698,76 @@ impl KvcatState {
 
     pub fn report(&self, ns: &str, req: &ReportRequest, now_ms: u64) -> ReportResponse {
         self.ensure_ns(ns);
-        let mut map = self.namespaces.write().unwrap();
-        let st = map.get_mut(ns).unwrap();
-        for key in &req.access {
-            if let Some(o) = st.objs.get_mut(key) {
-                o.t_access = now_ms;
-                o.hits = o.hits.saturating_add(1);
-                if let ObjState::Tomb { at_ms } = o.state {
-                    // An access during the grace period postpones deletion.
-                    if now_ms >= at_ms && now_ms - at_ms < self.cfg.grace_s * 1000 {
-                        o.state = ObjState::Tomb { at_ms: now_ms };
+        let verify = self.cfg.verify_enabled && self.store.is_some();
+        let mut to_verify: Vec<(String, bool, String)> = Vec::new();
+        let mut counts = Vec::new();
+        {
+            let mut map = self.namespaces.write().unwrap();
+            let st = map.get_mut(ns).unwrap();
+            for key in &req.access {
+                if let Some(o) = st.objs.get_mut(key) {
+                    o.t_access = now_ms;
+                    o.hits = o.hits.saturating_add(1);
+                    if let ObjState::Tomb { at_ms } = o.state {
+                        // An access during the grace period postpones deletion.
+                        if now_ms >= at_ms && now_ms - at_ms < self.cfg.grace_s * 1000 {
+                            o.state = ObjState::Tomb { at_ms: now_ms };
+                        }
                     }
                 }
             }
-        }
-        let mut to_remove: Vec<String> = Vec::new();
-        for a in req.absent.iter().chain(req.corrupt.iter()) {
-            if let Some(o) = st.objs.get(&a.key) {
-                if matches!(o.state, ObjState::Present) {
-                    to_remove.push(a.key.clone());
+            let mut to_remove: Vec<String> = Vec::new();
+            for (list, corrupt) in [(&req.absent, false), (&req.corrupt, true)] {
+                for a in list.iter() {
+                    if let Some(o) = st.objs.get(&a.key) {
+                        if matches!(o.state, ObjState::Present) {
+                            if verify {
+                                to_verify.push((a.key.clone(), corrupt, a.reason.clone()));
+                            } else {
+                                to_remove.push(a.key.clone());
+                            }
+                        }
+                    }
                 }
             }
+            for k in to_remove {
+                st.tombstone(&k, now_ms);
+            }
+            // Prune expired frontier entries.
+            st.frontier
+                .retain(|_, f| now_ms.saturating_sub(f.last_ms) <= FRONTIER_TTL_MS);
+            for f in &req.frontier {
+                let entry = st.frontier.entry(f.key.clone()).or_default();
+                entry.last_ms = now_ms;
+                if entry.reqs.len() < 2 || entry.reqs.contains(&f.req) {
+                    entry.reqs.insert(f.req.clone());
+                }
+                counts.push(FrontierCount {
+                    key: f.key.clone(),
+                    count: entry.reqs.len() as u32,
+                });
+            }
         }
-        for k in to_remove {
-            st.tombstone(&k, now_ms);
-        }
-        // Prune expired frontier entries.
-        st.frontier
-            .retain(|_, f| now_ms.saturating_sub(f.last_ms) <= FRONTIER_TTL_MS);
-        let mut counts = Vec::new();
-        for f in &req.frontier {
-            let entry = st.frontier.entry(f.key.clone()).or_default();
-            entry.last_ms = now_ms;
-            entry.reqs.insert(f.req.clone());
-            counts.push(FrontierCount {
-                key: f.key.clone(),
-                count: entry.reqs.len() as u32,
-            });
+        if verify && !to_verify.is_empty() {
+            let mut q = self.pending_verify.lock().unwrap();
+            for (key, corrupt, reason) in to_verify {
+                let id = (ns.to_string(), key.clone());
+                if !q.contains_key(&id) && q.len() >= self.cfg.verify_max_queue {
+                    self.metrics
+                        .verify_queue_dropped_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                q.entry(id).or_insert(PendingVerify {
+                    ns: ns.to_string(),
+                    key,
+                    corrupt,
+                    reason,
+                    instance: req.instance.clone(),
+                    at_ms: now_ms,
+                    attempts: 0,
+                });
+            }
         }
         if !req.instance.is_empty() {
             if let Some(inst) = self.instances.write().unwrap().get_mut(&req.instance) {
@@ -736,8 +845,14 @@ impl KvcatState {
         let write_rate = self.write_bucket.lock().unwrap().rate;
         let link = self.cfg.link_bytes_per_s as f64;
         let static_cap = self.cfg.write_static_rate_bytes_s as f64;
-
+        let ns_flags = {
+            let map = self.namespaces.read().unwrap();
+            map.get(&ns)
+                .map(|s| (s.read_enabled, s.write_enabled))
+                .unwrap_or((true, true))
+        };
         let mut inst_map = self.instances.write().unwrap();
+        inst_map.retain(|_, i| now_ms.saturating_sub(i.last_heartbeat_ms) <= 300_000);
         let inst = inst_map
             .entry(id.to_string())
             .or_insert_with(|| Instance::new(id, &ns));
@@ -790,12 +905,6 @@ impl KvcatState {
             }
         }
         let inst = inst_map.get(id).unwrap().clone();
-        let ns_flags = {
-            let map = self.namespaces.read().unwrap();
-            map.get(&ns)
-                .map(|s| (s.read_enabled, s.write_enabled))
-                .unwrap_or((true, true))
-        };
         HeartbeatResponse {
             read_grant_bytes_per_s: inst.read_grant,
             write_grant_bytes_per_s: inst.write_grant,
@@ -819,7 +928,100 @@ impl KvcatState {
         Some((inst.read_enabled, inst.write_enabled))
     }
 
-    pub fn bump_epoch(&self) -> u64 {
+    pub fn release_claims(&self, ns: &str, owner: &str, keys: &[String]) -> u64 {
+        self.ensure_ns(ns);
+        let mut map = self.namespaces.write().unwrap();
+        let Some(st) = map.get_mut(ns) else {
+            return 0;
+        };
+        let mut released = 0u64;
+        for k in keys {
+            let mine = st.claims.get(k).map(|c| c.owner == owner).unwrap_or(false);
+            if mine && st.claims.remove(k).is_some() {
+                released += 1;
+            }
+        }
+        released
+    }
+
+    pub async fn load_epoch(&self) -> Result<u64, String> {
+        let Some(store) = self.store.clone() else {
+            return Ok(self.epoch.load(Ordering::SeqCst));
+        };
+        let resp = store
+            .get(&self.cfg.kvcat_meta_bucket, "_epoch.json")
+            .await
+            .map_err(|e| e.to_string())?;
+        if resp.status == 200 {
+            let v: serde_json::Value =
+                serde_json::from_slice(&resp.body).map_err(|e| e.to_string())?;
+            let e = v.get("epoch").and_then(|x| x.as_u64()).unwrap_or(0);
+            self.epoch.store(e, Ordering::SeqCst);
+            return Ok(e);
+        }
+        if resp.status != 404 {
+            return Err(format!("epoch load status {}", resp.status));
+        }
+        // Old deployment without persisted epoch: derive from loaded fenced namespaces.
+        let mut max_epoch = 0u64;
+        {
+            let map = self.namespaces.read().unwrap();
+            for st in map.values() {
+                if let Some(d) = &st.descriptor {
+                    if let Some(e) = d
+                        .fields
+                        .get("weights_epoch")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.strip_prefix("fenced:"))
+                        .and_then(|s| s.parse::<u64>().ok())
+                    {
+                        max_epoch = max_epoch.max(e);
+                    }
+                }
+            }
+        }
+        self.epoch.store(max_epoch, Ordering::SeqCst);
+        let body = serde_json::to_vec(&serde_json::json!({"epoch": max_epoch}))
+            .map_err(|e| e.to_string())?;
+        let put = store
+            .put(
+                &self.cfg.kvcat_meta_bucket,
+                "_epoch.json",
+                &body,
+                &Default::default(),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        if put.status != 200 {
+            return Err(format!("epoch init put status {}", put.status));
+        }
+        Ok(max_epoch)
+    }
+
+    pub async fn bump_epoch_persisted(&self) -> Result<u64, String> {
+        let _g = self.epoch_bump_lock.lock().await;
+        let new = self.epoch.load(Ordering::SeqCst) + 1;
+        if let Some(store) = self.store.clone() {
+            let body = serde_json::to_vec(&serde_json::json!({"epoch": new}))
+                .map_err(|e| e.to_string())?;
+            let put = store
+                .put(
+                    &self.cfg.kvcat_meta_bucket,
+                    "_epoch.json",
+                    &body,
+                    &Default::default(),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            if put.status != 200 {
+                return Err(format!("epoch persist status {}", put.status));
+            }
+        }
+        self.epoch.store(new, Ordering::SeqCst);
+        Ok(new)
+    }
+
+    pub fn bump_epoch_in_memory(&self) -> u64 {
         self.epoch.fetch_add(1, Ordering::SeqCst) + 1
     }
 
@@ -947,7 +1149,7 @@ mod tests {
         // Fill log past retention to trigger 410 for too-old since.
         let mut map = s.namespaces.write().unwrap();
         let ns = map.get_mut("n").unwrap();
-        for i in 0..1300 {
+        for i in 0..8100 {
             ns.append_delta(vec![], vec![format!("x{i}")]);
         }
         let seq_now = ns.seq;
@@ -1267,7 +1469,7 @@ mod tests {
         assert!(!hb.read_enabled);
         assert!(hb.write_enabled);
         // Epoch bump fences old epoch.
-        assert_eq!(s.bump_epoch(), 1);
+        assert_eq!(s.bump_epoch_in_memory(), 1);
         let mut old = heartbeat("n", 10.0, 10.0, 1.0, 1.0);
         old.epoch = Some(0);
         let hb = s.heartbeat("i1", &old, 2600);
@@ -1362,5 +1564,24 @@ mod tests {
         assert!(Class::Session.order() < Class::Shared.order());
         let e = state();
         assert!(!e.cfg.s3_bucket.is_empty());
+    }
+
+    #[tokio::test]
+    async fn epoch_persists_across_restart() {
+        use kvs3_common::s3::memory::MemoryStore;
+        let store = Arc::new(MemoryStore::new());
+        let cfg = Config {
+            s3_endpoint: "http://127.0.0.1:9100".into(),
+            s3_bucket: "kv".into(),
+            kvcat_meta_bucket: "meta".into(),
+            auth_token: Some("t".into()),
+            ..Default::default()
+        };
+        let s1 = KvcatState::new(cfg.clone(), Some(store.clone()));
+        assert_eq!(s1.load_epoch().await.unwrap(), 0);
+        assert_eq!(s1.bump_epoch_persisted().await.unwrap(), 1);
+        let s2 = KvcatState::new(cfg, Some(store));
+        assert_eq!(s2.load_epoch().await.unwrap(), 1);
+        assert_eq!(s2.bump_epoch_persisted().await.unwrap(), 2);
     }
 }

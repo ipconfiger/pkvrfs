@@ -56,10 +56,14 @@ async fn async_main() {
         eprintln!("cannot read config {config_path}: {e}");
         std::process::exit(2);
     });
-    let cfg = Config::from_toml_str(&text).unwrap_or_else(|e| {
+    let mut cfg = Config::from_toml_str(&text).unwrap_or_else(|e| {
         eprintln!("invalid config: {e}");
         std::process::exit(2);
     });
+    if let Err(e) = cfg.load_token_files() {
+        eprintln!("invalid token file: {e}");
+        std::process::exit(2);
+    }
     if let Err(e) = cfg.validate() {
         eprintln!("invalid config: {e}");
         std::process::exit(2);
@@ -95,8 +99,13 @@ async fn async_main() {
     let state = Arc::new(KvcatState::new(cfg.clone(), Some(s3)));
     let loaded = snapshot::load_all_persisted(&state).await;
     println!("kvcat loaded {loaded} persisted namespace(s)");
-    let reconciled = reconcile::reconcile_all(&state, real_now_ms()).await;
-    println!("kvcat startup reconcile: {} namespace(s)", reconciled.len());
+    match state.load_epoch().await {
+        Ok(e) => println!("kvcat epoch {e}"),
+        Err(e) => {
+            eprintln!("epoch load failed: {e}");
+            std::process::exit(2);
+        }
+    }
 
     // GC loop.
     {
@@ -184,5 +193,12 @@ async fn async_main() {
             std::process::exit(2);
         });
     println!("kvcat listening on {}", cfg.listen);
+    {
+        let st = state.clone();
+        tokio::spawn(async move {
+            let reconciled = reconcile::reconcile_all(&st, real_now_ms()).await;
+            println!("kvcat startup reconcile: {} namespace(s)", reconciled.len());
+        });
+    }
     axum::serve(listener, app).await.expect("serve kvcat");
 }

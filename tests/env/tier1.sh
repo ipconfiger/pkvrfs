@@ -45,6 +45,7 @@ lw = 0.75
 ew = 0.92
 grace_s = 60
 link_bytes_per_s = 11500000000
+insecure = true
 EOF
   cat > "$DIR/tier1-keys.json" <<EOF
 {

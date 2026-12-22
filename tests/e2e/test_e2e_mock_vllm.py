@@ -166,7 +166,8 @@ def test_e2e_04_corruption_detected_as_miss(env):
         assert view_b[i] == 0
     time.sleep(0.3)
     st = tier_b._eng.stats()
-    assert st["absent_keys"] == 2
+    # Corrupt body is marked absent; parent-chain mismatch is a local miss only.
+    assert st["absent_keys"] == 1
     # Fresh request now sees MISS (absent set takes precedence over cached HIT).
     probe = mgr_b.new_request("b2", [k1, k2], kv_transfer_params={"kvs3": {"class": "shared"}},
                               num_prompt_tokens=16)

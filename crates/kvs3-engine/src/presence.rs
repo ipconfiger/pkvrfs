@@ -71,20 +71,29 @@ impl Presence {
             .insert(key.to_string(), AbsentEntry { seq, at_ms: now_ms });
     }
 
-    fn prune_absent(&mut self, now_ms: u64) {
+    pub fn prune_expired(&mut self, now_ms: u64) {
         let ttl_ms = ABSENT_TTL_S * 1000;
         self.absent
             .retain(|_, a| now_ms.saturating_sub(a.at_ms) < ttl_ms);
     }
 
-    pub fn is_absent(&mut self, key: &str, now_ms: u64) -> bool {
-        self.prune_absent(now_ms);
-        self.absent.contains_key(key)
+    pub fn reset(&mut self) {
+        *self = Presence::default();
     }
 
-    pub fn maybe_present(&mut self, key: &str, now_ms: u64) -> bool {
-        self.prune_absent(now_ms);
-        if self.absent.contains_key(key) {
+    fn is_absent_now(&self, key: &str, now_ms: u64) -> bool {
+        self.absent
+            .get(key)
+            .map(|a| now_ms.saturating_sub(a.at_ms) < ABSENT_TTL_S * 1000)
+            .unwrap_or(false)
+    }
+
+    pub fn is_absent(&self, key: &str, now_ms: u64) -> bool {
+        self.is_absent_now(key, now_ms)
+    }
+
+    pub fn maybe_present(&self, key: &str, now_ms: u64) -> bool {
+        if self.is_absent_now(key, now_ms) {
             return false;
         }
         if self.removes.contains_key(key) {
@@ -103,7 +112,7 @@ impl Presence {
     /// already submitted counts as present even before the PUT completes.
     /// Read lookup must keep using maybe_present() so it never fetches an
     /// object that is still being uploaded.
-    pub fn maybe_present_for_write(&mut self, key: &str, now_ms: u64) -> bool {
+    pub fn maybe_present_for_write(&self, key: &str, now_ms: u64) -> bool {
         if self.maybe_present(key, now_ms) {
             return true;
         }
@@ -114,9 +123,12 @@ impl Presence {
         self.snapshot_keys
     }
 
-    pub fn absent_count(&mut self, now_ms: u64) -> usize {
-        self.prune_absent(now_ms);
-        self.absent.len()
+    pub fn absent_count(&self, now_ms: u64) -> usize {
+        let ttl_ms = ABSENT_TTL_S * 1000;
+        self.absent
+            .values()
+            .filter(|a| now_ms.saturating_sub(a.at_ms) < ttl_ms)
+            .count()
     }
 
     pub fn add_count(&self) -> usize {

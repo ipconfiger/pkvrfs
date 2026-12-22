@@ -7,7 +7,8 @@ use kvs3_common::s3::{ObjectStore, StoreError};
 use crate::config::K_WAY;
 use crate::{
     get_s3, mono_now_ms, unix_secs_f64, verify_get, CompletionData, EngineInner, GetJob,
-    VerifyReason,
+    VerifyReason, FAIL_CANCELLED, FAIL_CONFIG, FAIL_CORRUPT, FAIL_LOCAL, FAIL_NOT_FOUND, FAIL_OK,
+    FAIL_TRANSIENT,
 };
 
 struct ReadGuard {
@@ -25,37 +26,51 @@ impl Drop for ReadGuard {
     }
 }
 
-async fn fetch_one(inner: &Arc<EngineInner>, job: &GetJob, idx: usize) -> bool {
+fn s3_error_code(body: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(body);
+    let start = text.find("<Code>")? + 6;
+    let end = text[start..].find("</Code>")?;
+    Some(text[start..start + end].trim().to_string())
+}
+
+async fn fetch_one(inner: &Arc<EngineInner>, job: &GetJob, idx: usize) -> u8 {
+    if inner.closed.load(std::sync::atomic::Ordering::Relaxed)
+        || inner.draining.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return FAIL_CANCELLED;
+    }
     let key = &job.keys[idx];
     let slot = job.slots.get(idx).copied().unwrap_or(-1);
     let kid = match key_id_from_offload(key) {
         Ok(k) => k,
-        Err(_) => return false,
+        Err(_) => return FAIL_LOCAL,
     };
-    let region = match *inner.slot_region.read().unwrap() {
+    let region = match inner.slot_region.read().unwrap().clone() {
         Some(r) => r,
-        None => return false,
+        None => return FAIL_LOCAL,
     };
-    // Bounds check up front; out-of-range slots never issue a write.
     if region.slot_slice(slot).is_err() {
-        return false;
+        return FAIL_LOCAL;
     }
     if Instant::now() >= job.deadline {
-        return false;
+        return FAIL_CANCELLED;
     }
-    // Global in-flight read object limit.
     let _permit = match tokio::time::timeout_at(job.deadline.into(), inner.get_sem.acquire()).await
     {
         Ok(Ok(p)) => p,
-        _ => return false,
+        _ => return FAIL_CANCELLED,
     };
-    // Q_max in-flight byte limit.
     let row = inner.row_bytes as f64;
     loop {
         if Instant::now() >= job.deadline {
-            return false;
+            return FAIL_CANCELLED;
         }
-        let qmax = inner.budget.lock().unwrap().q_max();
+        let qmax = inner
+            .budget
+            .lock()
+            .unwrap()
+            .q_max()
+            .max((inner.row_bytes * K_WAY) as f64);
         let ok = {
             let mut b = inner.budget.lock().unwrap();
             let fits = (b.inflight_read_bytes as f64) + row <= qmax;
@@ -73,7 +88,7 @@ async fn fetch_one(inner: &Arc<EngineInner>, job: &GetJob, idx: usize) -> bool {
             .await
             .is_err()
         {
-            return false;
+            return FAIL_CANCELLED;
         }
     }
     let _guard = ReadGuard {
@@ -84,12 +99,12 @@ async fn fetch_one(inner: &Arc<EngineInner>, job: &GetJob, idx: usize) -> bool {
     let start = Instant::now();
     let s3 = match get_s3(inner) {
         Ok(s) => s,
-        Err(_) => return false,
+        Err(_) => return FAIL_CONFIG,
     };
     let ns_id = inner.current_ns_id();
     let obj_key = match object_key_from_offload(&ns_id, key) {
         Ok(k) => k,
-        Err(_) => return false,
+        Err(_) => return FAIL_LOCAL,
     };
     let per_timeout = Instant::now() + Duration::from_millis(inner.cfg.io.get_timeout_ms);
     let fetch_deadline = job.deadline.min(per_timeout);
@@ -99,37 +114,55 @@ async fn fetch_one(inner: &Arc<EngineInner>, job: &GetJob, idx: usize) -> bool {
     let now_s = mono_now_ms() as f64 / 1000.0;
     let resp = match res {
         Err(_) => {
+            if Instant::now() >= job.deadline {
+                return FAIL_CANCELLED;
+            }
             inner.breaker.lock().unwrap().record_error(now_s, elapsed);
-            return false;
+            return FAIL_TRANSIENT;
         }
         Ok(Err(e)) => match e {
             StoreError::Chunked
             | StoreError::MissingContentLength
             | StoreError::ShortBody { .. } => {
                 inner.metrics.verify_fail("len");
-                inner.mark_absent_key(&kid, "len", true);
-                return false;
-            }
-            other => {
-                let _ = other;
                 inner.breaker.lock().unwrap().record_error(now_s, elapsed);
-                return false;
+                return FAIL_TRANSIENT;
+            }
+            _ => {
+                inner.breaker.lock().unwrap().record_error(now_s, elapsed);
+                return FAIL_TRANSIENT;
             }
         },
         Ok(Ok(r)) => r,
     };
     if resp.status == 404 {
-        inner.mark_absent_key(&kid, "404", false);
-        return false;
+        match s3_error_code(&resp.body).as_deref() {
+            Some(code) if code.eq_ignore_ascii_case("NoSuchKey") => {
+                inner.mark_absent_key(&kid, "404", false);
+                return FAIL_NOT_FOUND;
+            }
+            Some(code)
+                if code.eq_ignore_ascii_case("NoSuchBucket")
+                    || code.eq_ignore_ascii_case("AccessDenied") =>
+            {
+                inner.metrics.verify_fail("status");
+                inner.breaker.lock().unwrap().record_error(now_s, elapsed);
+                return FAIL_CONFIG;
+            }
+            _ => {
+                inner.metrics.verify_fail("status");
+                inner.breaker.lock().unwrap().record_error(now_s, elapsed);
+                return FAIL_TRANSIENT;
+            }
+        }
     }
     if resp.status != 200 {
         inner.metrics.verify_fail("status");
-        if resp.status >= 500 {
-            inner.breaker.lock().unwrap().record_error(now_s, elapsed);
-        } else {
-            inner.mark_absent_key(&kid, "status", true);
+        inner.breaker.lock().unwrap().record_error(now_s, elapsed);
+        if resp.status >= 500 || resp.status == 408 || resp.status == 429 {
+            return FAIL_TRANSIENT;
         }
-        return false;
+        return FAIL_CONFIG;
     }
     let parent = job.parents.get(idx).map(|p| p.as_slice()).unwrap_or(&[]);
     let mac_key = inner.control.lock().unwrap().mac_key.clone();
@@ -143,32 +176,42 @@ async fn fetch_one(inner: &Arc<EngineInner>, job: &GetJob, idx: usize) -> bool {
     ) {
         let r = reason.as_str();
         inner.metrics.verify_fail(r);
-        if reason != VerifyReason::Slot {
-            inner.mark_absent_key(&kid, r, true);
+        match reason {
+            VerifyReason::Slot => return FAIL_LOCAL,
+            VerifyReason::Parent => {
+                // Parent-chain mismatch is a lookup/prefix issue, not proof of
+                // object corruption; do not report it for tombstoning.
+                return FAIL_LOCAL;
+            }
+            _ => {
+                inner.mark_absent_key(&kid, r, true);
+                return FAIL_CORRUPT;
+            }
         }
-        return false;
     }
     if Instant::now() >= job.deadline {
-        return false;
+        return FAIL_CANCELLED;
     }
     if region.write_slot(slot, &resp.body).is_err() {
-        return false;
+        return FAIL_LOCAL;
     }
     inner.breaker.lock().unwrap().record_success(now_s, elapsed);
     let bytes = resp.body.len() as u64;
     inner.metrics.add_get_bytes(bytes);
     inner.budget.lock().unwrap().on_get_bytes(bytes);
     inner.queue_access(&kid);
-    true
+    FAIL_OK
 }
 
 pub(crate) async fn run_get_job(inner: Arc<EngineInner>, job: GetJob) -> CompletionData {
     let n = job.keys.len();
-    let mut ok = vec![false; n];
+    let mut outcomes = vec![FAIL_CANCELLED; n];
     let start = Instant::now();
     let mut idx = 0usize;
     while idx < n {
-        if inner.closed.load(std::sync::atomic::Ordering::Relaxed) || Instant::now() >= job.deadline
+        if inner.closed.load(std::sync::atomic::Ordering::Relaxed)
+            || inner.draining.load(std::sync::atomic::Ordering::Relaxed)
+            || Instant::now() >= job.deadline
         {
             break;
         }
@@ -179,14 +222,16 @@ pub(crate) async fn run_get_job(inner: Arc<EngineInner>, job: GetJob) -> Complet
         }
         let results = futures::future::join_all(futs).await;
         for (off, r) in results.into_iter().enumerate() {
-            ok[idx + off] = r;
+            outcomes[idx + off] = r;
         }
         idx = end;
     }
+    let ok: Vec<bool> = outcomes.iter().map(|r| *r == FAIL_OK).collect();
     let ok_count = ok.iter().filter(|b| **b).count() as u64;
     CompletionData {
         job_id: job.job_id,
         ok,
+        failures: outcomes,
         bytes: ok_count * inner.row_bytes as u64,
         seconds: start.elapsed().as_secs_f64(),
         finished_at: unix_secs_f64(),
@@ -207,5 +252,14 @@ mod tests {
         }
         .to_bytes();
         assert!(key_id_from_offload(&k).is_ok());
+    }
+
+    #[test]
+    fn parses_s3_error_code() {
+        assert_eq!(
+            s3_error_code(b"<Error><Code>NoSuchKey</Code></Error>").as_deref(),
+            Some("NoSuchKey")
+        );
+        assert_eq!(s3_error_code(b"plain"), None);
     }
 }

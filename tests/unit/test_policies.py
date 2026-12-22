@@ -195,12 +195,11 @@ def test_write_policy_l0_l1_l3_l5_and_plan(creds_file):
     eng.present = set()
     eng.contiguous_map = {}
 
-    # L5 token failure breaks chain and sets store_frontier_ok False.
+    # L5 token failure truncates this job without permanently closing the chain.
     eng.write_tokens_ok = False
     plan3 = wp.plan(job, st)
     assert plan3.keys == []
-    assert st.store_frontier_ok is False
-    st.store_frontier_ok = True
+    assert st.store_frontier_ok is True
     eng.write_tokens_ok = True
 
     # L3 break: first key admitted, second parent missing -> closure fails, third dropped.

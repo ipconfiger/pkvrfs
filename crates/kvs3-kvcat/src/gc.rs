@@ -1,9 +1,12 @@
+use std::collections::HashSet;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use kvs3_common::key::{object_key, parse_key_id};
+use kvs3_common::xxh3::xxh3_hex;
 
 use crate::dwpd;
-use crate::state::{KvcatState, ObjState};
+use crate::state::{KvcatState, ObjState, PendingVerify, FRONTIER_TTL_MS};
 
 fn object_key_for_kid(ns: &str, kid: &str) -> String {
     let Ok(ok) = parse_key_id(kid) else {
@@ -31,37 +34,176 @@ pub async fn current_usage(state: &KvcatState) -> f64 {
     dwpd::read_usage(&state.cfg).await.unwrap_or(0.0)
 }
 
-/// One GC round: usage update, hysteresis, leaf-first LRU eviction, grace deletes.
+async fn effective_total(state: &KvcatState, usage_is_mock: bool) -> u64 {
+    if usage_is_mock {
+        return state
+            .cfg
+            .total_bytes
+            .unwrap_or_else(|| state.cfg.total_capacity_bytes());
+    }
+    let measured = dwpd::statvfs_total(&state.cfg);
+    match (state.cfg.total_bytes, measured) {
+        (Some(c), Some(m)) if m > 0 => c.min(m),
+        (Some(c), _) => c,
+        (None, Some(m)) if m > 0 => m,
+        _ => state.cfg.total_capacity_bytes(),
+    }
+}
+
+/// Verify kvcat absent/corrupt reports before tombstoning.
+/// Returns (confirmed, rejected).
+pub async fn verify_pending_tombstones(state: &KvcatState, now_ms: u64) -> (u64, u64) {
+    let Some(store) = state.store.clone() else {
+        return (0, 0);
+    };
+    if !state.cfg.verify_enabled {
+        return (0, 0);
+    }
+    let batch: Vec<PendingVerify> = {
+        let mut q = state.pending_verify.lock().unwrap();
+        let keys: Vec<(String, String)> = q.keys().take(64).cloned().collect();
+        keys.into_iter().filter_map(|k| q.remove(&k)).collect()
+    };
+    let mut confirmed = 0u64;
+    let mut rejected = 0u64;
+    let bucket = state.cfg.s3_bucket.clone();
+    let timeout_ms = state.cfg.s3_timeout_ms.max(200);
+    for item in batch {
+        let obj_key = object_key_for_kid(&item.ns, &item.key);
+        let head = tokio::time::timeout(
+            Duration::from_millis(timeout_ms),
+            store.head(&bucket, &obj_key),
+        )
+        .await;
+        let outcome: Option<bool> = match head {
+            Ok(Ok(h)) if h.status == 404 => Some(true),
+            Ok(Ok(h)) if h.status == 200 => {
+                if !item.corrupt {
+                    Some(false)
+                } else {
+                    let expected = {
+                        let map = state.namespaces.read().unwrap();
+                        map.get(&item.ns)
+                            .and_then(|st| st.objs.get(&item.key))
+                            .map(|o| (o.len, o.xxh3.clone()))
+                    };
+                    let g = tokio::time::timeout(
+                        Duration::from_millis(timeout_ms),
+                        store.get(&bucket, &obj_key),
+                    )
+                    .await;
+                    match g {
+                        Ok(Ok(resp)) if resp.status == 200 => match expected {
+                            Some((len, xx)) => {
+                                let len_bad = resp.body.len() as u32 != len;
+                                let xx_bad = !xx.is_empty() && xxh3_hex(&resp.body) != xx;
+                                Some(len_bad || xx_bad)
+                            }
+                            None => Some(false),
+                        },
+                        _ => None,
+                    }
+                }
+            }
+            _ => None,
+        };
+        match outcome {
+            Some(true) => {
+                let mut map = state.namespaces.write().unwrap();
+                let tomb = map
+                    .get_mut(&item.ns)
+                    .map(|st| st.tombstone(&item.key, now_ms))
+                    .unwrap_or(false);
+                if tomb {
+                    state
+                        .metrics
+                        .verify_confirmed_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    confirmed += 1;
+                }
+            }
+            Some(false) => {
+                state
+                    .metrics
+                    .verify_rejected_total
+                    .fetch_add(1, Ordering::Relaxed);
+                rejected += 1;
+            }
+            None => {
+                let attempts = item.attempts.saturating_add(1);
+                if attempts <= state.cfg.verify_max_attempts {
+                    let mut q = state.pending_verify.lock().unwrap();
+                    let id = (item.ns.clone(), item.key.clone());
+                    let mut next = item.clone();
+                    next.attempts = attempts;
+                    q.entry(id).or_insert(next);
+                } else {
+                    state
+                        .metrics
+                        .verify_errors_total
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+    (confirmed, rejected)
+}
+
+/// One GC round: usage update, hysteresis, one-pass leaf LRU eviction, grace deletes.
 pub async fn gc_tick(state: &KvcatState, now_ms: u64) -> GcReport {
+    let _ = verify_pending_tombstones(state, now_ms).await;
     let usage = current_usage(state).await;
+    let usage_mock = state.mock_usage_override.lock().unwrap().is_some();
+    let total = effective_total(state, usage_mock).await;
     *state.metrics.usage_ratio.lock().unwrap() = usage;
-    let total = state.cfg.total_capacity_bytes();
     let grace_ms = state.cfg.grace_s.saturating_mul(1000);
+    let ec = state.cfg.ec_factor();
 
     let mut report = GcReport {
         usage,
         ..Default::default()
     };
 
+    struct Cand {
+        ns: String,
+        key: String,
+        order: u8,
+        t_access: u64,
+        len: u32,
+    }
+    let mut candidates: Vec<Cand> = Vec::new();
     let mut total_len = 0u64;
     let mut total_present = 0u64;
     let mut total_tombs = 0u64;
+    let mut tomb_phys = 0.0f64;
     {
         let map = state.namespaces.read().unwrap();
-        for st in map.values() {
-            for o in st.objs.values() {
+        for (ns, st) in map.iter() {
+            for (k, o) in st.objs.iter() {
                 match o.state {
                     ObjState::Present => {
                         total_len += o.len as u64;
                         total_present += 1;
+                        if st.child_count.get(k).copied().unwrap_or(0) == 0 {
+                            candidates.push(Cand {
+                                ns: ns.clone(),
+                                key: k.clone(),
+                                order: o.class.order(),
+                                t_access: o.t_access,
+                                len: o.len,
+                            });
+                        }
                     }
-                    ObjState::Tomb { .. } => total_tombs += 1,
+                    ObjState::Tomb { .. } => {
+                        total_tombs += 1;
+                        tomb_phys += o.len as f64 * ec;
+                    }
                 }
             }
         }
     }
     report.accounted_ratio = if total > 0 {
-        total_len as f64 * 1.25 / total as f64
+        total_len as f64 * ec / total as f64
     } else {
         0.0
     };
@@ -93,48 +235,42 @@ pub async fn gc_tick(state: &KvcatState, now_ms: u64) -> GcReport {
     }
 
     if usage > state.cfg.hw {
-        let target = (usage - state.cfg.lw) * total as f64;
-        let mut freed = 0.0f64;
-        let mut guard = 0usize;
-        loop {
-            if freed >= target {
-                break;
-            }
+        let target_phys = ((usage - state.cfg.lw) * total as f64).max(0.0);
+        let need = target_phys - tomb_phys;
+        if need > 0.0 {
+            candidates
+                .sort_by(|a, b| (a.order, a.t_access, &a.key).cmp(&(b.order, b.t_access, &b.key)));
+            let mut freed = 0.0f64;
             let mut map = state.namespaces.write().unwrap();
-            let mut best: Option<(String, String, u8, u64, u32)> = None;
-            for (ns, st) in map.iter() {
-                for (k, o) in st.objs.iter() {
-                    if !matches!(o.state, ObjState::Present) {
-                        continue;
-                    }
-                    if st.child_count.get(k).copied().unwrap_or(0) > 0 {
-                        continue;
-                    }
-                    let order = o.class.order();
-                    let cand = (ns.clone(), k.clone(), order, o.t_access, o.len);
-                    let better = match &best {
-                        None => true,
-                        Some(b) => (cand.2, cand.3, &cand.1) < (b.2, b.3, &b.1),
-                    };
-                    if better {
-                        best = Some(cand);
+            for c in candidates {
+                if freed >= need {
+                    break;
+                }
+                if let Some(st) = map.get_mut(&c.ns) {
+                    let still_leaf = st
+                        .objs
+                        .get(&c.key)
+                        .map(|o| {
+                            matches!(o.state, ObjState::Present)
+                                && st.child_count.get(&c.key).copied().unwrap_or(0) == 0
+                        })
+                        .unwrap_or(false);
+                    if still_leaf && st.tombstone(&c.key, now_ms) {
+                        freed += c.len as f64 * ec;
+                        report.tombstoned += 1;
                     }
                 }
             }
-            let Some((ns, key, _, _, len)) = best else {
-                break;
-            };
-            if let Some(st) = map.get_mut(&ns) {
-                if st.tombstone(&key, now_ms) {
-                    freed += len as f64;
-                    report.tombstoned += 1;
-                }
-            }
-            drop(map);
-            guard += 1;
-            if guard > 10_000_000 {
-                break;
-            }
+        }
+    }
+
+    {
+        let mut map = state.namespaces.write().unwrap();
+        for st in map.values_mut() {
+            st.claims.retain(|_, c| c.exp_ms > now_ms);
+            st.child_count.retain(|_, c| *c > 0);
+            st.frontier
+                .retain(|_, f| now_ms.saturating_sub(f.last_ms) <= FRONTIER_TTL_MS);
         }
     }
 
@@ -178,12 +314,20 @@ pub async fn gc_tick(state: &KvcatState, now_ms: u64) -> GcReport {
         report.delete_batches += 1;
         match store.delete_objects(&bucket, &keys).await {
             Ok(res) if res.status == 200 => {
-                state
-                    .metrics
-                    .delete_objects_total
-                    .fetch_add(keys.len() as u64, Ordering::Relaxed);
+                let deleted: HashSet<String> = res.deleted.iter().cloned().collect();
+                let mut purged = 0u64;
                 let mut map = state.namespaces.write().unwrap();
                 for (ns, k) in chunk {
+                    let ok_obj = object_key_for_kid(ns, k);
+                    let no_such = res.errors.iter().any(|e| {
+                        e.key == ok_obj
+                            && (e.code.eq_ignore_ascii_case("NoSuchKey")
+                                || e.code.eq_ignore_ascii_case("NoSuchVersion"))
+                    });
+                    if !deleted.contains(&ok_obj) && !no_such {
+                        report.delete_errors += 1;
+                        continue;
+                    }
                     if let Some(st) = map.get_mut(ns) {
                         let still_tomb = st
                             .objs
@@ -192,9 +336,14 @@ pub async fn gc_tick(state: &KvcatState, now_ms: u64) -> GcReport {
                             .unwrap_or(false);
                         if still_tomb && st.purge(k) {
                             report.purged += 1;
+                            purged += 1;
                         }
                     }
                 }
+                state
+                    .metrics
+                    .delete_objects_total
+                    .fetch_add(purged, Ordering::Relaxed);
             }
             Ok(_) => {
                 report.delete_errors += 1;
@@ -297,10 +446,18 @@ mod tests {
         .await;
         *state.mock_usage_override.lock().unwrap() = Some(0.86);
         let r = gc_tick(&state, 5000).await;
-        assert_eq!(r.tombstoned, 4);
+        assert_eq!(r.tombstoned, 3);
+        {
+            let map = state.namespaces.read().unwrap();
+            let ns = map.get("n").unwrap();
+            assert!(matches!(ns.objs["child"].state, ObjState::Tomb { .. }));
+            assert!(matches!(ns.objs["root"].state, ObjState::Present));
+        }
+        // Next tick: root has become a leaf, pending-tomb bytes are excluded.
+        let r2 = gc_tick(&state, 6000).await;
+        assert_eq!(r2.tombstoned, 1);
         let map = state.namespaces.read().unwrap();
         let ns = map.get("n").unwrap();
-        assert!(matches!(ns.objs["child"].state, ObjState::Tomb { .. }));
         assert!(matches!(ns.objs["root"].state, ObjState::Tomb { .. }));
         let order: Vec<String> = ns
             .log
@@ -309,9 +466,9 @@ mod tests {
             .take(4)
             .collect();
         assert_eq!(order[0], "child");
-        assert_eq!(order[1], "root");
-        assert_eq!(order[2], "sess");
-        assert_eq!(order[3], "shared");
+        assert_eq!(order[1], "sess");
+        assert_eq!(order[2], "shared");
+        assert_eq!(order[3], "root");
     }
 
     #[tokio::test]
@@ -382,6 +539,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn verify_pending_absent_and_corrupt_before_tombstone() {
+        let store = Arc::new(MemoryStore::new());
+        let state = KvcatState::new(cfg(1_000_000), Some(store.clone()));
+        let h1 = vec![1u8; 32];
+        let h2 = vec![2u8; 32];
+        let k1 = key_id(&h1, 0).unwrap();
+        let k2 = key_id(&h2, 0).unwrap();
+        let obj2 = object_key("n", &h2, 0).unwrap();
+        let mut m2 = meta(&k2, "-", 3, "auto");
+        m2.xxh3 = kvs3_common::xxh3::xxh3_hex(b"abc");
+        seed(&state, &[meta(&k1, "-", 3, "auto"), m2]).await;
+        // obj1 is missing in S3 -> HEAD 404 confirms tombstone.
+        // obj2 exists with matching bytes -> absent report is rejected.
+        let _ = store
+            .put("kv", &obj2, b"abc", &BTreeMap::new())
+            .await
+            .unwrap();
+        let mut rep = kvs3_common::proto::ReportRequest::default();
+        rep.absent.push(kvs3_common::proto::AbsentReport {
+            key: k1.clone(),
+            reason: "404".into(),
+        });
+        rep.absent.push(kvs3_common::proto::AbsentReport {
+            key: k2.clone(),
+            reason: "404".into(),
+        });
+        state.report("n", &rep, 1000);
+        {
+            let map = state.namespaces.read().unwrap();
+            assert!(matches!(map["n"].objs[&k1].state, ObjState::Present));
+            assert_eq!(state.pending_verify.lock().unwrap().len(), 2);
+        }
+        let (confirmed, rejected) = verify_pending_tombstones(&state, 2000).await;
+        assert_eq!((confirmed, rejected), (1, 1));
+        {
+            let map = state.namespaces.read().unwrap();
+            assert!(matches!(map["n"].objs[&k1].state, ObjState::Tomb { .. }));
+            assert!(matches!(map["n"].objs[&k2].state, ObjState::Present));
+        }
+        // Corrupt report with matching body is rejected.
+        let mut rep2 = kvs3_common::proto::ReportRequest::default();
+        rep2.corrupt.push(kvs3_common::proto::AbsentReport {
+            key: k2.clone(),
+            reason: "xxh3".into(),
+        });
+        state.report("n", &rep2, 2000);
+        let (_, rejected) = verify_pending_tombstones(&state, 2100).await;
+        assert_eq!(rejected, 1);
+        // Tampered body confirms tombstone.
+        let _ = store
+            .put("kv", &obj2, b"xyz", &BTreeMap::new())
+            .await
+            .unwrap();
+        state.report("n", &rep2, 2200);
+        let (confirmed, _) = verify_pending_tombstones(&state, 2300).await;
+        assert_eq!(confirmed, 1);
+    }
+
+    #[tokio::test]
     async fn gc_without_store_and_delete_errors() {
         let state = KvcatState::new(cfg(1000), None);
         seed(&state, &[meta("k", "-", 10, "auto")]).await;
@@ -431,6 +647,7 @@ mod tests {
                 Ok(kvs3_common::s3::DeleteResult {
                     status: 500,
                     deleted: vec![],
+                    errors: vec![],
                 })
             }
             async fn list(

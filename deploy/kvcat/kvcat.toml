@@ -1,5 +1,11 @@
 # /etc/kvs3/kvcat.toml -- kvs3 directory service
 listen = "0.0.0.0:7070"
+# Generate token files (0600, root:root):
+#   openssl rand -hex 32 > /etc/kvs3/kvcat.token
+#   openssl rand -hex 32 > /etc/kvs3/kvcat-admin.token
+auth_token_file = "/etc/kvs3/kvcat.token"
+admin_token_file = "/etc/kvs3/kvcat-admin.token"
+insecure = false
 s3_endpoint = "http://10.10.0.10:9000"
 s3_bucket = "kv-llama31-70b"
 kvcat_meta_bucket = "kvcat-meta"
@@ -15,4 +21,5 @@ ew = 0.92
 grace_s = 60
 link_bytes_per_s = 11500000000
 region = "us-east-1"
-# auth_token is optional; credentials come from AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY.
+# Auth tokens are mandatory unless insecure=true is set for tests only.
+# S3 credentials come from AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY.

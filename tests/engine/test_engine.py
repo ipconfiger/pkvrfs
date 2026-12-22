@@ -229,30 +229,31 @@ def test_en20_claim_results_and_degradation(harness):
     h = harness()
     k1, k2, k3 = make_key(31), make_key(32), make_key(33)
     h.fill(0, 1); h.fill(1, 2); h.fill(2, 3)
-    h.fake.claim_results = ["exists", "busy", "tombstoned"]
+    h.fake.claim_results = "exists"
     res = h.put(k1, 0)
     assert res.ok == [True]
-    # Single-key jobs exercise each claim result; no PUT/publish should happen.
-    assert h.put(k2, 1).ok == [True]
-    assert h.put(k3, 2).ok == [True]
+    # exists -> skipped success; busy/tombstoned -> failure, no PUT/publish.
+    h.fake.claim_results = "busy"
+    assert h.put(k2, 1).ok == [False]
+    h.fake.claim_results = "tombstoned"
+    assert h.put(k3, 2).ok == [False]
     assert h.s3.admin_get("/_mock/objects?bucket=kv-engine")["objects"] == []
     assert h.fake.publish_calls == []
     assert [c["keys"][0] for c in h.fake.claim_calls][-3:] == [key_to_kid(k1), key_to_kid(k2), key_to_kid(k3)]
-    # kvcat unreachable -> degrade to local dedup; new key still stored.
+    # Normal granted claim writes the object.
     h.fake.claim_results = None
     k4 = make_key(34)
     h.fill(3, 4)
-    assert h.put(k4, 3).ok == [True]
+    res = h.put(k4, 3)
+    assert res.ok == [True] and res.bytes == ROW_BYTES
     assert len(h.s3.admin_get("/_mock/objects?bucket=kv-engine")["objects"]) == 1
+    # kvcat claim outage: default refuses unclaimed writes (no concurrent lockless PUT).
     h.fake.claim_status = 500
-    res = h.put(k4, 3)  # local own_writes dedup -> skipped with bytes 0
-    assert res.ok == [True] and res.bytes == 0
-    # New key under claim outage still granted locally.
     k5 = make_key(35)
     h.fill(4, 5)
     res = h.put(k5, 4)
-    assert res.ok == [True] and res.bytes == ROW_BYTES
-    assert len(h.s3.admin_get("/_mock/objects?bucket=kv-engine")["objects"]) == 2
+    assert res.ok == [False] and res.bytes == 0
+    assert len(h.s3.admin_get("/_mock/objects?bucket=kv-engine")["objects"]) == 1
 
 
 def test_en11_410_snapshot_reload_and_en22_bandwidth_fallback(harness):

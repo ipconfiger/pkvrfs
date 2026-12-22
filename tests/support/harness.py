@@ -112,7 +112,8 @@ class KVCat:
                 f'access_key = "{TEST_AK}"\n'
                 f'secret_key = "{TEST_SK}"\n'
                 f'total_bytes = 1000000000000\n'
-                f'{extra_toml}\n'
+                + ('' if 'insecure' in extra_toml or 'auth_token' in extra_toml else 'insecure = true\n')
+                + f'{extra_toml}\n'
             )
         self.proc = subprocess.Popen([str(KVCAT), "--config", self.config_path],
                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

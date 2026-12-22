@@ -201,9 +201,8 @@ class WritePolicy:
             if self.engine.maybe_present_for_write(key):
                 _record(self.metrics, "L4", "drop")
                 continue
-            # L5: token bucket.
+            # L5: token bucket. Truncate only this job; later jobs may continue.
             if not self.engine.try_take_write_bytes(row_bytes):
-                st.store_frontier_ok = False
                 _record(self.metrics, "L5", "drop")
                 break
             aid = parent_key

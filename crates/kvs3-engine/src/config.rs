@@ -63,6 +63,8 @@ pub struct WritePolicyCfg {
     pub prefix_closed: bool,
     pub static_rate_bytes_s: u64,
     pub max_pending_bytes: u64,
+    #[serde(default)]
+    pub allow_unclaimed_writes: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -72,6 +74,8 @@ pub struct EngineConfig {
     pub bucket: String,
     pub region: String,
     pub credentials_file: Option<String>,
+    pub catalog_token_file: Option<String>,
+    pub catalog_meta_bucket: String,
     pub catalog_url: String,
     pub startup_probe: String,
     pub access_mode: String,
@@ -127,6 +131,15 @@ impl EngineConfig {
         }
         if cfg.startup_probe.is_empty() {
             cfg.startup_probe = "warn".into();
+        }
+        if cfg.catalog_meta_bucket.is_empty() {
+            cfg.catalog_meta_bucket = "kvcat-meta".into();
+        }
+        if !cfg.catalog_url.is_empty() && !cfg.catalog_url.starts_with("http://") {
+            return Err("catalog_url must use http:// (TLS is not supported)".into());
+        }
+        if cfg.endpoints.iter().any(|e| !e.starts_with("http://")) {
+            return Err("endpoints must all use http:// (TLS is not supported)".into());
         }
         Ok(cfg)
     }

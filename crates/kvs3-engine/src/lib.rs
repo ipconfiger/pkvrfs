@@ -54,10 +54,19 @@ fn unix_secs_f64() -> f64 {
         .unwrap_or(0.0)
 }
 
+pub(crate) const FAIL_OK: u8 = 0;
+pub(crate) const FAIL_NOT_FOUND: u8 = 1;
+pub(crate) const FAIL_CORRUPT: u8 = 2;
+pub(crate) const FAIL_TRANSIENT: u8 = 3;
+pub(crate) const FAIL_CANCELLED: u8 = 4;
+pub(crate) const FAIL_LOCAL: u8 = 5;
+pub(crate) const FAIL_CONFIG: u8 = 6;
+
 #[derive(Debug, Clone)]
 pub(crate) struct CompletionData {
     pub job_id: u64,
     pub ok: Vec<bool>,
+    pub failures: Vec<u8>,
     pub bytes: u64,
     pub seconds: f64,
     pub finished_at: f64,
@@ -90,12 +99,15 @@ pub(crate) struct PutJob {
     pub slots: Vec<i32>,
     pub keys: Vec<Vec<u8>>,
     pub meta: Vec<PutMetaItem>,
+    pub ns_id: String,
 }
 
 pub(crate) struct QueueState {
     pub reads: Vec<GetJob>,
     pub puts: VecDeque<PutJob>,
     pub active_jobs: usize,
+    pub active_reads: usize,
+    pub active_puts: usize,
 }
 
 #[derive(Default)]
@@ -109,12 +121,13 @@ pub(crate) struct ReportBuffer {
 pub(crate) struct ControlState {
     pub seq: u64,
     pub report_buf: ReportBuffer,
-    pub pending_publishes: Vec<ObjMeta>,
+    pub pending_publishes: Vec<(String, ObjMeta)>,
     pub frontier_counts: HashMap<String, u32>,
     pub local_epoch: u64,
     pub read_enabled: bool,
     pub write_enabled: bool,
     pub fenced: bool,
+    pub drain_fenced: bool,
     pub switch_read_ok: bool,
     pub switch_write_ok: bool,
     pub s3: Option<Arc<S3Store>>,
@@ -134,6 +147,7 @@ impl Default for ControlState {
             read_enabled: true,
             write_enabled: true,
             fenced: false,
+            drain_fenced: false,
             switch_read_ok: true,
             switch_write_ok: true,
             s3: None,
@@ -150,9 +164,12 @@ pub(crate) struct EngineInner {
     pub row_bytes: usize,
     pub presence: RwLock<Presence>,
     pub breaker: Mutex<Breaker>,
+    pub write_breaker: Mutex<Breaker>,
     pub ready: AtomicBool,
     pub miss_only: AtomicBool,
-    pub slot_region: RwLock<Option<SlotRegion>>,
+    pub draining: AtomicBool,
+    pub nh_dirty: AtomicBool,
+    pub slot_region: RwLock<Option<Arc<SlotRegion>>>,
     pub queue: Mutex<QueueState>,
     pub completions: Mutex<VecDeque<CompletionData>>,
     pub released: Mutex<VecDeque<u64>>,
@@ -268,6 +285,10 @@ impl EngineInner {
             return false;
         }
         drop(ctrl);
+        let now_s = mono_now_ms() as f64 / 1000.0;
+        if !self.write_breaker.lock().unwrap().is_closed(now_s) {
+            return false;
+        }
         let now_ms = mono_now_ms();
         let mut b = self.budget.lock().unwrap();
         b.write_ready(now_ms)
@@ -282,13 +303,15 @@ impl EngineInner {
             .map(|t| t.elapsed().as_secs_f64())
             .unwrap_or(0.0);
         let mut map = BTreeMap::new();
-        let absent = self.presence.write().unwrap().absent_count(now_ms) as f64;
+        let absent = self.presence.read().unwrap().absent_count(now_ms) as f64;
         let filter_keys = self.presence.read().unwrap().filter_keys() as f64;
         let breaker_state = self.breaker.lock().unwrap().state_code() as f64;
+        let breaker_write_state = self.write_breaker.lock().unwrap().state_code() as f64;
         let b = self.budget.lock().unwrap();
         map.insert("filter_keys".into(), filter_keys);
         map.insert("catalog_lag_seconds".into(), lag);
         map.insert("breaker_state".into(), breaker_state);
+        map.insert("breaker_write_state".into(), breaker_write_state);
         map.insert("read_share_bytes_per_s".into(), b.b_share());
         map.insert(
             "write_share_bytes_per_s".into(),
@@ -367,17 +390,18 @@ async fn fetch_snapshot(
     inner: &Arc<EngineInner>,
     kvcat: &Arc<KvcatClient>,
     s3: &Arc<S3Store>,
+    allow_s3_fallback: bool,
 ) -> Result<Snapshot, String> {
     let ns_id = inner.current_ns_id();
-    if let Ok(Ok(s)) =
-        tokio::time::timeout(Duration::from_millis(200), kvcat.snapshot(&ns_id)).await
-    {
-        return Ok(s);
+    match tokio::time::timeout(Duration::from_millis(5000), kvcat.snapshot(&ns_id)).await {
+        Ok(Ok(s)) => return Ok(s),
+        _ if !allow_s3_fallback => return Err("kvcat snapshot unavailable".to_string()),
+        _ => {}
     }
     let key = format!("kvcat-meta/{ns_id}/snap-latest");
     let r = tokio::time::timeout(
-        Duration::from_millis(inner.cfg.io.get_timeout_ms.min(2000)),
-        s3.get("kvcat-meta", &key),
+        Duration::from_millis(inner.cfg.io.get_timeout_ms.min(5000)),
+        s3.get(&inner.cfg.catalog_meta_bucket, &key),
     )
     .await
     .map_err(|_| "s3 snapshot timeout".to_string())?
@@ -386,6 +410,29 @@ async fn fetch_snapshot(
         return Err(format!("snapshot unavailable (s3 status {})", r.status));
     }
     serde_json::from_slice::<Snapshot>(&r.body).map_err(|e| e.to_string())
+}
+
+fn load_catalog_token(cfg: &EngineConfig) -> Result<Option<String>, String> {
+    let Some(path) = &cfg.catalog_token_file else {
+        return Ok(None);
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let st = std::fs::metadata(path).map_err(|e| format!("catalog_token_file: {e}"))?;
+        if !st.is_file() {
+            return Err("catalog_token_file must be a regular file".into());
+        }
+        if st.permissions().mode() & 0o777 != 0o600 {
+            return Err("catalog_token_file permissions must be 0600".into());
+        }
+    }
+    let text = std::fs::read_to_string(path).map_err(|e| format!("catalog_token_file: {e}"))?;
+    let tok = text.trim().to_string();
+    if tok.is_empty() {
+        return Err("catalog_token_file is empty".into());
+    }
+    Ok(Some(tok))
 }
 
 async fn register_descriptor(
@@ -402,7 +449,7 @@ async fn register_descriptor(
         "fields": ns.fields,
     });
     match tokio::time::timeout(
-        Duration::from_millis(200),
+        Duration::from_millis(1000),
         kvcat.register(&ns.ns_id, &inner.cfg.instance_id, &descriptor),
     )
     .await
@@ -417,7 +464,11 @@ async fn register_descriptor(
             return Ok(());
         }
         Ok(Ok((status, _))) => return Err(format!("register status {status}")),
-        _ => {}
+        _ => {
+            if inner.cfg.namespace.weights_epoch.starts_with("fenced") {
+                return Err("kvcat register unavailable in fenced mode".into());
+            }
+        }
     }
     // S3 fallback: _ns/<ns_id>.json in the model bucket.
     let key = format!("_ns/{}.json", ns.ns_id);
@@ -488,14 +539,26 @@ async fn initial_init(inner: &Arc<EngineInner>) -> Result<(), String> {
         if let Some(k) = existing {
             k
         } else {
-            let k = Arc::new(KvcatClient::new(&inner.cfg.catalog_url));
+            let token = load_catalog_token(&inner.cfg)?;
+            let k = Arc::new(KvcatClient::new(&inner.cfg.catalog_url, token));
             inner.control.lock().unwrap().kvcat = Some(k.clone());
             k
         }
     };
-    let snap = fetch_snapshot(inner, &kvcat, &s3).await?;
+    let fenced_cfg = inner.cfg.namespace.weights_epoch.starts_with("fenced");
+    if fenced_cfg {
+        let epoch = kvcat
+            .epoch()
+            .await
+            .map_err(|e| format!("kvcat epoch unavailable: {e}"))?;
+        let new_id = inner.ns.write().unwrap().recompute_for_epoch(epoch);
+        inner.control.lock().unwrap().local_epoch = epoch;
+        eprintln!("kvs3-engine: fenced init epoch {epoch} ns {new_id}");
+    }
+    let snap = fetch_snapshot(inner, &kvcat, &s3, !fenced_cfg).await?;
     inner.apply_snapshot(&snap);
     register_descriptor(inner, &kvcat, &s3).await?;
+    inner.control.lock().unwrap().fenced = false;
     inner.ready.store(true, Ordering::Relaxed);
     Ok(())
 }
@@ -582,10 +645,19 @@ async fn delta_loop(inner: Arc<EngineInner>) {
             }
             Ok(DeltaResult::TooFarBehind(_)) => {
                 // 410: reload snapshot atomically; read_ready stays true during reload.
-                if let Ok(snap) = fetch_snapshot(&inner, &kvcat, &s3).await {
-                    inner.apply_snapshot(&snap);
-                    inner.control.lock().unwrap().catalog_down_start = None;
-                    eprintln!("kvs3-engine: catalog delta behind, snapshot reloaded");
+                match fetch_snapshot(&inner, &kvcat, &s3, true).await {
+                    Ok(snap) => {
+                        inner.apply_snapshot(&snap);
+                        inner.control.lock().unwrap().catalog_down_start = None;
+                        eprintln!("kvs3-engine: catalog delta behind, snapshot reloaded");
+                    }
+                    Err(e) => {
+                        let mut ctrl = inner.control.lock().unwrap();
+                        if ctrl.catalog_down_start.is_none() {
+                            ctrl.catalog_down_start = Some(Instant::now());
+                        }
+                        eprintln!("kvs3-engine: snapshot reload failed: {e}");
+                    }
                 }
             }
             Err(_) => {
@@ -644,6 +716,7 @@ async fn heartbeat_loop(inner: Arc<EngineInner>) {
                     r.write_enabled,
                     now_ms,
                 );
+                inner.notify_budget.notify_waiters();
                 {
                     let mut ctrl = inner.control.lock().unwrap();
                     ctrl.read_enabled = r.read_enabled;
@@ -651,19 +724,61 @@ async fn heartbeat_loop(inner: Arc<EngineInner>) {
                     ctrl.catalog_down_start = None;
                 }
                 inner.budget.lock().unwrap().write_auto_stopped = false;
-                if fenced_cfg && r.epoch != local_epoch {
-                    let new_id = {
-                        let mut ns = inner.ns.write().unwrap();
-                        ns.recompute_for_epoch(r.epoch)
+                if fenced_cfg {
+                    let (local, drain_fenced, currently_fenced) = {
+                        let c = inner.control.lock().unwrap();
+                        (c.local_epoch, c.drain_fenced, c.fenced)
                     };
-                    inner.control.lock().unwrap().local_epoch = r.epoch;
-                    if let (Ok(s3), Ok(kvcat2)) = (get_s3(&inner), get_kvcat(&inner)) {
-                        if register_descriptor(&inner, &kvcat2, &s3).await.is_ok() {
-                            if let Ok(snap) = fetch_snapshot(&inner, &kvcat2, &s3).await {
-                                inner.apply_snapshot(&snap);
+                    if r.epoch > local {
+                        if drain_fenced && currently_fenced {
+                            let new_id = {
+                                let mut ns = inner.ns.write().unwrap();
+                                ns.recompute_for_epoch(r.epoch)
+                            };
+                            inner.control.lock().unwrap().local_epoch = r.epoch;
+                            inner.presence.write().unwrap().reset();
+                            {
+                                let mut c = inner.control.lock().unwrap();
+                                c.frontier_counts.clear();
+                                c.report_buf = ReportBuffer::default();
                             }
-                            inner.control.lock().unwrap().fenced = false;
-                            eprintln!("kvs3-engine: epoch {} applied, new ns {}", r.epoch, new_id);
+                            if let (Ok(s3), Ok(kvcat2)) = (get_s3(&inner), get_kvcat(&inner)) {
+                                let reg = register_descriptor(&inner, &kvcat2, &s3).await;
+                                if reg.is_ok() {
+                                    if let Ok(snap) =
+                                        fetch_snapshot(&inner, &kvcat2, &s3, false).await
+                                    {
+                                        inner.apply_snapshot(&snap);
+                                        let mut c = inner.control.lock().unwrap();
+                                        c.fenced = false;
+                                        c.drain_fenced = false;
+                                        eprintln!(
+                                            "kvs3-engine: epoch {} applied, new ns {}",
+                                            r.epoch, new_id
+                                        );
+                                    }
+                                }
+                            }
+                        } else {
+                            inner.control.lock().unwrap().fenced = true;
+                            eprintln!(
+                                "kvs3-engine: epoch {} available but local instance not drained (local {}); staying fenced",
+                                r.epoch, local
+                            );
+                        }
+                    } else if r.epoch < local || !r.epoch_ok {
+                        inner.control.lock().unwrap().fenced = true;
+                        eprintln!(
+                            "kvs3-engine: stale epoch {} (local {}) or epoch mismatch; staying fenced",
+                            r.epoch, local
+                        );
+                    }
+                }
+                if inner.nh_dirty.swap(false, Ordering::SeqCst) {
+                    if let (Ok(s3), Ok(kvcat2)) = (get_s3(&inner), get_kvcat(&inner)) {
+                        if let Err(e) = register_descriptor(&inner, &kvcat2, &s3).await {
+                            eprintln!("kvs3-engine: none_hash re-register failed: {e}");
+                            inner.nh_dirty.store(true, Ordering::SeqCst);
                         }
                     }
                 }
@@ -717,18 +832,22 @@ async fn report_loop(inner: Arc<EngineInner>) {
             };
             (publishes, req)
         };
-        if !publishes.is_empty()
+        let mut matching: Vec<ObjMeta> = Vec::new();
+        for p in publishes {
+            if p.0 == ns_id {
+                matching.push(p.1);
+            }
+        }
+        if !matching.is_empty()
             && kvcat
-                .publish(&ns_id, &inner.cfg.instance_id, &publishes)
+                .publish(&ns_id, &inner.cfg.instance_id, &matching)
                 .await
                 .is_err()
         {
-            inner
-                .control
-                .lock()
-                .unwrap()
-                .pending_publishes
-                .extend(publishes);
+            let mut ctrl = inner.control.lock().unwrap();
+            for o in matching {
+                ctrl.pending_publishes.push((ns_id.clone(), o));
+            }
         }
         if req.access.is_empty()
             && req.absent.is_empty()
@@ -737,10 +856,31 @@ async fn report_loop(inner: Arc<EngineInner>) {
         {
             continue;
         }
-        if let Ok(resp) = kvcat.report(&ns_id, &req).await {
-            let mut ctrl = inner.control.lock().unwrap();
-            for c in resp.frontier_counts {
-                ctrl.frontier_counts.insert(c.key, c.count);
+        match kvcat.report(&ns_id, &req).await {
+            Ok(resp) => {
+                let mut ctrl = inner.control.lock().unwrap();
+                for c in resp.frontier_counts {
+                    ctrl.frontier_counts.insert(c.key, c.count);
+                }
+            }
+            Err(_) => {
+                let mut ctrl = inner.control.lock().unwrap();
+                let cap = 1000usize;
+                if ctrl.report_buf.absent.len() < cap {
+                    ctrl.report_buf
+                        .absent
+                        .extend(req.absent.into_iter().take(cap));
+                }
+                if ctrl.report_buf.corrupt.len() < cap {
+                    ctrl.report_buf
+                        .corrupt
+                        .extend(req.corrupt.into_iter().take(cap));
+                }
+                if ctrl.report_buf.access.len() < cap {
+                    ctrl.report_buf
+                        .access
+                        .extend(req.access.into_iter().take(cap));
+                }
             }
         }
     }
@@ -771,21 +911,29 @@ async fn timer_loop(inner: Arc<EngineInner>) {
         }
         let now_ms = mono_now_ms();
         inner.budget.lock().unwrap().sample_tick(now_ms);
+        inner.notify_budget.notify_waiters();
+        inner.presence.write().unwrap().prune_expired(now_ms);
         let now_s = now_ms as f64 / 1000.0;
-        let need_probe = {
-            let mut b = inner.breaker.lock().unwrap();
-            if b.state(now_s) == BreakerState::HalfOpen {
-                b.allow_probe(now_s)
+        let (need_read, need_write) = {
+            let mut br = inner.breaker.lock().unwrap();
+            let mut bw = inner.write_breaker.lock().unwrap();
+            let nr = if br.state(now_s) == BreakerState::HalfOpen {
+                br.allow_probe(now_s)
             } else {
                 false
-            }
+            };
+            let nw = if bw.state(now_s) == BreakerState::HalfOpen {
+                bw.allow_probe(now_s)
+            } else {
+                false
+            };
+            (nr, nw)
         };
-        if need_probe {
+        if need_read || need_write {
             let ok = if let Ok(s3) = get_s3(&inner) {
-                let key = format!("_ns/{}.json", inner.current_ns_id());
                 match tokio::time::timeout(
                     Duration::from_millis(2000),
-                    s3.head(&inner.cfg.bucket, &key),
+                    s3.list(&inner.cfg.bucket, Some("kv/"), Some(1), None),
                 )
                 .await
                 {
@@ -796,7 +944,12 @@ async fn timer_loop(inner: Arc<EngineInner>) {
                 false
             };
             let now_s2 = mono_now_ms() as f64 / 1000.0;
-            inner.breaker.lock().unwrap().record_probe(now_s2, ok);
+            if need_read {
+                inner.breaker.lock().unwrap().record_probe(now_s2, ok);
+            }
+            if need_write {
+                inner.write_breaker.lock().unwrap().record_probe(now_s2, ok);
+            }
         }
     }
 }
@@ -809,6 +962,8 @@ async fn dispatcher_loop(inner: Arc<EngineInner>) {
         let next: Option<Result<GetJob, PutJob>> = {
             let mut q = inner.queue.lock().unwrap();
             let now = Instant::now();
+            let max_active_reads = (inner.cfg.io.max_inflight_reads / K_WAY).max(1);
+            let max_active_puts = inner.cfg.io.max_inflight_puts.max(1) * 2;
             let mut best: Option<(usize, f64)> = None;
             for (i, j) in q.reads.iter().enumerate() {
                 let p = sched::priority(
@@ -820,12 +975,21 @@ async fn dispatcher_loop(inner: Arc<EngineInner>) {
                 }
             }
             if let Some((i, _)) = best {
-                let job = q.reads.remove(i);
-                q.active_jobs += 1;
-                Some(Ok(job))
-            } else if sched::should_start_write(0, q.puts.len()) {
+                if q.active_reads < max_active_reads {
+                    let job = q.reads.remove(i);
+                    q.active_jobs += 1;
+                    q.active_reads += 1;
+                    Some(Ok(job))
+                } else {
+                    None
+                }
+            } else if q.active_reads == 0
+                && q.active_puts < max_active_puts
+                && sched::should_start_write(0, q.puts.len())
+            {
                 let job = q.puts.pop_front().unwrap();
                 q.active_jobs += 1;
+                q.active_puts += 1;
                 Some(Err(job))
             } else {
                 None
@@ -834,12 +998,27 @@ async fn dispatcher_loop(inner: Arc<EngineInner>) {
         match next {
             Some(Ok(job)) => {
                 let inner2 = inner.clone();
+                let job_id = job.job_id;
+                let n = job.keys.len();
                 tokio::spawn(async move {
-                    let comp = get::run_get_job(inner2.clone(), job).await;
+                    use futures::FutureExt;
+                    let comp = std::panic::AssertUnwindSafe(get::run_get_job(inner2.clone(), job))
+                        .catch_unwind()
+                        .await
+                        .unwrap_or_else(|_| CompletionData {
+                            job_id,
+                            ok: vec![false; n],
+                            failures: vec![FAIL_TRANSIENT; n],
+                            bytes: 0,
+                            seconds: 0.0,
+                            finished_at: unix_secs_f64(),
+                            release_token: 0,
+                        });
                     inner2.push_completion(comp);
                     {
                         let mut q = inner2.queue.lock().unwrap();
                         q.active_jobs = q.active_jobs.saturating_sub(1);
+                        q.active_reads = q.active_reads.saturating_sub(1);
                     }
                     inner2.notify_job_done.notify_waiters();
                     inner2.notify_dispatcher.notify_one();
@@ -847,12 +1026,27 @@ async fn dispatcher_loop(inner: Arc<EngineInner>) {
             }
             Some(Err(job)) => {
                 let inner2 = inner.clone();
+                let job_id = job.job_id;
+                let n = job.keys.len();
                 tokio::spawn(async move {
-                    let comp = put::run_put_job(inner2.clone(), job).await;
+                    use futures::FutureExt;
+                    let comp = std::panic::AssertUnwindSafe(put::run_put_job(inner2.clone(), job))
+                        .catch_unwind()
+                        .await
+                        .unwrap_or_else(|_| CompletionData {
+                            job_id,
+                            ok: vec![false; n],
+                            failures: vec![FAIL_TRANSIENT; n],
+                            bytes: 0,
+                            seconds: 0.0,
+                            finished_at: unix_secs_f64(),
+                            release_token: 0,
+                        });
                     inner2.push_completion(comp);
                     {
                         let mut q = inner2.queue.lock().unwrap();
                         q.active_jobs = q.active_jobs.saturating_sub(1);
+                        q.active_puts = q.active_puts.saturating_sub(1);
                     }
                     inner2.notify_job_done.notify_waiters();
                     inner2.notify_dispatcher.notify_one();
@@ -873,6 +1067,8 @@ pub struct Completion {
     #[pyo3(get)]
     pub ok: Vec<bool>,
     #[pyo3(get)]
+    pub failures: Vec<u8>,
+    #[pyo3(get)]
     pub bytes: u64,
     #[pyo3(get)]
     pub seconds: f64,
@@ -887,6 +1083,7 @@ impl From<CompletionData> for Completion {
         Self {
             job_id: c.job_id,
             ok: c.ok,
+            failures: c.failures,
             bytes: c.bytes,
             seconds: c.seconds,
             finished_at: c.finished_at,
@@ -946,25 +1143,33 @@ impl Engine {
         let ns = NsInfo::parse(ns_json).map_err(pyo3::exceptions::PyValueError::new_err)?;
         let mac_key = std::env::var("KVS3_MAC_KEY").ok().map(|s| s.into_bytes());
         let initial_epoch = 0u64;
+        let fenced_cfg = cfg.namespace.weights_epoch.starts_with("fenced");
         let inner = Arc::new(EngineInner {
             cfg: cfg.clone(),
             ns: RwLock::new(ns),
             row_bytes,
             presence: RwLock::new(Presence::new()),
             breaker: Mutex::new(Breaker::new(cfg.breaker.clone(), 0.0)),
+            write_breaker: Mutex::new(Breaker::new(cfg.breaker.clone(), 0.0)),
             ready: AtomicBool::new(false),
             miss_only: AtomicBool::new(false),
+            draining: AtomicBool::new(false),
+            nh_dirty: AtomicBool::new(false),
             slot_region: RwLock::new(None),
             queue: Mutex::new(QueueState {
                 reads: Vec::new(),
                 puts: VecDeque::new(),
                 active_jobs: 0,
+                active_reads: 0,
+                active_puts: 0,
             }),
             completions: Mutex::new(VecDeque::new()),
             released: Mutex::new(VecDeque::new()),
             budget: Mutex::new(Budget::new(&cfg, mono_now_ms())),
             control: Mutex::new(ControlState {
                 local_epoch: initial_epoch,
+                fenced: fenced_cfg,
+                drain_fenced: false,
                 mac_key,
                 ..Default::default()
             }),
@@ -985,8 +1190,26 @@ impl Engine {
         })
     }
 
-    fn start(&self, py: Python<'_>, region_addr: usize, rows: usize) -> PyResult<()> {
+    #[pyo3(signature = (region_addr, rows, region_len=None))]
+    fn start(
+        &self,
+        py: Python<'_>,
+        region_addr: usize,
+        rows: usize,
+        region_len: Option<usize>,
+    ) -> PyResult<()> {
         let inner = self.inner.clone();
+        if rows == 0 {
+            return Err(pyo3::exceptions::PyValueError::new_err("rows must be > 0"));
+        }
+        if let Some(len) = region_len {
+            let need = rows.saturating_mul(inner.row_bytes);
+            if need > len {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "region too small: rows*row_bytes={need} > len={len}"
+                )));
+            }
+        }
         let runtime_res: Result<(), String> = py.allow_threads(|| {
             if inner.started.load(Ordering::SeqCst) {
                 return Ok(());
@@ -996,16 +1219,19 @@ impl Engine {
                 .worker_threads(inner.cfg.io.threads.max(1))
                 .enable_all()
                 .thread_name("kvs3-io");
+            if let Some(spec) = &inner.cfg.io.cpu_list {
+                if let Ok(cpus) = numa::parse_cpu_list(spec) {
+                    let cpus = Arc::new(cpus);
+                    rt_builder.on_thread_start(move || {
+                        let _ = numa::bind_current_thread(&cpus);
+                    });
+                }
+            }
             let rt = rt_builder.build().map_err(|e| e.to_string())?;
             let handle = rt.handle().clone();
             *inner.rt_handle.lock().unwrap() = Some(handle.clone());
-            if let Ok(cpus) = match &inner.cfg.io.cpu_list {
-                Some(spec) => numa::parse_cpu_list(spec),
-                None => Err("none".into()),
-            } {
-                let _ = numa::bind_current_thread(&cpus);
-            }
-            let region = unsafe { SlotRegion::new(region_addr as *mut u8, rows, inner.row_bytes) };
+            let region =
+                Arc::new(unsafe { SlotRegion::new(region_addr as *mut u8, rows, inner.row_bytes) });
             *inner.slot_region.write().unwrap() = Some(region);
             handle.spawn(dispatcher_loop(inner.clone()));
             if inner.cfg.startup_probe == "fail" {
@@ -1038,11 +1264,7 @@ impl Engine {
         let kid =
             key_id_from_offload(key).unwrap_or_else(|_| String::from_utf8_lossy(key).to_string());
         let now = mono_now_ms();
-        self.inner
-            .presence
-            .write()
-            .unwrap()
-            .maybe_present(&kid, now)
+        self.inner.presence.read().unwrap().maybe_present(&kid, now)
     }
 
     fn maybe_present_for_write(&self, key: &[u8]) -> bool {
@@ -1051,7 +1273,7 @@ impl Engine {
         let now = mono_now_ms();
         self.inner
             .presence
-            .write()
+            .read()
             .unwrap()
             .maybe_present_for_write(&kid, now)
     }
@@ -1060,12 +1282,12 @@ impl Engine {
         let kid =
             key_id_from_offload(key).unwrap_or_else(|_| String::from_utf8_lossy(key).to_string());
         let now = mono_now_ms();
-        self.inner.presence.write().unwrap().is_absent(&kid, now)
+        self.inner.presence.read().unwrap().is_absent(&kid, now)
     }
 
     fn contiguous_present(&self, keys: Vec<Vec<u8>>, start: usize) -> usize {
         let now = mono_now_ms();
-        let mut p = self.inner.presence.write().unwrap();
+        let p = self.inner.presence.read().unwrap();
         let mut count = 0;
         for k in keys.iter().skip(start) {
             let kid = match key_id_from_offload(k) {
@@ -1122,6 +1344,7 @@ impl Engine {
             let comp = CompletionData {
                 job_id: job,
                 ok: vec![false; n],
+                failures: vec![FAIL_TRANSIENT; n],
                 bytes: 0,
                 seconds: 0.0,
                 finished_at: unix_secs_f64(),
@@ -1185,11 +1408,35 @@ impl Engine {
                 key_id_from_offload(k).unwrap_or_else(|_| String::from_utf8_lossy(k).to_string())
             })
             .collect();
+        let job_bytes = (n as u64).saturating_mul(self.inner.row_bytes as u64);
+        let max_pending = self.inner.cfg.write_policy.max_pending_bytes;
+        {
+            let mut b = self.inner.budget.lock().unwrap();
+            if max_pending > 0 && b.inflight_write_bytes.saturating_add(job_bytes) > max_pending {
+                self.inner.push_completion(CompletionData {
+                    job_id: job,
+                    ok: vec![false; n],
+                    failures: vec![FAIL_TRANSIENT; n],
+                    bytes: 0,
+                    seconds: 0.0,
+                    finished_at: unix_secs_f64(),
+                    release_token: 0,
+                });
+                return Ok(());
+            }
+            b.inflight_write_bytes = b.inflight_write_bytes.saturating_add(job_bytes);
+        }
+        let ns_id = self.inner.current_ns_id();
         let mut q = self.inner.queue.lock().unwrap();
         if q.reads.len() + q.puts.len() >= 1024 {
+            {
+                let mut b = self.inner.budget.lock().unwrap();
+                b.inflight_write_bytes = b.inflight_write_bytes.saturating_sub(job_bytes);
+            }
             let comp = CompletionData {
                 job_id: job,
                 ok: vec![false; n],
+                failures: vec![FAIL_TRANSIENT; n],
                 bytes: 0,
                 seconds: 0.0,
                 finished_at: unix_secs_f64(),
@@ -1209,6 +1456,7 @@ impl Engine {
             slots,
             keys,
             meta: meta_items,
+            ns_id,
         });
         drop(q);
         self.inner.notify_dispatcher.notify_one();
@@ -1246,7 +1494,10 @@ impl Engine {
                     self.inner.miss_only.store(true, Ordering::Relaxed);
                 }
             }
-            None => ns.set_none_hash_fp(&fp),
+            None => {
+                ns.set_none_hash_fp(&fp);
+                self.inner.nh_dirty.store(true, Ordering::SeqCst);
+            }
         }
     }
 
@@ -1281,7 +1532,7 @@ impl Engine {
     fn drain(&self, py: Python<'_>, cancel_queued: bool) {
         let inner = self.inner.clone();
         py.allow_threads(move || {
-            // Cancel queued (not yet started) jobs and report them as failed.
+            inner.draining.store(true, Ordering::SeqCst);
             if cancel_queued {
                 let (reads, puts) = {
                     let mut q = inner.queue.lock().unwrap();
@@ -1291,18 +1542,25 @@ impl Engine {
                 };
                 if !puts.is_empty() {
                     let mut p = inner.presence.write().unwrap();
+                    let mut freed = 0u64;
                     for j in &puts {
+                        freed =
+                            freed.saturating_add((j.keys.len() as u64) * inner.row_bytes as u64);
                         for k in &j.keys {
                             if let Ok(kid) = key_id_from_offload(k) {
                                 p.remove_pending_write(&kid);
                             }
                         }
                     }
+                    drop(p);
+                    let mut b = inner.budget.lock().unwrap();
+                    b.inflight_write_bytes = b.inflight_write_bytes.saturating_sub(freed);
                 }
                 for j in reads {
                     inner.push_completion(CompletionData {
                         job_id: j.job_id,
                         ok: vec![false; j.keys.len()],
+                        failures: vec![FAIL_CANCELLED; j.keys.len()],
                         bytes: 0,
                         seconds: 0.0,
                         finished_at: unix_secs_f64(),
@@ -1313,6 +1571,7 @@ impl Engine {
                     inner.push_completion(CompletionData {
                         job_id: j.job_id,
                         ok: vec![false; j.keys.len()],
+                        failures: vec![FAIL_CANCELLED; j.keys.len()],
                         bytes: 0,
                         seconds: 0.0,
                         finished_at: unix_secs_f64(),
@@ -1320,28 +1579,32 @@ impl Engine {
                     });
                 }
             }
-            // Wait for active jobs, bounded by GET/PUT timeouts.
+            // Wait until every active job has finished or cancelled. Jobs are
+            // bounded by their own deadlines; never return with in-flight slot I/O.
             let handle = inner.rt_handle.lock().unwrap().clone();
             if let Some(handle) = handle {
-                let max_wait_ms =
-                    inner.cfg.io.put_timeout_ms.max(inner.cfg.io.get_timeout_ms) + 1000;
                 handle.block_on(async {
-                    let deadline = Instant::now() + Duration::from_millis(max_wait_ms);
+                    let mut last_log = Instant::now();
                     loop {
                         if inner.queue.lock().unwrap().active_jobs == 0 {
                             break;
                         }
-                        if Instant::now() >= deadline {
-                            break;
+                        if last_log.elapsed() >= Duration::from_secs(60) {
+                            eprintln!(
+                                "kvs3-engine: drain waiting for {} active job(s)",
+                                inner.queue.lock().unwrap().active_jobs
+                            );
+                            last_log = Instant::now();
                         }
                         let _ = tokio::time::timeout(
-                            Duration::from_millis(10),
+                            Duration::from_millis(20),
                             inner.notify_job_done.notified(),
                         )
                         .await;
                     }
                 });
             }
+            inner.draining.store(false, Ordering::SeqCst);
         });
     }
 
@@ -1353,7 +1616,9 @@ impl Engine {
     }
 
     fn fence(&self) {
-        self.inner.control.lock().unwrap().fenced = true;
+        let mut c = self.inner.control.lock().unwrap();
+        c.fenced = true;
+        c.drain_fenced = true;
     }
 
     fn stats(&self, py: Python<'_>) -> PyResult<PyObject> {
@@ -1370,13 +1635,32 @@ impl Engine {
 
     fn close(&self, py: Python<'_>) {
         let inner = self.inner.clone();
+        let runtime = &self.runtime;
         py.allow_threads(move || {
             if inner.closed.swap(true, Ordering::SeqCst) {
                 return;
             }
-            let rt = self.runtime.lock().unwrap().take();
+            inner.draining.store(true, Ordering::SeqCst);
+            let handle = inner.rt_handle.lock().unwrap().clone();
+            if let Some(handle) = handle {
+                handle.block_on(async {
+                    loop {
+                        if inner.queue.lock().unwrap().active_jobs == 0 {
+                            break;
+                        }
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(20),
+                            inner.notify_job_done.notified(),
+                        )
+                        .await;
+                    }
+                });
+            }
+            *inner.slot_region.write().unwrap() = None;
+            *inner.rt_handle.lock().unwrap() = None;
+            let rt = runtime.lock().unwrap().take();
             if let Some(rt) = rt {
-                rt.shutdown_background();
+                rt.shutdown_timeout(Duration::from_secs(2));
             }
         });
     }

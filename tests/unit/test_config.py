@@ -245,3 +245,45 @@ def test_cpu_list_parsing_and_validation(creds_file):
     assert c.write_policy.admission == "always"
     assert c.namespace.tenant_partition == "tenant-a"
     assert c.enable_kv_events is True
+
+
+def test_catalog_token_file_and_meta_bucket_validation(creds_file, tmp_path, monkeypatch):
+    tok = tmp_path / "token"
+    tok.write_text("secret-token\n")
+    os.chmod(tok, 0o600)
+    d = tier_cfg_dict(creds_file)
+    d["catalog_token_file"] = str(tok)
+    d["catalog_meta_bucket"] = "kvcat-meta-x"
+    c = TierConfig.parse(d)
+    assert TierConfig.parse(d, check_credentials_file=False).catalog_token_file == str(tok)
+    assert c.catalog_token_file == str(tok)
+    assert c.catalog_meta_bucket == "kvcat-meta-x"
+    for bad_tok in ("", 123):
+        d2 = tier_cfg_dict(creds_file)
+        d2["catalog_token_file"] = bad_tok
+        with pytest.raises(ConfigError):
+            TierConfig.parse(d2)
+    d2 = tier_cfg_dict(creds_file)
+    d2["catalog_token_file"] = str(tmp_path / "missing")
+    with pytest.raises(ConfigError):
+        TierConfig.parse(d2)
+    d2 = tier_cfg_dict(creds_file)
+    d2["catalog_token_file"] = str(tmp_path)
+    with pytest.raises(ConfigError):
+        TierConfig.parse(d2)
+    os.chmod(tok, 0o644)
+    d2 = tier_cfg_dict(creds_file)
+    d2["catalog_token_file"] = str(tok)
+    with pytest.raises(ConfigError):
+        TierConfig.parse(d2)
+    os.chmod(tok, 0o600)
+    monkeypatch.setattr(os, "getuid", lambda: os.stat(tok).st_uid + 1)
+    d2 = tier_cfg_dict(creds_file)
+    d2["catalog_token_file"] = str(tok)
+    with pytest.raises(ConfigError):
+        TierConfig.parse(d2)
+    for bad_bucket in ("", "Bad_Bucket"):
+        d2 = tier_cfg_dict(creds_file)
+        d2["catalog_meta_bucket"] = bad_bucket
+        with pytest.raises(ConfigError):
+            TierConfig.parse(d2)

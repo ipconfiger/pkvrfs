@@ -88,22 +88,27 @@ pub async fn reconcile_ns(
             report.scanned += 1;
             let obj_key = &entry.key;
             let k_id = key_id_from_object_key(obj_key).unwrap_or_else(|| obj_key.clone());
-            let already_present = {
+            let already_known = {
                 let map = state.namespaces.read().unwrap();
                 map.get(ns)
                     .and_then(|st| st.objs.get(&k_id))
-                    .map(|o| matches!(o.state, ObjState::Present))
+                    .map(|o| matches!(o.state, ObjState::Present | ObjState::Tomb { .. }))
                     .unwrap_or(false)
             };
-            if already_present {
+            if already_known {
                 continue;
             }
             let head = store
                 .head(&bucket, obj_key)
                 .await
                 .map_err(|e| e.to_string())?;
-            if head.status != 200 {
+            if head.status == 404 {
                 invalid_keys.push((k_id, obj_key.clone()));
+                continue;
+            }
+            if head.status != 200 {
+                // 403/5xx/rate-limit: do not delete; retry next reconcile.
+                report.isolated += 1;
                 continue;
             }
             match parse_adopt_meta(ns, obj_key, &head) {
@@ -164,29 +169,36 @@ pub async fn reconcile_ns(
         let obj_keys: Vec<String> = chunk.iter().map(|(_, ok)| ok.clone()).collect();
         match store.delete_objects(&bucket, &obj_keys).await {
             Ok(r) if r.status == 200 => {
-                report.isolated += obj_keys.len() as u64;
-                report.deleted += obj_keys.len() as u64;
-                state
-                    .metrics
-                    .delete_objects_total
-                    .fetch_add(obj_keys.len() as u64, Ordering::Relaxed);
-                state
-                    .metrics
-                    .orphans
-                    .fetch_add(obj_keys.len() as u64, Ordering::Relaxed);
+                let deleted: std::collections::HashSet<String> =
+                    r.deleted.iter().cloned().collect();
+                let mut removed = 0u64;
                 let mut map = state.namespaces.write().unwrap();
                 if let Some(st) = map.get_mut(ns) {
-                    for (k, _) in chunk {
-                        if st
-                            .objs
-                            .get(k)
-                            .map(|o| matches!(o.state, ObjState::Tomb { .. }))
-                            .unwrap_or(false)
+                    for ((k, ok), _) in chunk.iter().zip(obj_keys.iter()) {
+                        let no_such = r.errors.iter().any(|e| {
+                            &e.key == ok
+                                && (e.code.eq_ignore_ascii_case("NoSuchKey")
+                                    || e.code.eq_ignore_ascii_case("NoSuchVersion"))
+                        });
+                        if (deleted.contains(ok) || no_such)
+                            && st
+                                .objs
+                                .get(k)
+                                .map(|o| matches!(o.state, ObjState::Tomb { .. }))
+                                .unwrap_or(false)
+                            && st.purge(k)
                         {
-                            st.purge(k);
+                            removed += 1;
                         }
                     }
                 }
+                report.isolated += chunk.len() as u64;
+                report.deleted += removed;
+                state
+                    .metrics
+                    .delete_objects_total
+                    .fetch_add(removed, Ordering::Relaxed);
+                state.metrics.orphans.fetch_add(removed, Ordering::Relaxed);
             }
             _ => {}
         }

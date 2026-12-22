@@ -49,7 +49,8 @@ def tier_ctx(monkeypatch, creds_file):
 def test_constructor_start_and_config_variants(monkeypatch, creds_file):
     tier, eng, view = build_tier(monkeypatch, creds_file)
     assert len(eng.started) == 1
-    addr, rows = eng.started[0]
+    addr, rows, region_len = eng.started[0]
+    assert region_len == len(view)
     assert addr != 0
     assert rows == len(view) // ROW_BYTES
     assert tier.is_ready() is True
@@ -331,7 +332,7 @@ def test_completed_jobs_partial_failure_events_and_releases(monkeypatch, creds_f
     assert r.successful_keys == (k1,)
     assert r.transfer_bytes == 64
     assert r.deferred_release is not None and not r.deferred_release.is_set()
-    assert k2 in eng.absent
+    assert not eng.absent  # Python no longer reports absent; Rust owns classification
     assert st.cut_pos == 8
     assert st.decided[k1] is True and st.decided[k2] is False
     assert ("partial_keys_total", ()) in tier._metrics.counters
@@ -516,3 +517,17 @@ def test_tokens_per_chunk_variants_and_2d_primary_view(monkeypatch, creds_file):
     )
     tier3, _, _ = build_tier(monkeypatch, creds_file, spec=spec3)
     assert tier3._cfg.tokens_per_chunk == 64
+
+
+def test_start_idempotent_and_shutdown_branches(monkeypatch, creds_file):
+    tier, eng, _ = build_tier(monkeypatch, creds_file)
+    tier.start_background_init()
+    assert len(eng.started) == 1
+    tier._primary_view = None
+    def boom():
+        raise RuntimeError("drain failed")
+    tier.drain_jobs = boom
+    tier.shutdown()
+    assert eng.closed == 1
+    tier.shutdown()
+    assert eng.closed == 1

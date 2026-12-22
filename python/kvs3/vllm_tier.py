@@ -159,14 +159,19 @@ class RustFSKVTier(SecondaryTierManager):
         return str(am) in ("AccessMode.READ", "AccessMode.READWRITE", "read", "readwrite")
 
     def start_background_init(self):
+        if getattr(self, "_bg_started", False):
+            return
+        self._bg_started = True
         v = compat.primary_view(self)
+        self._primary_view = v
         shape = getattr(v, "shape", None)
         if shape is not None and len(shape) > 1:
             rows = int(shape[0])
         else:
             rows = len(v) // self.block_size_bytes
         addr = ctypes.addressof(ctypes.c_char.from_buffer(v))
-        self._eng.start(addr, rows)
+        region_len = int(getattr(v, "nbytes", len(v)))
+        self._eng.start(addr, rows, region_len)
 
     def is_ready(self) -> bool:
         return bool(self._eng.read_ready())
@@ -317,7 +322,7 @@ class RustFSKVTier(SecondaryTierManager):
         return out
 
     def _on_load_failed(self, ctx, bad):
-        self._eng.mark_absent(bad)
+        # Rust classifies failures and only reports confirmed absent/corrupt keys.
         st = self._req.get(ctx.req_id)
         if st is None:
             return
@@ -352,7 +357,15 @@ class RustFSKVTier(SecondaryTierManager):
         if self._closed:
             return
         self._closed = True
+        try:
+            self.drain_jobs()
+        except Exception:  # noqa: BLE001
+            pass
         self._eng.close()
+        v = getattr(self, "_primary_view", None)
+        if v is not None:
+            self._primary_view = None
+            v.release()
         registry.clear()
 
     @classmethod

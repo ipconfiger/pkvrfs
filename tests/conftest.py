@@ -115,8 +115,8 @@ class FakeEngine:
         self.started = []
         self.taken_absent = []
 
-    def start(self, addr, rows):
-        self.started.append((addr, rows))
+    def start(self, addr, rows, region_len=None):
+        self.started.append((addr, rows, region_len))
 
     def read_ready(self):
         return self.ready

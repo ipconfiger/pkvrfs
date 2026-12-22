@@ -6,6 +6,7 @@
 __pycache__
 *.pyc
 *.whl
+python/kvs3/_native*.so
 target
 dist
 dev-docs

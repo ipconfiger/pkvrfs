@@ -72,6 +72,17 @@ pub struct ClaimResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ReleaseRequest {
+    pub owner: String,
+    pub keys: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct ReleaseResponse {
+    pub released: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PublishRequest {
     pub owner: String,
     pub objs: Vec<ObjMeta>,

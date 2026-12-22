@@ -171,9 +171,8 @@ impl HttpClient {
                 Err(e) => {
                     if from_pool && attempt == 0 {
                         // A kept-alive connection may have been closed by an idle
-                        // timeout without Connection: close. Drop all pooled
-                        // sockets for this host and retry on a fresh connection.
-                        self.pool.lock().await.remove(&authority);
+                        // timeout without Connection: close. Drop only this bad
+                        // connection and retry on a fresh one.
                         force_fresh = true;
                         last_err = Some(e);
                         continue;
@@ -267,6 +266,7 @@ async fn read_response(stream: &mut TcpStream, is_head: bool) -> Result<RawRespo
     };
     let body_start = header_end + 4;
     let have = buf.len().saturating_sub(body_start);
+    body = Vec::with_capacity(expected.min(1 << 30));
     if have >= expected {
         body.extend_from_slice(&buf[body_start..body_start + expected]);
     } else {
@@ -294,6 +294,65 @@ async fn read_response(stream: &mut TcpStream, is_head: bool) -> Result<RawRespo
         headers,
         body,
     })
+}
+
+fn parse_delete_result(
+    body: &[u8],
+    deleted: &mut Vec<String>,
+    errors: &mut Vec<super::DeleteError>,
+) {
+    use quick_xml::events::Event;
+    use quick_xml::Reader;
+    let mut reader = Reader::from_reader(body);
+    let mut buf = Vec::new();
+    let mut section = String::new();
+    let mut key = String::new();
+    let mut code = String::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                if name == "Deleted" || name == "Error" {
+                    section = name;
+                    key.clear();
+                    code.clear();
+                }
+            }
+            Ok(Event::Text(e)) => {
+                if !section.is_empty() {
+                    let text = e
+                        .unescape()
+                        .map(|c| c.into_owned())
+                        .unwrap_or_else(|_| String::from_utf8_lossy(e.as_ref()).to_string());
+                    if key.is_empty() && !text.is_empty() {
+                        key = text;
+                    } else if section == "Error" && code.is_empty() && !text.is_empty() {
+                        code = text;
+                    }
+                }
+            }
+            Ok(Event::End(e)) => {
+                let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                if name == section {
+                    if name == "Deleted" && !key.is_empty() {
+                        deleted.push(key.clone());
+                    } else if name == "Error" && !key.is_empty() {
+                        errors.push(super::DeleteError {
+                            key: key.clone(),
+                            code: code.clone(),
+                        });
+                    }
+                    section.clear();
+                    key.clear();
+                    code.clear();
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
@@ -524,22 +583,14 @@ impl ObjectStore for S3Store {
             .call_bucket("POST", bucket, &query, extra, Some(&body))
             .await?;
         let mut deleted = Vec::new();
+        let mut errors = Vec::new();
         if resp.status == 200 {
-            let text = String::from_utf8_lossy(&resp.body);
-            let mut cursor = 0;
-            while let Some(i) = text[cursor..].find("<Key>") {
-                let start = cursor + i + 5;
-                if let Some(j) = text[start..].find("</Key>") {
-                    deleted.push(text[start..start + j].to_string());
-                    cursor = start + j + 6;
-                } else {
-                    break;
-                }
-            }
+            parse_delete_result(&resp.body, &mut deleted, &mut errors);
         }
         Ok(DeleteResult {
             status: resp.status,
             deleted,
+            errors,
         })
     }
 

@@ -49,7 +49,19 @@ fn write_canonical(value: &Value, out: &mut String) {
 }
 
 pub fn ns_id_from_fields(fields: &Value) -> String {
-    let canonical = canonical_json(fields);
+    // none_hash_fp is discovered after the descriptor is first built; it is
+    // stored for cross-instance verification but must not change the namespace id.
+    let cleaned = match fields.as_object() {
+        Some(obj) if obj.contains_key("none_hash_fp") => {
+            let mut v = fields.clone();
+            if let Some(m) = v.as_object_mut() {
+                m.remove("none_hash_fp");
+            }
+            Some(v)
+        }
+        _ => None,
+    };
+    let canonical = canonical_json(cleaned.as_ref().unwrap_or(fields));
     let digest = Sha256::digest(canonical.as_bytes());
     hex::encode(&digest[..8])
 }
@@ -263,5 +275,13 @@ mod tests {
         };
         let mut bad = bad;
         assert!(!bad.fill_none_hash("x"));
+    }
+
+    #[test]
+    fn none_hash_fp_does_not_change_ns_id() {
+        let base = serde_json::json!({"model_fp": "aa", "weights_epoch": "static"});
+        let mut with_fp = base.clone();
+        with_fp["none_hash_fp"] = serde_json::json!("deadbeef");
+        assert_eq!(ns_id_from_fields(&base), ns_id_from_fields(&with_fp));
     }
 }

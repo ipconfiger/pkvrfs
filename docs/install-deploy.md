@@ -38,7 +38,7 @@
 - 运行机（GPU 节点）：vLLM 0.35.0（当前验证环境 /opt/deepseek/venv/bin/vllm，Python 3.12）、PyTorch + CUDA；同一模型/TP/量化/并行配置的实例共享同一 namespace.model_fp。
 - 存储机：RustFS 服务（1.0.7 实测通过 SigV4/GET/PUT/HEAD/LIST/Delete 与 x-amz-meta-*；1.1.0 为方案基线）、admin/S3 账号、桶初始化命令依赖 aws CLI（或手工创建桶）。
 - kvcat：Rust 编译的二进制，需能访问 S3（读写数据对象、kv/ LIST、meta 桶）；GPU 节点需能访问 kvcat HTTP 端口与 RustFS S3 端口（或通过测试用 SSH 中继）。
-- 当前实现的最小 HTTP/1.1 客户端只支持 http://，不支持 HTTPS（虽然配置正则接受 https://，实际会返回 HttpsUnsupported）。生产请将 RustFS/kvcat 放在受信任的内网/VLAN，或计划替换传输层后再启用 TLS。
+- 当前实现的最小 HTTP/1.1 客户端只支持 http://，不支持 HTTPS（配置校验已拒绝 https://）。生产请将 RustFS/kvcat 放在受信任的内网/VLAN，或计划替换传输层后再启用 TLS。
 
 ## 3. 构建与打包
 
@@ -138,7 +138,9 @@ $PY -m kvs3.tools.configure check --config vllm-config.json --model-dir /path/to
 - 凭据优先级：credentials_file（必须 0600 且属主为当前进程用户）优先，否则使用 AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY/可选 AWS_SESSION_TOKEN；配置 JSON 中不得出现明文 AK/SK（kvs3-lint 会拒绝）。
 - namespace.model_fp 必须与 kvs3-fingerprint 一致；同一 fleet 必须共享 endpoints、bucket、model_fp（kvs3-lint --fleet 检查）。
 - 共享 kvcat 时，A/B 两份配置仅 catalog_url（各自可达地址）及必要的 endpoints 不同；两者必须写同一 bucket、namespace、kvcat_meta_bucket 对应目录。
-- 当前实现只支持 HTTP S3；endpoints 不要写路径；catalog_url 必须是 http(s)://host:port 且不带尾部斜杠。
+- 当前实现只支持 HTTP S3；endpoints 不要写路径；catalog_url 必须是 http://host:port 且不带尾部斜杠。
+- kvcat 鉴权：在 kvcat 主机生成 0600 文件 /etc/kvs3/kvcat.token 与 /etc/kvs3/kvcat-admin.token，
+  kvcat.toml 配置 auth_token_file/admin_token_file；每个 vLLM 配置增加 catalog_token_file（同一 data token 文件，0600）与 catalog_meta_bucket（与 kvcat_meta_bucket 相同）。
 - read_policy.mode=ttft 用 gamma × T_rec 准入；throughput 用 ttft_budget_s 准入（GPU 饱和时用）。deadline_floor_ms <= deadline_cap_ms <= 50000，prefill_cost 必填。
 - 测试环境的 benchmark 覆盖值（deadline_floor_ms=30000、deadline_cap_ms=50000、ttft_budget_s=60、breaker.p99_s=120）是为约 5–6 MiB/s 的 SSH 中继慢链路临时放宽的，不要直接照搬到生产直连网络。
 
@@ -286,7 +288,7 @@ nohup /opt/deepseek/venv/bin/vllm serve /opt/deepseek/models/DeepSeek-R1-Distill
 - model_fp 先用 python -m kvs3.tools.fingerprint 生成；同一模型的所有实例必须一致。
 - cpu_bytes_to_use 是 vLLM 主层实际占用的内存（跨 worker/进程共享），并会在 /dev/shm 创建 mmap（约等于该值 + 元数据开销）；确保容器/主机内存与 /dev/shm 足够，否则可能通过 health 后被 OOM。
 - PYTHONPATH=/opt/kvs3/site 必须让 EngineCore 进程也能 import kvs3.vllm_tier（vLLM 多进程启动会继承 env）。
-- 各实例 kv_connector_extra_config.secondary_tiers[0] 的 catalog_url 必须指向可达 kvcat；共享同一 bucket 与 namespace 才能跨实例复用。
+- 各实例 kv_connector_extra_config.secondary_tiers[0] 的 catalog_url 必须指向可达 kvcat；共享同一 bucket 与 namespace 才能跨实例复用。catalog_token_file 为 data token 文件（0600），catalog_meta_bucket 与 kvcat_meta_bucket 必须一致。
 - 真实 vLLM 0.35.0 适配（已在当前代码包含）：2D primary view 行数、tokens_per_chunk = tokens_per_hash * blocks_per_chunk、OffloadingConfig 字段、OffloadingMetricMetadata/OffloadingConnectorStats、config_info_keys classmethod、job.chunk_ids numpy 转 int、backpressure detector 属性读取；kv_load_failure_policy=recompute 必须保留。
 - 如果需要放行更大的 prompt/慢链路，才调大 read_policy.deadline_floor_ms/ttft_budget_s/breaker.p99_s；生产按实际 T0.7 标定值，不要沿用 benchmark 覆盖值。
 

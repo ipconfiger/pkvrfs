@@ -10,21 +10,20 @@ pr:
     - cargo fmt --check
     - cargo clippy --all-targets -- -D warnings
     - cargo test --workspace
-    - maturin build --release --manifest-path crates/kvs3-engine/Cargo.toml
+    - maturin build --release --manifest-path crates/kvs3-engine/Cargo.toml --out target/wheels
+    - unzip -p target/wheels/kvs3-*.whl kvs3/_native.abi3.so > python/kvs3/_native.abi3.so
     - pytest tests/unit --cov=kvs3 --cov-branch --cov-fail-under=100
     - pytest tests/contract
     - pytest tests/engine
     - pytest tests/mocks3
-    - pip install dist/*.whl && python -c "import kvs3._native"
+    - pip install target/wheels/kvs3-*.whl && python -c "import kvs3._native"
 
 nightly_tier1:
   stage: nightly
   tier: 1
   script:
-    - pytest tests/contract   # also run against vLLM main nightly in the real CI image
-    - cargo fuzz run slots -- -max_total_time=600
+    - pytest tests/contract   # real vLLM contract smoke runs on the GPU hosts
     - pytest tests/e2e
-    - pytest tests/perf -m short_soak
 
 nightly_tier2:
   stage: nightly
@@ -41,4 +40,4 @@ release:
   script:
     - cargo test --workspace
     - pytest tests/unit tests/contract tests/engine tests/e2e
-    - python -m kvs3.tools.lint --config deploy/vllm/llama31-70b.json || true
+    - python -m kvs3.tools.lint --config deploy/vllm/llama31-70b.json

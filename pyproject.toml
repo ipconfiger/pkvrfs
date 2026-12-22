@@ -6,7 +6,7 @@ build-backend = "maturin"
 name = "kvs3"
 version = "0.1.0"
 description = "RustFS(S3) cold KV tier for vLLM multi-instance deployments"
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 
 [tool.maturin]
 python-source = "python"

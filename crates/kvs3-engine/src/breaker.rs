@@ -91,15 +91,19 @@ impl Breaker {
         while self.samples.front().map(|s| s.0 < cutoff).unwrap_or(false) {
             self.samples.pop_front();
         }
-        if self.samples.len() >= 20 {
-            let n = self.samples.len();
+        let n = self.samples.len();
+        if n >= 20 {
             let errors = self.samples.iter().filter(|s| !s.1).count();
             let err_rate = errors as f64 / n as f64;
-            let mut lats: Vec<f64> = self.samples.iter().map(|s| s.2).collect();
-            lats.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            let idx = ((n as f64 - 1.0) * 0.99).ceil() as usize;
-            let p99 = lats[idx.min(n - 1)];
-            if err_rate > self.cfg.error_rate || p99 > self.cfg.p99_s {
+            let mut open = err_rate > self.cfg.error_rate;
+            if !open && n >= 100 {
+                let mut lats: Vec<f64> = self.samples.iter().map(|s| s.2).collect();
+                lats.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                let idx = ((n as f64 - 1.0) * 0.99).ceil() as usize;
+                let p99 = lats[idx.min(n - 1)];
+                open = p99 > self.cfg.p99_s;
+            }
+            if open {
                 self.open(now);
             }
         }
@@ -186,21 +190,27 @@ mod tests {
     #[test]
     fn latency_p99_opens_and_open_ignores_records() {
         let mut b = Breaker::new(cfg(), 0.0);
-        for i in 0..20 {
+        for i in 0..100 {
             b.record_success(1.0 + i as f64 * 0.01, 0.1);
         }
-        assert!(b.is_closed(1.5));
+        assert!(b.is_closed(2.5));
         b.open(5.0);
         assert_eq!(b.state(5.0), BreakerState::Open);
         b.record_success(6.0, 0.01);
         assert_eq!(b.state(6.0), BreakerState::Open);
-        let mut b2 = Breaker::new(cfg(), 0.0);
+        // Small samples (<100) with high latency do not trigger p99.
+        let mut b_small = Breaker::new(cfg(), 0.0);
         for i in 0..20 {
+            b_small.record_success(1.0 + i as f64 * 0.01, 3.0);
+        }
+        assert!(b_small.is_closed(1.5));
+        let mut b2 = Breaker::new(cfg(), 0.0);
+        for i in 0..100 {
             b2.record_success(1.0 + i as f64 * 0.01, 3.0);
         }
-        assert_eq!(b2.state(1.5), BreakerState::Open);
+        assert_eq!(b2.state(2.5), BreakerState::Open);
         // Data result while HalfOpen manages probe result.
-        let t = 1.5 + 30.0;
+        let t = 2.5 + 30.0;
         assert_eq!(b2.state(t), BreakerState::HalfOpen);
         b2.record_success(t, 0.1);
         assert_eq!(b2.state(t), BreakerState::Closed);

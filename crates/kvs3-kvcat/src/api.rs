@@ -25,10 +25,12 @@ pub fn router(state: Shared) -> Router {
         .route("/v1/ns/{ns}/snapshot", get(snapshot))
         .route("/v1/ns/{ns}/delta", get(delta))
         .route("/v1/ns/{ns}/claim", post(claim))
+        .route("/v1/ns/{ns}/claim/release", post(release_claim))
         .route("/v1/ns/{ns}/publish", post(publish))
         .route("/v1/ns/{ns}/report", post(report))
         .route("/v1/ns/{ns}/register", post(register))
         .route("/v1/instances/{id}/heartbeat", post(heartbeat))
+        .route("/v1/epoch", get(epoch_info))
         .route("/v1/admin/instances/{id}/flags", post(set_flags))
         .route("/v1/admin/epoch/bump", post(bump_epoch))
         .route("/v1/admin/ns/{ns}/retire", post(retire))
@@ -40,11 +42,30 @@ fn json_error(status: u16, code: &str, message: &str) -> Response {
     (st, Json(ErrorBody::new(code, message))).into_response()
 }
 
-fn check_auth(st: &Shared, headers: &HeaderMap) -> Result<(), Response> {
-    if let Some(tok) = &st.state.cfg.auth_token {
-        let expected = format!("Bearer {tok}");
-        let got = headers.get("authorization").and_then(|v| v.to_str().ok());
-        if got != Some(expected.as_str()) {
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+}
+
+fn check_token(expected: Option<&str>, headers: &HeaderMap) -> Result<(), Response> {
+    if let Some(tok) = expected {
+        let ok = bearer_token(headers)
+            .map(|got| constant_time_eq(got.as_bytes(), tok.as_bytes()))
+            .unwrap_or(false);
+        if !ok {
             return Err(json_error(
                 401,
                 "unauthorized",
@@ -53,6 +74,20 @@ fn check_auth(st: &Shared, headers: &HeaderMap) -> Result<(), Response> {
         }
     }
     Ok(())
+}
+
+fn check_auth(st: &Shared, headers: &HeaderMap) -> Result<(), Response> {
+    check_token(st.state.cfg.auth_token.as_deref(), headers)
+}
+
+fn check_admin_auth(st: &Shared, headers: &HeaderMap) -> Result<(), Response> {
+    let expected = st
+        .state
+        .cfg
+        .admin_token
+        .as_deref()
+        .or(st.state.cfg.auth_token.as_deref());
+    check_token(expected, headers)
 }
 
 async fn healthz() -> Json<Value> {
@@ -113,6 +148,27 @@ async fn claim(
         .state
         .claim(&ns, &req.owner, req.ttl_s, &req.keys, real_now_ms());
     Json(ClaimResponse { results }).into_response()
+}
+
+async fn release_claim(
+    State(st): State<Shared>,
+    Path(ns): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<ReleaseRequest>,
+) -> Response {
+    if let Err(r) = check_auth(&st, &headers) {
+        return r;
+    }
+    let released = st.state.release_claims(&ns, &req.owner, &req.keys);
+    Json(ReleaseResponse { released }).into_response()
+}
+
+async fn epoch_info(State(st): State<Shared>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_auth(&st, &headers) {
+        return r;
+    }
+    let epoch = st.state.epoch.load(std::sync::atomic::Ordering::SeqCst);
+    Json(EpochResponse { epoch }).into_response()
 }
 
 async fn publish(
@@ -179,7 +235,7 @@ async fn set_flags(
     headers: HeaderMap,
     Json(req): Json<FlagsRequest>,
 ) -> Response {
-    if let Err(r) = check_auth(&st, &headers) {
+    if let Err(r) = check_admin_auth(&st, &headers) {
         return r;
     }
     match crate::admin::set_instance_flags(&st.state, &id, &req) {
@@ -192,15 +248,17 @@ async fn set_flags(
 }
 
 async fn bump_epoch(State(st): State<Shared>, headers: HeaderMap) -> Response {
-    if let Err(r) = check_auth(&st, &headers) {
+    if let Err(r) = check_admin_auth(&st, &headers) {
         return r;
     }
-    let epoch = crate::admin::bump_epoch(&st.state);
-    Json(EpochResponse { epoch }).into_response()
+    match crate::admin::bump_epoch(&st.state).await {
+        Ok(epoch) => Json(EpochResponse { epoch }).into_response(),
+        Err(e) => json_error(503, "persist_failed", &e),
+    }
 }
 
 async fn retire(State(st): State<Shared>, Path(ns): Path<String>, headers: HeaderMap) -> Response {
-    if let Err(r) = check_auth(&st, &headers) {
+    if let Err(r) = check_admin_auth(&st, &headers) {
         return r;
     }
     Json(crate::admin::retire_ns(&st.state, &ns, real_now_ms())).into_response()
@@ -386,7 +444,7 @@ mod tests {
         {
             let mut map = state.namespaces.write().unwrap();
             let ns = map.get_mut("ns1").unwrap();
-            for i in 0..1300 {
+            for i in 0..8100 {
                 ns.append_delta(vec![], vec![format!("x{i}")]);
             }
         }

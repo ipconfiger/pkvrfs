@@ -29,6 +29,8 @@
         ],
         "bucket": "kv-llama31-70b",
         "credentials_file": "/etc/kvs3/creds.json",
+        "catalog_token_file": "/etc/kvs3/kvcat.token",
+        "catalog_meta_bucket": "kvcat-meta",
         "catalog_url": "http://10.10.0.10:7070",
         "startup_probe": "warn",
         "namespace": {

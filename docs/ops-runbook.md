@@ -3,7 +3,7 @@
 See docs/install-deploy.md for installation/deployment/configuration and docs/config-reference.md for field-level rules.
 The items below are operational failure modes and switches.
 
-- RB-1 RustFS down or hung: confirm breaker opened (MISS + writes skipped); use instance
+- RB-1 RustFS down or hung: breaker probe uses ListObjectsV2 on the bucket (prefix kv/, max-keys=1, 200=reachable); 5xx/timeout re-opens, 403 means IAM is missing s3:ListBucket. Confirm breaker opened (MISS + writes skipped); use instance
   flags or local /run/kvs3/disable if needed; repair RustFS; watch half-open probe
   (HEAD _ns/<ns>.json) close the breaker.
 - RB-2 Link saturation: lower read_policy.gamma or raise min_load_tokens;
@@ -24,14 +24,17 @@ Four-level switches: request-level, instance-level (read_enabled/write_enabled o
 
 ## Additional deployment-related incidents (tested)
 
-- Idle forwarded connection closes after ~10 s and causes verify_fail{reason=len}/tombstone:
+- Idle forwarded connection closes after ~10 s: pooled stale connection is retried on a fresh socket; ShortBody/Chunked/4xx/5xx are classified transient (not tombstoned). Historical verify_fail{reason=len}/tombstone incident:
   ensure relay client clears socket timeout (settimeout(None)) and engine includes stale pooled
   connection retry/clear-pool fix.
 - Prompt > ~32 chunks loses tail chunks on slow writes: ensure pending_writes/maybe_present_for_write
   fix is deployed (write-side L3/L4 sees in-flight PUT parent keys).
 - kvcat unavailable at vLLM start: startup_probe=warn allows start; logs show background init
   failed / lookup not_ready / L0 drop; requests recompute; after kvcat recovery delta/snapshot sync resumes.
-- kvcat restart re-adopts bucket objects via LIST kv/ reconcile (including previously tombstoned
-  objects); engine re-verifies xxh3 on read and re-tombstones corrupt objects.
+- kvcat restart loads persisted epoch/state then reconciles in the background (LIST kv/);
+  tombstoned objects are not re-adopted, and only 404 HEAD results are isolated/deleted.
+  absent/corrupt reports from instances are queued and verified by HEAD/GET before tombstone.
 - Port conflicts: node_exporter may occupy 9100 (use 19100 for mocks3); choose free kvcat port
-  (7070 default, 17070 in test env). Current HTTP client does not support https:// endpoints.
+  (7070 default binds 127.0.0.1; use explicit 0.0.0.0 + auth_token_file in multi-host setups).
+  kvcat requires auth_token_file (0600) unless insecure=true (tests only); engine sends
+  catalog_token_file as Bearer. Current HTTP client does not support https:// endpoints.

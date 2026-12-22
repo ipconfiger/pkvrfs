@@ -109,6 +109,9 @@ pub fn parse_object_key(object: &str) -> Result<(String, Vec<u8>, u32), KeyError
     let stem = &parts[4][..parts[4].len() - 3];
     let ok = parse_key_id(stem)?;
     let hex_hash = hex::encode(&ok.block_hash);
+    if hex_hash.len() < 4 {
+        return Err(KeyError::InvalidObjectKey(object.to_string()));
+    }
     if parts[2] != &hex_hash[0..2] || parts[3] != &hex_hash[2..4] {
         return Err(KeyError::InvalidObjectKey(object.to_string()));
     }

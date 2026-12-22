@@ -5,7 +5,7 @@ Wants=network-online.target
 
 [Service]
 EnvironmentFile=/etc/default/rustfs
-ExecStart=/usr/local/bin/rustfs /mnt
+ExecStart=/usr/local/bin/rustfs server
 LimitNOFILE=1048576
 Restart=on-failure
 

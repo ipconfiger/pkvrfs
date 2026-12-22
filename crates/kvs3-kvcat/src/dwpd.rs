@@ -261,6 +261,20 @@ pub async fn read_usage(cfg: &crate::config::Config) -> Result<f64, String> {
     }
 }
 
+pub fn statvfs_total(cfg: &crate::config::Config) -> Option<u64> {
+    let mut total = 0u64;
+    for vol in &cfg.volumes {
+        if let Some((_, t)) = statvfs_ratio(vol) {
+            total += t as u64;
+        }
+    }
+    if total > 0 {
+        Some(total)
+    } else {
+        None
+    }
+}
+
 pub fn statvfs_ratio(path: &str) -> Option<(f64, f64)> {
     use std::ffi::CString;
     let c = CString::new(path).ok()?;

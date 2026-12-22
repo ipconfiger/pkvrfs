@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 fn d_listen() -> String {
-    "0.0.0.0:7070".into()
+    "127.0.0.1:7070".into()
 }
 fn d_usage_source() -> String {
     "statvfs".into()
@@ -36,6 +36,21 @@ fn d_static_write() -> u64 {
 fn d_dwpd_budget() -> f64 {
     1.0
 }
+fn d_s3_timeout_ms() -> u64 {
+    10_000
+}
+fn d_delta_log_capacity() -> usize {
+    8_000
+}
+fn d_verify_max_queue() -> usize {
+    4_096
+}
+fn d_verify_max_attempts() -> u32 {
+    5
+}
+fn d_true() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -53,6 +68,11 @@ pub struct Config {
     pub grace_s: u64,
     pub link_bytes_per_s: u64,
     pub auth_token: Option<String>,
+    pub auth_token_file: Option<String>,
+    pub admin_token: Option<String>,
+    pub admin_token_file: Option<String>,
+    #[serde(default)]
+    pub insecure: bool,
     pub region: String,
     pub access_key: Option<String>,
     pub secret_key: Option<String>,
@@ -61,6 +81,18 @@ pub struct Config {
     pub total_bytes: Option<u64>,
     pub write_static_rate_bytes_s: u64,
     pub dwpd_budget: f64,
+    #[serde(default)]
+    pub ec_factor: Option<f64>,
+    #[serde(default = "d_s3_timeout_ms")]
+    pub s3_timeout_ms: u64,
+    #[serde(default = "d_delta_log_capacity")]
+    pub delta_log_capacity: usize,
+    #[serde(default = "d_true")]
+    pub verify_enabled: bool,
+    #[serde(default = "d_verify_max_queue")]
+    pub verify_max_queue: usize,
+    #[serde(default = "d_verify_max_attempts")]
+    pub verify_max_attempts: u32,
 }
 
 impl Default for Config {
@@ -79,6 +111,10 @@ impl Default for Config {
             grace_s: d_grace(),
             link_bytes_per_s: d_link(),
             auth_token: None,
+            auth_token_file: None,
+            admin_token: None,
+            admin_token_file: None,
+            insecure: false,
             region: d_region(),
             access_key: None,
             secret_key: None,
@@ -87,6 +123,12 @@ impl Default for Config {
             total_bytes: None,
             write_static_rate_bytes_s: d_static_write(),
             dwpd_budget: d_dwpd_budget(),
+            ec_factor: None,
+            s3_timeout_ms: d_s3_timeout_ms(),
+            delta_log_capacity: d_delta_log_capacity(),
+            verify_enabled: true,
+            verify_max_queue: d_verify_max_queue(),
+            verify_max_attempts: d_verify_max_attempts(),
         }
     }
 }
@@ -107,7 +149,35 @@ impl Config {
         })
     }
 
+    pub fn ec_factor(&self) -> f64 {
+        self.ec_factor.unwrap_or(1.25).max(1.0)
+    }
+
+    /// Load token files into memory (called by main before serving).
+    pub fn load_token_files(&mut self) -> Result<(), String> {
+        if let Some(path) = self.auth_token_file.clone() {
+            self.auth_token = Some(read_token_file(&path)?);
+        }
+        if let Some(path) = self.admin_token_file.clone() {
+            self.admin_token = Some(read_token_file(&path)?);
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), String> {
+        if !self.insecure
+            && self
+                .auth_token
+                .as_deref()
+                .map(|s| s.trim().is_empty())
+                .unwrap_or(true)
+            && self.auth_token_file.is_none()
+        {
+            return Err(
+                "auth_token or auth_token_file is required (use insecure=true only for tests)"
+                    .into(),
+            );
+        }
         if self.s3_endpoint.is_empty() {
             return Err("s3_endpoint is required".into());
         }
@@ -133,6 +203,26 @@ impl Config {
     }
 }
 
+fn read_token_file(path: &str) -> Result<String, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let st = std::fs::metadata(path).map_err(|e| format!("token file {path}: {e}"))?;
+        if !st.is_file() {
+            return Err(format!("token file {path}: not a regular file"));
+        }
+        if st.permissions().mode() & 0o777 != 0o600 {
+            return Err(format!("token file {path}: permissions must be 0600"));
+        }
+    }
+    let text = std::fs::read_to_string(path).map_err(|e| format!("token file {path}: {e}"))?;
+    let tok = text.trim().to_string();
+    if tok.is_empty() {
+        return Err(format!("token file {path}: empty token"));
+    }
+    Ok(tok)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -140,7 +230,7 @@ mod tests {
     #[test]
     fn defaults_and_validation() {
         let c = Config::default();
-        assert_eq!(c.listen, "0.0.0.0:7070");
+        assert_eq!(c.listen, "127.0.0.1:7070");
         assert_eq!(c.hw, 0.85);
         assert!((c.w_avg() - 995_700_000.0).abs() < 2_000_000.0);
         assert!(c.validate().is_err());
@@ -148,9 +238,20 @@ mod tests {
             s3_endpoint: "http://x:9000".into(),
             s3_bucket: "kv".into(),
             kvcat_meta_bucket: "meta".into(),
+            auth_token: Some("tok".into()),
             ..Default::default()
         };
         assert!(c2.validate().is_ok());
+        let insecure = Config {
+            insecure: true,
+            ..c2.clone()
+        };
+        assert!(insecure.validate().is_ok());
+        let no_tok = Config {
+            auth_token: None,
+            ..c2.clone()
+        };
+        assert!(no_tok.validate().unwrap_err().contains("auth_token"));
         assert_eq!(c2.total_capacity_bytes(), 20 * 7_680_000_000_000);
         let c3 = Config {
             total_bytes: Some(100),

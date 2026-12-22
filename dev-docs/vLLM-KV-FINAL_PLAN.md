@@ -1100,3 +1100,12 @@ warp mixed --host 10.10.0.10:9000 --bucket bench --obj.size 20MiB --get-distrib 
   - 该功能刚随 1.1.0（2026-12-18）发布，成熟度未经检验。
 - **spike 若达标**：P2 阶段可以把 kvcat 的墓碑 GC、claim 去重和容量水位换成引擎内建能力，EC 的 1.25 倍写放大也随之消失。达标标准：单客户端批量读 ≥10 GB/s，故障注入下零错误 KV，淘汰期间读不报错。kvcat 只保留存在性快照（同步查找）和带宽、写份额。
 - **spike 不达标**：维持本文主线，不受影响。
+
+## 2026-12-22 评审整改修订（覆盖上文冲突条款）
+
+- §5.2/§5.3/§5.4 失败上报规则：只有完整 200 的内容校验失败（len/ns/key/parent 之外的 xxh3/mac/len 等，但 parent 仅本地 MISS）与 404 NoSuchKey 才墓碑；截止期/取消/超时/5xx/传输错误/4xx 为瞬时或配置错误，不上报；kvcat 复核后生效。
+- §6.2 L5 规则：写令牌不足只截断当前作业，不设置永久闭源标志。
+- §drain/FINAL_PLAN:128/813：drain 等待 active_jobs==0，作业 deadline 有界；不再以 21 s 截断。
+- §lockless/FINAL_PLAN:666：默认部署改用普通桶并移除 30 天 ILM；claim 失败默认不写（allow_unclaimed_writes=false）；claim 支持 release 与 TTL 覆盖作业。
+- §配置：catalog_token_file、catalog_meta_bucket、allow_unclaimed_writes 为新增字段；https 配置在解析期拒绝；kvcat auth_token_file/admin_token_file 必配（insecure 仅测试）。
+- 零拷贝：本轮落地 PUT 槽位切片直发与 GET body 预分配；GET 响应头预校验→直写槽位→流式 xxh3、二进制快照、批量 FFI 为后续项。

@@ -9,15 +9,15 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 
 _BUCKET_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$")
-_ENDPOINT_RE = re.compile(r"^https?://[^/\s]+$")
-_CATALOG_RE = re.compile(r"^https?://[^/\s]+:\d+$")
+_ENDPOINT_RE = re.compile(r"^http://[^/\s]+$")
+_CATALOG_RE = re.compile(r"^http://[^/\s]+:\d+$")
 _HEX16_RE = re.compile(r"^[0-9a-fA-F]{16}$")
 
 _TOP_KEYS = {
     "type", "module_path", "locality", "access_mode", "enable_kv_events",
     "backpressure", "endpoints", "bucket", "region", "credentials_file",
     "catalog_url", "startup_probe", "namespace", "io", "breaker",
-    "read_policy", "write_policy",
+    "read_policy", "write_policy", "catalog_token_file", "catalog_meta_bucket",
 }
 _BP_KEYS = {"backpressure_cls", "policy_cls", "high_water_s", "low_water_s", "failure_threshold"}
 _NS_KEYS = {"model_fp", "hash_algo", "weights_epoch", "tenant_partition"}
@@ -206,6 +206,8 @@ class TierConfig:
     credentials_file: Optional[str]
     catalog_url: str
     startup_probe: str
+    catalog_token_file: Optional[str]
+    catalog_meta_bucket: str
     namespace: NamespaceConfig
     io: IoConfig
     breaker: BreakerConfig
@@ -243,6 +245,8 @@ class TierConfig:
             "credentials_file": self.credentials_file,
             "catalog_url": self.catalog_url,
             "startup_probe": self.startup_probe,
+            "catalog_token_file": self.catalog_token_file,
+            "catalog_meta_bucket": self.catalog_meta_bucket,
             "namespace": {
                 "model_fp": self.namespace.model_fp,
                 "hash_algo": self.namespace.hash_algo,
@@ -363,6 +367,15 @@ class TierConfig:
         startup_probe = cfg.get("startup_probe", "warn")
         if startup_probe not in ("warn", "fail"):
             _fail("startup_probe", "must be warn or fail", startup_probe)
+        catalog_token_file = cfg.get("catalog_token_file")
+        if catalog_token_file is not None:
+            if not isinstance(catalog_token_file, str) or not catalog_token_file:
+                _fail("catalog_token_file", "must be a non-empty string or null", catalog_token_file)
+            if check_credentials_file:
+                _validate_secret_file(catalog_token_file, "catalog_token_file")
+        catalog_meta_bucket = cfg.get("catalog_meta_bucket", "kvcat-meta")
+        if not isinstance(catalog_meta_bucket, str) or not _BUCKET_RE.match(catalog_meta_bucket):
+            _fail("catalog_meta_bucket", "invalid S3 bucket name", catalog_meta_bucket)
 
         # namespace
         ns_raw = _check_unknown(cfg.get("namespace"), _NS_KEYS, "namespace")
@@ -475,9 +488,24 @@ class TierConfig:
             backpressure=bp, endpoints=list(endpoints), bucket=bucket,
             region=region, credentials_file=credentials_file,
             catalog_url=catalog_url, startup_probe=startup_probe,
+            catalog_token_file=catalog_token_file,
+            catalog_meta_bucket=catalog_meta_bucket,
             namespace=ns, io=io, breaker=breaker,
             read_policy=read_policy, write_policy=write_policy,
         )
+
+
+def _validate_secret_file(path: str, label: str) -> None:
+    try:
+        st = os.stat(path)
+    except OSError as exc:
+        raise ConfigError(f"{label}: cannot stat {path!r}: {exc}") from exc
+    if not stat.S_ISREG(st.st_mode):
+        _fail(label, "must be a regular file", path)
+    if stat.S_IMODE(st.st_mode) != 0o600:
+        _fail(label, "permissions must be 0600", oct(st.st_mode & 0o777))
+    if st.st_uid != os.getuid():
+        _fail(label, "must be owned by the running user", st.st_uid)
 
 
 def _validate_credentials_file(path: str) -> None:

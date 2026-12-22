@@ -15,14 +15,16 @@ pub struct KvcatClient {
     client: HttpClient,
     base: String,
     pub timeout_ms: u64,
+    token: Option<String>,
 }
 
 impl KvcatClient {
-    pub fn new(base_url: &str) -> Self {
+    pub fn new(base_url: &str, token: Option<String>) -> Self {
         Self {
             client: HttpClient::default(),
             base: base_url.trim_end_matches('/').to_string(),
             timeout_ms: 200,
+            token,
         }
     }
 
@@ -34,6 +36,9 @@ impl KvcatClient {
     ) -> Result<(u16, Vec<u8>), String> {
         let url = format!("{}{}", self.base, path);
         let mut headers: BTreeMap<String, String> = BTreeMap::new();
+        if let Some(tok) = &self.token {
+            headers.insert("authorization".into(), format!("Bearer {tok}"));
+        }
         let data = match body {
             Some(v) => {
                 headers.insert("content-type".into(), "application/json".into());
@@ -99,6 +104,26 @@ impl KvcatClient {
             return Err(format!("claim status {status}"));
         }
         Ok(resp.results)
+    }
+
+    pub async fn release(&self, ns: &str, owner: &str, keys: &[String]) -> Result<u64, String> {
+        let body = json!({"owner": owner, "keys": keys});
+        let (status, resp): (u16, ReleaseResponse) = self
+            .request_json("POST", &format!("/v1/ns/{ns}/claim/release"), Some(&body))
+            .await?;
+        if status != 200 {
+            return Err(format!("release status {status}"));
+        }
+        Ok(resp.released)
+    }
+
+    pub async fn epoch(&self) -> Result<u64, String> {
+        let (status, resp): (u16, EpochResponse) =
+            self.request_json("GET", "/v1/epoch", None).await?;
+        if status != 200 {
+            return Err(format!("epoch status {status}"));
+        }
+        Ok(resp.epoch)
     }
 
     pub async fn publish(&self, ns: &str, owner: &str, objs: &[ObjMeta]) -> Result<(), String> {
@@ -181,56 +206,56 @@ mod tests {
     #[tokio::test]
     async fn snapshot_and_errors() {
         let url = one_shot(r#"{"ns":"n","seq":1,"keys":0,"filter":null}"#, "200 OK").await;
-        let c = KvcatClient::new(&url);
+        let c = KvcatClient::new(&url, None);
         let snap = c.snapshot("n").await.unwrap();
         assert_eq!(snap.seq, 1);
         let url = one_shot(r#"{"error":"x","message":"y"}"#, "404 Not Found").await;
-        let c = KvcatClient::new(&url);
+        let c = KvcatClient::new(&url, None);
         assert!(c.snapshot("n").await.is_err());
         // Connection refused yields error.
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         drop(l);
-        let c = KvcatClient::new(&format!("http://{addr}"));
+        let c = KvcatClient::new(&format!("http://{addr}"), None);
         assert!(c.snapshot("n").await.is_err());
     }
 
     #[tokio::test]
     async fn delta_410_and_200() {
         let url = one_shot(r#"{"error":"too_far_behind","oldest_seq":5}"#, "410 Gone").await;
-        let c = KvcatClient::new(&url);
+        let c = KvcatClient::new(&url, None);
         match c.delta("n", 0).await.unwrap() {
             DeltaResult::TooFarBehind(t) => assert_eq!(t.oldest_seq, 5),
             _ => panic!("expected 410"),
         }
         let url = one_shot(r#"{"seq":3,"adds":[],"removes":[]}"#, "200 OK").await;
-        let c = KvcatClient::new(&url);
+        let c = KvcatClient::new(&url, None);
         match c.delta("n", 0).await.unwrap() {
             DeltaResult::Delta(d) => assert_eq!(d.seq, 3),
             _ => panic!("expected delta"),
         }
         let url = one_shot(r#"{}"#, "500 Error").await;
-        let c = KvcatClient::new(&url);
+        let c = KvcatClient::new(&url, None);
         assert!(c.delta("n", 0).await.is_err());
     }
 
     #[tokio::test]
     async fn claim_publish_report_register_heartbeat() {
         let url = one_shot(r#"{"results":["granted"]}"#, "200 OK").await;
-        let c = KvcatClient::new(&url);
+        let c = KvcatClient::new(&url, None);
         assert_eq!(
             c.claim("n", "i", 60, &["k".into()]).await.unwrap(),
             vec!["granted".to_string()]
         );
         let url = one_shot(r#"{"published":1,"skipped":0}"#, "200 OK").await;
-        let c = KvcatClient::new(&url);
+        let c = KvcatClient::new(&url, None);
         c.publish("n", "i", &[]).await.unwrap();
         let url = one_shot(r#"{"frontier_counts":[{"key":"k","count":2}]}"#, "200 OK").await;
-        let c = KvcatClient::new(&url);
+        let c = KvcatClient::new(&url, None);
         let r = c.report("n", &ReportRequest::default()).await.unwrap();
         assert_eq!(r.frontier_counts[0].count, 2);
         let url = one_shot(r#"{"status":"ok"}"#, "200 OK").await;
-        let c = KvcatClient::new(&url);
+        let c = KvcatClient::new(&url, None);
         let (status, r) = c.register("n", "i", &json!({})).await.unwrap();
         assert_eq!((status, r.status.as_str()), (200, "ok"));
         let url = one_shot(
@@ -238,12 +263,12 @@ mod tests {
             "409 Conflict",
         )
         .await;
-        let c = KvcatClient::new(&url);
+        let c = KvcatClient::new(&url, None);
         let (status, r) = c.register("n", "i", &json!({})).await.unwrap();
         assert_eq!((status, r.fields), (409, vec!["model_fp".to_string()]));
         let hb = r#"{"read_grant_bytes_per_s":1.0,"write_grant_bytes_per_s":2.0,"read_enabled":true,"write_enabled":true,"epoch":2,"epoch_ok":false,"share_ttl_s":5}"#;
         let url = one_shot(hb, "200 OK").await;
-        let c = KvcatClient::new(&url);
+        let c = KvcatClient::new(&url, None);
         let r = c
             .heartbeat("i", &HeartbeatRequest::default())
             .await
@@ -251,16 +276,16 @@ mod tests {
         assert_eq!(r.epoch, 2);
         assert!(!r.epoch_ok);
         let url = one_shot(r#"{}"#, "500 Error").await;
-        let c = KvcatClient::new(&url);
+        let c = KvcatClient::new(&url, None);
         assert!(c.claim("n", "i", 60, &[]).await.is_err());
         let url = one_shot(r#"{}"#, "500 Error").await;
-        let c = KvcatClient::new(&url);
+        let c = KvcatClient::new(&url, None);
         assert!(c.publish("n", "i", &[]).await.is_err());
         let url = one_shot(r#"{}"#, "500 Error").await;
-        let c = KvcatClient::new(&url);
+        let c = KvcatClient::new(&url, None);
         assert!(c.report("n", &ReportRequest::default()).await.is_err());
         let url = one_shot(r#"{}"#, "500 Error").await;
-        let c = KvcatClient::new(&url);
+        let c = KvcatClient::new(&url, None);
         assert!(c
             .heartbeat("i", &HeartbeatRequest::default())
             .await

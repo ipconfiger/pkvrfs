@@ -23,7 +23,7 @@ impl fmt::Display for SlotError {
 
 /// Raw view into the primary KV shared region. All unsafe pointer access in the
 /// engine goes through this type.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct SlotRegion {
     base: *mut u8,
     rows: usize,

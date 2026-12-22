@@ -66,7 +66,9 @@
 | bucket | string / 必填 | S3 桶名，正则 ^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$ |
 | region | string / us-east-1 | 非空字符串 |
 | credentials_file | string 或 null / 无默认（模板必填） | 指向 JSON 凭据文件；可配置为 null 并改用 AWS 环境变量；见第 5 节 |
-| catalog_url | string / 必填 | kvcat 地址，形如 http(s)://host:port，不能带尾部斜杠 |
+| catalog_url | string / 必填 | kvcat 地址，仅支持 http://host:port，不能带尾部斜杠（https 在配置校验期拒绝） |
+| catalog_token_file | string 或 null / null | kvcat data token 文件；普通文件、权限 0600、属主为运行用户 |
+| catalog_meta_bucket | string / kvcat-meta | kvcat 元数据桶（快照/epoch 文件/state 持久化），须与 kvcat 的 kvcat_meta_bucket 一致 |
 | startup_probe | string / warn | warn：启动探测失败仅告警并重试后台初始化；fail：启动探测失败使构造失败 |
 | namespace | object / 必填 | 见 2.3 |
 | io | object / {} | 缺省字段用默认值，未知键拒绝；见 2.4 |
@@ -143,6 +145,7 @@
 | prefix_closed | true | bool；前缀链闭包（父块缺失则停止后续写入） |
 | static_rate_bytes_s | 125000000 | >= 1；写令牌桶静态速率 |
 | max_pending_bytes | 8589934592 | >= 0；全局在途写字节上限（约 8 GiB） |
+| allow_unclaimed_writes | false | claim 不可用/超时是否允许本地判重后写入；默认 false（避免 lockless 并发写） |
 
 ## 3. 完整最小配置示例（请替换尖括号占位）
 
@@ -252,7 +255,15 @@ io.threads=4；benchmark 期间另有 deadline_floor_ms=30000、deadline_cap_ms=
 | ew | 0.92 | 紧急水位（停写阈值） |
 | grace_s | 60 | 删除宽限（秒） |
 | link_bytes_per_s | 11500000000 | 共享读链路容量（max-min 总容量） |
-| auth_token | null | 可选文档/管理 token |
+| auth_token | null | 数据面 Bearer token（旧字段；推荐用 auth_token_file） |
+| auth_token_file | null | 数据面 token 文件（0600），与 admin_token_file 分离 |
+| admin_token_file | null | 管理接口 token 文件（0600）；未配置时复用数据 token |
+| insecure | false | 仅测试使用；true 时才允许不配置 token 启动 kvcat |
+| ec_factor | 1.25 | GC 物理字节/逻辑字节换算系数 |
+| s3_timeout_ms | 10000 | kvcat S3 调用（删除/校验/持久化）超时 |
+| verify_enabled | true | absent/corrupt 报告先经 HEAD/GET 复核再墓碑 |
+| verify_max_queue / verify_max_attempts | 4096 / 5 | 复核队列上限与重试次数 |
+| delta_log_capacity | 8000 | 增量日志条数上限 |
 | region | us-east-1 | SigV4 region |
 | access_key | null | 可选；缺省读取环境变量 AWS_ACCESS_KEY_ID |
 | secret_key | null | 可选；缺省读取环境变量 AWS_SECRET_ACCESS_KEY |

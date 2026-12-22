@@ -67,6 +67,9 @@ class FakeKvcat:
                                "filter": None, "built_at_ms": 0}
                         self._send(200, res)
                         return
+                    if path == "/v1/epoch":
+                        self._send(200, {"epoch": fake.epoch})
+                        return
                     if path.endswith("/delta"):
                         q = parse_qs(u.query)
                         since = int(q.get("since", ["0"])[0])
