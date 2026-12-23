@@ -19,6 +19,24 @@ use crate::shares::{jain, read_demand_shares, weighted_max_min};
 pub const SHARE_TTL_MS: u64 = 5000;
 pub const HEARTBEAT_ACTIVE_MS: u64 = 5000;
 pub const FRONTIER_TTL_MS: u64 = 6 * 3600 * 1000;
+/// Exponential backoff for retrying failed S3 deletes of tombstones.
+pub const GC_RETRY_BASE_MS: u64 = 5_000;
+pub const GC_RETRY_MAX_MS: u64 = 300_000;
+pub const GC_RETRY_MAX_FAILURES: u32 = 10;
+
+/// Deterministic exponential backoff delay for the nth failed delete.
+pub fn gc_retry_delay_ms(failures: u32) -> u64 {
+    let exp = failures.saturating_sub(1).min(20);
+    GC_RETRY_BASE_MS
+        .saturating_mul(1u64 << exp)
+        .min(GC_RETRY_MAX_MS)
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GcRetryState {
+    pub failures: u32,
+    pub next_at_ms: u64,
+}
 
 fn d_true() -> bool {
     true
@@ -137,6 +155,17 @@ pub struct NsState {
     pub log_capacity: usize,
     #[serde(default)]
     pub last_active_ms: u64,
+    /// Per-key GC delete failure counters / next retry time (derived, not persisted).
+    #[serde(skip)]
+    pub gc_retry: HashMap<String, GcRetryState>,
+    /// Due retry schedule for keys in backoff (sorted by next_at_ms, key).
+    #[serde(skip)]
+    pub gc_retry_due: BTreeSet<(u64, String)>,
+    /// Monotonic generation bumped whenever descriptor-only metadata changes
+    /// (first descriptor write / none_hash_fp fill). Not persisted itself;
+    /// state persistence compares it with the last persisted baseline.
+    #[serde(skip)]
+    pub meta_dirty_gen: u64,
 }
 
 impl Default for NsState {
@@ -163,6 +192,9 @@ impl Default for NsState {
             tomb_bytes: 0,
             log_capacity: 8000,
             last_active_ms: 0,
+            gc_retry: HashMap::new(),
+            gc_retry_due: BTreeSet::new(),
+            meta_dirty_gen: 0,
         }
     }
 }
@@ -208,6 +240,8 @@ impl NsState {
         self.present_keys.clear();
         self.leaf_index.clear();
         self.due_index.clear();
+        self.gc_retry.clear();
+        self.gc_retry_due.clear();
         self.present_count = 0;
         self.tomb_count = 0;
         self.present_bytes = 0;
@@ -346,8 +380,85 @@ impl NsState {
         }
     }
 
+    /// Drop GC retry / poison bookkeeping for a key that was purged or
+    /// re-published (recovery path for isolated keys).
+    pub fn gc_clear_retry(&mut self, key: &str) {
+        if let Some(prev) = self.gc_retry.remove(key) {
+            if prev.next_at_ms > 0 {
+                self.gc_retry_due
+                    .remove(&(prev.next_at_ms, key.to_string()));
+            }
+        }
+    }
+
+    /// Record a failed physical delete for a tombstone. The key is rescheduled
+    /// into the future with exponential backoff (updating both due_index and
+    /// ObjState::Tomb.at_ms), or isolated after GC_RETRY_MAX_FAILURES.
+    /// Returns true when the key has just been poisoned/isolated.
+    pub fn gc_record_delete_failure(&mut self, key: &str, now_ms: u64) -> bool {
+        let Some(ObjState::Tomb { at_ms: old_at }) = self.objs.get(key).map(|o| o.state.clone())
+        else {
+            self.gc_clear_retry(key);
+            return false;
+        };
+        let prev = self.gc_retry.get(key).copied();
+        let failures = prev.map(|r| r.failures).unwrap_or(0).saturating_add(1);
+        if let Some(p) = prev {
+            if p.next_at_ms > 0 {
+                self.gc_retry_due.remove(&(p.next_at_ms, key.to_string()));
+            }
+        }
+        if failures >= GC_RETRY_MAX_FAILURES {
+            // Isolate: remove from both indexes but keep the tombstone and
+            // its failure count so republish/purge can recover it.
+            self.due_index.remove(&(old_at, key.to_string()));
+            self.gc_retry.insert(
+                key.to_string(),
+                GcRetryState {
+                    failures,
+                    next_at_ms: 0,
+                },
+            );
+            return true;
+        }
+        let new_at = now_ms.saturating_add(gc_retry_delay_ms(failures));
+        self.due_index.remove(&(old_at, key.to_string()));
+        if let Some(o) = self.objs.get_mut(key) {
+            if let ObjState::Tomb { at_ms } = &mut o.state {
+                *at_ms = new_at;
+            }
+        }
+        self.due_index.insert((new_at, key.to_string()));
+        self.gc_retry_due.insert((new_at, key.to_string()));
+        self.gc_retry.insert(
+            key.to_string(),
+            GcRetryState {
+                failures,
+                next_at_ms: new_at,
+            },
+        );
+        false
+    }
+
+    /// Keep retry bookkeeping in sync when a tombstone's at_ms moves (report
+    /// access during grace updated it already in due_index).
+    pub fn gc_sync_retry_at(&mut self, key: &str, old_at: u64, new_at: u64) {
+        let Some(prev) = self.gc_retry.get(key).copied() else {
+            return;
+        };
+        if prev.failures >= GC_RETRY_MAX_FAILURES || prev.next_at_ms != old_at {
+            return;
+        }
+        self.gc_retry_due.remove(&(old_at, key.to_string()));
+        self.gc_retry_due.insert((new_at, key.to_string()));
+        if let Some(r) = self.gc_retry.get_mut(key) {
+            r.next_at_ms = new_at;
+        }
+    }
+
     /// Apply a tombstone without emitting a delta; returns the object length.
     pub fn apply_tombstone(&mut self, key: &str, now_ms: u64) -> Option<u32> {
+        self.gc_clear_retry(key);
         let (parent, len) = {
             let obj = self.objs.get(key)?;
             if !matches!(obj.state, ObjState::Present) {
@@ -394,6 +505,7 @@ impl NsState {
     }
 
     pub fn purge(&mut self, key: &str) -> bool {
+        self.gc_clear_retry(key);
         let Some(obj) = self.objs.remove(key) else {
             return false;
         };
@@ -431,6 +543,7 @@ impl NsState {
         if self.objs.contains_key(key) {
             return false;
         }
+        self.gc_clear_retry(key);
         self.objs.insert(
             key.to_string(),
             Obj {
@@ -453,6 +566,7 @@ impl NsState {
     }
 
     pub fn insert_present(&mut self, key: &str, meta: &ObjMeta, now_ms: u64, t_store: u64) -> bool {
+        self.gc_clear_retry(key);
         let existing = self.objs.get(key).cloned();
         let class = Class::parse(&meta.class);
         let parent = if meta.parent.is_empty() {
@@ -607,6 +721,14 @@ pub struct Metrics {
     pub namespaces: AtomicU64,
     pub foreign_partitions_detected: AtomicU64,
     pub usage_drop_stall_total: AtomicU64,
+    pub gc_due_backlog: AtomicU64,
+    pub gc_delete_batches_total: AtomicU64,
+    pub gc_delete_batch_errors_total: AtomicU64,
+    pub gc_delete_key_errors_total: AtomicU64,
+    pub gc_delete_errors_total: AtomicU64,
+    pub gc_purged_total: AtomicU64,
+    pub gc_poisoned_total: AtomicU64,
+    pub gc_delete_seconds: Mutex<Vec<f64>>,
 }
 
 impl Metrics {
@@ -744,6 +866,48 @@ impl Metrics {
             "counter",
             self.usage_drop_stall_total.load(Ordering::Relaxed) as f64,
         );
+        add(
+            &mut out,
+            "gc_due_backlog",
+            "gauge",
+            self.gc_due_backlog.load(Ordering::Relaxed) as f64,
+        );
+        add(
+            &mut out,
+            "gc_delete_batches_total",
+            "counter",
+            self.gc_delete_batches_total.load(Ordering::Relaxed) as f64,
+        );
+        add(
+            &mut out,
+            "gc_delete_batch_errors_total",
+            "counter",
+            self.gc_delete_batch_errors_total.load(Ordering::Relaxed) as f64,
+        );
+        add(
+            &mut out,
+            "gc_delete_key_errors_total",
+            "counter",
+            self.gc_delete_key_errors_total.load(Ordering::Relaxed) as f64,
+        );
+        add(
+            &mut out,
+            "gc_delete_errors_total",
+            "counter",
+            self.gc_delete_errors_total.load(Ordering::Relaxed) as f64,
+        );
+        add(
+            &mut out,
+            "gc_purged_total",
+            "counter",
+            self.gc_purged_total.load(Ordering::Relaxed) as f64,
+        );
+        add(
+            &mut out,
+            "gc_poisoned_total",
+            "counter",
+            self.gc_poisoned_total.load(Ordering::Relaxed) as f64,
+        );
         {
             let v = self.snapshot_build_seconds.lock().unwrap();
             out.push_str("# TYPE kvs3_kvcat_snapshot_build_seconds histogram\n");
@@ -762,6 +926,15 @@ impl Metrics {
             out.push_str(&format!("kvs3_kvcat_reconcile_seconds_count {}\n", v.len()));
             out.push_str(&format!(
                 "kvs3_kvcat_reconcile_seconds_sum {}\n",
+                v.iter().sum::<f64>()
+            ));
+        }
+        {
+            let v = self.gc_delete_seconds.lock().unwrap();
+            out.push_str("# TYPE kvs3_kvcat_gc_delete_seconds histogram\n");
+            out.push_str(&format!("kvs3_kvcat_gc_delete_seconds_count {}\n", v.len()));
+            out.push_str(&format!(
+                "kvs3_kvcat_gc_delete_seconds_sum {}\n",
                 v.iter().sum::<f64>()
             ));
         }
@@ -810,6 +983,8 @@ pub struct KvcatState {
     pub last_usage: Mutex<Option<f64>>,
     /// Last seq successfully written to state-latest / snap-latest per ns.
     pub persisted_state_seq: Mutex<HashMap<String, u64>>,
+    /// Descriptor dirty generation captured by the last successful state put.
+    pub persisted_state_dirty_gen: Mutex<HashMap<String, u64>>,
     pub persisted_snapshot_seq: Mutex<HashMap<String, u64>>,
 }
 
@@ -851,6 +1026,7 @@ impl KvcatState {
             trash_pending: Mutex::new(VecDeque::new()),
             last_usage: Mutex::new(None),
             persisted_state_seq: Mutex::new(HashMap::new()),
+            persisted_state_dirty_gen: Mutex::new(HashMap::new()),
             persisted_snapshot_seq: Mutex::new(HashMap::new()),
         }
     }
@@ -1123,8 +1299,23 @@ impl KvcatState {
         self.persisted_state_seq.lock().unwrap().get(ns).copied()
     }
 
+    pub fn persisted_state_dirty_gen(&self, ns: &str) -> Option<u64> {
+        self.persisted_state_dirty_gen
+            .lock()
+            .unwrap()
+            .get(ns)
+            .copied()
+    }
+
     pub fn persisted_snapshot_seq(&self, ns: &str) -> Option<u64> {
         self.persisted_snapshot_seq.lock().unwrap().get(ns).copied()
+    }
+
+    /// True when state-latest on disk matches both the current seq and the
+    /// current descriptor dirty generation for `ns`.
+    pub fn state_persisted_matches(&self, ns: &str, seq: u64, dirty_gen: u64) -> bool {
+        self.persisted_state_seq(ns) == Some(seq)
+            && self.persisted_state_dirty_gen(ns) == Some(dirty_gen)
     }
 
     pub fn mark_state_persisted(&self, ns: &str, seq: u64) {
@@ -1132,6 +1323,17 @@ impl KvcatState {
             .lock()
             .unwrap()
             .insert(ns.to_string(), seq);
+    }
+
+    /// Record the (seq, descriptor dirty generation) snapshot that was
+    /// successfully written. New dirty markers that arrived while the PUT was
+    /// in flight have a larger generation, so they remain dirty.
+    pub fn mark_state_persisted_with_generation(&self, ns: &str, seq: u64, dirty_gen: u64) {
+        self.mark_state_persisted(ns, seq);
+        self.persisted_state_dirty_gen
+            .lock()
+            .unwrap()
+            .insert(ns.to_string(), dirty_gen);
     }
 
     pub fn mark_snapshot_persisted(&self, ns: &str, seq: u64) {
@@ -1142,8 +1344,10 @@ impl KvcatState {
     }
 
     /// After loading a persisted namespace, record both files as up to date.
+    /// The loaded state has descriptor dirty generation 0 (nothing written
+    /// since load), so mark that baseline clean as well.
     pub fn mark_loaded_persisted(&self, ns: &str, seq: u64) {
-        self.mark_state_persisted(ns, seq);
+        self.mark_state_persisted_with_generation(ns, seq, 0);
         self.mark_snapshot_persisted(ns, seq);
     }
 
@@ -1152,6 +1356,7 @@ impl KvcatState {
         self.snapshot_caches.lock().unwrap().remove(ns);
         self.snapshot_build_locks.lock().unwrap().remove(ns);
         self.persisted_state_seq.lock().unwrap().remove(ns);
+        self.persisted_state_dirty_gen.lock().unwrap().remove(ns);
         self.persisted_snapshot_seq.lock().unwrap().remove(ns);
     }
 
@@ -1166,15 +1371,33 @@ impl KvcatState {
                 oldest_seq: oldest,
             });
         }
+        let max_keys = self.cfg.delta_resync_max_keys;
         let mut final_state: HashMap<String, Option<ObjMeta>> = HashMap::new();
         // Entries are appended in increasing seq order; binary-search the first
         // delta with seq > since instead of scanning the whole retained log.
         let start = st.log.partition_point(|d| d.seq <= since);
         for d in st.log.iter().skip(start) {
             for r in &d.removes {
+                if max_keys > 0 && final_state.len() >= max_keys && !final_state.contains_key(r) {
+                    // Bail out before merging/serializing an oversized delta:
+                    // the engine treats 410 as a signal to reload the snapshot.
+                    return Err(TooFarBehind {
+                        error: "too_far_behind".to_string(),
+                        oldest_seq: oldest,
+                    });
+                }
                 final_state.insert(r.clone(), None);
             }
             for a in &d.adds {
+                if max_keys > 0
+                    && final_state.len() >= max_keys
+                    && !final_state.contains_key(&a.key)
+                {
+                    return Err(TooFarBehind {
+                        error: "too_far_behind".to_string(),
+                        oldest_seq: oldest,
+                    });
+                }
                 final_state.insert(a.key.clone(), Some(a.clone()));
             }
         }
@@ -1282,6 +1505,11 @@ impl KvcatState {
             for key in &req.access {
                 let mut old_leaf: Option<LeafKey> = None;
                 let mut tomb_update: Option<(u64, u64)> = None;
+                let poisoned = st
+                    .gc_retry
+                    .get(key)
+                    .map(|r| r.failures >= GC_RETRY_MAX_FAILURES)
+                    .unwrap_or(false);
                 if let Some(o) = st.objs.get_mut(key) {
                     if matches!(o.state, ObjState::Present) {
                         old_leaf = Some((o.class.order(), o.t_access, key.clone()));
@@ -1289,8 +1517,9 @@ impl KvcatState {
                     o.t_access = now_ms;
                     o.hits = o.hits.saturating_add(1);
                     if let ObjState::Tomb { at_ms } = o.state {
-                        // An access during the grace period postpones deletion.
-                        if now_ms >= at_ms && now_ms - at_ms < grace_ms {
+                        // An access during the grace period postpones deletion;
+                        // poisoned keys stay isolated until they are re-published.
+                        if !poisoned && now_ms >= at_ms && now_ms - at_ms < grace_ms {
                             o.state = ObjState::Tomb { at_ms: now_ms };
                             tomb_update = Some((at_ms, now_ms));
                         }
@@ -1307,6 +1536,7 @@ impl KvcatState {
                 if let Some((old_at, new_at)) = tomb_update {
                     st.due_index.remove(&(old_at, key.clone()));
                     st.due_index.insert((new_at, key.clone()));
+                    st.gc_sync_retry_at(key, old_at, new_at);
                 }
             }
             let mut to_remove: Vec<String> = Vec::new();
@@ -1411,9 +1641,11 @@ impl KvcatState {
                 };
             }
         }
-        match &mut st.descriptor {
+        let mut descriptor_dirty = false;
+        let resp = match &mut st.descriptor {
             None => {
                 st.descriptor = Some(descriptor.clone());
+                descriptor_dirty = true;
                 RegisterResponse {
                     status: "ok".into(),
                     fields: vec![],
@@ -1435,8 +1667,8 @@ impl KvcatState {
                 if let Some(new_map) = descriptor.fields.as_object() {
                     if let Some(v) = new_map.get("none_hash_fp") {
                         if let Some(s) = v.as_str() {
-                            if !s.is_empty() {
-                                existing.fill_none_hash(s);
+                            if !s.is_empty() && existing.fill_none_hash(s) {
+                                descriptor_dirty = true;
                             }
                         }
                     }
@@ -1446,7 +1678,11 @@ impl KvcatState {
                     fields: vec![],
                 }
             }
+        };
+        if descriptor_dirty {
+            st.meta_dirty_gen = st.meta_dirty_gen.saturating_add(1);
         }
+        resp
     }
 
     pub fn heartbeat(&self, id: &str, req: &HeartbeatRequest, now_ms: u64) -> HeartbeatResponse {
@@ -1943,6 +2179,89 @@ mod tests {
         assert!(s.delta("n", seq_now).unwrap().adds.is_empty());
     }
 
+    fn state_with_delta_limit(limit: usize) -> KvcatState {
+        let cfg = Config {
+            s3_endpoint: "http://127.0.0.1:9100".into(),
+            s3_bucket: "kv".into(),
+            kvcat_meta_bucket: "meta".into(),
+            delta_resync_max_keys: limit,
+            ..Default::default()
+        };
+        KvcatState::new(cfg, None)
+    }
+
+    #[test]
+    fn delta_resync_max_keys_guard() {
+        assert_eq!(Config::default().delta_resync_max_keys, 100_000);
+        assert_eq!(state().cfg.delta_resync_max_keys, 100_000);
+
+        // Merged adds above the limit return 410 too_far_behind.
+        let s = state_with_delta_limit(5);
+        let keys: Vec<String> = (0..6).map(|i| format!("k{i}")).collect();
+        s.claim("n", "i", 60, &keys, 0);
+        let metas: Vec<ObjMeta> = keys.iter().map(|k| meta(k, "-")).collect();
+        assert_eq!(s.publish("n", "i", &metas, 100).0, 6);
+        let err = s.delta("n", 0).unwrap_err();
+        assert_eq!(err.error, "too_far_behind");
+        assert!(err.oldest_seq > 0);
+
+        // Exactly at the limit still returns the merged delta.
+        let s2 = state_with_delta_limit(5);
+        let keys2: Vec<String> = (0..5).map(|i| format!("k{i}")).collect();
+        s2.claim("n", "i", 60, &keys2, 0);
+        let metas2: Vec<ObjMeta> = keys2.iter().map(|k| meta(k, "-")).collect();
+        assert_eq!(s2.publish("n", "i", &metas2, 100).0, 5);
+        let d = s2.delta("n", 0).unwrap();
+        assert_eq!(d.adds.len(), 5);
+        assert!(d.removes.is_empty());
+
+        // A single giant retire delta bails out while merging removes rather
+        // than building the full final_state first.
+        let s3 = state_with_delta_limit(100);
+        s3.ensure_ns("n");
+        {
+            let mut map = s3.namespaces.write().unwrap();
+            let st = map.get_mut("n").unwrap();
+            let removes: Vec<String> = (0..1000).map(|i| format!("k{i}")).collect();
+            st.append_delta(vec![], removes);
+        }
+        let err = s3.delta("n", 0).unwrap_err();
+        assert_eq!(err.error, "too_far_behind");
+
+        // Retire producing one oversized removes delta is rejected...
+        let s4 = state_with_delta_limit(5);
+        let keys4: Vec<String> = (0..6).map(|i| format!("k{i}")).collect();
+        s4.claim("n", "i", 60, &keys4, 0);
+        let metas4: Vec<ObjMeta> = keys4.iter().map(|k| meta(k, "-")).collect();
+        s4.publish("n", "i", &metas4, 100);
+        assert_eq!(s4.retire("n", 200), 6);
+        let err = s4.delta("n", 6).unwrap_err();
+        assert_eq!(err.error, "too_far_behind");
+        // ...while a per-key delta without removals still works at seq 0..6? The
+        // partial path (since=7) is empty and succeeds.
+        assert!(s4.delta("n", 7).unwrap().removes.is_empty());
+
+        // Small retire delta below the limit is returned normally.
+        let s5 = state_with_delta_limit(5);
+        let keys5: Vec<String> = (0..4).map(|i| format!("k{i}")).collect();
+        s5.claim("n", "i", 60, &keys5, 0);
+        let metas5: Vec<ObjMeta> = keys5.iter().map(|k| meta(k, "-")).collect();
+        s5.publish("n", "i", &metas5, 100);
+        assert_eq!(s5.retire("n", 200), 4);
+        let d5 = s5.delta("n", 4).unwrap();
+        assert_eq!(d5.removes.len(), 4);
+
+        // delta_resync_max_keys = 0 disables the guard.
+        let s6 = state_with_delta_limit(0);
+        let keys6: Vec<String> = (0..20).map(|i| format!("k{i}")).collect();
+        s6.claim("n", "i", 60, &keys6, 0);
+        let metas6: Vec<ObjMeta> = keys6.iter().map(|k| meta(k, "-")).collect();
+        s6.publish("n", "i", &metas6, 100);
+        assert_eq!(s6.retire("n", 200), 20);
+        let d6 = s6.delta("n", 0).unwrap();
+        assert_eq!(d6.removes.len(), 20);
+    }
+
     #[test]
     fn publish_over_tombstone_and_parent_changes() {
         let s = state();
@@ -2371,6 +2690,14 @@ mod tests {
             "namespaces_reclaimed_total",
             "namespaces",
             "foreign_partitions_detected",
+            "gc_due_backlog",
+            "gc_delete_batches_total",
+            "gc_delete_batch_errors_total",
+            "gc_delete_key_errors_total",
+            "gc_delete_errors_total",
+            "gc_purged_total",
+            "gc_poisoned_total",
+            "gc_delete_seconds",
         ] {
             assert!(
                 text.contains(&format!("kvs3_kvcat_{name}")),

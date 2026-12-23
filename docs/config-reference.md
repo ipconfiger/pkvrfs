@@ -277,10 +277,11 @@ io.threads=4；benchmark 期间另有 deadline_floor_ms=30000、deadline_cap_ms=
 | verify_max_queue / verify_max_attempts | 4096 / 5 | 复核队列上限与重试次数 |
 | verify_concurrency / verify_interval_ms / verify_timeout_ms | 4 / 1000 / 5000 | 独立复核后台的并发、轮询间隔与单次复核超时 |
 | delta_log_capacity | 8000 | 增量日志条数上限 |
+| delta_resync_max_keys | 100000 | delta 合并后唯一键数上限；超限直接返回 410 TooFarBehind（引擎走二进制快照重载），避免百万级 retire 单条 delta 超过引擎 64MiB 响应上限；0 关闭 |
 | s3_max_idle_conns / s3_keepalive / s3_max_conn_age_s | 16 / true / 55 | kvcat S3 连接池空闲上限、TCP keepalive 与连接最大空闲年龄（秒） |
 | snapshot_build_interval_ms | 500 | 后台二进制快照构建的节流/防抖间隔（毫秒）；单飞行构建，缓存命中返回共享 Bytes 零拷贝 |
-| gc_max_tombstones_per_tick | 2000 | 每轮 GC 最多新墓碑数（同轮合并为单条 delta） |
-| gc_max_purges_per_tick | 2000 | 每轮 GC 最多物理清除的到期墓碑数（S3 删除在锁外分批） |
+| gc_max_tombstones_per_tick | 2000 | 每轮 GC 最多新墓碑数（同轮合并为单条 delta）；validate 1..=1_000_000 |
+| gc_max_purges_per_tick | 2000 | 每轮 GC 最多物理清除的到期墓碑数（S3 删除在锁外分批）；validate 1..=1_000_000；失败键指数退避（5s起至300s，10次后隔离计数） |
 | trash_grace_s / ns_reclaim_idle_s | 300 / 3600 | purge 后 trash 回收滞后的保守窗口（秒）与空闲命名空间回收阈值（秒） |
 | bucket_quota_bytes | null | 可选；用于容量/水位估算的桶配额（字节） |
 | region | us-east-1 | SigV4 region |

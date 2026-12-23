@@ -15,7 +15,7 @@ use kvs3_common::s3::sigv4::{amz_date_from_epoch, epoch_now, Credentials};
 use kvs3_common::s3::ObjectStore;
 use kvs3_common::snapfmt::DecodedSnapshot;
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict};
+use pyo3::types::{PyAny, PyBytes, PyDict};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -183,24 +183,195 @@ pub(crate) struct CompletionData {
     pub release_token: u64,
 }
 
+/// Borrow one segment of a packed key arena. Out-of-range/invalid offsets
+/// return an empty slice defensively (callers validate offsets at submit).
+pub(crate) fn packed_segment<'a>(blob: &'a [u8], offsets: &[u32], idx: usize) -> &'a [u8] {
+    let (Some(&start), Some(&end)) = (offsets.get(idx), offsets.get(idx + 1)) else {
+        return &[];
+    };
+    let (start, end) = (start as usize, end as usize);
+    if start > end || end > blob.len() {
+        return &[];
+    }
+    &blob[start..end]
+}
+
+/// Pack owned key byte strings into one contiguous arena plus n+1 offsets.
+pub(crate) fn pack_keys(keys: Vec<Vec<u8>>) -> (Vec<u8>, Vec<u32>) {
+    let total: usize = keys.iter().map(|k| k.len()).sum();
+    let mut blob = Vec::with_capacity(total);
+    let mut offsets = Vec::with_capacity(keys.len() + 1);
+    offsets.push(0u32);
+    for k in keys {
+        blob.extend_from_slice(&k);
+        offsets.push(blob.len() as u32);
+    }
+    (blob, offsets)
+}
+
+/// Validate packed GET inputs: keys/parents offset layouts and matching
+/// slots/pos/parents lengths. Returns the key count n.
+pub(crate) fn validate_get_packed_layout(
+    slots_len: usize,
+    pos_len: usize,
+    keys_blob_len: usize,
+    key_offsets: &[u32],
+    parents_blob_len: usize,
+    parent_offsets: &[u32],
+) -> Result<usize, String> {
+    let nk = validate_packed_offsets(keys_blob_len, key_offsets)?;
+    let np = validate_packed_offsets(parents_blob_len, parent_offsets)?;
+    if slots_len != nk {
+        return Err(format!("slots length {slots_len} != keys length {nk}"));
+    }
+    if pos_len != nk {
+        return Err(format!("pos length {pos_len} != keys length {nk}"));
+    }
+    if np != nk {
+        return Err(format!("parents length {np} != keys length {nk}"));
+    }
+    Ok(nk)
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct GetJob {
     pub job_id: u64,
     pub slots: Vec<i32>,
-    pub keys: Vec<Vec<u8>>,
+    pub keys_blob: Vec<u8>,
+    pub key_offsets: Vec<u32>,
     pub pos: Vec<u32>,
-    pub parents: Vec<Vec<u8>>,
+    pub parents_blob: Vec<u8>,
+    pub parent_offsets: Vec<u32>,
     pub deadline: Instant,
     pub submitted: Instant,
     pub remaining_bytes: f64,
 }
 
-#[derive(Debug, Clone)]
+impl GetJob {
+    pub fn len(&self) -> usize {
+        self.key_offsets.len().saturating_sub(1)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn key(&self, idx: usize) -> &[u8] {
+        packed_segment(&self.keys_blob, &self.key_offsets, idx)
+    }
+
+    pub fn parent(&self, idx: usize) -> &[u8] {
+        packed_segment(&self.parents_blob, &self.parent_offsets, idx)
+    }
+}
+
+const META_INLINE_CAP: usize = 80;
+
+/// Inline string storage for per-key PUT metadata. Canonical kid strings are
+/// <= 78 bytes for 32-byte block hashes, so the typed FFI path builds metadata
+/// with zero per-key heap allocations; longer legacy JSON values spill to heap.
+#[derive(Clone)]
+pub(crate) enum PutMetaStr {
+    Inline { len: u8, buf: [u8; META_INLINE_CAP] },
+    Heap(String),
+}
+
+impl PutMetaStr {
+    pub fn from_text(s: &str) -> Self {
+        let b = s.as_bytes();
+        if b.len() <= META_INLINE_CAP {
+            let mut buf = [0u8; META_INLINE_CAP];
+            buf[..b.len()].copy_from_slice(b);
+            Self::Inline {
+                len: b.len() as u8,
+                buf,
+            }
+        } else {
+            Self::Heap(s.to_owned())
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Inline { len, buf } => std::str::from_utf8(&buf[..*len as usize]).unwrap_or(""),
+            Self::Heap(s) => s.as_str(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.as_str().is_empty()
+    }
+}
+
+impl PartialEq for PutMetaStr {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for PutMetaStr {}
+
+impl std::fmt::Debug for PutMetaStr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}", self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PutMetaItem {
-    pub key: String,
+    pub key: PutMetaStr,
     pub pos: u32,
-    pub parent: String,
-    pub class: String,
+    pub parent: PutMetaStr,
+    pub class: PutMetaStr,
+}
+
+/// Validate typed PUT input lengths before building metadata.
+pub(crate) fn validate_typed_put_lengths(
+    slots_len: usize,
+    pos_len: usize,
+    parents_len: usize,
+    keys_len: usize,
+) -> Result<(), String> {
+    if slots_len != keys_len {
+        return Err("slots and keys length mismatch".into());
+    }
+    if pos_len != keys_len {
+        return Err(format!("pos length {pos_len} != keys length {keys_len}"));
+    }
+    if parents_len != keys_len {
+        return Err(format!(
+            "parents length {parents_len} != keys length {keys_len}"
+        ));
+    }
+    Ok(())
+}
+
+/// Build one typed PUT metadata item without heap allocations for kid strings.
+/// Invalid raw keys keep an empty key id so run_put_job reports FAIL_LOCAL,
+/// matching the legacy submit_put behavior.
+pub(crate) fn typed_put_meta_item(
+    idx: usize,
+    key: &[u8],
+    pos: u32,
+    parent: &[u8],
+    class: &str,
+) -> Result<PutMetaItem, String> {
+    let key_id =
+        with_key_id(key, PutMetaStr::from_text).unwrap_or_else(|| PutMetaStr::from_text(""));
+    let parent_id = if parent.is_empty() {
+        PutMetaStr::from_text("-")
+    } else {
+        match with_key_id(parent, PutMetaStr::from_text) {
+            Some(p) => p,
+            None => return Err(format!("invalid parent key at index {idx}")),
+        }
+    };
+    Ok(PutMetaItem {
+        key: key_id,
+        pos,
+        parent: parent_id,
+        class: PutMetaStr::from_text(class),
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -1403,7 +1574,7 @@ pub(crate) fn expire_queued(inner: &Arc<EngineInner>, now: Instant) -> usize {
     let count = exp_reads.len() + exp_puts.len();
     let finished_at = mono_finished_at();
     for j in exp_reads {
-        let n = j.keys.len();
+        let n = j.len();
         inner.push_completion(CompletionData {
             job_id: j.job_id,
             ok: vec![false; n],
@@ -1470,7 +1641,7 @@ pub(crate) fn fail_queued_reads(inner: &Arc<EngineInner>, failure: u8) -> usize 
     let count = reads.len();
     let finished_at = mono_finished_at();
     for j in reads {
-        let n = j.keys.len();
+        let n = j.len();
         inner.push_completion(CompletionData {
             job_id: j.job_id,
             ok: vec![false; n],
@@ -2215,7 +2386,7 @@ async fn dispatcher_loop(inner: Arc<EngineInner>) {
             Some(Ok(job)) => {
                 let inner2 = inner.clone();
                 let job_id = job.job_id;
-                let n = job.keys.len();
+                let n = job.len();
                 let submitted = job.submitted;
                 tokio::spawn(async move {
                     use futures::FutureExt;
@@ -2350,13 +2521,142 @@ impl Engine {
         let mut out = Vec::with_capacity(n);
         for item in arr {
             out.push(PutMetaItem {
-                key: item.key,
+                key: PutMetaStr::from_text(&item.key),
                 pos: item.pos,
-                parent: item.parent.unwrap_or_else(|| "-".to_string()),
-                class: item.class.unwrap_or_else(|| "auto".to_string()),
+                parent: PutMetaStr::from_text(item.parent.as_deref().unwrap_or("-")),
+                class: PutMetaStr::from_text(item.class.as_deref().unwrap_or("auto")),
             });
         }
         Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_get(
+        &self,
+        job: u64,
+        slots: Vec<i32>,
+        keys_blob: Vec<u8>,
+        key_offsets: Vec<u32>,
+        pos: Vec<u32>,
+        parents_blob: Vec<u8>,
+        parent_offsets: Vec<u32>,
+        prio_bytes: u64,
+        deadline_s: f64,
+    ) -> PyResult<()> {
+        let n = slots.len();
+        let mut q = self.inner.queue.lock().unwrap();
+        if q.reads.len() + q.puts.len() >= 1024 {
+            let comp = CompletionData {
+                job_id: job,
+                ok: vec![false; n],
+                failures: vec![FAIL_TRANSIENT; n],
+                bytes: 0,
+                seconds: 0.0,
+                finished_at: mono_finished_at(),
+                release_token: 0,
+            };
+            drop(q);
+            self.inner.push_completion(comp);
+            return Ok(());
+        }
+        let deadline_secs = if deadline_s.is_finite() && deadline_s > 0.0 {
+            deadline_s
+        } else {
+            self.inner.cfg.io.get_timeout_ms as f64 / 1000.0
+        };
+        let now = Instant::now();
+        let total_bytes = if prio_bytes > 0 {
+            prio_bytes as f64
+        } else {
+            (n * self.inner.row_bytes) as f64
+        };
+        q.reads.push(GetJob {
+            job_id: job,
+            slots,
+            keys_blob,
+            key_offsets,
+            pos,
+            parents_blob,
+            parent_offsets,
+            deadline: now + Duration::from_secs_f64(deadline_secs),
+            submitted: now,
+            remaining_bytes: total_bytes,
+        });
+        drop(q);
+        self.inner.notify_dispatcher.notify_one();
+        Ok(())
+    }
+
+    fn submit_put_items(
+        &self,
+        job: u64,
+        slots: Vec<i32>,
+        keys: Vec<Vec<u8>>,
+        meta_items: Vec<PutMetaItem>,
+    ) -> PyResult<()> {
+        let n = keys.len();
+        let job_bytes = (n as u64).saturating_mul(self.inner.row_bytes as u64);
+        let max_pending = self.inner.cfg.write_policy.max_pending_bytes;
+        {
+            let mut b = self.inner.budget.lock().unwrap();
+            if max_pending > 0 && b.inflight_write_bytes.saturating_add(job_bytes) > max_pending {
+                drop(b);
+                // L5 pending budget rejection is a policy skip, not a layer error.
+                self.inner.push_completion(CompletionData {
+                    job_id: job,
+                    ok: vec![false; n],
+                    failures: vec![FAIL_SKIPPED; n],
+                    bytes: 0,
+                    seconds: 0.0,
+                    finished_at: mono_finished_at(),
+                    release_token: 0,
+                });
+                return Ok(());
+            }
+            b.inflight_write_bytes = b.inflight_write_bytes.saturating_add(job_bytes);
+        }
+        let now = Instant::now();
+        let ns_id = self.inner.current_ns_id();
+        let deadline = now + Duration::from_millis(self.inner.cfg.io.put_timeout_ms);
+        let mut q = self.inner.queue.lock().unwrap();
+        if q.reads.len() + q.puts.len() >= 1024 {
+            drop(q);
+            {
+                let mut b = self.inner.budget.lock().unwrap();
+                b.inflight_write_bytes = b.inflight_write_bytes.saturating_sub(job_bytes);
+            }
+            let comp = CompletionData {
+                job_id: job,
+                ok: vec![false; n],
+                failures: vec![FAIL_TRANSIENT; n],
+                bytes: 0,
+                seconds: 0.0,
+                finished_at: mono_finished_at(),
+                release_token: 0,
+            };
+            self.inner.push_completion(comp);
+            return Ok(());
+        }
+        {
+            let mut p = self.inner.presence.write().unwrap();
+            // Stack-format each key id directly under one presence write lock
+            // instead of allocating a Vec<String> of pending ids.
+            for k in &keys {
+                let _ = with_key_id(k, |kid| p.add_pending_write(kid));
+            }
+        }
+        q.puts.push_back(PutJob {
+            job_id: job,
+            slots,
+            keys,
+            meta: meta_items,
+            ns_id,
+            deadline,
+            submitted: now,
+        });
+        drop(q);
+        self.inner.notify_dispatcher.notify_one();
+        Ok(())
     }
 }
 
@@ -2687,31 +2987,7 @@ impl Engine {
             ));
         }
         let n = keys.len();
-        let mut q = self.inner.queue.lock().unwrap();
-        if q.reads.len() + q.puts.len() >= 1024 {
-            let comp = CompletionData {
-                job_id: job,
-                ok: vec![false; n],
-                failures: vec![FAIL_TRANSIENT; n],
-                bytes: 0,
-                seconds: 0.0,
-                finished_at: mono_finished_at(),
-                release_token: 0,
-            };
-            self.inner.push_completion(comp);
-            return Ok(());
-        }
-        let deadline_secs = if deadline_s.is_finite() && deadline_s > 0.0 {
-            deadline_s
-        } else {
-            self.inner.cfg.io.get_timeout_ms as f64 / 1000.0
-        };
-        let now = Instant::now();
-        let total_bytes = if prio_bytes > 0 {
-            prio_bytes as f64
-        } else {
-            (n * self.inner.row_bytes) as f64
-        };
+        let (keys_blob, key_offsets) = pack_keys(keys);
         let parents_full = if parents.len() == n {
             parents
         } else {
@@ -2721,6 +2997,7 @@ impl Engine {
             }
             v
         };
+        let (parents_blob, parent_offsets) = pack_keys(parents_full);
         let pos_full = if pos.len() == n {
             pos
         } else {
@@ -2730,19 +3007,54 @@ impl Engine {
             }
             v
         };
-        q.reads.push(GetJob {
-            job_id: job,
+        self.enqueue_get(
+            job,
             slots,
-            keys,
-            pos: pos_full,
-            parents: parents_full,
-            deadline: now + Duration::from_secs_f64(deadline_secs),
-            submitted: now,
-            remaining_bytes: total_bytes,
-        });
-        drop(q);
-        self.inner.notify_dispatcher.notify_one();
-        Ok(())
+            keys_blob,
+            key_offsets,
+            pos_full,
+            parents_blob,
+            parent_offsets,
+            prio_bytes,
+            deadline_s,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_get_packed(
+        &self,
+        job: u64,
+        slots: Vec<i32>,
+        keys_blob: &Bound<'_, PyBytes>,
+        keys_offsets: Vec<u32>,
+        pos: Vec<u32>,
+        parents_blob: &Bound<'_, PyBytes>,
+        parents_offsets: Vec<u32>,
+        prio_bytes: u64,
+        deadline_s: f64,
+    ) -> PyResult<()> {
+        let kb = keys_blob.as_bytes();
+        let pb = parents_blob.as_bytes();
+        validate_get_packed_layout(
+            slots.len(),
+            pos.len(),
+            kb.len(),
+            &keys_offsets,
+            pb.len(),
+            &parents_offsets,
+        )
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        self.enqueue_get(
+            job,
+            slots,
+            kb.to_vec(),
+            keys_offsets,
+            pos,
+            pb.to_vec(),
+            parents_offsets,
+            prio_bytes,
+            deadline_s,
+        )
     }
 
     fn submit_put(
@@ -2759,69 +3071,42 @@ impl Engine {
         }
         let meta_items = Self::parse_put_meta(meta, keys.len())
             .map_err(pyo3::exceptions::PyValueError::new_err)?;
-        let n = keys.len();
-        let job_bytes = (n as u64).saturating_mul(self.inner.row_bytes as u64);
-        let max_pending = self.inner.cfg.write_policy.max_pending_bytes;
-        {
-            let mut b = self.inner.budget.lock().unwrap();
-            if max_pending > 0 && b.inflight_write_bytes.saturating_add(job_bytes) > max_pending {
-                drop(b);
-                // L5 pending budget rejection is a policy skip, not a layer error.
-                self.inner.push_completion(CompletionData {
-                    job_id: job,
-                    ok: vec![false; n],
-                    failures: vec![FAIL_SKIPPED; n],
-                    bytes: 0,
-                    seconds: 0.0,
-                    finished_at: mono_finished_at(),
-                    release_token: 0,
-                });
-                return Ok(());
-            }
-            b.inflight_write_bytes = b.inflight_write_bytes.saturating_add(job_bytes);
+        self.submit_put_items(job, slots, keys, meta_items)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_put_typed(
+        &self,
+        job: u64,
+        slots: Vec<i32>,
+        keys: &Bound<'_, PyAny>,
+        pos: Vec<u32>,
+        parents: &Bound<'_, PyAny>,
+        class: &str,
+    ) -> PyResult<()> {
+        let n = keys.len()?;
+        let parents_len = parents.len()?;
+        validate_typed_put_lengths(slots.len(), pos.len(), parents_len, n)
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        let mut meta_items = Vec::with_capacity(n);
+        let mut keys_owned: Vec<Vec<u8>> = Vec::with_capacity(n);
+        for (i, item_pos) in pos.iter().copied().enumerate() {
+            let key_obj = keys.get_item(i)?;
+            let key = key_obj.downcast::<PyBytes>().map_err(|_| {
+                pyo3::exceptions::PyTypeError::new_err(format!("keys[{i}] must be bytes"))
+            })?;
+            let parent_obj = parents.get_item(i)?;
+            let parent = parent_obj.downcast::<PyBytes>().map_err(|_| {
+                pyo3::exceptions::PyTypeError::new_err(format!("parents[{i}] must be bytes"))
+            })?;
+            let key_bytes = key.as_bytes();
+            meta_items.push(
+                typed_put_meta_item(i, key_bytes, item_pos, parent.as_bytes(), class)
+                    .map_err(pyo3::exceptions::PyValueError::new_err)?,
+            );
+            keys_owned.push(key_bytes.to_vec());
         }
-        let now = Instant::now();
-        let ns_id = self.inner.current_ns_id();
-        let deadline = now + Duration::from_millis(self.inner.cfg.io.put_timeout_ms);
-        let mut q = self.inner.queue.lock().unwrap();
-        if q.reads.len() + q.puts.len() >= 1024 {
-            drop(q);
-            {
-                let mut b = self.inner.budget.lock().unwrap();
-                b.inflight_write_bytes = b.inflight_write_bytes.saturating_sub(job_bytes);
-            }
-            let comp = CompletionData {
-                job_id: job,
-                ok: vec![false; n],
-                failures: vec![FAIL_TRANSIENT; n],
-                bytes: 0,
-                seconds: 0.0,
-                finished_at: mono_finished_at(),
-                release_token: 0,
-            };
-            self.inner.push_completion(comp);
-            return Ok(());
-        }
-        {
-            let mut p = self.inner.presence.write().unwrap();
-            // Stack-format each key id directly under one presence write lock
-            // instead of allocating a Vec<String> of pending ids.
-            for k in &keys {
-                let _ = with_key_id(k, |kid| p.add_pending_write(kid));
-            }
-        }
-        q.puts.push_back(PutJob {
-            job_id: job,
-            slots,
-            keys,
-            meta: meta_items,
-            ns_id,
-            deadline,
-            submitted: now,
-        });
-        drop(q);
-        self.inner.notify_dispatcher.notify_one();
-        Ok(())
+        self.submit_put_items(job, slots, keys_owned, meta_items)
     }
 
     fn poll(&self) -> Vec<Completion> {
@@ -3140,10 +3425,10 @@ mod tests {
             keys,
             meta: (0..n)
                 .map(|i| PutMetaItem {
-                    key: String::new(),
+                    key: PutMetaStr::from_text(""),
                     pos: i as u32,
-                    parent: "-".into(),
-                    class: "auto".into(),
+                    parent: PutMetaStr::from_text("-"),
+                    class: PutMetaStr::from_text("auto"),
                 })
                 .collect(),
             ns_id: inner.current_ns_id(),
@@ -3155,12 +3440,16 @@ mod tests {
     fn make_get_job(inner: &Arc<EngineInner>, keys: Vec<Vec<u8>>) -> GetJob {
         let n = keys.len();
         let now = Instant::now();
+        let (keys_blob, key_offsets) = pack_keys(keys);
+        let (parents_blob, parent_offsets) = pack_keys(vec![Vec::new(); n]);
         GetJob {
             job_id: 5,
             slots: (0..n as i32).collect(),
-            keys,
+            keys_blob,
+            key_offsets,
             pos: (0..n as u32).collect(),
-            parents: vec![Vec::new(); n],
+            parents_blob,
+            parent_offsets,
             deadline: now + Duration::from_secs(5),
             submitted: now,
             remaining_bytes: (n * inner.row_bytes) as f64,
@@ -3407,6 +3696,190 @@ mod tests {
         let id = __build_id__();
         assert!(!id.is_empty());
         assert_ne!(id, "unknown");
+    }
+
+    fn typed_meta(
+        keys: &[Vec<u8>],
+        pos: &[u32],
+        parents: &[Vec<u8>],
+        class: &str,
+    ) -> Vec<PutMetaItem> {
+        (0..keys.len())
+            .map(|i| typed_put_meta_item(i, &keys[i], pos[i], &parents[i], class).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn submit_put_typed_matches_legacy_json_meta_and_validates() {
+        let engine = make_engine();
+        let k0 = offload_key(1);
+        let k1 = offload_key(2);
+        let kid0 = key_id_string(&k0).unwrap();
+        let kid1 = key_id_string(&k1).unwrap();
+        let legacy_meta = json!([
+            {"key": kid0, "pos": 4, "parent": "-", "class": "shared"},
+            {"key": kid1, "pos": 8, "parent": kid0, "class": "shared"},
+        ])
+        .to_string();
+        engine
+            .submit_put(1, vec![0, 1], vec![k0.clone(), k1.clone()], &legacy_meta)
+            .unwrap();
+        let keys = vec![k0.clone(), k1.clone()];
+        let meta = typed_meta(&keys, &[4, 8], &[Vec::new(), k0.clone()], "shared");
+        engine.submit_put_items(2, vec![0, 1], keys, meta).unwrap();
+        {
+            let q = engine.inner.queue.lock().unwrap();
+            let legacy = &q.puts[0];
+            let typed = &q.puts[1];
+            assert_eq!(legacy.meta.len(), 2);
+            assert_eq!(typed.meta, legacy.meta);
+            assert_eq!(typed.meta[0].parent.as_str(), "-");
+            assert_eq!(typed.meta[1].parent.as_str(), kid0);
+            assert_eq!(typed.meta[0].key.as_str(), kid0);
+            assert_eq!(typed.meta[1].key.as_str(), kid1);
+        }
+        // Default class/parent behavior matches legacy omitted fields.
+        let keys0 = [k0.clone()];
+        let meta3 = typed_meta(&keys0, &[4], &[Vec::new()], "auto");
+        engine
+            .submit_put_items(3, vec![0], vec![k0.clone()], meta3)
+            .unwrap();
+        engine
+            .submit_put(
+                4,
+                vec![0],
+                vec![k0.clone()],
+                &json!([{"key": kid0, "pos": 4}]).to_string(),
+            )
+            .unwrap();
+        {
+            let q = engine.inner.queue.lock().unwrap();
+            assert_eq!(q.puts[2].meta, q.puts[3].meta);
+        }
+        // Length mismatches are rejected by the shared validator.
+        assert!(validate_typed_put_lengths(2, 1, 1, 1).is_err());
+        assert!(validate_typed_put_lengths(1, 2, 1, 1).is_err());
+        assert!(validate_typed_put_lengths(1, 1, 2, 1).is_err());
+        assert!(validate_typed_put_lengths(1, 1, 1, 1).is_ok());
+        // Invalid non-empty parent key is rejected (Python raises before submit).
+        assert!(typed_put_meta_item(0, &k0, 4, b"bad", "shared").is_err());
+        // Class values longer than the inline cap spill to heap losslessly.
+        let long_class = "x".repeat(META_INLINE_CAP + 10);
+        let long_item = typed_put_meta_item(0, &k0, 4, b"", &long_class).unwrap();
+        assert!(matches!(long_item.class, PutMetaStr::Heap(_)));
+        assert_eq!(long_item.class.as_str(), long_class);
+        // Invalid main key matches legacy behavior: empty meta key, raw key
+        // still fails with FAIL_LOCAL in run_put_job.
+        let bad_keys = vec![b"bad".to_vec()];
+        let bad_meta = typed_meta(&bad_keys, &[4], &[Vec::new()], "shared");
+        engine
+            .submit_put_items(9, vec![0], bad_keys, bad_meta)
+            .unwrap();
+        let job = {
+            let mut q = engine.inner.queue.lock().unwrap();
+            let typed = q.puts.pop_back().unwrap();
+            assert!(typed.meta[0].key.is_empty());
+            assert_eq!(typed.meta[0].parent.as_str(), "-");
+            typed
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            engine.inner.ready.store(true, Ordering::SeqCst);
+            let comp = put::run_put_job(engine.inner.clone(), job).await;
+            assert_eq!(comp.failures, vec![FAIL_LOCAL]);
+        });
+    }
+
+    #[test]
+    fn submit_get_packed_layout_and_equivalence() {
+        let k0 = offload_key(1);
+        let k1 = offload_key(2);
+        let n0 = k0.len() as u32;
+        let n1 = k1.len() as u32;
+        // Empty offsets and layouts.
+        let mut kb = k0.clone();
+        kb.extend_from_slice(&k1);
+        let ko = vec![0u32, n0, n0 + n1];
+        let pb = k0.clone();
+        assert_eq!(
+            validate_get_packed_layout(2, 2, kb.len(), &ko, pb.len(), &[0, n0, n0]),
+            Ok(2)
+        );
+        assert!(validate_get_packed_layout(1, 2, kb.len(), &ko, pb.len(), &[0, n0, n0]).is_err());
+        assert!(validate_get_packed_layout(2, 1, kb.len(), &ko, pb.len(), &[0, n0, n0]).is_err());
+        assert!(validate_get_packed_layout(2, 2, kb.len(), &ko, pb.len(), &[0, n0]).is_err());
+        assert!(
+            validate_get_packed_layout(2, 2, kb.len(), &[1, n0, n0 + n1], 0, &[0, 0, 0]).is_err()
+        );
+        assert!(validate_get_packed_layout(2, 2, kb.len(), &ko, 5, &[0, 5]).is_err());
+        // Empty parent arena: all parent slices are zero-length.
+        let engine = make_engine();
+        engine
+            .submit_get(
+                10,
+                vec![3, 4],
+                vec![k0.clone(), k1.clone()],
+                vec![4, 8],
+                vec![k0.clone(), Vec::new()],
+                0,
+                2.0,
+            )
+            .unwrap();
+        engine
+            .enqueue_get(
+                11,
+                vec![3, 4],
+                kb.clone(),
+                ko.clone(),
+                vec![4, 8],
+                Vec::new(),
+                vec![0, 0, 0],
+                0,
+                2.0,
+            )
+            .unwrap();
+        {
+            let q = engine.inner.queue.lock().unwrap();
+            let legacy = &q.reads[0];
+            let packed = &q.reads[1];
+            assert_eq!(legacy.len(), 2);
+            assert_eq!(packed.len(), 2);
+            assert_eq!(packed.key(0), k0.as_slice());
+            assert_eq!(packed.key(1), k1.as_slice());
+            assert_eq!(legacy.parent(0), k0.as_slice());
+            assert!(legacy.parent(1).is_empty());
+            assert!(packed.parent(0).is_empty());
+            assert!(packed.parent(1).is_empty());
+            assert_eq!(legacy.slots, packed.slots);
+            assert_eq!(legacy.pos, packed.pos);
+            assert_eq!(legacy.remaining_bytes, packed.remaining_bytes);
+            // Out-of-range indices are defensively empty.
+            assert!(packed.key(9).is_empty());
+            assert!(packed.parent(9).is_empty());
+        }
+        // Non-empty packed parent matches the legacy packed form.
+        engine
+            .enqueue_get(
+                12,
+                vec![0],
+                k1.clone(),
+                vec![0, n1],
+                vec![8],
+                k0.clone(),
+                vec![0, n0],
+                64,
+                1.0,
+            )
+            .unwrap();
+        {
+            let q = engine.inner.queue.lock().unwrap();
+            let packed = q.reads.last().unwrap();
+            assert_eq!(packed.parent(0), k0.as_slice());
+            assert_eq!(packed.key(0), k1.as_slice());
+        }
     }
 
     #[test]

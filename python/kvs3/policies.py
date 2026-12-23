@@ -10,6 +10,7 @@ from typing import Any, Optional
 
 from . import packed
 from .config import TierConfig
+from .namespace import key_to_kid
 from .request_state import ReqState
 
 
@@ -131,7 +132,28 @@ class ReadPolicy:
 class Plan:
     keys: list[bytes] = field(default_factory=list)
     chunk_ids: list[int] = field(default_factory=list)
-    meta: str = "[]"
+    pos: list[int] = field(default_factory=list)
+    parents: list[bytes] = field(default_factory=list)
+    cls: str = "auto"
+    _kid_fn: Any = field(default=None, repr=False, compare=False)
+    _meta_cache: Optional[str] = field(default=None, init=False, repr=False, compare=False)
+
+    @property
+    def meta(self) -> str:
+        """Legacy JSON metadata, built lazily only for the fallback FFI path."""
+        if self._meta_cache is None:
+            kid_fn = self._kid_fn or key_to_kid
+            items = [
+                {
+                    "key": kid_fn(key),
+                    "pos": pos,
+                    "parent": kid_fn(parent) if parent else "-",
+                    "class": self.cls,
+                }
+                for key, pos, parent in zip(self.keys, self.pos, self.parents)
+            ]
+            self._meta_cache = json.dumps(items)
+        return self._meta_cache
 
 
 class WritePolicy:
@@ -204,7 +226,8 @@ class WritePolicy:
 
         reserved: set[bytes] = set()
         out = Plan()
-        meta_items: list[dict] = []
+        out.cls = st.cls
+        out._kid_fn = st.kid
         counts: dict[tuple[str, str], int] = {}
 
         for pos, key, chunk_id in items:
@@ -228,20 +251,13 @@ class WritePolicy:
             if present.get(key, False):
                 counts[("L4", "drop")] = counts.get(("L4", "drop"), 0) + 1
                 continue
-            aid = parent_key
-            meta = {
-                "key": st.kid(key),
-                "pos": pos,
-                "parent": st.kid(aid) if aid is not None else "-",
-                "class": st.cls,
-            }
             out.keys.append(key)
             out.chunk_ids.append(chunk_id)
-            meta_items.append(meta)
+            out.pos.append(pos)
+            out.parents.append(parent_key if parent_key is not None else b"")
             reserved.add(key)
             counts[("L5", "admit")] = counts.get(("L5", "admit"), 0) + 1
         _record_many(self.metrics, counts)
-        out.meta = json.dumps(meta_items)
         return out
 
     def _l2_allowed(self, st: ReqState, pos: int, frontier_pos: Optional[int],

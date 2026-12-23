@@ -61,6 +61,9 @@
    - GC 指标 + 失败退避/参数护栏；补 `gc_max_tombstones_per_tick` 配置文档。
 ### 执行状态（后续提交）
 - 已完成“立即”项：`report_access_dropped` 指标 + `queue_access_owned`（消除 1 String/成功 GET）+ access 缓冲上限 4096→16384（约 1.5MB 最坏内存，覆盖 16k GET/s/实例，超限计数不再静默）；`vllm:kv_offload_rustfs_report_access_dropped` / `report_buf_access_len` 已加入指标定义；`ops-runbook` 增加百万对象 retire 排障与 report 丢弃告警；README/architecture/protocol 补齐 RDMA 未实现说明；`loopback_bench.py` 计时污染已修。
+- 已完成“下轮优先”项：
+  - kvcat：`delta_resync_max_keys`（默认 100000，0 关闭）在合并超过键数上限时立即返回 410 TooFarBehind，避免大 retire delta 越过引擎 64MiB 上限并复用快照重载；descriptor-only dirty（`meta_dirty_gen`）持久化（含并发置脏不丢、失败不标记、加载后跳过）；GC 指标（due backlog/批次/逐键错误/purged/poisoned/delete seconds）；失败键 5s→300s 指数退避、10 次失败隔离（毒键）且不占队头预算；配置 validate 范围与文档。
+  - engine/Python：`submit_put_typed`（保留旧 JSON API 与惰性 `Plan.meta`；PutMetaStr 内联、typed 后 N=2048 submit-only 921→402µs、alloc 10255→4102）；`submit_get_packed`（GetJob packed arena；预打包 FFI 884→44µs / 20×，含 Python encode 实际路径 884→347µs / 2.5×，alloc 4104→115）；Python 有 hasattr 探测与旧 API fallback；134 tests 100% 覆盖。
 
 3. **条件/可选（需门控）**：
    - GC 独立 worker/批内并发：先做 RustFS 1.0.7 warp delete 并发/回收实测；

@@ -137,13 +137,13 @@ pub async fn persist_state(state: &KvcatState, ns: &str) -> Result<(), String> {
         ));
     }
     let store = state.store.clone().ok_or("no object store")?;
-    let (seq, view) = {
+    let (seq, dirty_gen, view) = {
         let map = state.namespaces.read().unwrap();
         let st = map.get(ns).ok_or_else(|| format!("unknown ns {ns}"))?;
-        if state.persisted_state_seq(ns) == Some(st.seq) {
+        if state.state_persisted_matches(ns, st.seq, st.meta_dirty_gen) {
             return Ok(());
         }
-        (st.seq, PersistedNsState::from_ns(st))
+        (st.seq, st.meta_dirty_gen, PersistedNsState::from_ns(st))
     };
     // Stream JSON directly into the zstd encoder to avoid a large
     // uncompressed serde_json Vec intermediate buffer.
@@ -162,7 +162,7 @@ pub async fn persist_state(state: &KvcatState, ns: &str) -> Result<(), String> {
     if resp.status != 200 {
         return Err(format!("state put status {}", resp.status));
     }
-    state.mark_state_persisted(ns, seq);
+    state.mark_state_persisted_with_generation(ns, seq, dirty_gen);
     Ok(())
 }
 
@@ -463,8 +463,10 @@ pub async fn load_all_persisted_checked(state: &Arc<KvcatState>) -> Result<usize
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kvs3_common::ns::Descriptor;
     use kvs3_common::proto::ObjMeta;
     use kvs3_common::s3::memory::MemoryStore;
+    use serde_json::json;
 
     use crate::config::Config;
 
@@ -804,6 +806,191 @@ mod tests {
         let errs = persist_all(&loader, 80).await;
         assert!(errs.is_empty(), "{errs:?}");
         assert_eq!(store.write_count(), w2 + 2);
+    }
+
+    #[tokio::test]
+    async fn descriptor_only_dirty_writes_and_idle_or_loaded_skips() {
+        let store = Arc::new(MemoryStore::new());
+        let state = Arc::new(KvcatState::new(cfg(), Some(store.clone())));
+        state.ensure_ns("ns1");
+        let errs = persist_all(&state, 10).await;
+        assert!(errs.is_empty(), "{errs:?}");
+        let w1 = store.write_count();
+        assert_eq!(w1, 2, "baseline writes snapshot + state");
+        // Idle: no seq or descriptor change -> skip.
+        assert!(persist_all(&state, 20).await.is_empty());
+        assert_eq!(store.write_count(), w1);
+        // First descriptor registration changes no seq but is dirty for state.
+        let d1 = Descriptor::new("ns1", "i", "t", json!({"model_fp": "aa"})).unwrap();
+        assert_eq!(state.register("ns1", "i", &d1).status, "ok");
+        assert!(persist_all(&state, 30).await.is_empty());
+        assert_eq!(
+            store.write_count(),
+            w1 + 1,
+            "state only, snapshot seq unchanged"
+        );
+        assert!(persist_all(&state, 40).await.is_empty());
+        assert_eq!(store.write_count(), w1 + 1);
+        // fill_none_hash also dirties descriptor-only metadata.
+        let d2 = Descriptor::new(
+            "ns1",
+            "i",
+            "t",
+            json!({"model_fp": "aa", "none_hash_fp": "fp1"}),
+        )
+        .unwrap();
+        assert_eq!(state.register("ns1", "i", &d2).status, "ok");
+        assert!(persist_all(&state, 50).await.is_empty());
+        assert_eq!(store.write_count(), w1 + 2);
+        assert!(persist_all(&state, 60).await.is_empty());
+        assert_eq!(store.write_count(), w1 + 2);
+        // Loaded baseline is clean and the persisted descriptor is intact.
+        let loader = Arc::new(KvcatState::new(cfg(), Some(store.clone())));
+        assert_eq!(load_all_persisted(&loader).await, 1);
+        {
+            let map = loader.namespaces.read().unwrap();
+            let ns = map.get("ns1").unwrap();
+            let d = ns.descriptor.as_ref().unwrap();
+            assert_eq!(d.fields["none_hash_fp"], json!("fp1"));
+        }
+        let w2 = store.write_count();
+        assert!(persist_all(&loader, 70).await.is_empty());
+        assert_eq!(store.write_count(), w2, "loaded ns skips persist");
+        // Re-registering the same completed descriptor does not dirty.
+        assert_eq!(loader.register("ns1", "i", &d2).status, "ok");
+        assert!(persist_all(&loader, 80).await.is_empty());
+        assert_eq!(store.write_count(), w2);
+    }
+
+    #[tokio::test]
+    async fn descriptor_dirty_failure_does_not_mark_clean() {
+        let store = Arc::new(FailOnceStore {
+            inner: MemoryStore::new(),
+            fail_next: std::sync::atomic::AtomicBool::new(false),
+        });
+        let state = Arc::new(KvcatState::new(cfg(), Some(store.clone())));
+        state.ensure_ns("ns1");
+        let errs = persist_all(&state, 10).await;
+        assert!(errs.is_empty(), "{errs:?}");
+        let w = store.inner.write_count();
+        let d1 = Descriptor::new("ns1", "i", "t", json!({"model_fp": "aa"})).unwrap();
+        assert_eq!(state.register("ns1", "i", &d1).status, "ok");
+        store
+            .fail_next
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let errs = persist_all(&state, 20).await;
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert_eq!(store.inner.write_count(), w);
+        assert_eq!(state.persisted_state_seq("ns1"), Some(0));
+        assert_eq!(state.persisted_state_dirty_gen("ns1"), Some(0));
+        // Failure did not mark the descriptor generation clean: retry writes.
+        let errs = persist_all(&state, 30).await;
+        assert!(errs.is_empty(), "{errs:?}");
+        assert_eq!(store.inner.write_count(), w + 1);
+        assert_eq!(state.persisted_state_dirty_gen("ns1"), Some(1));
+    }
+
+    struct GatedPutStore {
+        inner: MemoryStore,
+        gate_next_put: std::sync::atomic::AtomicBool,
+        started: Arc<tokio::sync::Semaphore>,
+        release: Arc<tokio::sync::Semaphore>,
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for GatedPutStore {
+        async fn get(
+            &self,
+            bucket: &str,
+            key: &str,
+        ) -> Result<kvs3_common::s3::GetObject, kvs3_common::s3::StoreError> {
+            self.inner.get(bucket, key).await
+        }
+        async fn put(
+            &self,
+            bucket: &str,
+            key: &str,
+            body: &[u8],
+            meta: &std::collections::BTreeMap<String, String>,
+        ) -> Result<kvs3_common::s3::PutObjectResult, kvs3_common::s3::StoreError> {
+            if self
+                .gate_next_put
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                self.started.add_permits(1);
+                let _ = self.release.acquire().await;
+            }
+            self.inner.put(bucket, key, body, meta).await
+        }
+        async fn head(
+            &self,
+            bucket: &str,
+            key: &str,
+        ) -> Result<kvs3_common::s3::GetObject, kvs3_common::s3::StoreError> {
+            self.inner.head(bucket, key).await
+        }
+        async fn delete_objects(
+            &self,
+            bucket: &str,
+            keys: &[String],
+        ) -> Result<kvs3_common::s3::DeleteResult, kvs3_common::s3::StoreError> {
+            self.inner.delete_objects(bucket, keys).await
+        }
+        async fn list(
+            &self,
+            bucket: &str,
+            prefix: Option<&str>,
+            max_keys: Option<u32>,
+            token: Option<&str>,
+        ) -> Result<kvs3_common::s3::ListResult, kvs3_common::s3::StoreError> {
+            self.inner.list(bucket, prefix, max_keys, token).await
+        }
+    }
+
+    #[tokio::test]
+    async fn descriptor_dirty_during_put_is_not_cleared() {
+        let store = Arc::new(GatedPutStore {
+            inner: MemoryStore::new(),
+            gate_next_put: std::sync::atomic::AtomicBool::new(false),
+            started: Arc::new(tokio::sync::Semaphore::new(0)),
+            release: Arc::new(tokio::sync::Semaphore::new(0)),
+        });
+        let state = Arc::new(KvcatState::new(cfg(), Some(store.clone())));
+        state.ensure_ns("ns1");
+        persist_state(&state, "ns1").await.unwrap();
+        assert_eq!(store.inner.write_count(), 1);
+        let d1 = Descriptor::new("ns1", "i", "t", json!({"model_fp": "aa"})).unwrap();
+        assert_eq!(state.register("ns1", "i", &d1).status, "ok");
+        store
+            .gate_next_put
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let st2 = state.clone();
+        let task = tokio::spawn(async move { persist_state(&st2, "ns1").await });
+        store.started.acquire().await.unwrap().forget();
+        // A descriptor-only dirty mutation arrives while the first PUT is
+        // still in flight; it must not be cleared when that PUT completes.
+        let d2 = Descriptor::new(
+            "ns1",
+            "i",
+            "t",
+            json!({"model_fp": "aa", "none_hash_fp": "fp2"}),
+        )
+        .unwrap();
+        assert_eq!(state.register("ns1", "i", &d2).status, "ok");
+        store.release.add_permits(1);
+        task.await.unwrap().unwrap();
+        assert_eq!(store.inner.write_count(), 2);
+        // Since gen advanced during the PUT, a follow-up persist writes again.
+        persist_state(&state, "ns1").await.unwrap();
+        assert_eq!(store.inner.write_count(), 3);
+        persist_state(&state, "ns1").await.unwrap();
+        assert_eq!(store.inner.write_count(), 3);
+        let store_dyn: Arc<dyn ObjectStore> = store.clone();
+        let loaded = load_state(&store_dyn, "meta", "kv", "ns1").await.unwrap();
+        assert_eq!(
+            loaded.descriptor.unwrap().fields["none_hash_fp"],
+            json!("fp2")
+        );
     }
 
     struct FailOnceStore {

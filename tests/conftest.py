@@ -274,6 +274,39 @@ class FakePackedEngine(FakeEngine):
         self.frontiers.append((list(keys), req_tag))
 
 
+class FakeTypedEngine(FakeEngine):
+    """FakeEngine exposing the typed PUT metadata FFI."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.puts_typed = []
+
+    def submit_put_typed(self, job_id, slots, keys, pos, parents, cls):
+        self.puts_typed.append(SimpleNamespace(
+            job_id=job_id, slots=list(slots), keys=list(keys), pos=list(pos),
+            parents=list(parents), cls=cls))
+        self.pending.update(keys)
+        self.pending_jobs[job_id] = list(keys)
+
+
+class FakePackedGetEngine(FakeEngine):
+    """FakeEngine exposing the packed GET FFI (arena blobs + offsets)."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.packed_gets = []
+
+    def submit_get_packed(self, job_id, slots, keys_blob, keys_offsets, pos,
+                          parents_blob, parents_offsets, prio, deadline):
+        keys = unpack_keys(keys_blob, keys_offsets)
+        parents = unpack_keys(parents_blob, parents_offsets)
+        self.packed_gets.append(SimpleNamespace(
+            job_id=job_id, slots=list(slots), keys=keys, keys_blob=keys_blob,
+            key_offsets=list(keys_offsets), pos=list(pos), parents=parents,
+            parents_blob=parents_blob, parent_offsets=list(parents_offsets),
+            prio=prio, deadline=deadline))
+
+
 @pytest.fixture
 def creds_file(tmp_path):
     p = tmp_path / "creds.json"

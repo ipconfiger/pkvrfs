@@ -81,6 +81,9 @@ fn d_gc_max_tombstones() -> usize {
 fn d_gc_max_purges_per_tick() -> usize {
     2000
 }
+fn d_delta_resync_max_keys() -> usize {
+    100_000
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -137,6 +140,11 @@ pub struct Config {
     pub gc_max_tombstones_per_tick: usize,
     #[serde(default = "d_gc_max_purges_per_tick")]
     pub gc_max_purges_per_tick: usize,
+    /// Maximum number of distinct keys that a merged delta may contain
+    /// before kvcat answers 410 (too_far_behind) so clients reload the binary
+    /// snapshot instead of merging/serializing an oversized delta. 0 disables.
+    #[serde(default = "d_delta_resync_max_keys")]
+    pub delta_resync_max_keys: usize,
     #[serde(default = "d_trash_grace_s")]
     pub trash_grace_s: u64,
     #[serde(default = "d_ns_reclaim_idle_s")]
@@ -190,6 +198,7 @@ impl Default for Config {
             snapshot_build_interval_ms: d_snapshot_build_interval_ms(),
             gc_max_tombstones_per_tick: d_gc_max_tombstones(),
             gc_max_purges_per_tick: d_gc_max_purges_per_tick(),
+            delta_resync_max_keys: d_delta_resync_max_keys(),
             trash_grace_s: d_trash_grace_s(),
             ns_reclaim_idle_s: d_ns_reclaim_idle_s(),
             s3_max_idle_conns: d_s3_max_idle(),
@@ -290,6 +299,15 @@ impl Config {
         if self.verify_concurrency == 0 {
             return Err("verify_concurrency must be > 0".into());
         }
+        if self.gc_max_tombstones_per_tick == 0 || self.gc_max_tombstones_per_tick > 1_000_000 {
+            return Err("gc_max_tombstones_per_tick must be in 1..=1000000".into());
+        }
+        if self.gc_max_purges_per_tick == 0 || self.gc_max_purges_per_tick > 1_000_000 {
+            return Err("gc_max_purges_per_tick must be in 1..=1000000".into());
+        }
+        if self.delta_resync_max_keys > 1_000_000 {
+            return Err("delta_resync_max_keys must be in 0..=1000000 (0 disables)".into());
+        }
         if !matches!(self.usage_source.as_str(), "statvfs" | "accounted" | "mock") {
             return Err("usage_source must be statvfs, accounted or mock".into());
         }
@@ -382,6 +400,9 @@ mod tests {
         assert_eq!(parsed.s3_endpoint, "http://x");
         assert_eq!(parsed.s3_timeout_ms, 10_000);
         assert_eq!(parsed.delta_log_capacity, 8_000);
+        assert_eq!(parsed.delta_resync_max_keys, 100_000);
+        assert_eq!(parsed.gc_max_tombstones_per_tick, 2000);
+        assert_eq!(parsed.gc_max_purges_per_tick, 2000);
         assert_eq!(parsed.s3_max_idle_conns, 16);
         let custom = Config::from_toml_str(
             "s3_endpoint=\"http://x\"\ns3_bucket=\"b\"\nkvcat_meta_bucket=\"m\"\ns3_timeout_ms=2500\ndelta_log_capacity=17\ns3_max_idle_conns=4\n",
@@ -390,6 +411,27 @@ mod tests {
         assert_eq!(custom.s3_timeout_ms, 2500);
         assert_eq!(custom.delta_log_capacity, 17);
         assert_eq!(custom.s3_max_idle_conns, 4);
+        // GC / delta resync bounds: 0 disables only delta_resync_max_keys.
+        let mut lc = c2.clone();
+        lc.delta_resync_max_keys = 0;
+        assert!(lc.validate().is_ok());
+        lc.delta_resync_max_keys = 1_000_000;
+        assert!(lc.validate().is_ok());
+        lc.delta_resync_max_keys = 1_000_001;
+        assert!(lc.validate().is_err());
+        let mut gc = c2.clone();
+        gc.gc_max_tombstones_per_tick = 0;
+        assert!(gc.validate().is_err());
+        gc.gc_max_tombstones_per_tick = 1_000_001;
+        assert!(gc.validate().is_err());
+        gc.gc_max_tombstones_per_tick = 1;
+        assert!(gc.validate().is_ok());
+        gc.gc_max_purges_per_tick = 0;
+        assert!(gc.validate().is_err());
+        gc.gc_max_purges_per_tick = 1_000_001;
+        assert!(gc.validate().is_err());
+        gc.gc_max_purges_per_tick = 1_000_000;
+        assert!(gc.validate().is_ok());
         // Unknown keys are rejected (deny_unknown_fields).
         assert!(Config::from_toml_str(
             "s3_endpoint=\"http://x\"\ns3_bucket=\"b\"\nkvcat_meta_bucket=\"m\"\nunknown_key=1\n"

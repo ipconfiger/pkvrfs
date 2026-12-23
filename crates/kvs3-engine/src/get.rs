@@ -75,7 +75,7 @@ async fn fetch_one(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize) -> u
     if !inner.read_breaker_closed() {
         return FAIL_CANCELLED;
     }
-    let key = &job.keys[idx];
+    let key = job.key(idx);
     let slot = job.slots.get(idx).copied().unwrap_or(-1);
     // R2-23: deterministic per-key failure cooldown fast-fails without S3.
     // Uses the stack-formatted key id so a cooldown hit allocates nothing.
@@ -177,7 +177,7 @@ async fn fetch_one(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize) -> u
         }
         Err(_) => return FAIL_LOCAL,
     };
-    let parent = job.parents.get(idx).map(|p| p.as_slice()).unwrap_or(&[]);
+    let parent = job.parent(idx);
     let expected_parent = if parent.is_empty() {
         "-".to_string()
     } else {
@@ -358,7 +358,7 @@ fn can_spawn_next(
 
 pub(crate) async fn run_get_job(inner: Arc<EngineInner>, job: GetJob) -> CompletionData {
     let job = Arc::new(job);
-    let n = job.keys.len();
+    let n = job.len();
     let mut outcomes = vec![FAIL_CANCELLED; n];
     let mut futs: FuturesUnordered<_> = FuturesUnordered::new();
     let mut next = 0usize;

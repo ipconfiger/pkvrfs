@@ -355,10 +355,16 @@ class RustFSKVTier(SecondaryTierManager):
             parents = self._ns.parents(ctx, keys)
         prio = st.remaining_bytes if st is not None else len(keys) * self._cfg.row_bytes
         self._jobs[job.job_id] = _Job(load=True, keys=keys, ctx=ctx, first_pos=first_pos)
-        self._eng.submit_get(
-            job.job_id, [int(c) for c in job.chunk_ids], keys,
-            positions, parents, prio, deadline,
-        )
+        slots = [int(c) for c in job.chunk_ids]
+        if hasattr(self._eng, "submit_get_packed"):
+            keys_blob, key_offsets = packed.encode_keys(keys)
+            parents_blob, parent_offsets = packed.encode_keys(parents)
+            self._eng.submit_get_packed(
+                job.job_id, slots, keys_blob, key_offsets, positions,
+                parents_blob, parent_offsets, prio, deadline,
+            )
+        else:
+            self._eng.submit_get(job.job_id, slots, keys, positions, parents, prio, deadline)
         self._metrics.set_gauge("inflight", {"op": "get"}, self._count_inflight(True))
 
     def submit_store(self, job):
@@ -372,7 +378,13 @@ class RustFSKVTier(SecondaryTierManager):
             self._done.append(compat.job_result(job_id=job.job_id, success=True, transfer_bytes=0))
             return
         self._jobs[job.job_id] = _Job(load=False, keys=keys, ctx=job.req_context)
-        self._eng.submit_put(job.job_id, [int(c) for c in plan.chunk_ids], keys, plan.meta)
+        slots = [int(c) for c in plan.chunk_ids]
+        if hasattr(self._eng, "submit_put_typed"):
+            self._eng.submit_put_typed(
+                job.job_id, slots, keys, plan.pos, plan.parents, plan.cls
+            )
+        else:
+            self._eng.submit_put(job.job_id, slots, keys, plan.meta)
         self._metrics.set_gauge("inflight", {"op": "put"}, self._count_inflight(False))
 
     def _count_inflight(self, load: bool) -> int:

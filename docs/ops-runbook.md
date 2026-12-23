@@ -11,19 +11,27 @@ The items below are operational failure modes and switches.
 - RB-3 Capacity: GC runs every 5 s; at EW (92%) writes stop, reads continue; retire old
   namespaces via `POST /v1/admin/ns/{ns}/retire` with the admin token:
   `curl -fsS -X POST -H "Authorization: Bearer $(cat /etc/kvs3/kvcat-admin.token)" http://<kvcat-host>:7070/v1/admin/ns/{ns}/retire`.
-  Large-namespace retire warning: retiring a namespace with ~1,000,000 objects merges all
-  removals into one delta (~70MB JSON), which exceeds the engine's 64MiB response-body limit
-  (`MAX_RESPONSE_BODY`). Engines then retry `GET /v1/ns/{ns}/delta` at 1Hz without advancing
-  their presence (no data is deleted, but lookups keep missing/recomputing) until the delta
-  is evicted from the 8000-entry log (410 → binary snapshot reload) or the engine restarts.
-  If an engine stays stale after a very large retire, restart that engine instance to force
-  a snapshot reload, or drive new publishes to push the old delta out; prefer retiring in
-  smaller batches / when engines can tolerate a reload. (Next-round fix: cap merged delta key
-  count and return `TooFarBehind` before serialization.)
+  Large-namespace retire: a ~1M-object retire merges removals into one delta (~70MB JSON)
+  that exceeds the engine's 64MiB response-body limit. kvcat now caps merged delta keys
+  (`delta_resync_max_keys`, default 100000, 0 disables): `GET /v1/ns/{ns}/delta` returns
+  410 too_far_behind before serializing huge deltas, and engines automatically reload the
+  binary snapshot (3.2MB at 1M keys). Ensure the binary snapshot itself stays under 64MiB
+  (limit reached around ~22M keys/ns); prefer retiring huge namespaces in batches. Note that
+  retire still holds the namespace write lock while tombstoning all present keys and the
+  GC purge backlog drains at `gc_max_purges_per_tick` per tick (default 2000/5s).
 - High-QPS access reports: the engine buffers successful-GET access reports per second
   (cap 16,384) and exposes `vllm:kv_offload_rustfs_report_access_dropped` /
   `report_buf_access_len`. A nonzero drop counter means kvcat LRU/access tracking is missing
   hot keys; reduce per-instance GET rate, or plan the ring/packed-report follow-up.
+- GC backlog / delete failures: kvcat exports `kvs3_kvcat_gc_due_backlog`,
+  `kvs3_kvcat_gc_delete_batches_total`, `kvs3_kvcat_gc_delete_batch_errors_total`,
+  `kvs3_kvcat_gc_delete_key_errors_total`, `kvs3_kvcat_gc_delete_errors_total`,
+  `kvs3_kvcat_gc_purged_total`, `kvs3_kvcat_gc_poisoned_total` and
+  `kvs3_kvcat_gc_delete_seconds_{count,sum}`. Failed deletes are retried with exponential
+  backoff (5s..300s) without monopolizing the per-tick head; after 10 failures a key is
+  quarantined (counted in `gc_poisoned_total`, recovered by re-publish or kvcat restart).
+  Large `gc_due_backlog` with stable `gc_purged_total` indicates S3 delete throughput is the
+  bottleneck: inspect batch latency/errors and plan the RustFS delete benchmark/worker work.
 - RB-4 Suspected bad KV: request-level kv_load_tiers: [], max_load_tokens: 0 or
   kvs3.class=never; run namespace canary; bump epoch / switch tenant_partition.
   `POST /v1/admin/epoch/bump` requires the admin Bearer token (same header as above).

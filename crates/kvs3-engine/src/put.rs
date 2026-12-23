@@ -124,9 +124,9 @@ async fn upload_one(task: UploadTask) -> KeyResult {
     headers.insert("kv-len".to_string(), inner.row_bytes.to_string());
     headers.insert("kv-xxh3".to_string(), xxh3.clone());
     headers.insert("kv-pos".to_string(), meta.pos.to_string());
-    headers.insert("kv-parent".to_string(), meta.parent.clone());
+    headers.insert("kv-parent".to_string(), meta.parent.as_str().to_string());
     headers.insert("kv-writer".to_string(), inner.cfg.instance_id.clone());
-    headers.insert("kv-class".to_string(), meta.class.clone());
+    headers.insert("kv-class".to_string(), meta.class.as_str().to_string());
     if let Some(key) = mac_key.as_ref() {
         headers.insert(
             "kv-mac".to_string(),
@@ -262,8 +262,8 @@ async fn upload_one(task: UploadTask) -> KeyResult {
                 key: key_id_final,
                 len: inner.row_bytes as u32,
                 pos: meta.pos,
-                parent: meta.parent.clone(),
-                class: meta.class.clone(),
+                parent: meta.parent.as_str().to_string(),
+                class: meta.class.as_str().to_string(),
                 xxh3,
             }),
         }
@@ -431,7 +431,7 @@ pub(crate) async fn run_put_job(inner: Arc<EngineInner>, job: PutJob) -> Complet
         let key_id_final = if meta.key.is_empty() {
             kid.clone()
         } else {
-            meta.key.clone()
+            meta.key.as_str().to_string()
         };
         if claim_ok {
             match claimed_by_idx[i] {
@@ -523,7 +523,7 @@ pub(crate) async fn run_put_job(inner: Arc<EngineInner>, job: PutJob) -> Complet
                             key_id_final: if job.meta[idx].key.is_empty() {
                                 kids[idx].clone().unwrap_or_default()
                             } else {
-                                job.meta[idx].key.clone()
+                                job.meta[idx].key.as_str().to_string()
                             },
                             idx,
                             slot: job.slots.get(idx).copied().unwrap_or(-1),
@@ -557,7 +557,7 @@ pub(crate) async fn run_put_job(inner: Arc<EngineInner>, job: PutJob) -> Complet
                                 key_id_final: if job.meta[idx].key.is_empty() {
                                     kids[idx].clone().unwrap_or_default()
                                 } else {
-                                    job.meta[idx].key.clone()
+                                    job.meta[idx].key.as_str().to_string()
                                 },
                                 idx,
                                 slot: job.slots.get(idx).copied().unwrap_or(-1),

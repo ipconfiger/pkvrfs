@@ -430,6 +430,73 @@ def test_en23_skipped_failure_code_and_packed_api(harness):
     assert isinstance(h.eng.frontier_count(k1), int)
 
 
+def test_put_typed_and_get_packed_ffi(harness):
+    h = harness()
+    if not (hasattr(h.eng, "submit_put_typed") and hasattr(h.eng, "submit_get_packed")):
+        pytest.skip("native build lacks typed PUT / packed GET FFI")
+    k1, k2 = make_key(71), make_key(72)
+    h.fill(0, 0x71)
+    h.fill(1, 0x72)
+    jid = h.job_id()
+    h.eng.submit_put_typed(jid, [0, 1], [k1, k2], [4, 8], [b"", k1], "shared")
+    res = h.wait_job(jid)
+    assert res.ok == [True, True] and res.bytes == 2 * ROW_BYTES
+    for key, pos, parent in [(k1, 4, "-"), (k2, 8, key_to_kid(k1))]:
+        stored = h.s3.admin_get(
+            "/_mock/objects/" + obj_key_for(h.ns.ns_id, key) + "?bucket=kv-engine"
+        )
+        meta = stored["meta"]
+        assert meta["kv-key"] == key_to_kid(key)
+        assert meta["kv-pos"] == str(pos)
+        assert meta["kv-parent"] == parent
+        assert meta["kv-class"] == "shared"
+
+    # Packed GET with parent blob (first parent empty, second = k1).
+    keys_blob = k1 + k2
+    keys_off = [0, len(k1), len(keys_blob)]
+    parents_blob = k1
+    parents_off = [0, 0, len(k1)]
+    jid = h.job_id()
+    h.eng.submit_get_packed(jid, [2, 3], keys_blob, keys_off, [4, 8],
+                            parents_blob, parents_off, 0, 5.0)
+    res = h.wait_job(jid)
+    assert res.ok == [True, True] and res.bytes == 2 * ROW_BYTES
+    assert h.row(2) == bytes([0x71] * ROW_BYTES)
+    assert h.row(3) == bytes([0x72] * ROW_BYTES)
+    # Empty parents arena (zero-length parent) accepted; kv-parent must be "-".
+    jid = h.job_id()
+    h.eng.submit_get_packed(jid, [4], k1, [0, len(k1)], [4], b"", [0, 0], 0, 5.0)
+    res = h.wait_job(jid)
+    assert res.ok == [True] and res.bytes == ROW_BYTES
+    assert h.row(4) == bytes([0x71] * ROW_BYTES)
+    # Invalid packed offsets/lengths are rejected with ValueError.
+    with pytest.raises(ValueError):
+        h.eng.submit_get_packed(h.job_id(), [2], keys_blob, keys_off, [4],
+                                b"", [0], 0, 5.0)
+    with pytest.raises(ValueError):
+        h.eng.submit_get_packed(h.job_id(), [2, 3], keys_blob, keys_off, [4],
+                                parents_blob, parents_off, 0, 5.0)
+    with pytest.raises(ValueError):
+        h.eng.submit_get_packed(h.job_id(), [2, 3], keys_blob,
+                                [1, len(k1), len(keys_blob)], [4, 8],
+                                parents_blob, parents_off, 0, 5.0)
+    with pytest.raises(ValueError):
+        h.eng.submit_get_packed(h.job_id(), [2, 3], keys_blob, keys_off, [4, 8],
+                                parents_blob, [0, 0], 0, 5.0)
+    # Invalid raw key behaves like legacy submit_put: FAIL_LOCAL completion.
+    jid = h.job_id()
+    h.eng.submit_put_typed(jid, [0], [b"bad"], [4], [b""], "shared")
+    res = h.wait_job(jid)
+    assert res.ok == [False] and list(res.failures) == [5]
+    # Length mismatches are rejected for typed PUT.
+    with pytest.raises(ValueError):
+        h.eng.submit_put_typed(h.job_id(), [0, 1], [k1], [4], [b""], "shared")
+    with pytest.raises(ValueError):
+        h.eng.submit_put_typed(h.job_id(), [0], [k1], [4, 8], [b""], "shared")
+    with pytest.raises(ValueError):
+        h.eng.submit_put_typed(h.job_id(), [0], [k1], [4], [b"", b""], "shared")
+
+
 def test_en14_qmax_with_tmp(tmp_path):
     h = EngineHarness(tmp_path, overrides={"io": {"link_bytes_per_s": 1, "fleet_size": 1}})
     try:

@@ -191,7 +191,19 @@ async fn async_main() {
                         continue;
                     }
                 }
-                let _ = gc::gc_tick(&st, real_now_ms()).await;
+                let report = gc::gc_tick(&st, real_now_ms()).await;
+                if report.delete_errors > 0 || report.poisoned > 0 {
+                    eprintln!(
+                        "kvs3-kvcat gc: usage={:.3} backlog={} tombstoned={} purged={} batches={} delete_errors={} poisoned={}",
+                        report.usage,
+                        report.due_backlog,
+                        report.tombstoned,
+                        report.purged,
+                        report.delete_batches,
+                        report.delete_errors,
+                        report.poisoned
+                    );
+                }
             }
         });
     }
