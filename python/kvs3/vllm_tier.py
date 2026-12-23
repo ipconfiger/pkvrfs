@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ctypes
+import json
 import logging
 import os
 import sys
@@ -25,7 +26,7 @@ from vllm.v1.kv_offload.tiering.base import (
 from . import _native, compat, packed, registry
 from .config import TierConfig
 from .metrics import Metrics, make_connector_stats, vllm_metric_definitions
-from .namespace import Namespace
+from .namespace import Namespace, key_to_kid
 from .policies import ReadPolicy, WritePolicy
 from .request_state import ReqState
 
@@ -62,12 +63,35 @@ _FLAG_REASON = {
 }
 
 
+SEGMENT_COALESCE_S = 0.05
+
+
+@dataclass
+class _StorePart:
+    job_id: int
+    n_keys: int
+    ctx: Any
+
+
 @dataclass
 class _Job:
     load: bool
     keys: list[bytes]
     ctx: Any
     first_pos: int = 0
+    store_parts: Optional[list[_StorePart]] = None
+
+
+@dataclass
+class _PendingStore:
+    job_id: int
+    keys: list[bytes]
+    slots: list[int]
+    pos: list[int]
+    parents: list[bytes]
+    cls: str
+    ctx: Any
+    submitted_at: float
 
 
 def _norm_failure(value: Any) -> int:
@@ -196,6 +220,8 @@ class RustFSKVTier(SecondaryTierManager):
         self._req: dict[str, ReqState] = {}
         self._prefetched: dict[str, set[bytes]] = {}
         self._jobs: dict[int, _Job] = {}
+        self._pending_stores: dict[str, list[_PendingStore]] = {}
+        self._synth_next = 1 << 60
         self._done: list[JobResult] = []
         self._rel: dict[int, threading.Event] = {}
         self._nh_checked = False
@@ -433,6 +459,88 @@ class RustFSKVTier(SecondaryTierManager):
             self._eng.submit_get(job.job_id, slots, keys, positions, parents, prio, deadline)
         self._metrics.set_gauge("inflight", {"op": "get"}, self._count_inflight(True))
 
+    def _segment_coalesce_enabled(self) -> bool:
+        return self._cfg.io.segment_max_chunks >= 2 and self._cfg.rdma.mode == "http"
+
+    def _next_synth_id(self) -> int:
+        while self._synth_next in self._jobs:
+            self._synth_next += 1
+        sid = self._synth_next
+        self._synth_next += 1
+        return sid
+
+    @staticmethod
+    def _pending_meta(bucket: list[_PendingStore]) -> str:
+        items = []
+        for p in bucket:
+            for key, pos, parent in zip(p.keys, p.pos, p.parents):
+                items.append({
+                    "key": key_to_kid(key),
+                    "pos": pos,
+                    "parent": key_to_kid(parent) if parent else "-",
+                    "class": p.cls,
+                })
+        return json.dumps(items)
+
+    def _record_store_result(self, out, job_id, ok, codes, ctx, total_s,
+                             service_s, queue_s, finished_at, transfer_bytes) -> None:
+        bad_layer = any(code in _BAD_LAYER for code in codes)
+        skipped = any(code in (FAIL_SKIPPED, FAIL_CANCELLED) for code in codes)
+        result = "failed" if bad_layer else ("skipped" if skipped else "ok")
+        self._metrics.inc("store_jobs_total", {"result": result})
+        if ok and self._events is not None:
+            self._events.append(compat.stored_event(ok, self.medium, self.locality, ctx))
+        out.append(compat.job_result(
+            job_id=job_id,
+            success=not bad_layer,
+            transfer_time=service_s,
+            transfer_bytes=transfer_bytes,
+            finished_at=finished_at,
+        ))
+        self._metrics.inc("bytes_total", {"op": "put"}, transfer_bytes)
+        self._metrics.observe("request_seconds", {"op": "put"}, total_s)
+        self._metrics.observe("queue_seconds", {"op": "put"}, queue_s)
+        self._metrics.observe("service_seconds", {"op": "put"}, service_s)
+
+    def _flush_bucket(self, cls: str) -> None:
+        bucket = self._pending_stores.pop(cls)
+        keys = [k for p in bucket for k in p.keys]
+        slots = [s for p in bucket for s in p.slots]
+        pos = [v for p in bucket for v in p.pos]
+        parents = [v for p in bucket for v in p.parents]
+        parts = [_StorePart(p.job_id, len(p.keys), p.ctx) for p in bucket]
+        job_id = self._next_synth_id()
+        self._jobs[job_id] = _Job(
+            load=False, keys=keys, ctx=bucket[0].ctx, store_parts=parts,
+        )
+        try:
+            if hasattr(self._eng, "submit_put_typed"):
+                self._eng.submit_put_typed(
+                    job_id, slots, keys, pos, parents, cls
+                )
+            else:
+                self._eng.submit_put(job_id, slots, keys, self._pending_meta(bucket))
+        except Exception:  # noqa: BLE001
+            logger.exception("kvs3 tier: synthetic store submit failed")
+            self._jobs.pop(job_id, None)
+            for part in parts:
+                self._record_store_result(
+                    self._done, part.job_id, [], [FAIL_TRANSIENT], part.ctx,
+                    0.0, 0.0, 0.0, None, 0,
+                )
+        self._metrics.set_gauge("inflight", {"op": "put"}, self._count_inflight(False))
+
+    def _flush_due_stores(self) -> None:
+        if not self._pending_stores:
+            return
+        now = time.monotonic()
+        max_chunks = self._cfg.io.segment_max_chunks
+        for cls in list(self._pending_stores):
+            bucket = self._pending_stores[cls]
+            total = sum(len(p.keys) for p in bucket)
+            if total >= max_chunks or now - bucket[0].submitted_at >= SEGMENT_COALESCE_S:
+                self._flush_bucket(cls)
+
     def submit_store(self, job):
         st = self._req.get(job.req_context.req_id)
         if self._miss_only:
@@ -442,6 +550,22 @@ class RustFSKVTier(SecondaryTierManager):
         keys = plan.keys
         if not keys:
             self._done.append(compat.job_result(job_id=job.job_id, success=True, transfer_bytes=0))
+            return
+        if self._segment_coalesce_enabled() and len(keys) == 1:
+            bucket = self._pending_stores.setdefault(plan.cls, [])
+            bucket.append(_PendingStore(
+                job_id=job.job_id,
+                keys=list(keys),
+                slots=[int(c) for c in plan.chunk_ids],
+                pos=list(plan.pos),
+                parents=list(plan.parents),
+                cls=plan.cls,
+                ctx=job.req_context,
+                submitted_at=time.monotonic(),
+            ))
+            total = sum(len(p.keys) for p in bucket)
+            if total >= self._cfg.io.segment_max_chunks:
+                self._flush_bucket(plan.cls)
             return
         self._jobs[job.job_id] = _Job(load=False, keys=keys, ctx=job.req_context)
         slots = [int(c) for c in plan.chunk_ids]
@@ -465,6 +589,7 @@ class RustFSKVTier(SecondaryTierManager):
         return ev
 
     def get_finished_jobs(self):
+        self._flush_due_stores()
         self._note_ns()
         for t in self._eng.released_tokens():
             ev = self._rel.pop(t, None)
@@ -520,24 +645,23 @@ class RustFSKVTier(SecondaryTierManager):
                 self._metrics.observe("request_seconds", {"op": "get"}, total_s)
                 self._metrics.observe("queue_seconds", {"op": "get"}, queue_s)
                 self._metrics.observe("service_seconds", {"op": "get"}, service_s)
+            elif j.store_parts is not None:
+                off = 0
+                for part in j.store_parts:
+                    end = off + part.n_keys
+                    part_ok = [k for k, b in zip(j.keys[off:end], c_ok[off:end]) if b]
+                    part_codes = codes[off:end]
+                    self._record_store_result(
+                        out, part.job_id, part_ok, part_codes, part.ctx,
+                        total_s, service_s, queue_s, c.finished_at,
+                        len(part_ok) * self._cfg.row_bytes,
+                    )
+                    off = end
             else:
-                bad_layer = any(code in _BAD_LAYER for code in codes)
-                skipped = any(code in (FAIL_SKIPPED, FAIL_CANCELLED) for code in codes)
-                result = "failed" if bad_layer else ("skipped" if skipped else "ok")
-                self._metrics.inc("store_jobs_total", {"result": result})
-                if ok and self._events is not None:
-                    self._events.append(compat.stored_event(ok, self.medium, self.locality, j.ctx))
-                out.append(compat.job_result(
-                    job_id=c.job_id,
-                    success=not bad_layer,
-                    transfer_time=service_s,
-                    transfer_bytes=c.bytes,
-                    finished_at=c.finished_at,
-                ))
-                self._metrics.inc("bytes_total", {"op": "put"}, c.bytes)
-                self._metrics.observe("request_seconds", {"op": "put"}, total_s)
-                self._metrics.observe("queue_seconds", {"op": "put"}, queue_s)
-                self._metrics.observe("service_seconds", {"op": "put"}, service_s)
+                self._record_store_result(
+                    out, c.job_id, ok, codes, j.ctx, total_s, service_s,
+                    queue_s, c.finished_at, c.bytes,
+                )
             self._metrics.set_gauge("inflight", {"op": op}, self._count_inflight(j.load))
         return out
 
@@ -553,9 +677,12 @@ class RustFSKVTier(SecondaryTierManager):
                 st.decided[k] = False
 
     def has_pending_work(self) -> bool:
-        return bool(self._jobs or self._done or self._rel)
+        self._flush_due_stores()
+        return bool(self._jobs or self._done or self._rel or self._pending_stores)
 
     def drain_jobs(self):
+        for cls in list(self._pending_stores):
+            self._flush_bucket(cls)
         self._eng.drain(cancel_queued=True)
         self._eng.await_releases()
         for ev in self._rel.values():

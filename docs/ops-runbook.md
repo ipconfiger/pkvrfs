@@ -116,7 +116,11 @@ Four-level switches: request-level, instance-level (read_enabled/write_enabled o
   `t_store` may be reset to load time by WAL replay semantics, so temp TTL may effectively start
   at restart for WAL-replayed entries; monitor `kvs3_kvcat_gc_due_backlog`/`gc_purged_total`.
 - Segment packing (W10): default off (`io.segment_max_chunks=0` or 1; enabled at >=2 and
-  only when `rdma.mode=http`). Watch `vllm:kv_offload_rustfs_put_seg_objects` /
+  only when `rdma.mode=http`). When enabled, the Python tier coalesces single-chunk cascade
+  store jobs per class in a ~50ms window (bounded by `segment_max_chunks`) before submitting
+  one synthetic multi-key PUT job; store completion for them can lag by up to ~50ms. With
+  segment disabled or RDMA transport modes (`rdma.mode=get|rdma`) no Python-side coalescing
+  occurs. Watch `vllm:kv_offload_rustfs_put_seg_objects` /
   `put_seg_chunks` / `put_seg_fallbacks` and `get_seg_requests` / `get_seg_chunks` /
   `get_seg_range_ignored` / `get_seg_map_fail`. Increasing `put_seg_fallbacks` means segment
   PUTs are failing (status/timeout/auth) and falling back to per-key PUTs; check S3/RustFS logs

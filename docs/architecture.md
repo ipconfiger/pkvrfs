@@ -113,7 +113,13 @@ per-key HTTP PUT path for every key in the group (after releasing the segment pe
 successful segment is never rewritten (`put_seg_fallbacks` counts groups; a lost response or
 timeout can leave an orphan segment object that reconcile cleans after 1 hour). Segment PUT never
 uses RDMA (direct or multipart). Advisory claim mode that later discards publishes can likewise
-leave orphan segments for reconcile.
+leave orphan segments for reconcile. On the vLLM side, when segment packing is enabled
+(`io.segment_max_chunks>=2` with `rdma.mode=http`), single-chunk cascade store jobs are
+coalesced per class in the Python tier over a short (~50ms) window, bounded by
+`segment_max_chunks`, into one synthetic multi-key PUT job so the engine can group them into
+segments; store completion/finalization for those jobs may be delayed by up to about 50ms.
+With segment packing disabled or non-HTTP transport modes the Python tier submits each store
+job immediately as before.
 
 On GET, segment mode performs one batched kvcat `POST /v1/ns/{ns}/segmap` lookup before legacy
 scheduling. A lookup failure/timeout fails the whole job as `FAIL_TRANSIENT` without any S3
