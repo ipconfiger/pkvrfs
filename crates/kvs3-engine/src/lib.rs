@@ -14,6 +14,7 @@ use kvs3_common::s3::http1::{HttpConfig, S3Store};
 use kvs3_common::s3::sigv4::{amz_date_from_epoch, epoch_now, Credentials};
 use kvs3_common::s3::ObjectStore;
 use kvs3_common::snapfmt::DecodedSnapshot;
+use kvs3_common::xxh3::kv_mac_key_from_secret;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBytes, PyDict};
 use serde::Deserialize;
@@ -431,7 +432,11 @@ pub(crate) struct ControlState {
     pub switch_write_ok: bool,
     pub s3: Option<Arc<S3Store>>,
     pub kvcat: Option<Arc<KvcatClient>>,
+    /// Raw configured MAC secret (kept for PUT job derivation and stats).
     pub mac_key: Option<Vec<u8>>,
+    /// Pre-derived MAC key (SHA-256 of the secret), computed once at engine
+    /// construction so per-GET verification does not re-hash the secret.
+    pub mac_key_derived: Option<[u8; 32]>,
     pub catalog_down_start: Option<Instant>,
     pub creds_mtime: Option<SystemTime>,
     pub creds_mtime_set: bool,
@@ -468,6 +473,7 @@ impl Default for ControlState {
             s3: None,
             kvcat: None,
             mac_key: None,
+            mac_key_derived: None,
             catalog_down_start: None,
             creds_mtime: None,
             creds_mtime_set: false,
@@ -2668,6 +2674,7 @@ impl Engine {
             .map_err(pyo3::exceptions::PyValueError::new_err)?;
         let ns = NsInfo::parse(ns_json).map_err(pyo3::exceptions::PyValueError::new_err)?;
         let mac_key = load_mac_key(&cfg).map_err(pyo3::exceptions::PyValueError::new_err)?;
+        let mac_key_derived = mac_key.as_deref().map(kv_mac_key_from_secret);
         let fenced_cfg = cfg.namespace.weights_epoch.starts_with("fenced");
         let inner = Arc::new(EngineInner {
             cfg: cfg.clone(),
@@ -2694,6 +2701,7 @@ impl Engine {
             control: Mutex::new(ControlState {
                 fenced: fenced_cfg,
                 mac_key,
+                mac_key_derived,
                 ..Default::default()
             }),
             metrics: EngineMetrics::default(),
@@ -4432,6 +4440,10 @@ mod tests {
         assert_eq!(
             engine.inner.control.lock().unwrap().mac_key.as_deref(),
             Some(b"secret-mac".as_slice())
+        );
+        assert_eq!(
+            engine.inner.control.lock().unwrap().mac_key_derived,
+            Some(kvs3_common::xxh3::kv_mac_key_from_secret(b"secret-mac"))
         );
         // Invalid permissions rejected (no silent fallback).
         let parsed = EngineConfig::parse(&cfg.to_string(), 8).unwrap();

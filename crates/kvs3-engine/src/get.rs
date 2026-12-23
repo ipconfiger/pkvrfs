@@ -1,16 +1,18 @@
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::stream::{FuturesUnordered, StreamExt};
+use kvs3_common::key::key_id_from_offload_into;
 use kvs3_common::key::object_key_from_offload;
 use kvs3_common::key::object_key_from_offload_into;
 use kvs3_common::s3::{GetSpec, IntoResponse, StoreError};
 
 use crate::config::K_WAY;
 use crate::{
-    get_s3, key_id_string, mono_finished_at, mono_now_ms, refresh_s3_credentials, with_key_id,
-    CompletionData, EngineInner, GetJob, FAIL_CANCELLED, FAIL_CONFIG, FAIL_CORRUPT, FAIL_LOCAL,
-    FAIL_NOT_FOUND, FAIL_OK, FAIL_TRANSIENT, KEY_COOLDOWN_DEFAULT_MS,
+    get_s3, mono_finished_at, mono_now_ms, refresh_s3_credentials, CompletionData, EngineInner,
+    GetJob, FAIL_CANCELLED, FAIL_CONFIG, FAIL_CORRUPT, FAIL_LOCAL, FAIL_NOT_FOUND, FAIL_OK,
+    FAIL_TRANSIENT, KEY_COOLDOWN_DEFAULT_MS,
 };
 
 struct ReadGuard {
@@ -50,7 +52,7 @@ async fn call_get_into(
     inner: &Arc<EngineInner>,
     s3: &Arc<kvs3_common::s3::http1::S3Store>,
     obj_key: &str,
-    spec: &GetSpec,
+    spec: &GetSpec<'_>,
     dst: &mut [u8],
     fetch_deadline: Instant,
 ) -> Result<Result<IntoResponse, StoreError>, ()> {
@@ -78,21 +80,24 @@ async fn fetch_one(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize) -> u
     let key = job.key(idx);
     let slot = job.slots.get(idx).copied().unwrap_or(-1);
     // R2-23: deterministic per-key failure cooldown fast-fails without S3.
-    // Uses the stack-formatted key id so a cooldown hit allocates nothing.
-    let now_ms = mono_now_ms();
-    let invalid_key = with_key_id(key, |kid| {
-        let p = inner.presence.read().unwrap();
-        p.in_cooldown(kid, now_ms)
-    });
-    match invalid_key {
-        Some(true) => return FAIL_LOCAL,
-        Some(false) => {}
-        None => return FAIL_LOCAL,
-    }
-    let kid = match key_id_string(key) {
+    // Format the key id once on the stack and reuse the borrowed &str for the
+    // cooldown check, header verification spec, and failure/success paths.
+    let mut kid_buf = [0u8; 176];
+    let kid = match key_id_from_offload_into(key, &mut kid_buf)
+        .ok()
+        .and_then(|n| std::str::from_utf8(&kid_buf[..n]).ok())
+    {
         Some(k) => k,
         None => return FAIL_LOCAL,
     };
+    let now_ms = mono_now_ms();
+    let invalid_key = {
+        let p = inner.presence.read().unwrap();
+        p.in_cooldown(kid, now_ms)
+    };
+    if invalid_key {
+        return FAIL_LOCAL;
+    }
     let region = match inner.slot_region.read().unwrap().clone() {
         Some(r) => r,
         None => return FAIL_LOCAL,
@@ -158,18 +163,31 @@ async fn fetch_one(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize) -> u
             return FAIL_CONFIG;
         }
     };
-    let ns_id = inner.current_ns_id();
+    // Borrow the namespace id on the stack (copy under the read lock, then
+    // release the guard before any await) to avoid a per-object String clone.
+    let mut ns_buf = [0u8; 256];
+    let ns_borrow: Cow<'_, str> = {
+        let ns = inner.ns.read().unwrap();
+        let bytes = ns.ns_id.as_bytes();
+        if bytes.len() <= ns_buf.len() {
+            ns_buf[..bytes.len()].copy_from_slice(bytes);
+            Cow::Borrowed(std::str::from_utf8(&ns_buf[..bytes.len()]).unwrap_or(""))
+        } else {
+            Cow::Owned(ns.ns_id.clone())
+        }
+    };
+    let ns_id: &str = ns_borrow.as_ref();
     // Stack-format object key (kv/{ns}/{hex2}/{hex2}/{hex}-g{group}.kv) and
     // borrow it for the S3 call instead of allocating 4 Strings per object.
     let mut obj_buf = [0u8; 512];
     let obj_owned: String;
-    let obj_key: &str = match object_key_from_offload_into(&ns_id, key, &mut obj_buf) {
+    let obj_key: &str = match object_key_from_offload_into(ns_id, key, &mut obj_buf) {
         Ok(n) => match std::str::from_utf8(&obj_buf[..n]) {
             Ok(s) => s,
             Err(_) => return FAIL_LOCAL,
         },
         Err(kvs3_common::key::KeyError::BufferTooSmall(_)) => {
-            obj_owned = match object_key_from_offload(&ns_id, key) {
+            obj_owned = match object_key_from_offload(ns_id, key) {
                 Ok(k) => k,
                 Err(_) => return FAIL_LOCAL,
             };
@@ -178,22 +196,26 @@ async fn fetch_one(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize) -> u
         Err(_) => return FAIL_LOCAL,
     };
     let parent = job.parent(idx);
-    let expected_parent = if parent.is_empty() {
-        "-".to_string()
+    let mut parent_buf = [0u8; 176];
+    let expected_parent: &str = if parent.is_empty() {
+        "-"
     } else {
-        match key_id_string(parent) {
+        match key_id_from_offload_into(parent, &mut parent_buf)
+            .ok()
+            .and_then(|n| std::str::from_utf8(&parent_buf[..n]).ok())
+        {
             Some(k) => k,
             None => {
-                cooldown_key(inner, &kid, "parent");
+                cooldown_key(inner, kid, "parent");
                 return FAIL_LOCAL;
             }
         }
     };
-    let mac_key = inner.control.lock().unwrap().mac_key.clone();
+    let mac_key = inner.control.lock().unwrap().mac_key_derived;
     let spec = GetSpec {
         expected_len: inner.row_bytes,
-        ns_id: ns_id.clone(),
-        key_id: kid.clone(),
+        ns_id,
+        key_id: kid,
         parent: expected_parent,
         mac_key,
     };
@@ -241,17 +263,17 @@ async fn fetch_one(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize) -> u
         }
         Ok(Err(StoreError::LengthMismatch { .. })) => {
             inner.metrics.verify_fail("len");
-            inner.mark_absent_key(&kid, "len", true);
+            inner.mark_absent_key(kid, "len", true);
             return FAIL_CORRUPT;
         }
         Ok(Err(StoreError::VerifyHeader(reason))) => {
             if reason == "parent" {
                 inner.metrics.verify_fail("parent");
-                cooldown_key(inner, &kid, "parent");
+                cooldown_key(inner, kid, "parent");
                 return FAIL_LOCAL;
             }
             inner.metrics.verify_fail(&reason);
-            inner.mark_absent_key(&kid, &reason, true);
+            inner.mark_absent_key(kid, &reason, true);
             return FAIL_CORRUPT;
         }
         Ok(Err(StoreError::Timeout(_))) => {
@@ -270,7 +292,7 @@ async fn fetch_one(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize) -> u
     if resp.status == 404 {
         match s3_error_code(&resp.error_body).as_deref() {
             Some(code) if code.eq_ignore_ascii_case("NoSuchKey") => {
-                inner.mark_absent_key(&kid, "404", false);
+                inner.mark_absent_key(kid, "404", false);
                 return FAIL_NOT_FOUND;
             }
             Some(code)
@@ -284,7 +306,7 @@ async fn fetch_one(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize) -> u
                     inner.cfg.bucket
                 ));
                 if code.eq_ignore_ascii_case("AccessDenied") {
-                    cooldown_key(inner, &kid, "403");
+                    cooldown_key(inner, kid, "403");
                 }
                 return FAIL_CONFIG;
             }
@@ -300,7 +322,7 @@ async fn fetch_one(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize) -> u
         inner.metrics.verify_fail("status");
         inner.breaker.lock().unwrap().record_error(now_s, elapsed);
         inner.record_config_error(&format!("GET status {} code {code}", resp.status));
-        cooldown_key(inner, &kid, "403");
+        cooldown_key(inner, kid, "403");
         return FAIL_CONFIG;
     }
     if resp.status != 200 {
@@ -323,14 +345,14 @@ async fn fetch_one(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize) -> u
     inner.breaker.lock().unwrap().record_success(now_s, elapsed);
     // Only take the global presence write lock when this key actually has a
     // cooldown entry; the common success path needs a read lock only.
-    if inner.presence.read().unwrap().has_cooldown(&kid) {
-        inner.presence.write().unwrap().clear_cooldown(&kid);
+    if inner.presence.read().unwrap().has_cooldown(kid) {
+        inner.presence.write().unwrap().clear_cooldown(kid);
     }
     let bytes = resp.bytes_read as u64;
     inner.metrics.add_get_bytes(bytes);
     inner.metrics.add_zero_copy_get(bytes);
     inner.budget.lock().unwrap().on_get_bytes(bytes);
-    inner.queue_access_owned(kid);
+    inner.queue_access_owned(kid.to_string());
     FAIL_OK
 }
 
@@ -435,6 +457,7 @@ pub(crate) async fn run_get_job(inner: Arc<EngineInner>, job: GetJob) -> Complet
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::key_id_string;
     use kvs3_common::key::OffloadKey;
 
     #[test]
@@ -449,6 +472,33 @@ mod tests {
             crate::with_key_id(&k, |s| s.to_string()).unwrap(),
             key_id_string(&k).unwrap()
         );
+    }
+
+    #[test]
+    fn get_spec_borrows_stack_buffers_without_owned_strings() {
+        let k = OffloadKey {
+            block_hash: vec![2; 32],
+            group_idx: 7,
+        }
+        .to_bytes();
+        let mut kid_buf = [0u8; 176];
+        let n = key_id_from_offload_into(&k, &mut kid_buf).unwrap();
+        let kid = std::str::from_utf8(&kid_buf[..n]).unwrap();
+        let ns = String::from("ns-borrowed");
+        let spec = GetSpec {
+            expected_len: 4096,
+            ns_id: &ns,
+            key_id: kid,
+            parent: "-",
+            mac_key: Some([3u8; 32]),
+        };
+        assert_eq!(spec.key_id.len(), n);
+        assert_eq!(spec.ns_id, "ns-borrowed");
+        assert_eq!(spec.parent, "-");
+        assert_eq!(spec.mac_key, Some([3u8; 32]));
+        // Borrowed fields must not outlive their storage; this test simply
+        // proves the stack buffers are sufficient for canonical key ids.
+        assert_eq!(n, 67);
     }
 
     #[test]

@@ -282,6 +282,8 @@ io.threads=4；benchmark 期间另有 deadline_floor_ms=30000、deadline_cap_ms=
 | snapshot_build_interval_ms | 500 | 后台二进制快照构建的节流/防抖间隔（毫秒）；单飞行构建，缓存命中返回共享 Bytes 零拷贝 |
 | gc_max_tombstones_per_tick | 2000 | 每轮 GC 最多新墓碑数（同轮合并为单条 delta）；validate 1..=1_000_000 |
 | gc_max_purges_per_tick | 2000 | 每轮 GC 最多物理清除的到期墓碑数（S3 删除在锁外分批）；validate 1..=1_000_000；失败键指数退避（5s起至300s，10次后隔离计数） |
+| gc_delete_concurrency | 4 | 每轮 GC 并发 DeleteObjects 批数（validate 1..=16；1=串行；S3 await 不持 namespaces 锁） |
+| gc_delete_batch_keys | 500 | 每个 DeleteObjects 请求的 key 数（validate 100..=1000）；与并发默认 4 配合默认 2000/tick 为 4 路并发 |
 | trash_grace_s / ns_reclaim_idle_s | 300 / 3600 | purge 后 trash 回收滞后的保守窗口（秒）与空闲命名空间回收阈值（秒） |
 | bucket_quota_bytes | null | 可选；用于容量/水位估算的桶配额（字节） |
 | region | us-east-1 | SigV4 region |

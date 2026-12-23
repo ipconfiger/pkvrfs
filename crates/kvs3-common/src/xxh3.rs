@@ -33,6 +33,28 @@ pub fn kv_mac_hex_with_key(key: &[u8; 32], ns_id: &str, key_id: &str, xxh3: &str
     hex::encode(h.finalize().as_bytes())
 }
 
+/// keyed-BLAKE3 MAC using a pre-derived key, written as 64 lowercase hex
+/// bytes into a caller-provided stack buffer (zero heap allocations for the
+/// GET response header verification hot path).
+pub fn kv_mac_hex_with_key_into(
+    key: &[u8; 32],
+    ns_id: &str,
+    key_id: &str,
+    xxh3: &str,
+    out: &mut [u8; 64],
+) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut h = blake3::Hasher::new_keyed(key);
+    h.update(ns_id.as_bytes());
+    h.update(key_id.as_bytes());
+    h.update(xxh3.as_bytes());
+    let digest = h.finalize();
+    for (i, b) in digest.as_bytes().iter().enumerate() {
+        out[2 * i] = HEX[(b >> 4) as usize];
+        out[2 * i + 1] = HEX[(b & 0x0f) as usize];
+    }
+}
+
 /// keyed-BLAKE3 MAC used by the optional kv-mac header.
 pub fn kv_mac_hex(key: &[u8], ns_id: &str, key_id: &str, xxh3: &str) -> String {
     let k = kv_mac_key_from_secret(key);
@@ -103,6 +125,9 @@ mod tests {
         let derived = kv_mac_key_from_secret(b"key-one");
         let d = kv_mac_hex_with_key(&derived, "ns", "k", "xx");
         assert_eq!(a, d);
+        let mut buf = [0u8; 64];
+        kv_mac_hex_with_key_into(&derived, "ns", "k", "xx", &mut buf);
+        assert_eq!(&buf[..], a.as_bytes());
         assert_ne!(derived, kv_mac_key_from_secret(b"key-two"));
     }
 }

@@ -97,33 +97,63 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 
 const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
 
-/// RFC 3986 encoding; when encode_slash is false '/' is preserved.
-pub fn uri_encode(input: &str, encode_slash: bool) -> String {
-    let mut out = String::with_capacity(input.len());
+fn is_unreserved(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~')
+}
+
+fn push_uri_encode(out: &mut String, input: &str, encode_slash: bool) {
     for &b in input.as_bytes() {
-        let ch = b as char;
-        let unreserved = ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '~');
-        if unreserved || (!encode_slash && b == b'/') {
-            out.push(ch);
+        if is_unreserved(b) || (!encode_slash && b == b'/') {
+            out.push(b as char);
         } else {
             out.push('%');
             out.push(HEX_UPPER[(b >> 4) as usize] as char);
             out.push(HEX_UPPER[(b & 0x0f) as usize] as char);
         }
     }
+}
+
+/// RFC 3986 encoding; when encode_slash is false '/' is preserved.
+pub fn uri_encode(input: &str, encode_slash: bool) -> String {
+    let mut out = String::with_capacity(input.len());
+    push_uri_encode(&mut out, input, encode_slash);
     out
 }
 
-pub fn canonical_uri(path: &str) -> String {
+fn push_canonical_uri(out: &mut String, path: &str) {
     if path.is_empty() {
-        return "/".to_string();
+        out.push('/');
+        return;
     }
-    let encoded = uri_encode(path, false);
-    if encoded.starts_with('/') {
-        encoded
-    } else {
-        format!("/{encoded}")
+    if !path.starts_with('/') {
+        out.push('/');
     }
+    push_uri_encode(out, path, false);
+}
+
+pub fn canonical_uri(path: &str) -> String {
+    let mut out = String::with_capacity(path.len() + 1);
+    push_canonical_uri(&mut out, path);
+    out
+}
+
+fn join_encoded_pairs(mut pairs: Vec<(String, String)>) -> String {
+    pairs.sort();
+    let cap: usize = pairs
+        .iter()
+        .map(|(k, v)| k.len() + 1 + v.len())
+        .sum::<usize>()
+        + pairs.len().saturating_sub(1);
+    let mut out = String::with_capacity(cap);
+    for (i, (k, v)) in pairs.iter().enumerate() {
+        if i > 0 {
+            out.push('&');
+        }
+        out.push_str(k);
+        out.push('=');
+        out.push_str(v);
+    }
+    out
 }
 
 /// Canonicalize a raw query string (already percent-encoded or not; decoded and re-encoded).
@@ -144,21 +174,15 @@ pub fn canonical_query(query: &str) -> String {
         let vd = percent_decode(v);
         pairs.push((uri_encode(&kd, true), uri_encode(&vd, true)));
     }
-    pairs.sort();
-    pairs
-        .into_iter()
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect::<Vec<_>>()
-        .join("&")
+    join_encoded_pairs(pairs)
 }
 
 pub fn build_query(params: &[(&str, String)]) -> String {
-    let raw = params
+    let pairs: Vec<(String, String)> = params
         .iter()
-        .map(|(k, v)| format!("{}={}", uri_encode(k, true), uri_encode(v, true)))
-        .collect::<Vec<_>>()
-        .join("&");
-    canonical_query(&raw)
+        .map(|(k, v)| (uri_encode(k, true), uri_encode(v, true)))
+        .collect();
+    join_encoded_pairs(pairs)
 }
 
 pub fn percent_decode(s: &str) -> String {
@@ -177,12 +201,6 @@ pub fn percent_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
-    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts any key length");
-    mac.update(data);
-    mac.finalize().into_bytes().to_vec()
 }
 
 fn hmac_sha256_array(key: &[u8], data: &[u8]) -> [u8; 32] {
@@ -232,13 +250,13 @@ fn lowercase_headers(headers: &BTreeMap<String, String>) -> Option<LowerHeaders>
     )
 }
 
-fn canonical_headers_string(headers: &BTreeMap<String, String>, signed_names: &[String]) -> String {
-    let cap: usize = signed_names
-        .iter()
-        .map(|n| n.len() + headers.get(n).map(|v| v.len()).unwrap_or(0) + 2)
-        .sum();
-    let mut out = String::with_capacity(cap);
+fn append_canonical_headers<S: AsRef<str>>(
+    out: &mut String,
+    headers: &BTreeMap<String, String>,
+    signed_names: &[S],
+) {
     for name in signed_names {
+        let name = name.as_ref();
         let value = headers.get(name).map(|s| s.as_str()).unwrap_or("");
         out.push_str(name);
         out.push(':');
@@ -254,36 +272,125 @@ fn canonical_headers_string(headers: &BTreeMap<String, String>, signed_names: &[
         }
         out.push('\n');
     }
+}
+
+fn signed_headers_join<S: AsRef<str>>(names: &[S]) -> String {
+    let cap: usize =
+        names.iter().map(|n| n.as_ref().len()).sum::<usize>() + names.len().saturating_sub(1);
+    let mut out = String::with_capacity(cap);
+    for (i, name) in names.iter().enumerate() {
+        if i > 0 {
+            out.push(';');
+        }
+        out.push_str(name.as_ref());
+    }
     out
 }
 
-pub fn signed_header_names(headers: &BTreeMap<String, String>) -> Vec<String> {
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+fn push_hex(out: &mut String, bytes: &[u8]) {
+    for &b in bytes {
+        out.push(HEX_LOWER[(b >> 4) as usize] as char);
+        out.push(HEX_LOWER[(b & 0x0f) as usize] as char);
+    }
+}
+
+/// Signed header names for the given headers. Lowercase input maps (the hot
+/// path) borrow all names without allocating; mixed-case input returns owned
+/// lowercase names.
+pub fn signed_header_names(headers: &BTreeMap<String, String>) -> Vec<std::borrow::Cow<'_, str>> {
+    use std::borrow::Cow;
     if all_lowercase(headers) {
         // BTreeMap keeps keys unique and sorted, so the lowercase copy,
         // sort and dedup are all unnecessary.
         return headers
             .keys()
             .filter(|k| k.as_str() != "authorization")
-            .cloned()
+            .map(|k| Cow::Borrowed(k.as_str()))
             .collect();
     }
-    let mut names: Vec<String> = headers
+    let mut names: Vec<Cow<'_, str>> = headers
         .keys()
-        .map(|k| k.to_ascii_lowercase())
-        .filter(|k| k != "authorization")
+        .map(|k| Cow::<str>::Owned(k.to_ascii_lowercase()))
+        .filter(|k| k.as_ref() != "authorization")
         .collect();
     names.sort();
     names.dedup();
     names
 }
 
+/// Compute the SigV4 signature from already-lowercased headers and
+/// pre-joined signed header names (avoids duplicate lowercase map copies and
+/// join allocations).
 #[allow(clippy::too_many_arguments)]
-pub fn compute_signature_with_key(
+fn compute_signature_core<S: AsRef<str>>(
+    method: &str,
+    path: &str,
+    query: &str,
+    lower_headers: &BTreeMap<String, String>,
+    signed_names: &[S],
+    signed_headers: &str,
+    payload_hash: &str,
+    key: &[u8; 32],
+    date: &str,
+    region: &str,
+    service: &str,
+    amz_date: &str,
+) -> String {
+    let cap = method.len()
+        + path.len()
+        + query.len()
+        + payload_hash.len()
+        + signed_headers.len()
+        + 24
+        + signed_names
+            .iter()
+            .map(|n| {
+                let name = n.as_ref();
+                name.len() + lower_headers.get(name).map(|v| v.len()).unwrap_or(0) + 2
+            })
+            .sum::<usize>();
+    let mut canonical_request = String::with_capacity(cap);
+    canonical_request.push_str(method);
+    canonical_request.push('\n');
+    push_canonical_uri(&mut canonical_request, path);
+    canonical_request.push('\n');
+    let canonical_query = canonical_query(query);
+    canonical_request.push_str(&canonical_query);
+    canonical_request.push('\n');
+    append_canonical_headers(&mut canonical_request, lower_headers, signed_names);
+    canonical_request.push('\n');
+    canonical_request.push_str(signed_headers);
+    canonical_request.push('\n');
+    canonical_request.push_str(payload_hash);
+    let digest = Sha256::digest(canonical_request.as_bytes());
+    let mut string_to_sign = String::with_capacity(
+        18 + amz_date.len() + date.len() + region.len() + service.len() + 16 + 65,
+    );
+    string_to_sign.push_str("AWS4-HMAC-SHA256\n");
+    string_to_sign.push_str(amz_date);
+    string_to_sign.push('\n');
+    string_to_sign.push_str(date);
+    string_to_sign.push('/');
+    string_to_sign.push_str(region);
+    string_to_sign.push('/');
+    string_to_sign.push_str(service);
+    string_to_sign.push_str("/aws4_request\n");
+    push_hex(&mut string_to_sign, &digest);
+    let sig = hmac_sha256_array(key, string_to_sign.as_bytes());
+    let mut out = String::with_capacity(64);
+    push_hex(&mut out, &sig);
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_signature_with_key<S: AsRef<str>>(
     method: &str,
     path: &str,
     query: &str,
     headers: &BTreeMap<String, String>,
-    signed_names: &[String],
+    signed_names: &[S],
     payload_hash: &str,
     key: &[u8; 32],
     date: &str,
@@ -293,34 +400,30 @@ pub fn compute_signature_with_key(
 ) -> String {
     let lower_storage = lowercase_headers(headers);
     let lower: &BTreeMap<String, String> = lower_storage.as_ref().unwrap_or(headers);
-    let canonical_headers = canonical_headers_string(lower, signed_names);
-    let signed_headers = signed_names.join(";");
-    let canonical_request = format!(
-        "{}\n{}\n{}\n{}\n{}\n{}",
+    let signed_headers = signed_headers_join(signed_names);
+    compute_signature_core(
         method,
-        canonical_uri(path),
-        canonical_query(query),
-        canonical_headers,
-        signed_headers,
-        payload_hash
-    );
-    let scope = format!("{date}/{region}/{service}/aws4_request");
-    let string_to_sign = format!(
-        "AWS4-HMAC-SHA256\n{}\n{}\n{}",
+        path,
+        query,
+        lower,
+        signed_names,
+        &signed_headers,
+        payload_hash,
+        key,
+        date,
+        region,
+        service,
         amz_date,
-        scope,
-        sha256_hex(canonical_request.as_bytes())
-    );
-    hex::encode(hmac_sha256(key, string_to_sign.as_bytes()))
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn compute_signature(
+pub fn compute_signature<S: AsRef<str>>(
     method: &str,
     path: &str,
     query: &str,
     headers: &BTreeMap<String, String>,
-    signed_names: &[String],
+    signed_names: &[S],
     payload_hash: &str,
     secret: &str,
     date: &str,
@@ -400,29 +503,51 @@ pub fn sign_request_with_key(
     }
     headers.remove("Authorization");
     headers.remove("authorization");
-    let signed_names = signed_header_names(headers);
-    let signature = compute_signature_with_key(
-        method,
-        path,
-        query,
-        headers,
-        &signed_names,
-        payload_hash,
-        key,
-        date,
-        region,
-        service,
-        amz_date,
+    let (signature, signed_headers) = {
+        let lower_storage = lowercase_headers(headers);
+        let lower: &BTreeMap<String, String> = lower_storage.as_ref().unwrap_or(headers);
+        let signed_names: Vec<&str> = lower
+            .keys()
+            .map(|k| k.as_str())
+            .filter(|k| *k != "authorization")
+            .collect();
+        let signed_headers = signed_headers_join(&signed_names);
+        let signature = compute_signature_core(
+            method,
+            path,
+            query,
+            lower,
+            &signed_names,
+            &signed_headers,
+            payload_hash,
+            key,
+            date,
+            region,
+            service,
+            amz_date,
+        );
+        (signature, signed_headers)
+    };
+    let mut auth = String::with_capacity(
+        48 + creds.access_key_id.len()
+            + date.len()
+            + region.len()
+            + service.len()
+            + signed_headers.len()
+            + signature.len(),
     );
-    let auth = format!(
-        "AWS4-HMAC-SHA256 Credential={}/{}/{}/{}/aws4_request, SignedHeaders={}, Signature={}",
-        creds.access_key_id,
-        date,
-        region,
-        service,
-        signed_names.join(";"),
-        signature
-    );
+    auth.push_str("AWS4-HMAC-SHA256 Credential=");
+    auth.push_str(&creds.access_key_id);
+    auth.push('/');
+    auth.push_str(date);
+    auth.push('/');
+    auth.push_str(region);
+    auth.push('/');
+    auth.push_str(service);
+    auth.push_str("/aws4_request, SignedHeaders=");
+    auth.push_str(&signed_headers);
+    auth.push_str(", Signature=");
+    auth.push_str(&signature);
     headers.insert("Authorization".to_string(), auth);
 }
 
@@ -959,14 +1084,12 @@ mod tests {
         headers.insert("x-amz-date".into(), "20130524T000000Z".into());
         let names = signed_header_names(&headers);
         assert_eq!(
-            names,
-            vec![
-                "host".to_string(),
-                "range".to_string(),
-                "x-amz-content-sha256".to_string(),
-                "x-amz-date".to_string()
-            ]
+            names.iter().map(|s| s.as_ref()).collect::<Vec<_>>(),
+            vec!["host", "range", "x-amz-content-sha256", "x-amz-date"]
         );
+        assert!(names
+            .iter()
+            .all(|n| matches!(n, std::borrow::Cow::Borrowed(_))));
         let sig_a = compute_signature(
             "GET",
             "/test.txt",
@@ -1005,13 +1128,11 @@ mod tests {
         );
         mixed.insert("X-Amz-Date".into(), "20130524T000000Z".into());
         assert_eq!(
-            signed_header_names(&mixed),
-            vec![
-                "host".to_string(),
-                "range".to_string(),
-                "x-amz-content-sha256".to_string(),
-                "x-amz-date".to_string()
-            ]
+            signed_header_names(&mixed)
+                .iter()
+                .map(|s| s.as_ref())
+                .collect::<Vec<_>>(),
+            vec!["host", "range", "x-amz-content-sha256", "x-amz-date"]
         );
         let sig_mixed = compute_signature(
             "GET",

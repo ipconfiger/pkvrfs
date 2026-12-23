@@ -30,8 +30,11 @@ The items below are operational failure modes and switches.
   `kvs3_kvcat_gc_delete_seconds_{count,sum}`. Failed deletes are retried with exponential
   backoff (5s..300s) without monopolizing the per-tick head; after 10 failures a key is
   quarantined (counted in `gc_poisoned_total`, recovered by re-publish or kvcat restart).
+  GC purge batches run concurrently (`gc_delete_concurrency` default 4, `gc_delete_batch_keys`
+  default 500) outside the namespace write lock, and the GC loop shortens its wait to 500ms
+  while `gc_due_backlog`/`purged`/`delete_errors` are non-zero (idle cadence remains 5s).
   Large `gc_due_backlog` with stable `gc_purged_total` indicates S3 delete throughput is the
-  bottleneck: inspect batch latency/errors and plan the RustFS delete benchmark/worker work.
+  bottleneck: inspect batch latency/errors and consider the independent purge-worker follow-up.
 - RB-4 Suspected bad KV: request-level kv_load_tiers: [], max_load_tokens: 0 or
   kvs3.class=never; run namespace canary; bump epoch / switch tenant_partition.
   `POST /v1/admin/epoch/bump` requires the admin Bearer token (same header as above).

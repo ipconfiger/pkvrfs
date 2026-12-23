@@ -16,7 +16,7 @@ use super::{
     DeleteResult, GetObject, GetSpec, IntoResponse, ListEntry, ListResult, ObjectStore,
     PutObjectResult, StoreError,
 };
-use crate::xxh3::{kv_mac_hex_with_key, kv_mac_key_from_secret};
+use crate::xxh3::kv_mac_hex_with_key_into;
 use xxhash_rust::xxh3::Xxh3;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -52,6 +52,24 @@ pub struct RawResponse {
     pub status: u16,
     pub headers: BTreeMap<String, String>,
     pub body: Vec<u8>,
+}
+
+/// Internal response used by the shared HTTP request core. On the fast path
+/// (want_headers == false) headers is empty and etag is extracted directly
+/// from the parsed header slices without building a BTreeMap.
+struct ParsedResponse {
+    status: u16,
+    headers: BTreeMap<String, String>,
+    etag: Option<String>,
+    body: Vec<u8>,
+    reusable: bool,
+}
+
+/// Internal fast response for PUT/DeleteObjects/List.
+struct FastResponse {
+    status: u16,
+    etag: Option<String>,
+    body: Vec<u8>,
 }
 
 /// Transport configuration for the minimal HTTP/1.1 client.
@@ -233,6 +251,27 @@ impl HttpClient {
         headers: &BTreeMap<String, String>,
         body: Option<&[u8]>,
     ) -> Result<RawResponse, HttpError> {
+        let parsed = self
+            .request_parts_inner(method, authority, path, query, headers, body, true)
+            .await?;
+        Ok(RawResponse {
+            status: parsed.status,
+            headers: parsed.headers,
+            body: parsed.body,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn request_parts_inner(
+        &self,
+        method: &str,
+        authority: &str,
+        path: &str,
+        query: &str,
+        headers: &BTreeMap<String, String>,
+        body: Option<&[u8]>,
+        want_headers: bool,
+    ) -> Result<ParsedResponse, HttpError> {
         let head = build_head(method, path, query, authority, headers, body);
         let mut last_err: Option<HttpError> = None;
         let mut force_fresh = false;
@@ -241,19 +280,19 @@ impl HttpClient {
 
             let write_result = async {
                 self.write_request(&mut stream, &head, body).await?;
-                read_response(&mut stream, method == "HEAD", self.config.read_timeout).await
+                read_response(
+                    &mut stream,
+                    method == "HEAD",
+                    self.config.read_timeout,
+                    want_headers,
+                )
+                .await
             }
             .await;
 
             match write_result {
                 Ok(resp) => {
-                    let close = resp
-                        .headers
-                        .get("connection")
-                        .map(|v| v.to_ascii_lowercase().contains("close"))
-                        .unwrap_or(false)
-                        || resp.headers.contains_key("transfer-encoding");
-                    if !close {
+                    if resp.reusable {
                         self.return_pooled(authority, stream).await;
                     }
                     return Ok(resp);
@@ -282,7 +321,7 @@ impl HttpClient {
         url: &str,
         headers: &BTreeMap<String, String>,
         body: Option<&[u8]>,
-        spec: &GetSpec,
+        spec: &GetSpec<'_>,
         dst: &mut [u8],
     ) -> Result<IntoResponse, HttpError> {
         let (authority, path, query) = parse_url(url)?;
@@ -301,7 +340,7 @@ impl HttpClient {
         query: &str,
         headers: &BTreeMap<String, String>,
         body: Option<&[u8]>,
-        spec: &GetSpec,
+        spec: &GetSpec<'_>,
         dst: &mut [u8],
     ) -> Result<IntoResponse, HttpError> {
         let head = build_head(method, path, query, authority, headers, body);
@@ -317,12 +356,7 @@ impl HttpClient {
             .await;
             match attempt_res {
                 Ok((resp, can_pool)) => {
-                    let close = resp
-                        .headers
-                        .get("connection")
-                        .map(|v| v.to_ascii_lowercase().contains("close"))
-                        .unwrap_or(false);
-                    if can_pool && !close {
+                    if can_pool {
                         self.return_pooled(authority, stream).await;
                     }
                     return Ok(resp);
@@ -466,12 +500,12 @@ async fn read_timeout(
 }
 
 struct HeadRead {
-    status: u16,
-    headers: BTreeMap<String, String>,
     /// The single header/prefix read buffer; bytes after `body_start` are the
     /// beginning of the response body (copied directly into dst by
     /// `perform_into`, avoiding an extra prefix Vec allocation).
     buf: Vec<u8>,
+    /// End of the HTTP head including the terminating CRLFCRLF.
+    header_len: usize,
     body_start: usize,
 }
 
@@ -496,24 +530,11 @@ async fn read_head(stream: &mut TcpStream, timeout: Duration) -> Result<HeadRead
             return Err(HttpError::Parse("headers too large".into()));
         }
     }
-    let mut header_storage = [httparse::EMPTY_HEADER; 128];
-    let mut parsed = httparse::Response::new(&mut header_storage);
-    let status = match parsed.parse(&buf[..header_end + 4]) {
-        Ok(httparse::Status::Complete(_)) => parsed.code.unwrap_or(0),
-        Ok(httparse::Status::Partial) => return Err(HttpError::Parse("partial response".into())),
-        Err(e) => return Err(HttpError::Parse(e.to_string())),
-    };
-    let mut headers = BTreeMap::new();
-    for h in parsed.headers.iter() {
-        let name = h.name.to_ascii_lowercase();
-        let value = String::from_utf8_lossy(h.value).trim().to_string();
-        headers.insert(name, value);
-    }
-    let body_start = (header_end + 4).min(buf.len());
+    let header_len = header_end + 4;
+    let body_start = header_len.min(buf.len());
     Ok(HeadRead {
-        status,
-        headers,
         buf,
+        header_len,
         body_start,
     })
 }
@@ -528,132 +549,254 @@ fn format_u64_hex16(v: u64) -> [u8; 16] {
     out
 }
 
+fn raw_header<'a>(headers: &'a [httparse::Header<'a>], name: &str) -> Option<&'a [u8]> {
+    let mut found = None;
+    for h in headers {
+        if h.name.eq_ignore_ascii_case(name) {
+            found = Some(h.value);
+        }
+    }
+    found
+}
+
+fn trim_http_ws(mut b: &[u8]) -> &[u8] {
+    while let Some((first, rest)) = b.split_first() {
+        if first.is_ascii_whitespace() {
+            b = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((last, rest)) = b.split_last() {
+        if last.is_ascii_whitespace() {
+            b = rest;
+        } else {
+            break;
+        }
+    }
+    b
+}
+
+fn raw_header_value<'a>(headers: &'a [httparse::Header<'a>], name: &str) -> Option<&'a [u8]> {
+    raw_header(headers, name).map(trim_http_ws)
+}
+
+fn raw_header_str<'a>(headers: &'a [httparse::Header<'a>], name: &str) -> Option<&'a str> {
+    raw_header(headers, name)
+        .and_then(|v| std::str::from_utf8(v).ok())
+        .map(str::trim)
+}
+
+fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+fn build_headers_map(raw: &[httparse::Header<'_>]) -> BTreeMap<String, String> {
+    let mut headers = BTreeMap::new();
+    for h in raw.iter() {
+        let name = h.name.to_ascii_lowercase();
+        let value = String::from_utf8_lossy(h.value).trim().to_string();
+        headers.insert(name, value);
+    }
+    headers
+}
+
+enum HeadAction {
+    Error {
+        status: u16,
+        headers: BTreeMap<String, String>,
+        content_length: Option<usize>,
+    },
+    Ok {
+        status: u16,
+        close: bool,
+        content_length: usize,
+        header_xxh3: [u8; 16],
+    },
+}
+
 async fn perform_into(
     stream: &mut TcpStream,
     head: HeadRead,
-    spec: &GetSpec,
+    spec: &GetSpec<'_>,
     dst: &mut [u8],
     timeout: Duration,
 ) -> Result<(IntoResponse, bool), HttpError> {
     let HeadRead {
-        status,
-        headers,
         buf,
+        header_len,
         body_start,
     } = head;
-    if let Some(te) = headers.get("transfer-encoding") {
-        if te.to_ascii_lowercase().contains("chunked") {
-            return Err(HttpError::Chunked);
-        }
-    }
-    if status != 200 {
-        let mut error_body = Vec::new();
-        let prefix = &buf[body_start..];
-        let take = prefix.len().min(64 * 1024);
-        error_body.extend_from_slice(&prefix[..take]);
-        if error_body.len() < 64 * 1024 {
-            if let Some(cl) = headers
-                .get("content-length")
-                .and_then(|v| v.parse::<usize>().ok())
-            {
-                let want = cl.min(64 * 1024);
-                let mut remaining = want.saturating_sub(error_body.len());
-                let mut tmp = [0u8; 8192];
-                while remaining > 0 {
-                    let limit = remaining.min(tmp.len());
-                    let n = read_timeout(stream, &mut tmp[..limit], timeout).await?;
-                    if n == 0 {
-                        break;
-                    }
-                    error_body.extend_from_slice(&tmp[..n]);
-                    remaining -= n;
-                }
+    // Parse the head once directly from the read buffer and validate using
+    // borrowed header slices; the 200 success path builds no BTreeMap.
+    let action = {
+        let mut header_storage = [httparse::EMPTY_HEADER; 128];
+        let mut parsed = httparse::Response::new(&mut header_storage);
+        let status = match parsed.parse(&buf[..header_len]) {
+            Ok(httparse::Status::Complete(_)) => parsed.code.unwrap_or(0),
+            Ok(httparse::Status::Partial) => {
+                return Err(HttpError::Parse("partial response".into()))
+            }
+            Err(e) => return Err(HttpError::Parse(e.to_string())),
+        };
+        let raw = parsed.headers;
+        if let Some(te) = raw_header_value(raw, "transfer-encoding") {
+            if contains_ascii_ci(te, b"chunked") {
+                return Err(HttpError::Chunked);
             }
         }
-        let resp = IntoResponse {
+        if status != 200 {
+            let headers = build_headers_map(raw);
+            let content_length = headers
+                .get("content-length")
+                .and_then(|v| v.parse::<usize>().ok());
+            HeadAction::Error {
+                status,
+                headers,
+                content_length,
+            }
+        } else {
+            let content_length = raw_header_str(raw, "content-length")
+                .and_then(|v| v.parse::<usize>().ok())
+                .ok_or(HttpError::MissingContentLength)?;
+            if content_length != spec.expected_len {
+                return Err(HttpError::LengthMismatch {
+                    expected: spec.expected_len,
+                    got: content_length,
+                });
+            }
+            if raw_header_str(raw, "x-amz-meta-kv-ns") != Some(spec.ns_id) {
+                return Err(HttpError::VerifyHeader("ns".into()));
+            }
+            if raw_header_str(raw, "x-amz-meta-kv-key") != Some(spec.key_id) {
+                return Err(HttpError::VerifyHeader("key".into()));
+            }
+            if raw_header_str(raw, "x-amz-meta-kv-parent") != Some(spec.parent) {
+                return Err(HttpError::VerifyHeader("parent".into()));
+            }
+            let header_xxh3_raw = raw_header_value(raw, "x-amz-meta-kv-xxh3").unwrap_or(b"");
+            if header_xxh3_raw.len() != 16 || !header_xxh3_raw.iter().all(|b| b.is_ascii_hexdigit())
+            {
+                return Err(HttpError::VerifyHeader("xxh3".into()));
+            }
+            let mut header_xxh3 = [0u8; 16];
+            header_xxh3.copy_from_slice(header_xxh3_raw);
+            let header_xxh3_str = std::str::from_utf8(&header_xxh3).unwrap_or("");
+            if let Some(derived) = spec.mac_key.as_ref() {
+                let mut expected_mac = [0u8; 64];
+                kv_mac_hex_with_key_into(
+                    derived,
+                    spec.ns_id,
+                    spec.key_id,
+                    header_xxh3_str,
+                    &mut expected_mac,
+                );
+                if raw_header_value(raw, "x-amz-meta-kv-mac") != Some(&expected_mac[..]) {
+                    return Err(HttpError::VerifyHeader("mac".into()));
+                }
+            } else if let Some(provided) = raw_header_value(raw, "x-amz-meta-kv-mac") {
+                if provided.is_empty() {
+                    return Err(HttpError::VerifyHeader("mac".into()));
+                }
+            }
+            let close = raw_header_value(raw, "connection")
+                .map(|v| contains_ascii_ci(v, b"close"))
+                .unwrap_or(false);
+            HeadAction::Ok {
+                status,
+                close,
+                content_length,
+                header_xxh3,
+            }
+        }
+    };
+    match action {
+        HeadAction::Error {
             status,
             headers,
-            error_body,
-            bytes_read: 0,
-            xxh3: String::new(),
-        };
-        return Ok((resp, false));
-    }
-    let content_length = headers
-        .get("content-length")
-        .and_then(|v| v.parse::<usize>().ok())
-        .ok_or(HttpError::MissingContentLength)?;
-    if content_length != spec.expected_len {
-        return Err(HttpError::LengthMismatch {
-            expected: spec.expected_len,
-            got: content_length,
-        });
-    }
-    let h = &headers;
-    if h.get("x-amz-meta-kv-ns").map(|s| s.as_str()) != Some(spec.ns_id.as_str()) {
-        return Err(HttpError::VerifyHeader("ns".into()));
-    }
-    if h.get("x-amz-meta-kv-key").map(|s| s.as_str()) != Some(spec.key_id.as_str()) {
-        return Err(HttpError::VerifyHeader("key".into()));
-    }
-    if h.get("x-amz-meta-kv-parent").map(|s| s.as_str()) != Some(spec.parent.as_str()) {
-        return Err(HttpError::VerifyHeader("parent".into()));
-    }
-    let header_xxh3 = h
-        .get("x-amz-meta-kv-xxh3")
-        .map(|s| s.as_str())
-        .unwrap_or("");
-    if header_xxh3.len() != 16 || !header_xxh3.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(HttpError::VerifyHeader("xxh3".into()));
-    }
-    if let Some(mac_key) = spec.mac_key.as_deref() {
-        let derived = kv_mac_key_from_secret(mac_key);
-        let expected_mac = kv_mac_hex_with_key(&derived, &spec.ns_id, &spec.key_id, header_xxh3);
-        if h.get("x-amz-meta-kv-mac").map(|s| s.as_str()) != Some(expected_mac.as_str()) {
-            return Err(HttpError::VerifyHeader("mac".into()));
+            content_length,
+        } => {
+            let mut error_body = Vec::new();
+            let prefix = &buf[body_start..];
+            let take = prefix.len().min(64 * 1024);
+            error_body.extend_from_slice(&prefix[..take]);
+            if error_body.len() < 64 * 1024 {
+                if let Some(cl) = content_length {
+                    let want = cl.min(64 * 1024);
+                    let mut remaining = want.saturating_sub(error_body.len());
+                    let mut tmp = [0u8; 8192];
+                    while remaining > 0 {
+                        let limit = remaining.min(tmp.len());
+                        let n = read_timeout(stream, &mut tmp[..limit], timeout).await?;
+                        if n == 0 {
+                            break;
+                        }
+                        error_body.extend_from_slice(&tmp[..n]);
+                        remaining -= n;
+                    }
+                }
+            }
+            let resp = IntoResponse {
+                status,
+                headers,
+                error_body,
+                bytes_read: 0,
+                xxh3: String::new(),
+            };
+            Ok((resp, false))
         }
-    } else if let Some(provided) = h.get("x-amz-meta-kv-mac") {
-        if provided.is_empty() {
-            return Err(HttpError::VerifyHeader("mac".into()));
+        HeadAction::Ok {
+            status,
+            close,
+            content_length,
+            header_xxh3,
+        } => {
+            let prefix = &buf[body_start..];
+            if prefix.len() > content_length || dst.len() < content_length {
+                return Err(HttpError::LengthMismatch {
+                    expected: content_length,
+                    got: prefix.len(),
+                });
+            }
+            let mut hasher = Xxh3::new();
+            let prefix_len = prefix.len();
+            dst[..prefix_len].copy_from_slice(prefix);
+            hasher.update(&dst[..prefix_len]);
+            let mut filled = prefix_len;
+            while filled < content_length {
+                let limit = (content_length - filled).min(1 << 20);
+                let n = read_timeout(stream, &mut dst[filled..filled + limit], timeout).await?;
+                if n == 0 {
+                    return Err(HttpError::ShortBody {
+                        expected: content_length,
+                        got: filled,
+                    });
+                }
+                hasher.update(&dst[filled..filled + n]);
+                filled += n;
+            }
+            let digest_buf = format_u64_hex16(hasher.digest());
+            if !header_xxh3.eq_ignore_ascii_case(&digest_buf) {
+                return Err(HttpError::VerifyHeader("xxh3".into()));
+            }
+            let xxh3 = String::from_utf8(digest_buf.to_vec()).unwrap_or_default();
+            let resp = IntoResponse {
+                status,
+                headers: BTreeMap::new(),
+                error_body: Vec::new(),
+                bytes_read: filled,
+                xxh3,
+            };
+            // A successful response can be pooled only when the server did not
+            // request Connection: close.
+            Ok((resp, !close))
         }
     }
-    let prefix = &buf[body_start..];
-    if prefix.len() > content_length || dst.len() < content_length {
-        return Err(HttpError::LengthMismatch {
-            expected: content_length,
-            got: prefix.len(),
-        });
-    }
-    let mut hasher = Xxh3::new();
-    let prefix_len = prefix.len();
-    dst[..prefix_len].copy_from_slice(prefix);
-    hasher.update(&dst[..prefix_len]);
-    let mut filled = prefix_len;
-    while filled < content_length {
-        let limit = (content_length - filled).min(1 << 20);
-        let n = read_timeout(stream, &mut dst[filled..filled + limit], timeout).await?;
-        if n == 0 {
-            return Err(HttpError::ShortBody {
-                expected: content_length,
-                got: filled,
-            });
-        }
-        hasher.update(&dst[filled..filled + n]);
-        filled += n;
-    }
-    let digest_buf = format_u64_hex16(hasher.digest());
-    if !header_xxh3.as_bytes().eq_ignore_ascii_case(&digest_buf) {
-        return Err(HttpError::VerifyHeader("xxh3".into()));
-    }
-    let xxh3 = String::from_utf8(digest_buf.to_vec()).unwrap_or_default();
-    let resp = IntoResponse {
-        status,
-        headers,
-        error_body: Vec::new(),
-        bytes_read: filled,
-        xxh3,
-    };
-    Ok((resp, true))
 }
 
 pub fn parse_url(url: &str) -> Result<(String, String, String), HttpError> {
@@ -682,7 +825,8 @@ async fn read_response(
     stream: &mut TcpStream,
     is_head: bool,
     timeout: Duration,
-) -> Result<RawResponse, HttpError> {
+    want_headers: bool,
+) -> Result<ParsedResponse, HttpError> {
     let mut buf: Vec<u8> = Vec::with_capacity(8192);
     let mut tmp = [0u8; 8192];
     let header_end;
@@ -703,34 +847,50 @@ async fn read_response(
             return Err(HttpError::Parse("headers too large".into()));
         }
     }
-    let mut header_storage = [httparse::EMPTY_HEADER; 128];
-    let mut parsed = httparse::Response::new(&mut header_storage);
-    let status = match parsed.parse(&buf[..header_end + 4]) {
-        Ok(httparse::Status::Complete(_)) => parsed.code.unwrap_or(0),
-        Ok(httparse::Status::Partial) => return Err(HttpError::Parse("partial response".into())),
-        Err(e) => return Err(HttpError::Parse(e.to_string())),
-    };
-    let mut headers = BTreeMap::new();
-    for h in parsed.headers.iter() {
-        let name = h.name.to_ascii_lowercase();
-        let value = String::from_utf8_lossy(h.value).trim().to_string();
-        headers.insert(name, value);
-    }
-    if let Some(te) = headers.get("transfer-encoding") {
-        if te.to_ascii_lowercase().contains("chunked") {
-            return Err(HttpError::Chunked);
+    let header_len = header_end + 4;
+    let (status, headers, etag, content_length, reusable) = {
+        let mut header_storage = [httparse::EMPTY_HEADER; 128];
+        let mut parsed = httparse::Response::new(&mut header_storage);
+        let status = match parsed.parse(&buf[..header_len]) {
+            Ok(httparse::Status::Complete(_)) => parsed.code.unwrap_or(0),
+            Ok(httparse::Status::Partial) => {
+                return Err(HttpError::Parse("partial response".into()))
+            }
+            Err(e) => return Err(HttpError::Parse(e.to_string())),
+        };
+        let raw = parsed.headers;
+        let te = raw_header_value(raw, "transfer-encoding");
+        if let Some(te) = te {
+            if contains_ascii_ci(te, b"chunked") {
+                return Err(HttpError::Chunked);
+            }
         }
-    }
-    let content_length = headers
-        .get("content-length")
-        .and_then(|v| v.parse::<usize>().ok());
+        let content_length =
+            raw_header_str(raw, "content-length").and_then(|v| v.parse::<usize>().ok());
+        let close = raw_header_value(raw, "connection")
+            .map(|v| contains_ascii_ci(v, b"close"))
+            .unwrap_or(false);
+        // Any Transfer-Encoding header disables pooling (matching the old
+        // resp.headers.contains_key("transfer-encoding") check).
+        let reusable = !close && te.is_none();
+        let mut headers = BTreeMap::new();
+        let mut etag = None;
+        if want_headers {
+            headers = build_headers_map(raw);
+        } else if let Some(v) = raw_header_value(raw, "etag") {
+            etag = Some(String::from_utf8_lossy(v).trim().to_string());
+        }
+        (status, headers, etag, content_length, reusable)
+    };
     let no_body = is_head || (100..200).contains(&status) || status == 204 || status == 304;
     let mut body = Vec::new();
     if no_body {
-        return Ok(RawResponse {
+        return Ok(ParsedResponse {
             status,
             headers,
+            etag,
             body,
+            reusable,
         });
     }
     let Some(expected) = content_length else {
@@ -739,7 +899,7 @@ async fn read_response(
     if expected > MAX_RESPONSE_BODY {
         return Err(HttpError::TooLarge(expected));
     }
-    let body_start = header_end + 4;
+    let body_start = header_len;
     let have = buf.len().saturating_sub(body_start);
     body = Vec::with_capacity(expected);
     if have >= expected {
@@ -757,10 +917,12 @@ async fn read_response(
             got += n;
         }
     }
-    Ok(RawResponse {
+    Ok(ParsedResponse {
         status,
         headers,
+        etag,
         body,
+        reusable,
     })
 }
 
@@ -834,6 +996,22 @@ fn parse_delete_result(
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+async fn await_http<F, T>(timeout: Option<Duration>, fut: F) -> Result<T, StoreError>
+where
+    F: std::future::Future<Output = Result<T, HttpError>>,
+{
+    match timeout {
+        Some(t) => match tokio::time::timeout(t, fut).await {
+            Ok(r) => r.map_err(http_err_to_store),
+            Err(_) => Err(StoreError::Timeout(format!(
+                "request timeout after {}ms",
+                t.as_millis()
+            ))),
+        },
+        None => fut.await.map_err(http_err_to_store),
+    }
 }
 
 fn http_err_to_store(e: HttpError) -> StoreError {
@@ -928,30 +1106,10 @@ impl S3Store {
         self.client.config()
     }
 
-    async fn timed_request(
-        &self,
-        method: &str,
-        url: &str,
-        headers: &BTreeMap<String, String>,
-        body: Option<&[u8]>,
-    ) -> Result<RawResponse, StoreError> {
-        let fut = self.client.request(method, url, headers, body);
-        match self.request_timeout {
-            Some(t) => match tokio::time::timeout(t, fut).await {
-                Ok(r) => r.map_err(http_err_to_store),
-                Err(_) => Err(StoreError::Timeout(format!(
-                    "request timeout after {}ms",
-                    t.as_millis()
-                ))),
-            },
-            None => fut.await.map_err(http_err_to_store),
-        }
-    }
-
-    fn endpoint(&self) -> String {
+    fn endpoint(&self) -> &str {
         let n = self.endpoints.len();
         let i = self.rr.fetch_add(1, Ordering::Relaxed) % n;
-        self.endpoints[i].trim_end_matches('/').to_string()
+        self.endpoints[i].trim_end_matches('/')
     }
 
     fn signed_headers(
@@ -960,20 +1118,11 @@ impl S3Store {
         raw_path: &str,
         query: &str,
         endpoint: &str,
-        extra: BTreeMap<String, String>,
+        mut headers: BTreeMap<String, String>,
     ) -> BTreeMap<String, String> {
-        let authority = endpoint
-            .strip_prefix("http://")
-            .unwrap_or(endpoint)
-            .to_string();
-        let mut headers = BTreeMap::new();
-        headers.insert("host".to_string(), authority);
-        headers.insert(
-            "x-amz-content-sha256".to_string(),
-            "UNSIGNED-PAYLOAD".to_string(),
-        );
-        for (k, v) in extra {
-            headers.insert(k, v);
+        let authority = endpoint.strip_prefix("http://").unwrap_or(endpoint);
+        if !headers.contains_key("host") {
+            headers.insert("host".to_string(), authority.to_string());
         }
         let amz = sigv4::amz_date_now();
         let key = self.cached_sign_key(&amz[..8], "s3");
@@ -992,6 +1141,46 @@ impl S3Store {
         headers
     }
 
+    async fn send_raw(
+        &self,
+        method: &str,
+        raw_path: &str,
+        query: &str,
+        extra: BTreeMap<String, String>,
+        body: Option<&[u8]>,
+        want_headers: bool,
+    ) -> Result<ParsedResponse, StoreError> {
+        let encoded = sigv4::canonical_uri(raw_path);
+        let mut last_err = None;
+        let attempts = self.endpoints.len();
+        let mut extra = Some(extra);
+        for attempt in 0..attempts {
+            let endpoint = self.endpoint();
+            let authority = endpoint.strip_prefix("http://").unwrap_or(endpoint);
+            let extra_i = if attempt + 1 == attempts {
+                extra.take().unwrap_or_default()
+            } else {
+                extra.clone().unwrap_or_default()
+            };
+            let headers = self.signed_headers(method, raw_path, query, endpoint, extra_i);
+            let fut = self.client.request_parts_inner(
+                method,
+                authority,
+                &encoded,
+                query,
+                &headers,
+                body,
+                want_headers,
+            );
+            let res = await_http(self.request_timeout, fut).await;
+            match res {
+                Ok(resp) => return Ok(resp),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| StoreError::Http("no endpoint".into())))
+    }
+
     async fn call(
         &self,
         method: &str,
@@ -1002,47 +1191,53 @@ impl S3Store {
         body: Option<&[u8]>,
     ) -> Result<RawResponse, StoreError> {
         let raw_path = format!("/{bucket}/{key}");
-        let encoded = sigv4::canonical_uri(&raw_path);
-        let mut last_err = None;
-        let attempts = self.endpoints.len();
-        for _ in 0..attempts {
-            let endpoint = self.endpoint();
-            let headers = self.signed_headers(method, &raw_path, query, &endpoint, extra.clone());
-            let url = if query.is_empty() {
-                format!("{endpoint}{encoded}")
-            } else {
-                format!("{endpoint}{encoded}?{query}")
-            };
-            match self.timed_request(method, &url, &headers, body).await {
-                Ok(resp) => return Ok(resp),
-                Err(e) => last_err = Some(e),
-            }
-        }
-        Err(last_err.unwrap_or_else(|| StoreError::Http("no endpoint".into())))
+        let parsed = self
+            .send_raw(method, &raw_path, query, extra, body, true)
+            .await?;
+        Ok(RawResponse {
+            status: parsed.status,
+            headers: parsed.headers,
+            body: parsed.body,
+        })
     }
 
-    async fn call_bucket(
+    async fn call_fast(
+        &self,
+        method: &str,
+        bucket: &str,
+        key: &str,
+        query: &str,
+        extra: BTreeMap<String, String>,
+        body: Option<&[u8]>,
+    ) -> Result<FastResponse, StoreError> {
+        let raw_path = format!("/{bucket}/{key}");
+        let parsed = self
+            .send_raw(method, &raw_path, query, extra, body, false)
+            .await?;
+        Ok(FastResponse {
+            status: parsed.status,
+            etag: parsed.etag,
+            body: parsed.body,
+        })
+    }
+
+    async fn call_bucket_fast(
         &self,
         method: &str,
         bucket: &str,
         query: &str,
         extra: BTreeMap<String, String>,
         body: Option<&[u8]>,
-    ) -> Result<RawResponse, StoreError> {
+    ) -> Result<FastResponse, StoreError> {
         let raw_path = format!("/{bucket}");
-        let encoded = sigv4::canonical_uri(&raw_path);
-        let mut last_err = None;
-        let attempts = self.endpoints.len();
-        for _ in 0..attempts {
-            let endpoint = self.endpoint();
-            let headers = self.signed_headers(method, &raw_path, query, &endpoint, extra.clone());
-            let url = format!("{endpoint}{encoded}?{query}");
-            match self.timed_request(method, &url, &headers, body).await {
-                Ok(resp) => return Ok(resp),
-                Err(e) => last_err = Some(e),
-            }
-        }
-        Err(last_err.unwrap_or_else(|| StoreError::Http("no endpoint".into())))
+        let parsed = self
+            .send_raw(method, &raw_path, query, extra, body, false)
+            .await?;
+        Ok(FastResponse {
+            status: parsed.status,
+            etag: parsed.etag,
+            body: parsed.body,
+        })
     }
 
     /// Direct-to-slot GET with header pre-validation and streaming xxh3.
@@ -1050,7 +1245,7 @@ impl S3Store {
         &self,
         bucket: &str,
         key: &str,
-        spec: &GetSpec,
+        spec: &GetSpec<'_>,
         dst: &mut [u8],
     ) -> Result<IntoResponse, StoreError> {
         let raw_path = format!("/{bucket}/{key}");
@@ -1059,21 +1254,12 @@ impl S3Store {
         let attempts = self.endpoints.len();
         for _ in 0..attempts {
             let endpoint = self.endpoint();
-            let headers = self.signed_headers("GET", &raw_path, "", &endpoint, BTreeMap::new());
-            let authority = endpoint.strip_prefix("http://").unwrap_or(&endpoint);
+            let headers = self.signed_headers("GET", &raw_path, "", endpoint, BTreeMap::new());
+            let authority = endpoint.strip_prefix("http://").unwrap_or(endpoint);
             let fut = self
                 .client
                 .request_into_parts("GET", authority, &encoded, "", &headers, None, spec, dst);
-            let res = match self.request_timeout {
-                Some(t) => match tokio::time::timeout(t, fut).await {
-                    Ok(r) => r.map_err(http_err_to_store),
-                    Err(_) => Err(StoreError::Timeout(format!(
-                        "request timeout after {}ms",
-                        t.as_millis()
-                    ))),
-                },
-                None => fut.await.map_err(http_err_to_store),
-            };
+            let res = await_http(self.request_timeout, fut).await;
             match res {
                 Ok(resp) => return Ok(resp),
                 Err(e) => last_err = Some(e),
@@ -1114,10 +1300,12 @@ impl ObjectStore for S3Store {
             extra.insert(name, v.clone());
         }
         extra.insert("content-type".into(), "application/octet-stream".into());
-        let resp = self.call("PUT", bucket, key, "", extra, Some(body)).await?;
+        let resp = self
+            .call_fast("PUT", bucket, key, "", extra, Some(body))
+            .await?;
         Ok(PutObjectResult {
             status: resp.status,
-            etag: resp.headers.get("etag").cloned(),
+            etag: resp.etag,
         })
     }
 
@@ -1142,10 +1330,12 @@ impl ObjectStore for S3Store {
         if let Some(etag) = if_match {
             extra.insert("if-match".into(), etag.to_string());
         }
-        let resp = self.call("PUT", bucket, key, "", extra, Some(body)).await?;
+        let resp = self
+            .call_fast("PUT", bucket, key, "", extra, Some(body))
+            .await?;
         Ok(PutObjectResult {
             status: resp.status,
-            etag: resp.headers.get("etag").cloned(),
+            etag: resp.etag,
         })
     }
 
@@ -1183,7 +1373,7 @@ impl ObjectStore for S3Store {
         );
         let query = "delete=".to_string();
         let resp = self
-            .call_bucket("POST", bucket, &query, extra, Some(&body))
+            .call_bucket_fast("POST", bucket, &query, extra, Some(&body))
             .await?;
         let mut deleted = Vec::new();
         let mut errors = Vec::new();
@@ -1216,7 +1406,7 @@ impl ObjectStore for S3Store {
         }
         let query = build_query(&params);
         let resp = self
-            .call_bucket("GET", bucket, &query, BTreeMap::new(), None)
+            .call_bucket_fast("GET", bucket, &query, BTreeMap::new(), None)
             .await?;
         if resp.status != 200 {
             return Ok(ListResult {
@@ -1832,9 +2022,9 @@ mod tests {
         let client = HttpClient::default();
         let spec = GetSpec {
             expected_len: 3,
-            ns_id: "ns".into(),
-            key_id: "k".into(),
-            parent: "-".into(),
+            ns_id: "ns",
+            key_id: "k",
+            parent: "-",
             mac_key: None,
         };
         let mut dst = [0u8; 3];
@@ -1975,9 +2165,9 @@ mod tests {
         });
         let spec = GetSpec {
             expected_len: 3,
-            ns_id: "ns".into(),
-            key_id: "k".into(),
-            parent: "-".into(),
+            ns_id: "ns",
+            key_id: "k",
+            parent: "-",
             mac_key: None,
         };
         let mut dst = [0u8; 3];
@@ -1998,6 +2188,184 @@ mod tests {
         assert_eq!(r.xxh3, xxh);
     }
 
+    #[tokio::test]
+    async fn response_header_view_mac_positive_negative_and_trim() {
+        use crate::xxh3::{kv_mac_hex_with_key, kv_mac_key_from_secret};
+        let body = b"abc".to_vec();
+        let xxh = format!("{:016x}", xxhash_rust::xxh3::xxh3_64(&body));
+        let derived = kv_mac_key_from_secret(b"secret");
+        let mac = kv_mac_hex_with_key(&derived, "ns", "k", &xxh);
+        let spec = GetSpec {
+            expected_len: 3,
+            ns_id: "ns",
+            key_id: "k",
+            parent: "-",
+            mac_key: Some(derived),
+        };
+        let mut resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nX-Amz-Meta-Kv-Ns: wrong\r\nx-amz-meta-kv-ns:   ns  \r\nx-amz-meta-kv-key: k\r\nx-amz-meta-kv-parent: -\r\nx-amz-meta-kv-xxh3: {xxh}\r\nx-amz-meta-kv-mac: {mac}\r\nConnection: keep-alive\r\n\r\nabc"
+        );
+        let (url, _) = spawn_server(vec![resp.clone().into_bytes()]).await;
+        let client = HttpClient::default();
+        let mut dst = [0u8; 3];
+        let r = client
+            .request_into(
+                "GET",
+                &format!("{url}/x"),
+                &BTreeMap::new(),
+                None,
+                &spec,
+                &mut dst,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status, 200);
+        assert_eq!(r.bytes_read, 3);
+        assert_eq!(r.xxh3, xxh);
+        assert_eq!(&dst, b"abc");
+        // Fast 200 path does not build a response header map.
+        assert!(r.headers.is_empty());
+
+        // Wrong MAC is rejected even when the xxh3 header is valid.
+        resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nx-amz-meta-kv-ns: ns\r\nx-amz-meta-kv-key: k\r\nx-amz-meta-kv-parent: -\r\nx-amz-meta-kv-xxh3: {xxh}\r\nx-amz-meta-kv-mac: {}\r\n\r\nabc",
+            "0".repeat(64)
+        );
+        let (url, _) = spawn_server(vec![resp.into_bytes()]).await;
+        let mut dst2 = [0u8; 3];
+        let err = client
+            .request_into(
+                "GET",
+                &format!("{url}/x"),
+                &BTreeMap::new(),
+                None,
+                &spec,
+                &mut dst2,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, HttpError::VerifyHeader("mac".into()));
+
+        // Missing MAC with a configured key is rejected.
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nx-amz-meta-kv-ns: ns\r\nx-amz-meta-kv-key: k\r\nx-amz-meta-kv-parent: -\r\nx-amz-meta-kv-xxh3: {xxh}\r\n\r\nabc"
+        );
+        let (url, _) = spawn_server(vec![resp.into_bytes()]).await;
+        let err = client
+            .request_into(
+                "GET",
+                &format!("{url}/x"),
+                &BTreeMap::new(),
+                None,
+                &spec,
+                &mut [0u8; 3],
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, HttpError::VerifyHeader("mac".into()));
+
+        // Empty provided MAC is rejected when MAC checking is disabled.
+        let no_mac_spec = GetSpec {
+            expected_len: 3,
+            ns_id: "ns",
+            key_id: "k",
+            parent: "-",
+            mac_key: None,
+        };
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nx-amz-meta-kv-ns: ns\r\nx-amz-meta-kv-key: k\r\nx-amz-meta-kv-parent: -\r\nx-amz-meta-kv-xxh3: {xxh}\r\nx-amz-meta-kv-mac:   \r\n\r\nabc"
+        );
+        let (url, _) = spawn_server(vec![resp.into_bytes()]).await;
+        let err = client
+            .request_into(
+                "GET",
+                &format!("{url}/x"),
+                &BTreeMap::new(),
+                None,
+                &no_mac_spec,
+                &mut [0u8; 3],
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, HttpError::VerifyHeader("mac".into()));
+
+        // Non-200 keeps the bounded error body and header map behavior.
+        let resp = b"HTTP/1.1 404 Not Found\r\nContent-Length: 5\r\nX-Err: y\r\n\r\nnope!".to_vec();
+        let (url, _) = spawn_server(vec![resp]).await;
+        let r = client
+            .request_into(
+                "GET",
+                &format!("{url}/x"),
+                &BTreeMap::new(),
+                None,
+                &no_mac_spec,
+                &mut [0u8; 3],
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status, 404);
+        assert_eq!(r.error_body, b"nope!");
+        assert_eq!(r.headers.get("x-err").map(|s| s.as_str()), Some("y"));
+    }
+
+    #[tokio::test]
+    async fn request_into_connection_close_is_not_pooled() {
+        let body = b"abc".to_vec();
+        let xxh = format!("{:016x}", xxhash_rust::xxh3::xxh3_64(&body));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let conns = Arc::new(AtomicUsize::new(0));
+        let c2 = conns.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                c2.fetch_add(1, Ordering::SeqCst);
+                let xxh = xxh.clone();
+                tokio::spawn(async move {
+                    loop {
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\nx-amz-meta-kv-ns: ns\r\nx-amz-meta-kv-key: k\r\nx-amz-meta-kv-parent: -\r\nx-amz-meta-kv-xxh3: {xxh}\r\n\r\nabc"
+                        );
+                        if stream.write_all(resp.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        let client = HttpClient::default();
+        let spec = GetSpec {
+            expected_len: 3,
+            ns_id: "ns",
+            key_id: "k",
+            parent: "-",
+            mac_key: None,
+        };
+        let mut dst = [0u8; 3];
+        for _ in 0..2 {
+            let r = client
+                .request_into(
+                    "GET",
+                    &format!("http://{addr}/x"),
+                    &BTreeMap::new(),
+                    None,
+                    &spec,
+                    &mut dst,
+                )
+                .await
+                .unwrap();
+            assert_eq!(r.status, 200);
+            assert_eq!(&dst, b"abc");
+        }
+        assert_eq!(conns.load(Ordering::SeqCst), 2);
+    }
     #[test]
     fn signing_key_cache_reuses_current_date_and_rebuilds_on_rollover() {
         let store = S3Store::new(

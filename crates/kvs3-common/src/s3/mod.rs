@@ -47,13 +47,17 @@ impl GetObject {
 }
 
 /// Expected metadata for a direct-to-slot S3 GET (zero-copy hot path).
+///
+/// All string fields are borrowed from per-object stack buffers in the engine
+/// and the MAC key is pre-derived once from the configured secret, avoiding
+/// per-GET heap allocations and SHA-256 secret hashing.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GetSpec {
+pub struct GetSpec<'a> {
     pub expected_len: usize,
-    pub ns_id: String,
-    pub key_id: String,
-    pub parent: String,
-    pub mac_key: Option<Vec<u8>>,
+    pub ns_id: &'a str,
+    pub key_id: &'a str,
+    pub parent: &'a str,
+    pub mac_key: Option<[u8; 32]>,
 }
 
 /// Result of HTTP response read directly into a caller buffer.

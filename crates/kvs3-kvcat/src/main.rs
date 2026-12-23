@@ -174,21 +174,28 @@ async fn async_main() {
     }
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    // GC loop.
+    // GC loop. Normal cadence is 5s; when a tick leaves due delete backlog
+    // (or did purge/delete work), schedule the next tick sooner so a large
+    // backlog is not gated by the 5s idle interval. Each wait is relative to
+    // the previous tick's completion (Delay-style, never catch-up bursts) and
+    // remains interruptible by shutdown.
     {
         let st = state.clone();
         let mut rx = shutdown_rx.clone();
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(5));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            const GC_IDLE_INTERVAL: Duration = Duration::from_secs(5);
+            const GC_BACKLOG_INTERVAL: Duration = Duration::from_millis(500);
+            let mut delay = Duration::ZERO;
             loop {
-                tokio::select! {
-                    _ = interval.tick() => {}
-                    _ = rx.changed() => {
-                        if *rx.borrow() {
-                            break;
+                if !delay.is_zero() {
+                    tokio::select! {
+                        _ = tokio::time::sleep(delay) => {}
+                        _ = rx.changed() => {
+                            if *rx.borrow() {
+                                break;
+                            }
+                            continue;
                         }
-                        continue;
                     }
                 }
                 let report = gc::gc_tick(&st, real_now_ms()).await;
@@ -204,6 +211,13 @@ async fn async_main() {
                         report.poisoned
                     );
                 }
+                let has_backlog =
+                    report.due_backlog > 0 || report.purged > 0 || report.delete_errors > 0;
+                delay = if has_backlog {
+                    GC_BACKLOG_INTERVAL
+                } else {
+                    GC_IDLE_INTERVAL
+                };
             }
         });
     }

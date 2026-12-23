@@ -3,6 +3,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::StreamExt;
 use kvs3_common::key::{object_key, parse_key_id};
 use kvs3_common::s3::ObjectStore;
 use kvs3_common::xxh3::xxh3_hex;
@@ -16,6 +17,11 @@ fn object_key_for_kid(ns: &str, kid: &str) -> String {
         return kid.to_string();
     };
     object_key(ns, &ok.block_hash, ok.group_idx).unwrap_or_else(|_| kid.to_string())
+}
+
+struct DeleteBatch {
+    entries: Vec<(usize, usize)>,
+    obj_keys: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -628,156 +634,187 @@ pub async fn gc_tick(state: &KvcatState, now_ms: u64) -> GcReport {
     let mut poisoned_this_tick = 0u64;
     if let Some(store) = state.store.clone() {
         let bucket = state.cfg.s3_bucket.clone();
-        let mut group_idx = 0usize;
-        let mut key_idx = 0usize;
-        while group_idx < due_groups.len() {
-            let mut chunk: Vec<(usize, usize)> = Vec::new();
-            let mut obj_keys: Vec<String> = Vec::new();
-            while chunk.len() < 1000 && group_idx < due_groups.len() {
-                let (ns, keys_vec) = &due_groups[group_idx];
-                if key_idx >= keys_vec.len() {
-                    group_idx += 1;
-                    key_idx = 0;
-                    continue;
+        let batch_keys = state.cfg.gc_delete_batch_keys.clamp(1, 1000);
+        // Slice due keys into S3 DeleteObjects batches up front; object keys
+        // are derived once per key and reused for result matching.
+        let mut batches: Vec<DeleteBatch> = Vec::new();
+        let mut cur = DeleteBatch {
+            entries: Vec::new(),
+            obj_keys: Vec::new(),
+        };
+        for (gi, (ns, keys_vec)) in due_groups.iter().enumerate() {
+            for (ki, k) in keys_vec.iter().enumerate() {
+                if cur.obj_keys.len() >= batch_keys {
+                    batches.push(std::mem::replace(
+                        &mut cur,
+                        DeleteBatch {
+                            entries: Vec::new(),
+                            obj_keys: Vec::new(),
+                        },
+                    ));
                 }
-                let take = (1000 - chunk.len()).min(keys_vec.len() - key_idx);
-                for (j, k) in keys_vec.iter().enumerate().skip(key_idx).take(take) {
-                    obj_keys.push(object_key_for_kid(ns, k));
-                    chunk.push((group_idx, j));
-                }
-                key_idx += take;
-                if key_idx >= keys_vec.len() {
-                    group_idx += 1;
-                    key_idx = 0;
-                }
+                cur.obj_keys.push(object_key_for_kid(ns, k));
+                cur.entries.push((gi, ki));
             }
-            if chunk.is_empty() {
-                break;
-            }
-            report.delete_batches += 1;
+        }
+        if !cur.obj_keys.is_empty() {
+            batches.push(cur);
+        }
+        if !batches.is_empty() {
+            let batch_count = batches.len() as u64;
+            report.delete_batches += batch_count;
             state
                 .metrics
                 .gc_delete_batches_total
-                .fetch_add(1, Ordering::Relaxed);
-            let t0 = std::time::Instant::now();
-            let del_res = state
-                .s3_timeout(store.delete_objects(&bucket, &obj_keys))
+                .fetch_add(batch_count, Ordering::Relaxed);
+            // Bounded in-flight concurrency: no namespaces lock is held while
+            // awaiting S3; results are applied one batch at a time below.
+            let concurrency = state.cfg.gc_delete_concurrency.max(1);
+            // Owned job payloads keep the stream futures independent of the
+            // batches slice (results are applied back via the batch index).
+            let jobs: Vec<(usize, Vec<String>)> = batches
+                .iter()
+                .enumerate()
+                .map(|(bi, batch)| (bi, batch.obj_keys.clone()))
+                .collect();
+            let results = futures::stream::iter(jobs)
+                .map(|(bi, obj_keys)| {
+                    let store = store.clone();
+                    let bucket = bucket.clone();
+                    async move {
+                        let t0 = std::time::Instant::now();
+                        let del_res = state
+                            .s3_timeout(store.delete_objects(&bucket, &obj_keys))
+                            .await;
+                        (bi, del_res, t0.elapsed().as_secs_f64())
+                    }
+                })
+                .buffer_unordered(concurrency)
+                .collect::<Vec<_>>()
                 .await;
-            {
-                let mut v = state.metrics.gc_delete_seconds.lock().unwrap();
-                Metrics::record_window(&mut v, t0.elapsed().as_secs_f64());
-            }
-            match del_res {
-                Ok(res) if res.status == 200 => {
-                    let deleted: HashSet<&str> = res.deleted.iter().map(|s| s.as_str()).collect();
-                    // Pre-index NoSuchKey/NoSuchVersion errors so matching is
-                    // O(1) per item instead of O(chunk * errors).
-                    let no_such: HashSet<&str> = res
-                        .errors
-                        .iter()
-                        .filter(|e| {
-                            e.code.eq_ignore_ascii_case("NoSuchKey")
-                                || e.code.eq_ignore_ascii_case("NoSuchVersion")
-                        })
-                        .map(|e| e.key.as_str())
-                        .collect();
-                    let mut purged = 0u64;
-                    let mut purged_phys: Vec<f64> = Vec::new();
-                    let mut key_errors = 0u64;
-                    let mut poisoned = 0u64;
-                    {
-                        let mut map = state.namespaces.write().unwrap();
-                        for ((gi, ki), ok_obj) in chunk.into_iter().zip(obj_keys.iter()) {
-                            let (ns, keys_vec) = &due_groups[gi];
-                            let k = &keys_vec[ki];
-                            if !deleted.contains(ok_obj.as_str())
-                                && !no_such.contains(ok_obj.as_str())
+            for (bi, del_res, elapsed) in results {
+                let batch = &batches[bi];
+                {
+                    let mut v = state.metrics.gc_delete_seconds.lock().unwrap();
+                    Metrics::record_window(&mut v, elapsed);
+                }
+                match del_res {
+                    Ok(res) if res.status == 200 => {
+                        let deleted: HashSet<&str> =
+                            res.deleted.iter().map(|s| s.as_str()).collect();
+                        // Pre-index NoSuchKey/NoSuchVersion errors so matching
+                        // is O(1) per item instead of O(chunk * errors).
+                        let no_such: HashSet<&str> = res
+                            .errors
+                            .iter()
+                            .filter(|e| {
+                                e.code.eq_ignore_ascii_case("NoSuchKey")
+                                    || e.code.eq_ignore_ascii_case("NoSuchVersion")
+                            })
+                            .map(|e| e.key.as_str())
+                            .collect();
+                        let mut purged = 0u64;
+                        let mut purged_phys: Vec<f64> = Vec::new();
+                        let mut key_errors = 0u64;
+                        let mut poisoned = 0u64;
+                        {
+                            let mut map = state.namespaces.write().unwrap();
+                            for ((gi, ki), ok_obj) in
+                                batch.entries.iter().zip(batch.obj_keys.iter())
                             {
-                                key_errors += 1;
-                                // Exponential backoff reschedule in the future
-                                // (and poison isolation after repeated failures).
-                                if let Some(st) = map.get_mut(ns) {
-                                    if st.gc_record_delete_failure(k, now_ms) {
-                                        poisoned += 1;
+                                let (ns, keys_vec) = &due_groups[*gi];
+                                let k = &keys_vec[*ki];
+                                if !deleted.contains(ok_obj.as_str())
+                                    && !no_such.contains(ok_obj.as_str())
+                                {
+                                    key_errors += 1;
+                                    // Exponential backoff reschedule in the
+                                    // future (and poison isolation after
+                                    // repeated failures).
+                                    if let Some(st) = map.get_mut(ns) {
+                                        if st.gc_record_delete_failure(k, now_ms) {
+                                            poisoned += 1;
+                                        }
                                     }
+                                    continue;
                                 }
-                                continue;
-                            }
-                            if let Some(st) = map.get_mut(ns) {
-                                if let Some(obj) = st.objs.get(k) {
-                                    if matches!(obj.state, ObjState::Tomb { .. }) {
-                                        let len = obj.len;
-                                        if st.purge(k) {
-                                            report.purged += 1;
-                                            purged += 1;
-                                            purged_phys.push(len as f64 * ec);
+                                if let Some(st) = map.get_mut(ns) {
+                                    if let Some(obj) = st.objs.get(k) {
+                                        if matches!(obj.state, ObjState::Tomb { .. }) {
+                                            let len = obj.len;
+                                            if st.purge(k) {
+                                                report.purged += 1;
+                                                purged += 1;
+                                                purged_phys.push(len as f64 * ec);
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
-                    }
-                    if key_errors > 0 {
-                        report.delete_errors += key_errors;
+                        if key_errors > 0 {
+                            report.delete_errors += key_errors;
+                            state
+                                .metrics
+                                .gc_delete_key_errors_total
+                                .fetch_add(key_errors, Ordering::Relaxed);
+                            state
+                                .metrics
+                                .gc_delete_errors_total
+                                .fetch_add(key_errors, Ordering::Relaxed);
+                        }
+                        if poisoned > 0 {
+                            poisoned_this_tick += poisoned;
+                            state
+                                .metrics
+                                .gc_poisoned_total
+                                .fetch_add(poisoned, Ordering::Relaxed);
+                        }
+                        for phys in purged_phys {
+                            push_trash_pending(state, now_ms, phys);
+                        }
                         state
                             .metrics
-                            .gc_delete_key_errors_total
-                            .fetch_add(key_errors, Ordering::Relaxed);
+                            .delete_objects_total
+                            .fetch_add(purged, Ordering::Relaxed);
+                        state
+                            .metrics
+                            .gc_purged_total
+                            .fetch_add(purged, Ordering::Relaxed);
+                    }
+                    _ => {
+                        // Whole-batch error / timeout: back off every key in
+                        // the batch instead of requeueing them at the head at
+                        // at_ms.
+                        report.delete_errors += 1;
+                        state
+                            .metrics
+                            .gc_delete_batch_errors_total
+                            .fetch_add(1, Ordering::Relaxed);
                         state
                             .metrics
                             .gc_delete_errors_total
-                            .fetch_add(key_errors, Ordering::Relaxed);
-                    }
-                    if poisoned > 0 {
-                        poisoned_this_tick += poisoned;
-                        state
-                            .metrics
-                            .gc_poisoned_total
-                            .fetch_add(poisoned, Ordering::Relaxed);
-                    }
-                    for phys in purged_phys {
-                        push_trash_pending(state, now_ms, phys);
-                    }
-                    state
-                        .metrics
-                        .delete_objects_total
-                        .fetch_add(purged, Ordering::Relaxed);
-                    state
-                        .metrics
-                        .gc_purged_total
-                        .fetch_add(purged, Ordering::Relaxed);
-                }
-                _ => {
-                    // Whole-batch error / timeout: back off every key in the
-                    // batch instead of requeueing them at the head at at_ms.
-                    report.delete_errors += 1;
-                    state
-                        .metrics
-                        .gc_delete_batch_errors_total
-                        .fetch_add(1, Ordering::Relaxed);
-                    state
-                        .metrics
-                        .gc_delete_errors_total
-                        .fetch_add(1, Ordering::Relaxed);
-                    let mut poisoned = 0u64;
-                    {
-                        let mut map = state.namespaces.write().unwrap();
-                        for (gi, ki) in chunk.iter() {
-                            let (ns, keys_vec) = &due_groups[*gi];
-                            let k = &keys_vec[*ki];
-                            if let Some(st) = map.get_mut(ns) {
-                                if st.gc_record_delete_failure(k, now_ms) {
-                                    poisoned += 1;
+                            .fetch_add(1, Ordering::Relaxed);
+                        let mut poisoned = 0u64;
+                        {
+                            let mut map = state.namespaces.write().unwrap();
+                            for (gi, ki) in batch.entries.iter() {
+                                let (ns, keys_vec) = &due_groups[*gi];
+                                let k = &keys_vec[*ki];
+                                if let Some(st) = map.get_mut(ns) {
+                                    if st.gc_record_delete_failure(k, now_ms) {
+                                        poisoned += 1;
+                                    }
                                 }
                             }
                         }
-                    }
-                    if poisoned > 0 {
-                        poisoned_this_tick += poisoned;
-                        state
-                            .metrics
-                            .gc_poisoned_total
-                            .fetch_add(poisoned, Ordering::Relaxed);
+                        if poisoned > 0 {
+                            poisoned_this_tick += poisoned;
+                            state
+                                .metrics
+                                .gc_poisoned_total
+                                .fetch_add(poisoned, Ordering::Relaxed);
+                        }
                     }
                 }
             }
@@ -2123,5 +2160,263 @@ mod tests {
         let st = map.get("n").unwrap();
         assert_eq!(st.tombstone_count(), 3);
         assert_eq!(st.due_index.len(), 3, "failed deletes re-enter due_index");
+    }
+
+    struct DelayedStore {
+        inner: MemoryStore,
+        delay_ms: u64,
+        in_flight: std::sync::atomic::AtomicUsize,
+        max_in_flight: std::sync::atomic::AtomicUsize,
+        calls: std::sync::atomic::AtomicUsize,
+        fail_keys: std::sync::Mutex<std::collections::HashSet<String>>,
+        fail_batch: std::sync::atomic::AtomicBool,
+    }
+
+    impl DelayedStore {
+        fn new(delay_ms: u64) -> Self {
+            Self {
+                inner: MemoryStore::new(),
+                delay_ms,
+                in_flight: std::sync::atomic::AtomicUsize::new(0),
+                max_in_flight: std::sync::atomic::AtomicUsize::new(0),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                fail_keys: std::sync::Mutex::new(std::collections::HashSet::new()),
+                fail_batch: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for DelayedStore {
+        async fn get(
+            &self,
+            bucket: &str,
+            key: &str,
+        ) -> Result<kvs3_common::s3::GetObject, kvs3_common::s3::StoreError> {
+            self.inner.get(bucket, key).await
+        }
+        async fn put(
+            &self,
+            bucket: &str,
+            key: &str,
+            body: &[u8],
+            meta: &BTreeMap<String, String>,
+        ) -> Result<kvs3_common::s3::PutObjectResult, kvs3_common::s3::StoreError> {
+            self.inner.put(bucket, key, body, meta).await
+        }
+        async fn head(
+            &self,
+            bucket: &str,
+            key: &str,
+        ) -> Result<kvs3_common::s3::GetObject, kvs3_common::s3::StoreError> {
+            self.inner.head(bucket, key).await
+        }
+        async fn delete_objects(
+            &self,
+            bucket: &str,
+            keys: &[String],
+        ) -> Result<kvs3_common::s3::DeleteResult, kvs3_common::s3::StoreError> {
+            let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_in_flight.fetch_max(cur, Ordering::SeqCst);
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(self.delay_ms)).await;
+            }
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            if self.fail_batch.load(Ordering::SeqCst) {
+                return Err(kvs3_common::s3::StoreError::Timeout(
+                    "simulated concurrent batch timeout".into(),
+                ));
+            }
+            let fails = self.fail_keys.lock().unwrap().clone();
+            let mut deleted = Vec::new();
+            let mut errors = Vec::new();
+            let mut ok_keys = Vec::new();
+            for k in keys {
+                if fails.contains(k) {
+                    errors.push(kvs3_common::s3::DeleteError {
+                        key: k.clone(),
+                        code: "AccessDenied".into(),
+                    });
+                } else {
+                    deleted.push(k.clone());
+                    ok_keys.push(k.clone());
+                }
+            }
+            if !ok_keys.is_empty() {
+                let _ = self.inner.delete_objects(bucket, &ok_keys).await;
+            }
+            Ok(kvs3_common::s3::DeleteResult {
+                status: 200,
+                deleted,
+                errors,
+            })
+        }
+        async fn list(
+            &self,
+            bucket: &str,
+            prefix: Option<&str>,
+            max_keys: Option<u32>,
+            token: Option<&str>,
+        ) -> Result<kvs3_common::s3::ListResult, kvs3_common::s3::StoreError> {
+            self.inner.list(bucket, prefix, max_keys, token).await
+        }
+    }
+
+    fn numbered_objs(n: usize) -> Vec<ObjMeta> {
+        (0..n)
+            .map(|i| meta(&format!("k{i:04}"), "-", 10, "auto"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn concurrent_delete_batches_overlap_partial_fail_and_retry() {
+        let store = Arc::new(DelayedStore::new(30));
+        let mut c = cfg(1_000_000);
+        c.grace_s = 60;
+        c.gc_max_purges_per_tick = 1000;
+        c.gc_delete_concurrency = 4;
+        c.gc_delete_batch_keys = 100;
+        let s = KvcatState::new(c, Some(store.clone()));
+        let objs = numbered_objs(450);
+        seed(&s, &objs).await;
+        tombstone_all(&s, &objs, 1000);
+        store.fail_keys.lock().unwrap().insert("k0007".into());
+        store.fail_keys.lock().unwrap().insert("k0333".into());
+        *s.mock_usage_override.lock().unwrap() = Some(0.1);
+
+        let r = gc_tick(&s, 100_000).await;
+        assert_eq!(r.due_backlog, 450);
+        assert_eq!(r.delete_batches, 5);
+        assert_eq!(r.purged, 448);
+        assert_eq!(r.delete_errors, 2);
+        let peak = store.max_in_flight.load(Ordering::SeqCst);
+        assert!(peak > 1, "batches should overlap, peak={peak}");
+        assert!(peak <= 4, "peak={peak} exceeds concurrency");
+        assert_eq!(store.calls.load(Ordering::SeqCst), 5);
+        assert_eq!(store.in_flight.load(Ordering::SeqCst), 0);
+        assert_eq!(s.metrics.gc_delete_batches_total.load(Ordering::Relaxed), 5);
+        assert_eq!(
+            s.metrics.gc_delete_key_errors_total.load(Ordering::Relaxed),
+            2
+        );
+        assert_eq!(
+            s.metrics
+                .gc_delete_batch_errors_total
+                .load(Ordering::Relaxed),
+            0
+        );
+        assert_eq!(s.metrics.gc_delete_errors_total.load(Ordering::Relaxed), 2);
+        assert_eq!(s.metrics.delete_objects_total.load(Ordering::Relaxed), 448);
+        let next_at = 100_000 + crate::state::GC_RETRY_BASE_MS;
+        {
+            let map = s.namespaces.read().unwrap();
+            let st = map.get("n").unwrap();
+            assert_eq!(st.tombstone_count(), 2);
+            assert_eq!(st.due_index.len(), 2);
+            for k in ["k0007", "k0333"] {
+                assert!(st.objs.contains_key(k));
+                match st.objs[k].state {
+                    ObjState::Tomb { at_ms } => assert_eq!(at_ms, next_at),
+                    _ => panic!("expected tomb"),
+                }
+                assert!(st.due_index.contains(&(next_at, k.to_string())));
+                assert_eq!(st.gc_retry[k].failures, 1);
+            }
+        }
+        // Failed keys retry at their backoff deadline while the store is healthy.
+        store.fail_keys.lock().unwrap().clear();
+        let r2 = gc_tick(&s, next_at).await;
+        assert_eq!(r2.due_backlog, 2);
+        assert_eq!(r2.delete_batches, 1);
+        assert_eq!(r2.purged, 2);
+        assert_eq!(r2.delete_errors, 0);
+        let map = s.namespaces.read().unwrap();
+        let st = map.get("n").unwrap();
+        assert!(st.objs.is_empty());
+        assert!(st.due_index.is_empty());
+        assert!(st.gc_retry.is_empty());
+        assert!(st.gc_retry_due.is_empty());
+        assert_eq!(s.metrics.gc_purged_total.load(Ordering::Relaxed), 450);
+    }
+
+    #[tokio::test]
+    async fn delete_concurrency_one_matches_serial_behavior() {
+        let store = Arc::new(DelayedStore::new(10));
+        let mut c = cfg(1_000_000);
+        c.grace_s = 60;
+        c.gc_max_purges_per_tick = 1000;
+        c.gc_delete_concurrency = 1;
+        c.gc_delete_batch_keys = 100;
+        let s = KvcatState::new(c, Some(store.clone()));
+        let objs = numbered_objs(150);
+        seed(&s, &objs).await;
+        tombstone_all(&s, &objs, 1000);
+        *s.mock_usage_override.lock().unwrap() = Some(0.1);
+
+        let r = gc_tick(&s, 100_000).await;
+        assert_eq!(r.delete_batches, 2);
+        assert_eq!(r.purged, 150);
+        assert_eq!(r.delete_errors, 0);
+        assert_eq!(store.max_in_flight.load(Ordering::SeqCst), 1);
+        assert_eq!(store.calls.load(Ordering::SeqCst), 2);
+        assert!(s.namespaces.read().unwrap()["n"].objs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn concurrent_batch_errors_back_off_all_keys() {
+        let store = Arc::new(DelayedStore::new(20));
+        store.fail_batch.store(true, Ordering::SeqCst);
+        let mut c = cfg(1_000_000);
+        c.grace_s = 60;
+        c.gc_max_purges_per_tick = 1000;
+        c.gc_delete_concurrency = 4;
+        c.gc_delete_batch_keys = 100;
+        let s = KvcatState::new(c, Some(store.clone()));
+        let objs = numbered_objs(250);
+        seed(&s, &objs).await;
+        tombstone_all(&s, &objs, 1000);
+        *s.mock_usage_override.lock().unwrap() = Some(0.1);
+
+        let r = gc_tick(&s, 100_000).await;
+        assert_eq!(r.delete_batches, 3);
+        assert_eq!(r.purged, 0);
+        assert_eq!(r.delete_errors, 3);
+        assert_eq!(
+            s.metrics
+                .gc_delete_batch_errors_total
+                .load(Ordering::Relaxed),
+            3
+        );
+        assert_eq!(
+            s.metrics.gc_delete_key_errors_total.load(Ordering::Relaxed),
+            0
+        );
+        let peak = store.max_in_flight.load(Ordering::SeqCst);
+        assert!(peak > 1, "batches should overlap, peak={peak}");
+        assert!(peak <= 4, "peak={peak} exceeds concurrency");
+        let next_at = 100_000 + crate::state::GC_RETRY_BASE_MS;
+        {
+            let map = s.namespaces.read().unwrap();
+            let st = map.get("n").unwrap();
+            assert_eq!(st.tombstone_count(), 250);
+            assert_eq!(st.due_index.len(), 250);
+            for (at, k) in st.due_index.iter() {
+                assert_eq!(*at, next_at);
+                assert_eq!(st.gc_retry[k].failures, 1);
+            }
+        }
+        // Retry once the store recovers: all three batches delete successfully.
+        store.fail_batch.store(false, Ordering::SeqCst);
+        let r2 = gc_tick(&s, next_at).await;
+        assert_eq!(r2.delete_batches, 3);
+        assert_eq!(r2.purged, 250);
+        assert_eq!(r2.delete_errors, 0);
+        let map = s.namespaces.read().unwrap();
+        let st = map.get("n").unwrap();
+        assert!(st.objs.is_empty());
+        assert!(st.due_index.is_empty());
+        assert!(st.gc_retry.is_empty());
+        assert!(st.gc_retry_due.is_empty());
     }
 }

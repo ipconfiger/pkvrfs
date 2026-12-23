@@ -64,6 +64,11 @@
 - 已完成“下轮优先”项：
   - kvcat：`delta_resync_max_keys`（默认 100000，0 关闭）在合并超过键数上限时立即返回 410 TooFarBehind，避免大 retire delta 越过引擎 64MiB 上限并复用快照重载；descriptor-only dirty（`meta_dirty_gen`）持久化（含并发置脏不丢、失败不标记、加载后跳过）；GC 指标（due backlog/批次/逐键错误/purged/poisoned/delete seconds）；失败键 5s→300s 指数退避、10 次失败隔离（毒键）且不占队头预算；配置 validate 范围与文档。
   - engine/Python：`submit_put_typed`（保留旧 JSON API 与惰性 `Plan.meta`；PutMetaStr 内联、typed 后 N=2048 submit-only 921→402µs、alloc 10255→4102）；`submit_get_packed`（GetJob packed arena；预打包 FFI 884→44µs / 20×，含 Python encode 实际路径 884→347µs / 2.5×，alloc 4104→115）；Python 有 hasattr 探测与旧 API fallback；134 tests 100% 覆盖。
+- 已执行“条件/可选”组中门控通过/可安全落地项：
+  - **GC 门控实测（真实 RustFS 1.0.7，隔离桶 1KB 对象）**：1000-key DeleteObjects 单批 7.8–8.8s，conc1 ~119 obj/s，conc4 ~236 obj/s（~2×，服务端饱和 ~237）；500-key 批 conc4 ~237 obj/s。门控通过，已实现 `gc_delete_concurrency`（默认 4，1..=16）与 `gc_delete_batch_keys`（默认 500，100..=1000）锁外并发批删除、backlog 时 GC 等待 5s→500ms（空闲仍 5s）；保留退避/毒键/并发 republish 安全检查与指标。按实测预期 purge 吞吐 ~91→210–237 obj/s（>2×）。
+  - **GET/HTTP/SigV4 微效率**：GetSpec 改借用 + MAC 派生缓存每次启动一次（栈 `kv_mac_hex_with_key_into` 0 堆分配）；GET 200 响应头改为 httparse Header slice 直接借用校验（成功路径无 BTreeMap），PUT/delete/list 走 fast response；SigV4 复用 lower map/零小写分配、canonical 直接拼接、单 endpoint 不 clone extra。实测 alloc：sign GET 33→15、PUT 68→39；MAC verify 1→0 alloc；`get_into` 65→25、`put`(9 meta) 124→60、`request_into_parts` 25→4；sign GET/PUT 1.09→0.57µs / 2.58→1.82µs。
+  - **Presence RawKey**：门控未满足（真机 ns 当前仅 9 对象，无 >50 万键/内存 >100MB 证据），按评估触发条件保留；实现时须保持 snapshot kid 域兼容。
+  - **RDMA**：门控未满足（无真实 100GbE perf/原型 CPU↓≥30% 数据）；不实现；文档已补齐 RDMA 未实现说明。
 
 3. **条件/可选（需门控）**：
    - GC 独立 worker/批内并发：先做 RustFS 1.0.7 warp delete 并发/回收实测；

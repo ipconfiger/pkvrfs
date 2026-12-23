@@ -81,6 +81,12 @@ fn d_gc_max_tombstones() -> usize {
 fn d_gc_max_purges_per_tick() -> usize {
     2000
 }
+fn d_gc_delete_concurrency() -> usize {
+    4
+}
+fn d_gc_delete_batch_keys() -> usize {
+    500
+}
 fn d_delta_resync_max_keys() -> usize {
     100_000
 }
@@ -140,6 +146,13 @@ pub struct Config {
     pub gc_max_tombstones_per_tick: usize,
     #[serde(default = "d_gc_max_purges_per_tick")]
     pub gc_max_purges_per_tick: usize,
+    /// Maximum number of concurrent S3 DeleteObjects batches within one GC
+    /// tick (1 = legacy serial delete loop).
+    #[serde(default = "d_gc_delete_concurrency")]
+    pub gc_delete_concurrency: usize,
+    /// Keys per S3 DeleteObjects batch during due-tombstone purge.
+    #[serde(default = "d_gc_delete_batch_keys")]
+    pub gc_delete_batch_keys: usize,
     /// Maximum number of distinct keys that a merged delta may contain
     /// before kvcat answers 410 (too_far_behind) so clients reload the binary
     /// snapshot instead of merging/serializing an oversized delta. 0 disables.
@@ -198,6 +211,8 @@ impl Default for Config {
             snapshot_build_interval_ms: d_snapshot_build_interval_ms(),
             gc_max_tombstones_per_tick: d_gc_max_tombstones(),
             gc_max_purges_per_tick: d_gc_max_purges_per_tick(),
+            gc_delete_concurrency: d_gc_delete_concurrency(),
+            gc_delete_batch_keys: d_gc_delete_batch_keys(),
             delta_resync_max_keys: d_delta_resync_max_keys(),
             trash_grace_s: d_trash_grace_s(),
             ns_reclaim_idle_s: d_ns_reclaim_idle_s(),
@@ -305,6 +320,12 @@ impl Config {
         if self.gc_max_purges_per_tick == 0 || self.gc_max_purges_per_tick > 1_000_000 {
             return Err("gc_max_purges_per_tick must be in 1..=1000000".into());
         }
+        if self.gc_delete_concurrency == 0 || self.gc_delete_concurrency > 16 {
+            return Err("gc_delete_concurrency must be in 1..=16".into());
+        }
+        if !(100..=1000).contains(&self.gc_delete_batch_keys) {
+            return Err("gc_delete_batch_keys must be in 100..=1000".into());
+        }
         if self.delta_resync_max_keys > 1_000_000 {
             return Err("delta_resync_max_keys must be in 0..=1000000 (0 disables)".into());
         }
@@ -403,6 +424,8 @@ mod tests {
         assert_eq!(parsed.delta_resync_max_keys, 100_000);
         assert_eq!(parsed.gc_max_tombstones_per_tick, 2000);
         assert_eq!(parsed.gc_max_purges_per_tick, 2000);
+        assert_eq!(parsed.gc_delete_concurrency, 4);
+        assert_eq!(parsed.gc_delete_batch_keys, 500);
         assert_eq!(parsed.s3_max_idle_conns, 16);
         let custom = Config::from_toml_str(
             "s3_endpoint=\"http://x\"\ns3_bucket=\"b\"\nkvcat_meta_bucket=\"m\"\ns3_timeout_ms=2500\ndelta_log_capacity=17\ns3_max_idle_conns=4\n",
@@ -432,6 +455,28 @@ mod tests {
         assert!(gc.validate().is_err());
         gc.gc_max_purges_per_tick = 1_000_000;
         assert!(gc.validate().is_ok());
+        gc.gc_delete_concurrency = 0;
+        assert!(gc.validate().unwrap_err().contains("gc_delete_concurrency"));
+        gc.gc_delete_concurrency = 17;
+        assert!(gc.validate().is_err());
+        gc.gc_delete_concurrency = 1;
+        assert!(gc.validate().is_ok());
+        gc.gc_delete_concurrency = 16;
+        assert!(gc.validate().is_ok());
+        gc.gc_delete_batch_keys = 99;
+        assert!(gc.validate().unwrap_err().contains("gc_delete_batch_keys"));
+        gc.gc_delete_batch_keys = 1001;
+        assert!(gc.validate().is_err());
+        gc.gc_delete_batch_keys = 100;
+        assert!(gc.validate().is_ok());
+        gc.gc_delete_batch_keys = 1000;
+        assert!(gc.validate().is_ok());
+        let custom_gc = Config::from_toml_str(
+            "s3_endpoint=\"http://x\"\ns3_bucket=\"b\"\nkvcat_meta_bucket=\"m\"\ngc_delete_concurrency=2\ngc_delete_batch_keys=1000\n",
+        )
+        .unwrap();
+        assert_eq!(custom_gc.gc_delete_concurrency, 2);
+        assert_eq!(custom_gc.gc_delete_batch_keys, 1000);
         // Unknown keys are rejected (deny_unknown_fields).
         assert!(Config::from_toml_str(
             "s3_endpoint=\"http://x\"\ns3_bucket=\"b\"\nkvcat_meta_bucket=\"m\"\nunknown_key=1\n"

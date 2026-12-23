@@ -39,6 +39,8 @@ region = "us-east-1"
 # verify_max_attempts = 5           # verify retry attempts
 # gc_max_tombstones_per_tick = 2000 # max new tombstones per GC tick
 # gc_max_purges_per_tick = 2000     # max due tombstones physically deleted per GC tick
+# gc_delete_concurrency = 4         # concurrent DeleteObjects batches (1 = serial)
+# gc_delete_batch_keys = 500        # keys per DeleteObjects batch (100..=1000)
 # delta_resync_max_keys = 100000    # merged delta key cap -> HTTP 410 (0 disables)
 # write_burst_bytes = 2000000000000 # write burst cap (bytes)
 # w_avg_bytes_per_s = 1000000000    # rolling write budget; default derived from disks/dwpd
