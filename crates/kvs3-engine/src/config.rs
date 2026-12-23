@@ -23,7 +23,12 @@ pub struct NamespaceFields {
     pub none_hash_fp: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+/// Default maximum byte size of one packed segment object (256 MiB).
+pub const SEGMENT_MAX_BYTES_DEFAULT: u64 = 268_435_456;
+/// Default maximum gap (in rows) that may be bridged inside one ranged GET.
+pub const SEGMENT_GAP_MAX_ROWS_DEFAULT: u32 = 4;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct IoCfg {
     pub threads: usize,
@@ -35,6 +40,34 @@ pub struct IoCfg {
     pub put_timeout_ms: u64,
     pub link_bytes_per_s: u64,
     pub fleet_size: usize,
+    /// Maximum rows packed into one segment object. 0/1 disables segment
+    /// packing; values >= 2 enable it (plain HTTP transport only).
+    pub segment_max_chunks: usize,
+    /// Maximum byte size of one packed segment object. 0 is normalized to
+    /// 256 MiB by `EngineConfig::parse`.
+    pub segment_max_bytes: u64,
+    /// Maximum skipped rows bridged by one ranged GET span. 0 means only
+    /// contiguous rows are merged.
+    pub segment_gap_max_rows: u32,
+}
+
+impl Default for IoCfg {
+    fn default() -> Self {
+        Self {
+            threads: 0,
+            cpu_list: None,
+            connections: 0,
+            max_inflight_reads: 0,
+            max_inflight_puts: 0,
+            get_timeout_ms: 0,
+            put_timeout_ms: 0,
+            link_bytes_per_s: 0,
+            fleet_size: 0,
+            segment_max_chunks: 0,
+            segment_max_bytes: SEGMENT_MAX_BYTES_DEFAULT,
+            segment_gap_max_rows: SEGMENT_GAP_MAX_ROWS_DEFAULT,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -290,6 +323,9 @@ impl EngineConfig {
         if cfg.io.fleet_size == 0 {
             cfg.io.fleet_size = 1;
         }
+        if cfg.io.segment_max_bytes == 0 {
+            cfg.io.segment_max_bytes = SEGMENT_MAX_BYTES_DEFAULT;
+        }
         if cfg.write_policy.static_rate_bytes_s == 0 {
             cfg.write_policy.static_rate_bytes_s = 125_000_000;
         }
@@ -472,6 +508,30 @@ mod tests {
         assert_eq!(cfg.io.put_timeout_ms, 20000);
         assert_eq!(cfg.io.link_bytes_per_s, 11_500_000_000);
         assert_eq!(cfg.io.fleet_size, 1);
+        assert_eq!(cfg.io.segment_max_chunks, 0);
+        assert_eq!(cfg.io.segment_max_bytes, 268_435_456);
+        assert_eq!(cfg.io.segment_gap_max_rows, 4);
+        assert_eq!(IoCfg::default().segment_max_chunks, 0);
+        assert_eq!(IoCfg::default().segment_max_bytes, 268_435_456);
+        assert_eq!(IoCfg::default().segment_gap_max_rows, 4);
+        // Explicit segment settings parse; segment_max_bytes=0 normalizes to
+        // 256 MiB; segment_gap_max_rows=0 stays 0 (contiguous only).
+        let cfg_seg = EngineConfig::parse(
+            r#"{"endpoints":["http://127.0.0.1:9100"],"bucket":"b1","io":{"segment_max_chunks":8,"segment_max_bytes":0,"segment_gap_max_rows":0}}"#,
+            64,
+        )
+        .unwrap();
+        assert_eq!(cfg_seg.io.segment_max_chunks, 8);
+        assert_eq!(cfg_seg.io.segment_max_bytes, 268_435_456);
+        assert_eq!(cfg_seg.io.segment_gap_max_rows, 0);
+        let cfg_seg2 = EngineConfig::parse(
+            r#"{"endpoints":["http://127.0.0.1:9100"],"bucket":"b1","io":{"segment_max_chunks":1,"segment_max_bytes":1234,"segment_gap_max_rows":9}}"#,
+            64,
+        )
+        .unwrap();
+        assert_eq!(cfg_seg2.io.segment_max_chunks, 1);
+        assert_eq!(cfg_seg2.io.segment_max_bytes, 1234);
+        assert_eq!(cfg_seg2.io.segment_gap_max_rows, 9);
         assert_eq!(cfg.write_policy.static_rate_bytes_s, 125_000_000);
         assert_eq!(cfg.write_policy.max_pending_bytes, 0);
         assert!(cfg.write_policy.enforce_write_budget);

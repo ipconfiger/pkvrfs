@@ -192,6 +192,49 @@ fn query_param(query: &str, name: &str) -> Option<String> {
     None
 }
 
+/// Parse a single `Range: bytes=A-B` header against `total`. Returns
+/// `Err(())"` for malformed or unsatisfiable ranges (caller sends 416).
+fn parse_range_header(value: &str, total: usize) -> Result<(usize, usize), ()> {
+    let s = value.trim();
+    let lower = s.to_ascii_lowercase();
+    let rest = match lower.strip_prefix("bytes=") {
+        Some(_) => &s[6..],
+        None => return Err(()),
+    };
+    if rest.contains(',') || total == 0 {
+        return Err(());
+    }
+    let (a, b) = rest.split_once('-').ok_or(())?;
+    let a = a.trim();
+    let b = b.trim();
+    let (start, end) = if a.is_empty() {
+        let n: usize = b.parse().map_err(|_| ())?;
+        if n == 0 {
+            return Err(());
+        }
+        (total.saturating_sub(n), total - 1)
+    } else {
+        let start: usize = a.parse().map_err(|_| ())?;
+        if start >= total {
+            return Err(());
+        }
+        let end = if b.is_empty() {
+            total - 1
+        } else {
+            b.parse::<usize>().map_err(|_| ())?
+        };
+        if end < start {
+            return Err(());
+        }
+        (start, end.min(total - 1))
+    };
+    if start > end {
+        Err(())
+    } else {
+        Ok((start, end))
+    }
+}
+
 fn object_response_headers(meta: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     let mut h = BTreeMap::new();
     h.insert("content-type".into(), "application/octet-stream".into());
@@ -250,7 +293,28 @@ async fn get_object_inner(st: Shared, uri: Uri, headers: HeaderMap) -> HandlerRe
         }
     }
     let full_len = obj.body.len();
+    let mut status = 200u16;
+    let mut base_len = full_len;
+    let mut content_range: Option<String> = None;
     let mut body = obj.body.clone();
+    if let Some(rh) = headers.get("range").and_then(|v| v.to_str().ok()) {
+        match parse_range_header(rh, full_len) {
+            Ok((rs, re)) => {
+                status = 206;
+                base_len = re - rs + 1;
+                content_range = Some(format!("bytes {rs}-{re}/{full_len}"));
+                body = obj.body[rs..=re].to_vec();
+            }
+            Err(()) => {
+                let mut resp = s3_error(416, "InvalidRange", Some(&key));
+                resp.headers_mut().insert(
+                    "content-range",
+                    format!("bytes */{full_len}").parse().unwrap(),
+                );
+                return (resp, 0);
+            }
+        }
+    }
     let mut chunked = false;
     let mut force_len: Option<usize> = None;
     if let Some(a) = &action {
@@ -273,23 +337,26 @@ async fn get_object_inner(st: Shared, uri: Uri, headers: HeaderMap) -> HandlerRe
     }
     let mut hdrs = object_response_headers(&meta);
     hdrs.insert("etag".into(), format!("\"{}\"", obj.etag));
+    if let Some(cr) = &content_range {
+        hdrs.insert("content-range".into(), cr.clone());
+    }
     if chunked {
         hdrs.insert("transfer-encoding".into(), "chunked".into());
     } else {
         hdrs.insert(
             "content-length".into(),
-            force_len.unwrap_or(full_len).to_string(),
+            force_len.unwrap_or(base_len).to_string(),
         );
     }
-    if body.len() < full_len && !chunked {
+    if body.len() < base_len && !chunked {
         hdrs.insert("connection".into(), "close".into());
     }
-    let mut builder = Response::builder().status(200);
+    let mut builder = Response::builder().status(status);
     for (k, v) in &hdrs {
         builder = builder.header(k, v);
     }
     let resp = builder.body(Body::from(body)).unwrap();
-    (resp, full_len as u64)
+    (resp, base_len as u64)
 }
 
 async fn head_object(State(st): State<Shared>, uri: Uri, headers: HeaderMap) -> Response {
@@ -1238,5 +1305,114 @@ mod tests {
         );
         let h = signed_headers("GET", "/b/kv/missing", b"", BTreeMap::new());
         assert_eq!(call(&app, "GET", "/b/kv/missing", h, vec![]).await.0, 404);
+    }
+
+    fn range_headers(range: &str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert("range", range.parse().unwrap());
+        h
+    }
+
+    #[tokio::test]
+    async fn range_get_206_416_and_signed_range() {
+        let (app, _) = build_app(true, None);
+        let mut eh = HeaderMap::new();
+        eh.insert("x-amz-meta-kv-ns", "ns1".parse().unwrap());
+        let (s, _, _) = call(
+            &app,
+            "PUT",
+            "/bucket/kv/ns/a/b/ab-g0.kv",
+            eh,
+            b"0123456789".to_vec(),
+        )
+        .await;
+        assert_eq!(s, 200);
+        // Plain GET unchanged.
+        let (s, rh, b) = call(
+            &app,
+            "GET",
+            "/bucket/kv/ns/a/b/ab-g0.kv",
+            HeaderMap::new(),
+            vec![],
+        )
+        .await;
+        assert_eq!(s, 200);
+        assert_eq!(b, b"0123456789");
+        assert_eq!(rh.get("content-length").unwrap(), "10");
+        assert!(rh.get("content-range").is_none());
+        // 206 Partial Content with Content-Range and meta/ETag preserved.
+        let (s, rh, b) = call(
+            &app,
+            "GET",
+            "/bucket/kv/ns/a/b/ab-g0.kv",
+            range_headers("bytes=2-5"),
+            vec![],
+        )
+        .await;
+        assert_eq!(s, 206);
+        assert_eq!(b, b"2345");
+        assert_eq!(rh.get("content-length").unwrap(), "4");
+        assert_eq!(rh.get("content-range").unwrap(), "bytes 2-5/10");
+        assert!(rh.get("etag").is_some());
+        assert_eq!(rh.get("x-amz-meta-kv-ns").unwrap(), "ns1");
+        // Open-ended and suffix ranges are clamped to the object length.
+        let (s, rh, b) = call(
+            &app,
+            "GET",
+            "/bucket/kv/ns/a/b/ab-g0.kv",
+            range_headers("bytes=7-"),
+            vec![],
+        )
+        .await;
+        assert_eq!(s, 206);
+        assert_eq!(b, b"789");
+        assert_eq!(rh.get("content-range").unwrap(), "bytes 7-9/10");
+        let (s, rh, b) = call(
+            &app,
+            "GET",
+            "/bucket/kv/ns/a/b/ab-g0.kv",
+            range_headers("bytes=-3"),
+            vec![],
+        )
+        .await;
+        assert_eq!(s, 206);
+        assert_eq!(b, b"789");
+        assert_eq!(rh.get("content-range").unwrap(), "bytes 7-9/10");
+        // Unsatisfiable/malformed ranges -> 416 with Content-Range */total.
+        for bad in ["bytes=20-30", "bytes=5-2", "bytes=abc", "bytes=0-1,3-4"] {
+            let (s, rh, _b) = call(
+                &app,
+                "GET",
+                "/bucket/kv/ns/a/b/ab-g0.kv",
+                range_headers(bad),
+                vec![],
+            )
+            .await;
+            assert_eq!(s, 416, "range {bad}");
+            assert_eq!(rh.get("content-range").unwrap(), "bytes */10");
+        }
+        // Signed GET carrying Range header verifies and returns 206.
+        let (app2, _) = build_app(false, None);
+        let h = signed_headers("PUT", "/b/kv/obj", b"abcdef", BTreeMap::new());
+        assert_eq!(
+            call(&app2, "PUT", "/b/kv/obj", h, b"abcdef".to_vec())
+                .await
+                .0,
+            200
+        );
+        let mut extra = BTreeMap::new();
+        extra.insert("range".to_string(), "bytes=1-3".to_string());
+        let h = signed_headers("GET", "/b/kv/obj", b"", extra);
+        let (s, rh, b) = call(&app2, "GET", "/b/kv/obj", h, vec![]).await;
+        assert_eq!(s, 206);
+        assert_eq!(b, b"bcd");
+        assert_eq!(rh.get("content-range").unwrap(), "bytes 1-3/6");
+        // Tampered signed Range value fails signature verification.
+        let mut extra = BTreeMap::new();
+        extra.insert("range".to_string(), "bytes=1-3".to_string());
+        let mut h = signed_headers("GET", "/b/kv/obj", b"", extra);
+        h.insert("range", "bytes=0-1".parse().unwrap());
+        let (s, _, _) = call(&app2, "GET", "/b/kv/obj", h, vec![]).await;
+        assert_eq!(s, 403);
     }
 }

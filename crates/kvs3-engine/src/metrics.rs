@@ -34,6 +34,13 @@ pub struct EngineMetrics {
     pub prefetch_requests: AtomicU64,
     pub prefetch_hits: AtomicU64,
     pub prefetch_drops: AtomicU64,
+    pub put_seg_objects: AtomicU64,
+    pub put_seg_chunks: AtomicU64,
+    pub put_seg_fallbacks: AtomicU64,
+    pub get_seg_requests: AtomicU64,
+    pub get_seg_chunks: AtomicU64,
+    pub get_seg_range_ignored: AtomicU64,
+    pub get_seg_map_fail: AtomicU64,
     pub verify_fail: Mutex<HashMap<String, u64>>,
 }
 
@@ -192,6 +199,34 @@ impl EngineMetrics {
     pub fn inc_prefetch_drop(&self) {
         self.prefetch_drops.fetch_add(1, Ordering::Relaxed);
     }
+
+    /// Record one successful packed segment PUT object and its row count.
+    pub fn add_put_segment(&self, chunks: u64) {
+        self.put_seg_objects.fetch_add(1, Ordering::Relaxed);
+        self.put_seg_chunks.fetch_add(chunks, Ordering::Relaxed);
+    }
+
+    /// Record one segment PUT group that fell back to per-key HTTP PUTs.
+    pub fn inc_put_seg_fallback(&self) {
+        self.put_seg_fallbacks.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record one ranged segment GET request and row count.
+    pub fn add_get_segment(&self, chunks: u64) {
+        self.get_seg_requests.fetch_add(1, Ordering::Relaxed);
+        self.get_seg_chunks.fetch_add(chunks, Ordering::Relaxed);
+    }
+
+    /// Record a ranged segment GET served by a server that ignored Range
+    /// (HTTP 200 full-object response).
+    pub fn inc_get_seg_range_ignored(&self) {
+        self.get_seg_range_ignored.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record one failed kvcat segmap lookup (whole GET job fails transient).
+    pub fn inc_get_seg_map_fail(&self) {
+        self.get_seg_map_fail.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 #[cfg(test)]
@@ -281,5 +316,19 @@ mod tests {
         assert_eq!(m.prefetch_requests.load(Ordering::Relaxed), 2);
         assert_eq!(m.prefetch_hits.load(Ordering::Relaxed), 1);
         assert_eq!(m.prefetch_drops.load(Ordering::Relaxed), 3);
+        m.add_put_segment(3);
+        m.add_put_segment(2);
+        m.inc_put_seg_fallback();
+        m.add_get_segment(4);
+        m.add_get_segment(1);
+        m.inc_get_seg_range_ignored();
+        m.inc_get_seg_map_fail();
+        assert_eq!(m.put_seg_objects.load(Ordering::Relaxed), 2);
+        assert_eq!(m.put_seg_chunks.load(Ordering::Relaxed), 5);
+        assert_eq!(m.put_seg_fallbacks.load(Ordering::Relaxed), 1);
+        assert_eq!(m.get_seg_requests.load(Ordering::Relaxed), 2);
+        assert_eq!(m.get_seg_chunks.load(Ordering::Relaxed), 5);
+        assert_eq!(m.get_seg_range_ignored.load(Ordering::Relaxed), 1);
+        assert_eq!(m.get_seg_map_fail.load(Ordering::Relaxed), 1);
     }
 }

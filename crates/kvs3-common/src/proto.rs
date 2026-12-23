@@ -43,6 +43,50 @@ pub struct ObjMeta {
     /// so legacy peers/WAL stay wire-compatible.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub durability: String,
+    /// Segment object key for multi-chunk packing. Empty means the legacy
+    /// one-row-per-object layout. Omitted from JSON when empty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub seg: String,
+    /// Byte offset of this chunk's row inside the segment object.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub seg_off: u32,
+    /// Per-chunk MAC computed by the engine for segment chunks; empty for
+    /// legacy chunks. Omitted from JSON when empty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mac: String,
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+/// Range-style lookup of segment placement for chunk keys.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct SegMapRequest {
+    pub keys: Vec<String>,
+}
+
+/// Placement of one Present segment chunk. `durability` is empty for the
+/// default durable tier and "temp" for temporary objects (engine uses it to
+/// pick main vs temp bucket); empty is treated as durable.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct SegMapEntry {
+    pub key: String,
+    pub seg: String,
+    pub seg_off: u32,
+    #[serde(default)]
+    pub xxh3: String,
+    #[serde(default)]
+    pub mac: String,
+    #[serde(default)]
+    pub durability: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct SegMapResponse {
+    #[serde(default)]
+    pub entries: Vec<SegMapEntry>,
 }
 
 /// Active claim hint propagated in a delta so peer instances can return
@@ -268,18 +312,39 @@ mod tests {
             class: "auto".into(),
             xxh3: "00".into(),
             durability: String::new(),
+            seg: String::new(),
+            seg_off: 0,
+            mac: String::new(),
         };
         let v = serde_json::to_value(&o).unwrap();
         assert_eq!(v["key"], json!("k"));
         // Empty durability is omitted so old JSON shape is unchanged.
         assert!(v.get("durability").is_none());
-        assert_eq!(o.clone(), serde_json::from_value(v).unwrap());
+        assert_eq!(o.clone(), serde_json::from_value(v.clone()).unwrap());
         // Legacy JSON without durability deserializes to empty/durable.
         let legacy: ObjMeta = serde_json::from_str(
             r#"{"key":"k","len":10,"pos":128,"parent":"-","class":"auto","xxh3":"00"}"#,
         )
         .unwrap();
         assert_eq!(legacy.durability, "");
+        // Segment fields are omitted when empty/zero and default on old JSON.
+        assert!(v.get("seg").is_none());
+        assert!(v.get("seg_off").is_none());
+        assert!(v.get("mac").is_none());
+        assert_eq!(legacy.seg, "");
+        assert_eq!(legacy.seg_off, 0);
+        assert_eq!(legacy.mac, "");
+        let seg_meta = ObjMeta {
+            seg: "seg/ns/aa/bb/1-inst-job-0.seg".into(),
+            seg_off: 4096,
+            mac: "deadbeef".into(),
+            ..legacy.clone()
+        };
+        let sv = serde_json::to_value(&seg_meta).unwrap();
+        assert_eq!(sv["seg"], json!("seg/ns/aa/bb/1-inst-job-0.seg"));
+        assert_eq!(sv["seg_off"], json!(4096));
+        assert_eq!(sv["mac"], json!("deadbeef"));
+        assert_eq!(seg_meta, serde_json::from_value(sv).unwrap());
         // Temp durability round-trips and serializes explicitly.
         let temp = ObjMeta {
             durability: "temp".into(),
@@ -341,6 +406,37 @@ mod tests {
         };
         let _ = ClaimResponse { results: vec![] };
         let _ = ReportResponse::default();
+    }
+
+    #[test]
+    fn segmap_request_response_roundtrip() {
+        let req: SegMapRequest = serde_json::from_str(r#"{"keys":["a","b"]}"#).unwrap();
+        assert_eq!(req.keys, vec!["a".to_string(), "b".to_string()]);
+        let empty_req: SegMapRequest = serde_json::from_str("{}").unwrap();
+        assert!(empty_req.keys.is_empty());
+        let resp = SegMapResponse {
+            entries: vec![SegMapEntry {
+                key: "a".into(),
+                seg: "seg/ns/aa/bb/1-inst-job-0.seg".into(),
+                seg_off: 64,
+                xxh3: "0011223344556677".into(),
+                mac: "ff".into(),
+                durability: "temp".into(),
+            }],
+        };
+        let v = serde_json::to_value(&resp).unwrap();
+        assert_eq!(v["entries"][0]["key"], json!("a"));
+        assert_eq!(v["entries"][0]["seg_off"], json!(64));
+        assert_eq!(v["entries"][0]["durability"], json!("temp"));
+        assert_eq!(resp, serde_json::from_value(v).unwrap());
+        // Empty response serializes with an empty entries array.
+        let ev = serde_json::to_value(SegMapResponse::default()).unwrap();
+        assert_eq!(ev["entries"], json!([]));
+        // Legacy/minimal entry JSON defaults optional fields.
+        let e: SegMapEntry = serde_json::from_str(r#"{"key":"k","seg":"s","seg_off":0}"#).unwrap();
+        assert!(e.xxh3.is_empty());
+        assert!(e.mac.is_empty());
+        assert!(e.durability.is_empty());
     }
 
     #[test]

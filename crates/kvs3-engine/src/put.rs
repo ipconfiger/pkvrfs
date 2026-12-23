@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures::stream::{FuturesUnordered, StreamExt};
-use kvs3_common::key::{object_key_from_offload, object_key_from_offload_into};
+use kvs3_common::key::{object_key_from_offload, object_key_from_offload_into, segment_object_key};
 use kvs3_common::proto::ObjMeta;
 use kvs3_common::s3::{CreateMultipartResult, ObjectStore, RdmaHeaders, UploadPartRdmaResult};
 use kvs3_common::xxh3::{kv_mac_hex_with_key, kv_mac_key_from_secret, xxh3_hex};
@@ -88,6 +88,346 @@ struct UploadTask {
     key_id_final: String,
     idx: usize,
     slot: i32,
+}
+
+struct SegmentMember {
+    idx: usize,
+    key_id_final: String,
+    slot: i32,
+}
+
+struct SegmentTask {
+    inner: Arc<EngineInner>,
+    job: Arc<PutJob>,
+    region: Arc<crate::slots::SlotRegion>,
+    s3: Arc<kvs3_common::s3::http1::S3Store>,
+    mac_key: Option<[u8; 32]>,
+    members: Vec<SegmentMember>,
+    seq: u32,
+}
+
+enum UploadGroupTask {
+    Single(UploadTask),
+    Segment(SegmentTask),
+}
+
+fn final_key_id(job: &PutJob, kids: &[Option<String>], idx: usize) -> String {
+    if job.meta[idx].key.is_empty() {
+        kids[idx].clone().unwrap_or_default()
+    } else {
+        job.meta[idx].key.as_str().to_string()
+    }
+}
+
+fn segment_writes_enabled(inner: &EngineInner) -> bool {
+    inner.cfg.io.segment_max_chunks >= 2
+        && inner.cfg.rdma.resolved_mode == crate::config::TransportMode::Http
+}
+
+/// Partition upload indices (preserving original order) into contiguous
+/// segment groups bounded by row count and byte size. Single-row groups stay
+/// on the legacy per-key PUT path.
+pub(crate) fn group_upload_indices(
+    upload_indices: &[usize],
+    max_chunks: usize,
+    max_bytes: u64,
+    row_bytes: usize,
+) -> Vec<Vec<usize>> {
+    let mut groups = Vec::new();
+    let mut cur: Vec<usize> = Vec::new();
+    let mut cur_bytes = 0u64;
+    for &idx in upload_indices {
+        let add = row_bytes as u64;
+        let full = !cur.is_empty()
+            && (cur.len() >= max_chunks || cur_bytes.saturating_add(add) > max_bytes);
+        if full {
+            groups.push(std::mem::take(&mut cur));
+            cur_bytes = 0;
+        }
+        cur.push(idx);
+        cur_bytes = cur_bytes.saturating_add(add);
+    }
+    if !cur.is_empty() {
+        groups.push(cur);
+    }
+    groups
+}
+
+fn fail_results(members: &[SegmentMember], code: u8) -> Vec<KeyResult> {
+    members
+        .iter()
+        .map(|m| KeyResult {
+            idx: m.idx,
+            code,
+            success: false,
+            publish: None,
+        })
+        .collect()
+}
+
+async fn fallback_upload_members(
+    inner: &Arc<EngineInner>,
+    job: &Arc<PutJob>,
+    region: &Arc<crate::slots::SlotRegion>,
+    s3: &Arc<kvs3_common::s3::http1::S3Store>,
+    mac_key: Option<[u8; 32]>,
+    members: Vec<SegmentMember>,
+) -> Vec<KeyResult> {
+    let mut out = Vec::with_capacity(members.len());
+    for m in members {
+        out.push(
+            upload_one(UploadTask {
+                inner: inner.clone(),
+                job: job.clone(),
+                region: region.clone(),
+                s3: s3.clone(),
+                mac_key,
+                key_id_final: m.key_id_final,
+                idx: m.idx,
+                slot: m.slot,
+            })
+            .await,
+        );
+    }
+    out
+}
+
+async fn upload_segment_group(task: SegmentTask) -> Vec<KeyResult> {
+    let SegmentTask {
+        inner,
+        job,
+        region,
+        s3,
+        mac_key,
+        members,
+        seq,
+    } = task;
+    let job_deadline = job.deadline;
+    let key_count = members.len();
+    if inner.closed.load(std::sync::atomic::Ordering::Relaxed)
+        || inner.draining.load(std::sync::atomic::Ordering::Relaxed)
+        || Instant::now() >= job_deadline
+    {
+        let now_s = mono_now_ms() as f64 / 1000.0;
+        inner.write_breaker.lock().unwrap().record_error(now_s, 0.0);
+        return fail_results(&members, FAIL_CANCELLED);
+    }
+    if !inner.is_write_ready() {
+        return fail_results(&members, FAIL_SKIPPED);
+    }
+    let row_bytes = inner.row_bytes;
+    let mut slices_ok = true;
+    for m in &members {
+        match region.slot_slice(m.slot) {
+            Ok(b) if b.len() == row_bytes => {}
+            _ => {
+                slices_ok = false;
+                break;
+            }
+        }
+    }
+    let first_key = &job.keys[members[0].idx];
+    if !slices_ok || first_key.len() < 32 {
+        return fallback_upload_members(&inner, &job, &region, &s3, mac_key, members).await;
+    }
+    let permit = match tokio::time::timeout_at(job_deadline.into(), inner.put_sem.acquire()).await {
+        Ok(Ok(p)) => p,
+        _ => {
+            let now_s = mono_now_ms() as f64 / 1000.0;
+            inner.write_breaker.lock().unwrap().record_error(now_s, 0.0);
+            let code = if Instant::now() >= job_deadline {
+                FAIL_CANCELLED
+            } else {
+                FAIL_TRANSIENT
+            };
+            return fail_results(&members, code);
+        }
+    };
+    let durability = inner.cfg.write_policy.durability.clone();
+    let bucket = inner.put_bucket().to_string();
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let inst16 = xxh3_hex(inner.cfg.instance_id.as_bytes());
+    let job_id_s = job.job_id.to_string();
+    let seg_key =
+        match segment_object_key(&job.ns_id, &first_key[..32], ts_ms, &inst16, &job_id_s, seq) {
+            Ok(k) => k,
+            Err(_) => {
+                drop(permit);
+                return fallback_upload_members(&inner, &job, &region, &s3, mac_key, members).await;
+            }
+        };
+    let mut body = Vec::with_capacity(row_bytes.saturating_mul(key_count));
+    let mut publishes = Vec::with_capacity(key_count);
+    let mut build_ok = true;
+    for m in &members {
+        let slice = match region.slot_slice(m.slot) {
+            Ok(b) if b.len() == row_bytes => b,
+            _ => {
+                build_ok = false;
+                break;
+            }
+        };
+        let seg_off = body.len();
+        if seg_off > u32::MAX as usize {
+            build_ok = false;
+            break;
+        }
+        let xxh3 = xxh3_hex(slice);
+        let mac = match mac_key.as_ref() {
+            Some(key) => kv_mac_hex_with_key(key, &job.ns_id, &m.key_id_final, &xxh3),
+            None => String::new(),
+        };
+        let meta = &job.meta[m.idx];
+        publishes.push(ObjMeta {
+            key: m.key_id_final.clone(),
+            len: row_bytes as u32,
+            pos: meta.pos,
+            parent: meta.parent.as_str().to_string(),
+            class: meta.class.as_str().to_string(),
+            xxh3,
+            durability: durability.clone(),
+            seg: seg_key.clone(),
+            seg_off: seg_off as u32,
+            mac,
+        });
+        body.extend_from_slice(slice);
+    }
+    if !build_ok {
+        drop(permit);
+        return fallback_upload_members(&inner, &job, &region, &s3, mac_key, members).await;
+    }
+    let total_bytes = body.len() as u64;
+    let chunks = key_count as u64;
+    let mut headers = BTreeMap::new();
+    headers.insert("kv-seg".to_string(), "1".to_string());
+    headers.insert("kv-ns".to_string(), job.ns_id.clone());
+    headers.insert("kv-writer".to_string(), inner.cfg.instance_id.clone());
+    headers.insert("kv-row".to_string(), row_bytes.to_string());
+    headers.insert("kv-chunks".to_string(), key_count.to_string());
+    headers.insert("kv-durability".to_string(), durability.clone());
+    let mut attempt = 0u32;
+    let mut success = false;
+    let mut last_status = 0u16;
+    let mut cancelled = false;
+    let mut refreshed = false;
+    let mut current_s3 = s3.clone();
+    let mut last_elapsed = 0.0f64;
+    loop {
+        attempt += 1;
+        let now_i = Instant::now();
+        if now_i >= job_deadline {
+            cancelled = true;
+            break;
+        }
+        if inner.closed.load(std::sync::atomic::Ordering::Relaxed)
+            || inner.draining.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            cancelled = true;
+            break;
+        }
+        let attempt_start = Instant::now();
+        let call_deadline = now_i
+            + Duration::from_millis(inner.cfg.io.put_timeout_ms)
+                .min(job_deadline.saturating_duration_since(now_i));
+        let res = tokio::time::timeout_at(
+            call_deadline.into(),
+            current_s3.put(&bucket, &seg_key, &body, &headers),
+        )
+        .await;
+        last_elapsed = attempt_start.elapsed().as_secs_f64();
+        match res {
+            Ok(Ok(r)) if r.status == 200 => {
+                success = true;
+                break;
+            }
+            Ok(Ok(r)) if (r.status == 401 || r.status == 403) && !refreshed && attempt < 3 => {
+                refreshed = true;
+                eprintln!(
+                    "kvs3-engine: segment PUT status {}; reloading credentials and retrying once",
+                    r.status
+                );
+                if refresh_s3_credentials(&inner).is_ok() {
+                    if let Ok(s3b) = get_s3(&inner) {
+                        current_s3 = s3b;
+                        continue;
+                    }
+                }
+                last_status = r.status;
+                break;
+            }
+            Ok(Ok(r)) => {
+                last_status = r.status;
+                if r.status == 503 && attempt <= 2 && Instant::now() < job_deadline {
+                    let backoff = if attempt == 1 { 100 } else { 300 };
+                    tokio::time::sleep(Duration::from_millis(backoff)).await;
+                    continue;
+                }
+                break;
+            }
+            Err(_) => {
+                if Instant::now() >= job_deadline {
+                    cancelled = true;
+                }
+                last_status = 0;
+                break;
+            }
+            Ok(Err(kvs3_common::s3::StoreError::Timeout(_))) => {
+                if Instant::now() >= job_deadline {
+                    cancelled = true;
+                }
+                last_status = 0;
+                break;
+            }
+            Ok(Err(_)) => {
+                last_status = 0;
+                break;
+            }
+        }
+    }
+    drop(permit);
+    let now_s = mono_now_ms() as f64 / 1000.0;
+    if success {
+        inner.metrics.add_put_segment(chunks);
+        inner.metrics.add_put_bytes(total_bytes);
+        inner
+            .write_breaker
+            .lock()
+            .unwrap()
+            .record_success(now_s, last_elapsed);
+        return members
+            .into_iter()
+            .zip(publishes)
+            .map(|(m, p)| KeyResult {
+                idx: m.idx,
+                code: FAIL_OK,
+                success: true,
+                publish: Some(p),
+            })
+            .collect();
+    }
+    if cancelled {
+        inner
+            .write_breaker
+            .lock()
+            .unwrap()
+            .record_error(now_s, last_elapsed);
+        return fail_results(&members, FAIL_CANCELLED);
+    }
+    eprintln!(
+        "kvs3-engine: segment PUT failed (status {last_status}) for bucket {bucket}; falling back to per-key HTTP PUTs"
+    );
+    inner.metrics.inc_put_seg_fallback();
+    fallback_upload_members(&inner, &job, &region, &s3, mac_key, members).await
+}
+
+async fn run_upload_group(task: UploadGroupTask) -> Vec<KeyResult> {
+    match task {
+        UploadGroupTask::Single(t) => vec![upload_one(t).await],
+        UploadGroupTask::Segment(t) => upload_segment_group(t).await,
+    }
 }
 
 enum RdmaPutAction {
@@ -593,6 +933,9 @@ async fn upload_one(task: UploadTask) -> KeyResult {
                 class: meta.class.as_str().to_string(),
                 xxh3,
                 durability,
+                seg: String::new(),
+                seg_off: 0,
+                mac: String::new(),
             }),
         }
     } else {
@@ -673,45 +1016,76 @@ async fn perform_uploads(
         .mac_key
         .as_deref()
         .map(kv_mac_key_from_secret);
-    let window = upload_indices
-        .len()
-        .min(inner.cfg.io.max_inflight_puts.max(2));
-    let mut futs: FuturesUnordered<_> = FuturesUnordered::new();
-    let mut next = 0usize;
-    let total = upload_indices.len();
+    let groups: Vec<Vec<usize>> = if segment_writes_enabled(inner) {
+        group_upload_indices(
+            upload_indices,
+            inner.cfg.io.segment_max_chunks,
+            inner.cfg.io.segment_max_bytes,
+            inner.row_bytes,
+        )
+    } else {
+        upload_indices.iter().map(|&idx| vec![idx]).collect()
+    };
     let make_task = |idx: usize| UploadTask {
         inner: inner.clone(),
         job: job.clone(),
         region: region.clone(),
         s3: s3.clone(),
         mac_key,
-        key_id_final: if job.meta[idx].key.is_empty() {
-            kids[idx].clone().unwrap_or_default()
-        } else {
-            job.meta[idx].key.as_str().to_string()
-        },
+        key_id_final: final_key_id(job, kids, idx),
         idx,
         slot: job.slots.get(idx).copied().unwrap_or(-1),
     };
-    while next < total && futs.len() < window {
-        let idx = upload_indices[next];
-        next += 1;
-        futs.push(upload_one(make_task(idx)));
+    let mut tasks: Vec<Option<UploadGroupTask>> = Vec::with_capacity(groups.len());
+    for (seq, group) in groups.into_iter().enumerate() {
+        let task = if group.len() >= 2 {
+            let members = group
+                .iter()
+                .map(|&idx| SegmentMember {
+                    idx,
+                    key_id_final: final_key_id(job, kids, idx),
+                    slot: job.slots.get(idx).copied().unwrap_or(-1),
+                })
+                .collect();
+            UploadGroupTask::Segment(SegmentTask {
+                inner: inner.clone(),
+                job: job.clone(),
+                region: region.clone(),
+                s3: s3.clone(),
+                mac_key,
+                members,
+                seq: seq as u32,
+            })
+        } else {
+            UploadGroupTask::Single(make_task(group[0]))
+        };
+        tasks.push(Some(task));
     }
-    while let Some(res) = futs.next().await {
-        let idx = res.idx;
-        outcomes[idx] = res.code;
-        ok[idx] = res.success;
-        if res.success {
-            if let Some(p) = res.publish {
-                phase.publish_slots[idx] = Some(p);
+    let total = tasks.len();
+    let window = total.min(inner.cfg.io.max_inflight_puts.max(2));
+    let mut futs: FuturesUnordered<_> = FuturesUnordered::new();
+    let mut next = 0usize;
+    while next < total && futs.len() < window {
+        let task = tasks[next].take().expect("upload task present");
+        next += 1;
+        futs.push(run_upload_group(task));
+    }
+    while let Some(results) = futs.next().await {
+        for res in results {
+            let idx = res.idx;
+            outcomes[idx] = res.code;
+            ok[idx] = res.success;
+            if res.success {
+                if let Some(p) = res.publish {
+                    phase.publish_slots[idx] = Some(p);
+                }
+                phase.success_indices.push(idx);
             }
-            phase.success_indices.push(idx);
         }
         if next < total && futs.len() < window {
-            let idx = upload_indices[next];
+            let task = tasks[next].take().expect("upload task present");
             next += 1;
-            futs.push(upload_one(make_task(idx)));
+            futs.push(run_upload_group(task));
         }
     }
     phase

@@ -257,6 +257,118 @@ pub fn parse_object_key(object: &str) -> Result<(String, Vec<u8>, u32), KeyError
     Ok((ns_id, ok.block_hash, ok.group_idx))
 }
 
+/// Prefix for all packed segment objects of a namespace.
+pub fn seg_prefix(ns_id: &str) -> String {
+    format!("seg/{ns_id}/")
+}
+
+/// Parsed segment object key:
+/// `seg/{ns}/{h0h1}/{h2h3}/{ms}-{inst16}-{job_id}-{n}.seg`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SegmentKeyParts {
+    pub ns: String,
+    pub h01: String,
+    pub h23: String,
+    pub ts_ms: u64,
+    pub inst16: String,
+    pub job_id: String,
+    pub n: u32,
+}
+
+/// Build a segment object key in the canonical layout. `block_hash` supplies
+/// the two shard directories (`h0h1`/`h2h3`); `ts_ms` is the creation
+/// timestamp in milliseconds (also used by reconcile age sweeps).
+pub fn segment_object_key(
+    ns_id: &str,
+    block_hash: &[u8],
+    ts_ms: u64,
+    inst16: &str,
+    job_id: &str,
+    n: u32,
+) -> Result<String, KeyError> {
+    let h = hex::encode(block_hash);
+    if h.len() < 4 {
+        return Err(KeyError::ShortHash(block_hash.len()));
+    }
+    if inst16.is_empty()
+        || inst16.contains('/')
+        || inst16.contains('\0')
+        || inst16.contains('-')
+        || job_id.is_empty()
+        || job_id.contains('/')
+        || job_id.contains('\0')
+    {
+        return Err(KeyError::NamingRule(format!(
+            "seg/{ns_id}/{}/{}/{}-{}-{}-{}.seg",
+            &h[0..2],
+            &h[2..4],
+            ts_ms,
+            inst16,
+            job_id,
+            n
+        )));
+    }
+    let key = format!(
+        "seg/{ns_id}/{}/{}/{}-{}-{}-{}.seg",
+        &h[0..2],
+        &h[2..4],
+        ts_ms,
+        inst16,
+        job_id,
+        n
+    );
+    validate_object_key(&key)?;
+    Ok(key)
+}
+
+/// Parse a segment object key. Unknown/unparseable keys return an error so
+/// callers (reconcile sweeps) can conservatively leave them alone.
+pub fn parse_segment_object_key(key: &str) -> Result<SegmentKeyParts, KeyError> {
+    validate_object_key(key)?;
+    let parts: Vec<&str> = key.split('/').collect();
+    if parts.len() != 5 || parts[0] != "seg" {
+        return Err(KeyError::InvalidObjectKey(key.to_string()));
+    }
+    let ns = parts[1];
+    let h01 = parts[2];
+    let h23 = parts[3];
+    if ns.is_empty()
+        || h01.len() != 2
+        || h23.len() != 2
+        || !h01.bytes().all(|b| b.is_ascii_hexdigit())
+        || !h23.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(KeyError::InvalidObjectKey(key.to_string()));
+    }
+    let stem = parts[4]
+        .strip_suffix(".seg")
+        .ok_or_else(|| KeyError::InvalidObjectKey(key.to_string()))?;
+    let seg_parts: Vec<&str> = stem.split('-').collect();
+    if seg_parts.len() < 4 {
+        return Err(KeyError::InvalidObjectKey(key.to_string()));
+    }
+    let ts_ms: u64 = seg_parts[0]
+        .parse()
+        .map_err(|_| KeyError::InvalidObjectKey(key.to_string()))?;
+    let inst16 = seg_parts[1];
+    let n: u32 = seg_parts[seg_parts.len() - 1]
+        .parse()
+        .map_err(|_| KeyError::InvalidObjectKey(key.to_string()))?;
+    let job_id = seg_parts[2..seg_parts.len() - 1].join("-");
+    if inst16.is_empty() || job_id.is_empty() {
+        return Err(KeyError::InvalidObjectKey(key.to_string()));
+    }
+    Ok(SegmentKeyParts {
+        ns: ns.to_string(),
+        h01: h01.to_string(),
+        h23: h23.to_string(),
+        ts_ms,
+        inst16: inst16.to_string(),
+        job_id,
+        n,
+    })
+}
+
 pub fn validate_object_key(key: &str) -> Result<(), KeyError> {
     if key.is_empty() || key.starts_with('/') || key.contains("//") {
         return Err(KeyError::NamingRule(key.to_string()));
@@ -531,6 +643,37 @@ mod tests {
             assert!(matches!(got, KeyError::NamingRule(_)));
             assert_eq!(format!("{got}"), format!("{expected}"));
         }
+    }
+
+    #[test]
+    fn segment_key_format_and_parse() {
+        let h = hash(0xab);
+        let key = segment_object_key("ns1", &h, 1_700_000_000_000, "0123456789abcdef", "job-7", 3)
+            .unwrap();
+        let hx = hex::encode(&h);
+        assert_eq!(
+            key,
+            format!(
+                "seg/ns1/{}/{}/1700000000000-0123456789abcdef-job-7-3.seg",
+                &hx[0..2],
+                &hx[2..4]
+            )
+        );
+        assert_eq!(seg_prefix("ns1"), "seg/ns1/");
+        let p = parse_segment_object_key(&key).unwrap();
+        assert_eq!(p.ns, "ns1");
+        assert_eq!(p.h01, hx[0..2]);
+        assert_eq!(p.h23, hx[2..4]);
+        assert_eq!(p.ts_ms, 1_700_000_000_000);
+        assert_eq!(p.inst16, "0123456789abcdef");
+        assert_eq!(p.job_id, "job-7");
+        assert_eq!(p.n, 3);
+        // Unparseable timestamp or missing suffix rejected.
+        assert!(parse_segment_object_key("seg/ns1/aa/bb/notms-inst-job-0.seg").is_err());
+        assert!(parse_segment_object_key("seg/ns1/aa/bb/1234-inst-job-0.bin").is_err());
+        assert!(parse_segment_object_key("kv/ns1/aa/bb/x.seg").is_err());
+        assert!(segment_object_key("ns1", &h, 1, "bad-inst", "job", 0).is_err());
+        assert!(segment_object_key("ns1", &h, 1, "inst", "job/1", 0).is_err());
     }
 
     #[test]

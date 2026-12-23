@@ -148,6 +148,15 @@ pub struct Obj {
     /// Durability class; missing in legacy persisted state defaults durable.
     #[serde(default)]
     pub durability: Durability,
+    /// Segment object key for packed chunks (empty = legacy one-row object).
+    #[serde(default)]
+    pub seg: String,
+    /// Byte offset of the row inside the segment object.
+    #[serde(default)]
+    pub seg_off: u32,
+    /// Per-chunk MAC (segment path, filled by engine; empty for legacy).
+    #[serde(default)]
+    pub mac: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -227,6 +236,10 @@ pub struct NsState {
     pub durable_due_index: BTreeSet<(u64, String)>,
     #[serde(skip)]
     pub temp_due_index: BTreeSet<(u64, String)>,
+    /// Reference counts of Present chunks per segment object key. Rebuilt on
+    /// load/replay, never persisted.
+    #[serde(skip)]
+    pub seg_refs: HashMap<String, u32>,
     #[serde(skip)]
     pub present_count: u64,
     #[serde(skip)]
@@ -276,6 +289,7 @@ impl Default for NsState {
             temp_index: BTreeSet::new(),
             durable_due_index: BTreeSet::new(),
             temp_due_index: BTreeSet::new(),
+            seg_refs: HashMap::new(),
             present_count: 0,
             tomb_count: 0,
             present_bytes: 0,
@@ -359,6 +373,32 @@ impl NsState {
         self.temp_index.remove(&(t_store, key.to_string()));
     }
 
+    fn seg_ref_inc(&mut self, seg: &str) {
+        if seg.is_empty() {
+            return;
+        }
+        let c = self.seg_refs.entry(seg.to_string()).or_insert(0);
+        *c = c.saturating_add(1);
+    }
+
+    fn seg_ref_dec(&mut self, seg: &str) {
+        if seg.is_empty() {
+            return;
+        }
+        if let Some(c) = self.seg_refs.get_mut(seg) {
+            if *c <= 1 {
+                self.seg_refs.remove(seg);
+            } else {
+                *c -= 1;
+            }
+        }
+    }
+
+    /// Number of Present chunks referencing a segment object key.
+    pub fn seg_ref_count(&self, seg: &str) -> u32 {
+        self.seg_refs.get(seg).copied().unwrap_or(0)
+    }
+
     /// Recompute every derived counter/index from `objs` (startup/load path).
     pub fn rebuild_indexes(&mut self) {
         self.present_keys.clear();
@@ -367,6 +407,7 @@ impl NsState {
         self.temp_index.clear();
         self.durable_due_index.clear();
         self.temp_due_index.clear();
+        self.seg_refs.clear();
         self.gc_retry.clear();
         self.gc_retry_due.clear();
         self.present_count = 0;
@@ -376,12 +417,17 @@ impl NsState {
         let mut cc: HashMap<String, u32> = HashMap::new();
         let mut temp_adds: Vec<(String, u64)> = Vec::new();
         let mut due_adds: Vec<(String, u64, Durability)> = Vec::new();
+        let mut seg_refs: HashMap<String, u32> = HashMap::new();
         for (k, o) in &self.objs {
             match o.state {
                 ObjState::Present => {
                     self.present_count += 1;
                     self.present_bytes = self.present_bytes.saturating_add(o.len as u64);
                     self.present_keys.insert(k.clone());
+                    if !o.seg.is_empty() {
+                        let c = seg_refs.entry(o.seg.clone()).or_insert(0);
+                        *c = c.saturating_add(1);
+                    }
                     if o.durability == Durability::Temp {
                         temp_adds.push((k.clone(), o.t_store));
                     }
@@ -396,6 +442,7 @@ impl NsState {
                 }
             }
         }
+        self.seg_refs = seg_refs;
         for (k, t_store) in temp_adds {
             self.temp_index_add(&k, t_store);
         }
@@ -460,6 +507,9 @@ impl NsState {
             class: o.class.as_str().to_string(),
             xxh3: o.xxh3.clone(),
             durability: o.durability.meta_string(),
+            seg: o.seg.clone(),
+            seg_off: o.seg_off,
+            mac: o.mac.clone(),
         }
     }
 
@@ -604,17 +654,24 @@ impl NsState {
     /// Apply a tombstone without emitting a delta; returns the object length.
     pub fn apply_tombstone(&mut self, key: &str, now_ms: u64) -> Option<u32> {
         self.gc_clear_retry(key);
-        let (parent, len, durability, t_store) = {
+        let (parent, len, durability, t_store, seg) = {
             let obj = self.objs.get(key)?;
             if !matches!(obj.state, ObjState::Present) {
                 return None;
             }
-            (obj.parent.clone(), obj.len, obj.durability, obj.t_store)
+            (
+                obj.parent.clone(),
+                obj.len,
+                obj.durability,
+                obj.t_store,
+                obj.seg.clone(),
+            )
         };
         self.remove_leaf_for(key);
         if durability == Durability::Temp {
             self.temp_index_remove(key, t_store);
         }
+        self.seg_ref_dec(&seg);
         if let Some(obj) = self.objs.get_mut(key) {
             obj.state = ObjState::Tomb { at_ms: now_ms };
         }
@@ -661,6 +718,7 @@ impl NsState {
             ObjState::Present => {
                 self.remove_leaf_for_existing(key, &obj);
                 self.present_keys.remove(key);
+                self.seg_ref_dec(&obj.seg);
                 if obj.durability == Durability::Temp {
                     self.temp_index_remove(key, obj.t_store);
                 }
@@ -708,6 +766,9 @@ impl NsState {
                 hits: 0,
                 state: ObjState::Tomb { at_ms: now_ms },
                 durability: Durability::Durable,
+                seg: String::new(),
+                seg_off: 0,
+                mac: String::new(),
             },
         );
         self.tomb_count += 1;
@@ -771,13 +832,17 @@ impl NsState {
             hits: 0,
             state: ObjState::Present,
             durability,
+            seg: meta.seg.clone(),
+            seg_off: meta.seg_off,
+            mac: meta.mac.clone(),
         };
         match existing {
             Some(old) => {
                 if matches!(old.state, ObjState::Present) {
                     if old.xxh3 == new_obj.xxh3 && old.len == new_obj.len {
-                        // Same object re-published: if only the durability
-                        // class changed, update it without emitting a delta.
+                        // Same object re-published: update durability and
+                        // segment placement metadata without emitting a delta,
+                        // keeping segment reference counts consistent.
                         if old.durability != new_obj.durability {
                             if old.durability == Durability::Temp {
                                 self.temp_index_remove(key, old.t_store);
@@ -785,9 +850,16 @@ impl NsState {
                             if new_obj.durability == Durability::Temp {
                                 self.temp_index_add(key, old.t_store);
                             }
-                            if let Some(o) = self.objs.get_mut(key) {
-                                o.durability = new_obj.durability;
-                            }
+                        }
+                        if old.seg != new_obj.seg {
+                            self.seg_ref_dec(&old.seg);
+                            self.seg_ref_inc(&new_obj.seg);
+                        }
+                        if let Some(o) = self.objs.get_mut(key) {
+                            o.durability = new_obj.durability;
+                            o.seg = new_obj.seg.clone();
+                            o.seg_off = new_obj.seg_off;
+                            o.mac = new_obj.mac.clone();
                         }
                         return false;
                     }
@@ -798,6 +870,10 @@ impl NsState {
                     }
                     if new_obj.durability == Durability::Temp {
                         self.temp_index_add(key, new_obj.t_store);
+                    }
+                    if old.seg != new_obj.seg {
+                        self.seg_ref_dec(&old.seg);
+                        self.seg_ref_inc(&new_obj.seg);
                     }
                     self.present_bytes = self
                         .present_bytes
@@ -824,6 +900,7 @@ impl NsState {
                     if new_obj.durability == Durability::Temp {
                         self.temp_index_add(key, new_obj.t_store);
                     }
+                    self.seg_ref_inc(&new_obj.seg);
                     self.present_count += 1;
                     self.present_bytes = self.present_bytes.saturating_add(new_obj.len as u64);
                     self.present_keys.insert(key.to_string());
@@ -841,6 +918,7 @@ impl NsState {
                 if new_obj.durability == Durability::Temp {
                     self.temp_index_add(key, new_obj.t_store);
                 }
+                self.seg_ref_inc(&new_obj.seg);
                 self.present_count += 1;
                 self.present_bytes = self.present_bytes.saturating_add(new_obj.len as u64);
                 self.present_keys.insert(key.to_string());
@@ -1695,6 +1773,32 @@ impl KvcatState {
         })
     }
 
+    /// Look up segment placement for requested chunk keys. Only Present
+    /// chunks with a non-empty segment key are returned, in request order;
+    /// missing and legacy chunks are omitted.
+    pub fn segmap(&self, ns: &str, keys: &[String]) -> Vec<SegMapEntry> {
+        let map = self.namespaces.read().unwrap();
+        let Some(st) = map.get(ns) else {
+            return Vec::new();
+        };
+        let mut entries = Vec::new();
+        for key in keys {
+            if let Some(o) = st.objs.get(key) {
+                if matches!(o.state, ObjState::Present) && !o.seg.is_empty() {
+                    entries.push(SegMapEntry {
+                        key: key.clone(),
+                        seg: o.seg.clone(),
+                        seg_off: o.seg_off,
+                        xxh3: o.xxh3.clone(),
+                        mac: o.mac.clone(),
+                        durability: o.durability.meta_string(),
+                    });
+                }
+            }
+        }
+        entries
+    }
+
     pub fn claim(
         &self,
         ns: &str,
@@ -2368,6 +2472,9 @@ mod tests {
             class: "auto".into(),
             xxh3: "aa".into(),
             durability: String::new(),
+            seg: String::new(),
+            seg_off: 0,
+            mac: String::new(),
         }
     }
 
@@ -3328,6 +3435,9 @@ mod tests {
                         class: "auto".into(),
                         xxh3: "aa".into(),
                         durability: String::new(),
+                        seg: String::new(),
+                        seg_off: 0,
+                        mac: String::new(),
                     }],
                     vec![],
                 );
@@ -3441,5 +3551,106 @@ mod tests {
             ..cfg
         };
         assert_eq!(Durability::Temp.bucket(&cfg_blank), "kv");
+    }
+
+    #[test]
+    fn segment_refcounts_segmap_and_legacy_obj_serde() {
+        let s = state();
+        s.ensure_ns("n");
+        let mut a = meta("a", "-");
+        a.seg = "seg/n/aa/bb/1-i0000000000000000-job-0.seg".into();
+        a.seg_off = 0;
+        a.mac = "ma".into();
+        let mut b = meta("b", "-");
+        b.seg = a.seg.clone();
+        b.seg_off = 128;
+        b.mac = "mb".into();
+        b.durability = "temp".into();
+        let (p, sk) = s.publish("n", "i", &[a.clone(), b.clone()], 100);
+        assert_eq!((p, sk), (2, 0));
+        {
+            let map = s.namespaces.read().unwrap();
+            let ns = map.get("n").unwrap();
+            assert_eq!(ns.seg_ref_count(&a.seg), 2);
+            let o = &ns.objs["a"];
+            assert_eq!(o.seg, a.seg);
+            assert_eq!(o.seg_off, 0);
+            assert_eq!(o.mac, "ma");
+        }
+        let entries = s.segmap("n", &["b".into(), "zz".into(), "a".into()]);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].key, "b");
+        assert_eq!(entries[0].durability, "temp");
+        assert_eq!(entries[0].seg_off, 128);
+        assert_eq!(entries[1].key, "a");
+        assert!(entries[1].durability.is_empty());
+        // Same content republish updates mac/seg without delta, refs updated.
+        let mut a2 = a.clone();
+        a2.seg = "seg/n/aa/bb/2-i0000000000000000-job-1.seg".into();
+        a2.mac = "ma2".into();
+        let (p, sk) = s.publish("n", "i", &[a2.clone()], 200);
+        assert_eq!((p, sk), (0, 1));
+        {
+            let map = s.namespaces.read().unwrap();
+            let ns = map.get("n").unwrap();
+            assert_eq!(ns.seg_ref_count(&a.seg), 1);
+            assert_eq!(ns.seg_ref_count(&a2.seg), 1);
+            assert_eq!(ns.objs["a"].mac, "ma2");
+            assert_eq!(ns.objs["a"].seg, a2.seg);
+        }
+        // Tombstone decrements; purging a tombstone must not double-decrement.
+        {
+            let mut map = s.namespaces.write().unwrap();
+            let ns = map.get_mut("n").unwrap();
+            assert!(ns.apply_tombstone("a", 300).is_some());
+            assert_eq!(ns.seg_ref_count(&a2.seg), 0);
+            assert!(ns.purge("a"));
+            assert_eq!(ns.seg_ref_count(&a.seg), 1);
+            assert!(ns.apply_tombstone("b", 310).is_some());
+            assert_eq!(ns.seg_ref_count(&a.seg), 0);
+            assert!(ns.purge("b"));
+        }
+        // rebuild_indexes restores refcounts from Present objs and clears stale.
+        let mut c = meta("c", "-");
+        c.seg = a.seg.clone();
+        c.mac = "mc".into();
+        let mut d = meta("d", "-");
+        d.seg = a.seg.clone();
+        d.seg_off = 256;
+        d.mac = "md".into();
+        s.publish("n", "i", &[c.clone(), d.clone()], 400);
+        {
+            let mut map = s.namespaces.write().unwrap();
+            let ns = map.get_mut("n").unwrap();
+            ns.rebuild_indexes();
+            assert_eq!(ns.seg_ref_count(&a.seg), 2);
+            assert_eq!(ns.seg_ref_count(&a2.seg), 0);
+        }
+        // Delta emits new segment fields.
+        let mut e = meta("e", "-");
+        e.seg = "seg/n/aa/bb/3-i0000000000000000-job-2.seg".into();
+        e.seg_off = 512;
+        e.mac = "me".into();
+        s.publish("n", "i", &[e.clone()], 500);
+        let delta = s.delta("n", 0).unwrap();
+        let add = delta.adds.iter().find(|m| m.key == "e").unwrap();
+        assert_eq!(add.seg, e.seg);
+        assert_eq!(add.seg_off, 512);
+        assert_eq!(add.mac, "me");
+        // Persisted Obj JSON with segment fields round-trips; legacy defaults.
+        let legacy: Obj = serde_json::from_str(
+            r#"{"len":1,"pos":0,"parent":"-","class":"auto","xxh3":"aa","t_store":1,"t_access":1,"hits":0,"state":{"state":"present"},"durability":"durable","seg":"seg/n/aa/bb/1-i-job-0.seg","seg_off":64,"mac":"mm"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.seg, "seg/n/aa/bb/1-i-job-0.seg");
+        assert_eq!(legacy.seg_off, 64);
+        assert_eq!(legacy.mac, "mm");
+        let old: Obj = serde_json::from_str(
+            r#"{"len":1,"pos":0,"parent":"-","class":"auto","xxh3":"aa","t_store":1,"t_access":1,"hits":0,"state":{"state":"present"}}"#,
+        )
+        .unwrap();
+        assert!(old.seg.is_empty());
+        assert_eq!(old.seg_off, 0);
+        assert!(old.mac.is_empty());
     }
 }

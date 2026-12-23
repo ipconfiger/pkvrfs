@@ -21,10 +21,14 @@ fn object_key_for_kid(ns: &str, kid: &str) -> String {
     object_key(ns, &ok.block_hash, ok.group_idx).unwrap_or_else(|_| kid.to_string())
 }
 
+struct DeleteTarget {
+    obj_key: String,
+    chunks: Vec<(usize, usize)>,
+}
+
 struct DeleteBatch {
     bucket: String,
-    entries: Vec<(usize, usize)>,
-    obj_keys: Vec<String>,
+    targets: Vec<DeleteTarget>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -730,47 +734,103 @@ pub async fn gc_tick(state: &KvcatState, now_ms: u64) -> GcReport {
     let mut poisoned_this_tick = 0u64;
     if let Some(store) = state.store.clone() {
         let batch_keys = state.cfg.gc_delete_batch_keys.clamp(1, 1000);
-        // Slice due keys into S3 DeleteObjects batches up front; batches are
-        // split per physical bucket (durable=main, temp=temp_bucket if set)
-        // and object keys are derived once per key and reused for matching.
-        let mut batches: Vec<DeleteBatch> = Vec::new();
-        let mut cur = DeleteBatch {
-            bucket: String::new(),
-            entries: Vec::new(),
-            obj_keys: Vec::new(),
-        };
+        // Resolve each due tombstone to the physical object key to delete.
+        // Legacy chunks delete their own kv/ object; segment chunks delete
+        // their shared segment object once (deduplicated) when no Present
+        // chunk still references it, or just purge metadata when refs remain.
+        // Batches are split per physical bucket (durable=main, temp=temp
+        // bucket if set) and deduplicated object keys are reused for matching.
+        let mut targets_vec: Vec<(String, DeleteTarget)> = Vec::new();
+        let mut target_idx: HashMap<(String, String), usize> = HashMap::new();
+        let mut immediate_purge: Vec<(usize, usize)> = Vec::new();
         {
             let map = state.namespaces.read().unwrap();
             for (gi, (ns, keys_vec)) in due_groups.iter().enumerate() {
                 let st = map.get(ns);
                 for (ki, k) in keys_vec.iter().enumerate() {
-                    let dur = st
-                        .and_then(|st| st.objs.get(k))
-                        .map(|o| o.durability)
-                        .unwrap_or(Durability::Durable);
-                    let bucket = dur.bucket(&state.cfg).to_string();
-                    if !cur.obj_keys.is_empty()
-                        && (cur.obj_keys.len() >= batch_keys || cur.bucket != bucket)
-                    {
-                        batches.push(std::mem::replace(
-                            &mut cur,
-                            DeleteBatch {
-                                bucket: String::new(),
-                                entries: Vec::new(),
-                                obj_keys: Vec::new(),
+                    let obj = st.and_then(|st| st.objs.get(k));
+                    let dur = obj.map(|o| o.durability).unwrap_or(Durability::Durable);
+                    let seg = obj.map(|o| o.seg.as_str()).unwrap_or("");
+                    let (bucket, obj_key) = if !seg.is_empty() {
+                        let refs = st.map(|st| st.seg_ref_count(seg)).unwrap_or(0);
+                        if refs > 0 {
+                            immediate_purge.push((gi, ki));
+                            continue;
+                        }
+                        (dur.bucket(&state.cfg).to_string(), seg.to_string())
+                    } else {
+                        (
+                            dur.bucket(&state.cfg).to_string(),
+                            object_key_for_kid(ns, k),
+                        )
+                    };
+                    let dk = (bucket.clone(), obj_key.clone());
+                    if let Some(&idx) = target_idx.get(&dk) {
+                        targets_vec[idx].1.chunks.push((gi, ki));
+                    } else {
+                        target_idx.insert(dk, targets_vec.len());
+                        targets_vec.push((
+                            bucket,
+                            DeleteTarget {
+                                obj_key,
+                                chunks: vec![(gi, ki)],
                             },
                         ));
                     }
-                    if cur.bucket.is_empty() {
-                        cur.bucket = bucket;
-                    }
-                    cur.obj_keys.push(object_key_for_kid(ns, k));
-                    cur.entries.push((gi, ki));
                 }
             }
         }
-        if !cur.obj_keys.is_empty() {
-            batches.push(cur);
+        // Segment chunks whose segment is still referenced by another Present
+        // chunk need no physical delete: purge just the chunk metadata.
+        if !immediate_purge.is_empty() {
+            let mut purged = 0u64;
+            let mut purged_phys: Vec<f64> = Vec::new();
+            {
+                let mut map = state.namespaces.write().unwrap();
+                for (gi, ki) in immediate_purge {
+                    let (ns, keys_vec) = &due_groups[gi];
+                    let k = &keys_vec[ki];
+                    if let Some(st) = map.get_mut(ns) {
+                        if let Some(obj) = st.objs.get(k) {
+                            if matches!(obj.state, ObjState::Tomb { .. }) {
+                                let len = obj.len;
+                                if st.purge(k) {
+                                    report.purged += 1;
+                                    purged += 1;
+                                    purged_phys.push(len as f64 * ec);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if purged > 0 {
+                for phys in purged_phys {
+                    push_trash_pending(state, now_ms, phys);
+                }
+                state
+                    .metrics
+                    .delete_objects_total
+                    .fetch_add(purged, Ordering::Relaxed);
+                state
+                    .metrics
+                    .gc_purged_total
+                    .fetch_add(purged, Ordering::Relaxed);
+            }
+        }
+        let mut batches: Vec<DeleteBatch> = Vec::new();
+        for (bucket, target) in targets_vec {
+            let need_new = match batches.last() {
+                Some(b) => b.bucket != bucket || b.targets.len() >= batch_keys,
+                None => true,
+            };
+            if need_new {
+                batches.push(DeleteBatch {
+                    bucket: bucket.clone(),
+                    targets: Vec::new(),
+                });
+            }
+            batches.last_mut().unwrap().targets.push(target);
         }
         if !batches.is_empty() {
             let batch_count = batches.len() as u64;
@@ -787,7 +847,13 @@ pub async fn gc_tick(state: &KvcatState, now_ms: u64) -> GcReport {
             let jobs: Vec<(usize, String, Vec<String>)> = batches
                 .iter()
                 .enumerate()
-                .map(|(bi, batch)| (bi, batch.bucket.clone(), batch.obj_keys.clone()))
+                .map(|(bi, batch)| {
+                    (
+                        bi,
+                        batch.bucket.clone(),
+                        batch.targets.iter().map(|t| t.obj_key.clone()).collect(),
+                    )
+                })
                 .collect();
             let results = futures::stream::iter(jobs)
                 .map(|(bi, bucket, obj_keys)| {
@@ -830,33 +896,38 @@ pub async fn gc_tick(state: &KvcatState, now_ms: u64) -> GcReport {
                         let mut poisoned = 0u64;
                         {
                             let mut map = state.namespaces.write().unwrap();
-                            for ((gi, ki), ok_obj) in
-                                batch.entries.iter().zip(batch.obj_keys.iter())
-                            {
-                                let (ns, keys_vec) = &due_groups[*gi];
-                                let k = &keys_vec[*ki];
-                                if !deleted.contains(ok_obj.as_str())
-                                    && !no_such.contains(ok_obj.as_str())
-                                {
+                            for target in &batch.targets {
+                                let ok_obj = target.obj_key.as_str();
+                                if !deleted.contains(ok_obj) && !no_such.contains(ok_obj) {
                                     key_errors += 1;
                                     // Exponential backoff reschedule in the
                                     // future (and poison isolation after
-                                    // repeated failures).
-                                    if let Some(st) = map.get_mut(ns) {
-                                        if st.gc_record_delete_failure(k, now_ms) {
-                                            poisoned += 1;
+                                    // repeated failures) for every chunk
+                                    // whose physical delete depends on this
+                                    // object key.
+                                    for &(gi, ki) in &target.chunks {
+                                        let (ns, keys_vec) = &due_groups[gi];
+                                        let k = &keys_vec[ki];
+                                        if let Some(st) = map.get_mut(ns) {
+                                            if st.gc_record_delete_failure(k, now_ms) {
+                                                poisoned += 1;
+                                            }
                                         }
                                     }
                                     continue;
                                 }
-                                if let Some(st) = map.get_mut(ns) {
-                                    if let Some(obj) = st.objs.get(k) {
-                                        if matches!(obj.state, ObjState::Tomb { .. }) {
-                                            let len = obj.len;
-                                            if st.purge(k) {
-                                                report.purged += 1;
-                                                purged += 1;
-                                                purged_phys.push(len as f64 * ec);
+                                for &(gi, ki) in &target.chunks {
+                                    let (ns, keys_vec) = &due_groups[gi];
+                                    let k = &keys_vec[ki];
+                                    if let Some(st) = map.get_mut(ns) {
+                                        if let Some(obj) = st.objs.get(k) {
+                                            if matches!(obj.state, ObjState::Tomb { .. }) {
+                                                let len = obj.len;
+                                                if st.purge(k) {
+                                                    report.purged += 1;
+                                                    purged += 1;
+                                                    purged_phys.push(len as f64 * ec);
+                                                }
                                             }
                                         }
                                     }
@@ -909,12 +980,14 @@ pub async fn gc_tick(state: &KvcatState, now_ms: u64) -> GcReport {
                         let mut poisoned = 0u64;
                         {
                             let mut map = state.namespaces.write().unwrap();
-                            for (gi, ki) in batch.entries.iter() {
-                                let (ns, keys_vec) = &due_groups[*gi];
-                                let k = &keys_vec[*ki];
-                                if let Some(st) = map.get_mut(ns) {
-                                    if st.gc_record_delete_failure(k, now_ms) {
-                                        poisoned += 1;
+                            for target in &batch.targets {
+                                for &(gi, ki) in &target.chunks {
+                                    let (ns, keys_vec) = &due_groups[gi];
+                                    let k = &keys_vec[ki];
+                                    if let Some(st) = map.get_mut(ns) {
+                                        if st.gc_record_delete_failure(k, now_ms) {
+                                            poisoned += 1;
+                                        }
                                     }
                                 }
                             }
@@ -985,6 +1058,9 @@ mod tests {
             class: class.into(),
             xxh3: "aa".into(),
             durability: String::new(),
+            seg: String::new(),
+            seg_off: 0,
+            mac: String::new(),
         }
     }
 
@@ -2716,5 +2792,207 @@ mod tests {
             state.namespaces.read().unwrap()["n"].objs[&k].state,
             ObjState::Present
         ));
+    }
+
+    struct RecordingStore {
+        inner: MemoryStore,
+        delete_calls: std::sync::Mutex<Vec<(String, Vec<String>)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for RecordingStore {
+        async fn get(
+            &self,
+            bucket: &str,
+            key: &str,
+        ) -> Result<kvs3_common::s3::GetObject, kvs3_common::s3::StoreError> {
+            self.inner.get(bucket, key).await
+        }
+        async fn put(
+            &self,
+            bucket: &str,
+            key: &str,
+            body: &[u8],
+            meta: &BTreeMap<String, String>,
+        ) -> Result<kvs3_common::s3::PutObjectResult, kvs3_common::s3::StoreError> {
+            self.inner.put(bucket, key, body, meta).await
+        }
+        async fn head(
+            &self,
+            bucket: &str,
+            key: &str,
+        ) -> Result<kvs3_common::s3::GetObject, kvs3_common::s3::StoreError> {
+            self.inner.head(bucket, key).await
+        }
+        async fn delete_objects(
+            &self,
+            bucket: &str,
+            keys: &[String],
+        ) -> Result<kvs3_common::s3::DeleteResult, kvs3_common::s3::StoreError> {
+            self.delete_calls
+                .lock()
+                .unwrap()
+                .push((bucket.to_string(), keys.to_vec()));
+            self.inner.delete_objects(bucket, keys).await
+        }
+        async fn list(
+            &self,
+            bucket: &str,
+            prefix: Option<&str>,
+            max_keys: Option<u32>,
+            token: Option<&str>,
+        ) -> Result<kvs3_common::s3::ListResult, kvs3_common::s3::StoreError> {
+            self.inner.list(bucket, prefix, max_keys, token).await
+        }
+    }
+
+    fn seg_meta(key: &str, seg: &str, off: u32, mac: &str) -> ObjMeta {
+        let mut m = meta(key, "-", 4, "auto");
+        m.seg = seg.to_string();
+        m.seg_off = off;
+        m.mac = mac.to_string();
+        m
+    }
+
+    #[tokio::test]
+    async fn segment_gc_keeps_referenced_segment_until_last_ref_and_dedupes() {
+        let store = Arc::new(RecordingStore {
+            inner: MemoryStore::new(),
+            delete_calls: std::sync::Mutex::new(Vec::new()),
+        });
+        let mut c = cfg(1_000_000);
+        c.grace_s = 0;
+        c.temp_ttl_s = 0;
+        c.temp_grace_s = 0;
+        c.temp_bucket = Some("kv-temp".into());
+        let state = KvcatState::new(c, Some(store.clone()));
+        let seg1 = "seg/n/aa/bb/1000-i0000000000000000-job-0.seg";
+        let seg2 = "seg/n/aa/bb/1001-i0000000000000000-job-1.seg";
+        let seg3 = "seg/n/aa/bb/1002-i0000000000000000-job-2.seg";
+        store
+            .inner
+            .put_sync("kv", seg1, b"seg1".to_vec(), BTreeMap::new());
+        store
+            .inner
+            .put_sync("kv-temp", seg2, b"seg2".to_vec(), BTreeMap::new());
+        store
+            .inner
+            .put_sync("kv", seg3, b"seg3".to_vec(), BTreeMap::new());
+        let m1 = seg_meta("k1", seg1, 0, "m1");
+        let m2 = seg_meta("k2", seg1, 4, "m2");
+        let mut m3 = seg_meta("k3", seg2, 0, "m3");
+        m3.durability = "temp".into();
+        state.publish("n", "i", &[m1.clone(), m2.clone(), m3.clone()], 1000);
+        assert_eq!(state.namespaces.read().unwrap()["n"].seg_ref_count(seg1), 2);
+        *state.mock_usage_override.lock().unwrap() = Some(0.1);
+        // Tombstone k1: k2 still Present -> segment kept, chunk metadata purged.
+        {
+            let mut map = state.namespaces.write().unwrap();
+            let st = map.get_mut("n").unwrap();
+            st.tombstone("k1", 2000);
+        }
+        let r = gc_tick(&state, 2000).await;
+        assert_eq!(r.purged, 1);
+        assert!(store.delete_calls.lock().unwrap().is_empty());
+        assert!(store.inner.get_sync("kv", seg1).is_some());
+        {
+            let map = state.namespaces.read().unwrap();
+            let st = map.get("n").unwrap();
+            assert!(!st.objs.contains_key("k1"));
+            assert_eq!(st.seg_ref_count(seg1), 1);
+            assert!(matches!(st.objs["k2"].state, ObjState::Present));
+        }
+        // Last refs: k2 (kv seg1) and k3 (kv-temp seg2) purge from their buckets.
+        {
+            let mut map = state.namespaces.write().unwrap();
+            let st = map.get_mut("n").unwrap();
+            st.tombstone("k2", 3000);
+            st.tombstone("k3", 3000);
+        }
+        let r = gc_tick(&state, 3000).await;
+        assert_eq!(r.purged, 2);
+        assert_eq!(r.delete_errors, 0);
+        {
+            let calls = store.delete_calls.lock().unwrap();
+            assert_eq!(calls.len(), 2);
+            let kv: Vec<&(String, Vec<String>)> = calls.iter().filter(|(b, _)| b == "kv").collect();
+            let t: Vec<&(String, Vec<String>)> =
+                calls.iter().filter(|(b, _)| b == "kv-temp").collect();
+            assert_eq!(kv.len(), 1);
+            assert_eq!(kv[0].1, vec![seg1.to_string()]);
+            assert_eq!(t.len(), 1);
+            assert_eq!(t[0].1, vec![seg2.to_string()]);
+        }
+        assert!(store.inner.get_sync("kv", seg1).is_none());
+        assert!(store.inner.get_sync("kv-temp", seg2).is_none());
+        // Two chunks sharing a segment both purged in one tick delete it once.
+        let m4 = seg_meta("k4", seg3, 0, "m4");
+        let m5 = seg_meta("k5", seg3, 4, "m5");
+        state.publish("n", "i", &[m4, m5], 4000);
+        {
+            let mut map = state.namespaces.write().unwrap();
+            let st = map.get_mut("n").unwrap();
+            st.tombstone("k4", 5000);
+            st.tombstone("k5", 5000);
+        }
+        store.delete_calls.lock().unwrap().clear();
+        let r = gc_tick(&state, 5000).await;
+        assert_eq!(r.purged, 2);
+        {
+            let calls = store.delete_calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].1, vec![seg3.to_string()]);
+        }
+        assert!(store.inner.get_sync("kv", seg3).is_none());
+        assert!(state.namespaces.read().unwrap()["n"].objs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn segment_delete_failure_backoff_retries_and_verify_confirms_segment_chunks() {
+        let store = Arc::new(FlakyDeleteStore {
+            inner: MemoryStore::new(),
+            fail_keys: std::sync::Mutex::new(std::collections::HashSet::new()),
+            fail_batch: std::sync::atomic::AtomicBool::new(false),
+        });
+        let mut c = cfg(1_000_000);
+        c.grace_s = 0;
+        let state = KvcatState::new(c, Some(store.clone()));
+        let seg = "seg/n/aa/bb/1000-i0000000000000000-job-0.seg";
+        store
+            .inner
+            .put_sync("kv", seg, b"seg".to_vec(), BTreeMap::new());
+        let m = seg_meta("k1", seg, 0, "m1");
+        state.publish("n", "i", &[m], 1000);
+        // Absent/corrupt report: legacy key is missing (404) -> confirmed.
+        let mut rep = kvs3_common::proto::ReportRequest::default();
+        rep.absent.push(kvs3_common::proto::AbsentReport {
+            key: "k1".into(),
+            reason: "404".into(),
+        });
+        state.report("n", &rep, 1500);
+        let (confirmed, rejected) = verify_pending_tombstones(&state, 2000).await;
+        assert_eq!((confirmed, rejected), (1, 0));
+        assert!(matches!(
+            state.namespaces.read().unwrap()["n"].objs["k1"].state,
+            ObjState::Tomb { .. }
+        ));
+        // Fail the segment delete: backoff, segment stays, tombstone retained.
+        store.fail_keys.lock().unwrap().insert(seg.to_string());
+        *state.mock_usage_override.lock().unwrap() = Some(0.1);
+        let r = gc_tick(&state, 2000).await;
+        assert_eq!(r.purged, 0);
+        assert_eq!(r.delete_errors, 1);
+        assert!(store.inner.get_sync("kv", seg).is_some());
+        assert!(state.namespaces.read().unwrap()["n"]
+            .objs
+            .contains_key("k1"));
+        // Clear failure and retry at backoff time -> segment deleted once.
+        store.fail_keys.lock().unwrap().clear();
+        let retry_at = 2000 + crate::state::GC_RETRY_BASE_MS;
+        let r = gc_tick(&state, retry_at).await;
+        assert_eq!(r.purged, 1);
+        assert_eq!(r.delete_errors, 0);
+        assert!(store.inner.get_sync("kv", seg).is_none());
+        assert!(state.namespaces.read().unwrap()["n"].objs.is_empty());
     }
 }

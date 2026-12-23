@@ -27,6 +27,7 @@ _NS_KEYS = {"model_fp", "hash_algo", "weights_epoch", "weights_version_file", "t
 _IO_KEYS = {
     "threads", "cpu_list", "connections", "max_inflight_reads", "max_inflight_puts",
     "get_timeout_ms", "put_timeout_ms", "link_bytes_per_s", "fleet_size",
+    "segment_max_chunks", "segment_max_bytes", "segment_gap_max_rows",
 }
 _BREAKER_KEYS = {"error_rate", "p99_s", "open_s"}
 _READ_KEYS = {
@@ -175,6 +176,9 @@ class IoConfig:
     put_timeout_ms: int = 20000
     link_bytes_per_s: int = 11500000000
     fleet_size: int = 1
+    segment_max_chunks: int = 0
+    segment_max_bytes: int = 268435456
+    segment_gap_max_rows: int = 4
 
 
 @dataclass
@@ -325,6 +329,9 @@ class TierConfig:
                 "put_timeout_ms": self.io.put_timeout_ms,
                 "link_bytes_per_s": self.io.link_bytes_per_s,
                 "fleet_size": self.io.fleet_size,
+                "segment_max_chunks": self.io.segment_max_chunks,
+                "segment_max_bytes": self.io.segment_max_bytes,
+                "segment_gap_max_rows": self.io.segment_gap_max_rows,
             },
             "breaker": {
                 "error_rate": self.breaker.error_rate,
@@ -494,6 +501,9 @@ class TierConfig:
             put_timeout_ms=_get_int(io_raw, "put_timeout_ms", 20000, 100, 120000, "io"),
             link_bytes_per_s=_get_int(io_raw, "link_bytes_per_s", 11500000000, 1, None, "io"),
             fleet_size=_get_int(io_raw, "fleet_size", 1, 1, None, "io"),
+            segment_max_chunks=_get_int(io_raw, "segment_max_chunks", 0, 0, None, "io"),
+            segment_max_bytes=_get_int(io_raw, "segment_max_bytes", 268435456, 0, None, "io"),
+            segment_gap_max_rows=_get_int(io_raw, "segment_gap_max_rows", 4, 0, None, "io"),
         )
         if io.max_inflight_puts > 28 // io.fleet_size:
             _fail("io.max_inflight_puts", "must be <= floor(28 / io.fleet_size)", io.max_inflight_puts)

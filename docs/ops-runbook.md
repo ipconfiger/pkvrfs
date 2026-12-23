@@ -115,6 +115,23 @@ Four-level switches: request-level, instance-level (read_enabled/write_enabled o
   select buckets by stored durability). Note: after a kvcat restart/WAL replay, an object's
   `t_store` may be reset to load time by WAL replay semantics, so temp TTL may effectively start
   at restart for WAL-replayed entries; monitor `kvs3_kvcat_gc_due_backlog`/`gc_purged_total`.
+- Segment packing (W10): default off (`io.segment_max_chunks=0` or 1; enabled at >=2 and
+  only when `rdma.mode=http`). Watch `vllm:kv_offload_rustfs_put_seg_objects` /
+  `put_seg_chunks` / `put_seg_fallbacks` and `get_seg_requests` / `get_seg_chunks` /
+  `get_seg_range_ignored` / `get_seg_map_fail`. Increasing `put_seg_fallbacks` means segment
+  PUTs are failing (status/timeout/auth) and falling back to per-key PUTs; check S3/RustFS logs
+  and PUT latency. kvcat segmap outage/timeout is visible as `get_seg_map_fail` and whole GET
+  jobs returning `FAIL_TRANSIENT` with no S3 request — restore kvcat (segmap route) or disable
+  segment. `get_seg_range_ignored` counts 200 responses from a server/proxy ignoring Range:
+  reads still succeed but each span transfers the whole segment object (bandwidth amplification),
+  so fix Range support or disable segment. Segment PUT timeout/500 or advisory-discarded publishes
+  can leave orphan `seg/...` objects; kvcat reconcile deletes orphan segments older than 1 hour,
+  so orphan count may stay elevated until then (monitor kvcat reconcile/logs). **Rollback:**
+  set `io.segment_max_chunks=0` and restart engines (no data migration; legacy GET for
+  already-segment-published keys requires `segmap`/segment reads or kvcat/GC to expire those
+  chunks, so roll back reads only after planning; do not mix old engines that cannot read
+  segmap entries — they would see legacy key 404/mark absent). Keep kvcat upgraded before
+  enabling; old kvcat without `/segmap` makes new-engine GET jobs `FAIL_TRANSIENT`.
 - `KVS3_OFF_THREAD_POLLING` rollback: `KVS3_OFF_THREAD_POLLING=1|true|on` sets
   `RustFSKVTier.tolerates_off_thread_polling` for real vLLM measurement/off-thread polling
   (default off; other values off). If enabling it causes stalls/races, unset or set `0` in the

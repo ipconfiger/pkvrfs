@@ -881,6 +881,9 @@ mod tests {
             class: "auto".into(),
             xxh3: "ab".into(),
             durability: String::new(),
+            seg: String::new(),
+            seg_off: 0,
+            mac: String::new(),
         }
     }
 
@@ -1836,6 +1839,48 @@ mod tests {
         assert_eq!(ns.seq, 2);
         assert_eq!(ns.present_count(), 2);
         assert!(ns.objs.contains_key("k2"));
+    }
+
+    #[tokio::test]
+    async fn segment_fields_persist_and_survive_wal_replay() {
+        let store = Arc::new(MemoryStore::new());
+        let state = Arc::new(KvcatState::new(cfg(), Some(store.clone())));
+        let seg1 = "seg/ns1/aa/bb/100-i0000000000000000-job-0.seg".to_string();
+        let mut m1 = meta("k1");
+        m1.seg = seg1.clone();
+        m1.seg_off = 0;
+        m1.mac = "m1".into();
+        let mut m2 = meta("k2");
+        m2.xxh3 = "cd".into();
+        m2.seg = seg1.clone();
+        m2.seg_off = 64;
+        m2.mac = "m2".into();
+        state.publish("ns1", "i", &[m1, m2], 100);
+        let errs = persist_all(&state, 200).await;
+        assert!(errs.is_empty(), "{errs:?}");
+        let seg2 = "seg/ns1/aa/bb/200-i0000000000000000-job-1.seg".to_string();
+        let mut m3 = meta("k3");
+        m3.xxh3 = "ef".into();
+        m3.seg = seg2.clone();
+        m3.seg_off = 128;
+        m3.mac = "m3".into();
+        state.publish("ns1", "i", &[m3], 300);
+        let errs = persist_incremental_all(&state, 400).await;
+        assert!(errs.is_empty(), "{errs:?}");
+        let loader = Arc::new(KvcatState::new(cfg(), Some(store.clone())));
+        assert_eq!(load_all_persisted_checked(&loader).await.unwrap(), 1);
+        {
+            let map = loader.namespaces.read().unwrap();
+            let ns = map.get("ns1").unwrap();
+            assert_eq!(ns.objs["k1"].seg, seg1);
+            assert_eq!(ns.objs["k1"].mac, "m1");
+            assert_eq!(ns.objs["k2"].seg_off, 64);
+            assert_eq!(ns.objs["k2"].mac, "m2");
+            assert_eq!(ns.objs["k3"].seg, seg2);
+            assert_eq!(ns.objs["k3"].seg_off, 128);
+            assert_eq!(ns.seg_ref_count(&seg1), 2);
+            assert_eq!(ns.seg_ref_count(&seg2), 1);
+        }
     }
 
     #[tokio::test]

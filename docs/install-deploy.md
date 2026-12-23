@@ -68,8 +68,9 @@ maturin build --release --manifest-path crates/kvs3-engine/Cargo.toml --out dist
 # 不同，不要用 -C target-cpu=native）；若目标机不支持 v3 则退回 x86-64-v2/不指定。
 # 可选：crates/kvs3-engine 的 jemalloc feature 默认 off（已验证 --features jemalloc 可编译/测试）；
 # 启用后必须重建并重新部署 wheel：
-#   RUSTFLAGS="-C target-cpu=x86-64-v3" maturin build --release --features jemalloc \
+#   RUSTFLAGS="-C target-cpu=x86-64-v3" maturin build --release --features jemalloc,extension-module \
 #     --manifest-path crates/kvs3-engine/Cargo.toml --out dist
+#   （jemalloc feature 同时启用 disable_initial_exec_tls，避免 Python dlopen 扩展时静态 TLS 分配失败。）
 # GET 热路径已包含锁合并（q_max/fit 与 ReadGuard 结算）与分配优化（栈格式化 key、PresKey 紧凑访问报告）。
 ~~~
 
@@ -320,6 +321,8 @@ nohup /opt/deepseek/venv/bin/vllm serve /opt/deepseek/models/DeepSeek-R1-Distill
 - 如果需要放行更大的 prompt/慢链路，才调大 read_policy.deadline_floor_ms/ttft_budget_s/breaker.p99_s；生产按实际 T0.7 标定值，不要沿用 benchmark 覆盖值。
 - 可选 off-thread polling 实测开关：vLLM 环境变量 `KVS3_OFF_THREAD_POLLING=1|true|on`（默认关闭，其它值关闭）会置位 `RustFSKVTier.tolerates_off_thread_polling`；不需要时 unset/设 0 重启即可。
 
+若启用 segment 打包（默认关闭）：在 tier 配置 `io` 中设置 `"segment_max_chunks": 8`（>=2 才启用，且仅 `rdma.mode=http` 生效）、可选 `"segment_max_bytes": 268435456`（默认 256 MiB，0 归一为 256 MiB）与 `"segment_gap_max_rows": 4`（0 仅合并连续行）；例如 `"io": {"threads": 10, "max_inflight_reads": 32, "max_inflight_puts": 3, "segment_max_chunks": 8}` 不新增其它必填项。启用前确认 kvcat 已升级并提供 `/v1/ns/<ns>/segmap`，且所有读写引擎均已升级（旧引擎读 segment 数据会按 legacy key 404 并可能误标 absent；旧 kvcat 缺 segmap 会让新引擎 GET 整 job `FAIL_TRANSIENT`，滚动升级期间保持 `segment_max_chunks=0`）。回滚只需 `segment_max_chunks=0` 重启（已发布 segment 的 chunk 由 kvcat GC/refcount 与 1h 孤儿 reconcile 处理；读取回滚需保留能读 segmap 的引擎或等待 chunk 过期）。segment PUT 失败会自动回退逐 key legacy PUT；GET Range 被服务器/代理忽略返回 200 时仍可读但会放大带宽，详见 docs/architecture.md 与 docs/ops-runbook.md。
+
 ### 6.4.1 可选 RDMA（RustFS NIXL；部署切换）
 
 - **开关**：tier 配置 `rdma.mode: "http" | "get" | "rdma"`（默认 `http`；`rdma` 支持别名 `all`）；或部署环境变量 `KVS3_TRANSPORT_MODE=http|get|rdma`（别名 `off/on/all`，覆盖配置文件，非法值启动报错）。
@@ -373,6 +376,8 @@ curl -fsS http://127.0.0.1:8001/metrics | grep -E 'kv_offload_(rustfs|tiering)'
 # promotion_latency_seconds / rustfs_request_seconds / bytes_total /
 # verify_fail_total / absent_keys / breaker_state / catalog_lag_seconds /
 # prefetch_requests / prefetch_hits / prefetch_drops / rdma_degraded
+# segment（启用时）：put_seg_objects / put_seg_chunks / put_seg_fallbacks /
+# get_seg_requests / get_seg_chunks / get_seg_range_ignored / get_seg_map_fail
 # kvcat: objects / instances_active / tombstones / claim_conflicts_total / grace_violation_total
 ~~~
 

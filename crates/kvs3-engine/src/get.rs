@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -6,13 +7,15 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use kvs3_common::key::key_id_from_offload_into;
 use kvs3_common::key::object_key_from_offload;
 use kvs3_common::key::object_key_from_offload_into;
-use kvs3_common::s3::{GetSpec, IntoResponse, RdmaHeaders, StoreError};
+use kvs3_common::proto::SegMapEntry;
+use kvs3_common::s3::{GetSpec, IntoResponse, RangeRowTarget, RdmaHeaders, StoreError};
+use kvs3_common::xxh3::kv_mac_hex_with_key;
 
-use crate::config::K_WAY;
+use crate::config::{TransportMode, K_WAY};
 use crate::{
-    get_s3, mono_finished_at, mono_now_ms, refresh_s3_credentials, CompletionData, EngineInner,
-    GetJob, FAIL_CANCELLED, FAIL_CONFIG, FAIL_CORRUPT, FAIL_LOCAL, FAIL_NOT_FOUND, FAIL_OK,
-    FAIL_TRANSIENT, KEY_COOLDOWN_DEFAULT_MS,
+    get_kvcat, get_s3, mono_finished_at, mono_now_ms, refresh_s3_credentials, CompletionData,
+    EngineInner, GetJob, FAIL_CANCELLED, FAIL_CONFIG, FAIL_CORRUPT, FAIL_LOCAL, FAIL_NOT_FOUND,
+    FAIL_OK, FAIL_TRANSIENT, KEY_COOLDOWN_DEFAULT_MS,
 };
 
 struct ReadGuard {
@@ -745,6 +748,679 @@ async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize
     (FAIL_OK, uncertain)
 }
 
+fn segment_reads_enabled(inner: &EngineInner) -> bool {
+    inner.cfg.io.segment_max_chunks >= 2 && inner.cfg.rdma.resolved_mode == TransportMode::Http
+}
+
+#[derive(Clone)]
+struct SegRow {
+    idx: usize,
+    kid: String,
+    slot: i32,
+    off: u64,
+    xxh3: String,
+    mac: String,
+    durability: String,
+}
+
+struct SegSpan {
+    seg: String,
+    rows: Vec<SegRow>,
+}
+
+enum GetGroupTask {
+    Legacy(usize),
+    Span(Arc<SegSpan>),
+}
+
+fn span_fail(rows: &[SegRow], code: u8) -> Vec<(usize, u8, bool)> {
+    rows.iter().map(|r| (r.idx, code, false)).collect()
+}
+
+fn build_segment_get_completion(
+    inner: &Arc<EngineInner>,
+    job: &Arc<GetJob>,
+    outcomes: Vec<u8>,
+) -> CompletionData {
+    let mut ok = Vec::with_capacity(outcomes.len());
+    let mut ok_count = 0u64;
+    for r in &outcomes {
+        let is_ok = *r == FAIL_OK;
+        ok.push(is_ok);
+        if is_ok {
+            ok_count += 1;
+        }
+    }
+    CompletionData {
+        job_id: job.job_id,
+        ok,
+        failures: outcomes,
+        bytes: ok_count * inner.row_bytes as u64,
+        seconds: job.submitted.elapsed().as_secs_f64(),
+        finished_at: mono_finished_at(),
+        release_token: 0,
+    }
+}
+
+fn emit_seg_span(
+    seg: &str,
+    rows: Vec<SegRow>,
+    spans: &mut Vec<Arc<SegSpan>>,
+    idx_span: &mut HashMap<usize, usize>,
+) {
+    if rows.is_empty() {
+        return;
+    }
+    let span_idx = spans.len();
+    for r in &rows {
+        idx_span.insert(r.idx, span_idx);
+    }
+    spans.push(Arc::new(SegSpan {
+        seg: seg.to_string(),
+        rows,
+    }));
+}
+
+async fn fetch_segment_span(
+    inner: Arc<EngineInner>,
+    job: Arc<GetJob>,
+    span: Arc<SegSpan>,
+) -> Vec<(usize, u8, bool)> {
+    let rows = &span.rows;
+    if inner.closed.load(std::sync::atomic::Ordering::Relaxed)
+        || inner.draining.load(std::sync::atomic::Ordering::Relaxed)
+        || !inner.read_breaker_closed()
+        || Instant::now() >= job.deadline
+    {
+        return span_fail(rows, FAIL_CANCELLED);
+    }
+    let region = match inner.slot_region.read().unwrap().clone() {
+        Some(r) => r,
+        None => return span_fail(rows, FAIL_LOCAL),
+    };
+    let mut local_results: Vec<(usize, u8, bool)> = Vec::new();
+    let mut target_indices: Vec<usize> = Vec::with_capacity(rows.len());
+    let mut targets: Vec<RangeRowTarget<'_>> = Vec::with_capacity(rows.len());
+    for (ri, row) in rows.iter().enumerate() {
+        match unsafe { region.slot_mut(row.slot) } {
+            Ok(dst) if dst.len() == inner.row_bytes => {
+                target_indices.push(ri);
+                targets.push(RangeRowTarget {
+                    abs_off: row.off,
+                    dst,
+                });
+            }
+            _ => local_results.push((row.idx, FAIL_LOCAL, false)),
+        }
+    }
+    if targets.is_empty() {
+        return local_results;
+    }
+    if Instant::now() >= job.deadline {
+        local_results.extend(
+            target_indices
+                .iter()
+                .map(|&ri| (rows[ri].idx, FAIL_CANCELLED, false)),
+        );
+        return local_results;
+    }
+    let row_bytes = inner.row_bytes as u64;
+    let start = rows[target_indices[0]].off;
+    let last_off = rows[*target_indices.last().unwrap()].off;
+    let end = match last_off
+        .checked_add(row_bytes)
+        .and_then(|e| e.checked_sub(1))
+    {
+        Some(e) => e,
+        None => {
+            local_results.extend(
+                target_indices
+                    .iter()
+                    .map(|&ri| (rows[ri].idx, FAIL_TRANSIENT, false)),
+            );
+            return local_results;
+        }
+    };
+    let span_bytes = end - start + 1;
+    loop {
+        if Instant::now() >= job.deadline {
+            local_results.extend(
+                target_indices
+                    .iter()
+                    .map(|&ri| (rows[ri].idx, FAIL_CANCELLED, false)),
+            );
+            return local_results;
+        }
+        let notified = inner.notify_budget.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let fits = {
+            let mut b = inner.budget.lock().unwrap();
+            let qmax = b.q_max().max(span_bytes as f64);
+            let fits = (b.inflight_read_bytes as f64) + (span_bytes as f64) <= qmax;
+            if fits {
+                b.inflight_read_bytes += span_bytes;
+            } else {
+                b.note_read_blocked();
+            }
+            fits
+        };
+        if fits {
+            break;
+        }
+        let wait = job.deadline.saturating_duration_since(Instant::now());
+        if wait.is_zero() {
+            local_results.extend(
+                target_indices
+                    .iter()
+                    .map(|&ri| (rows[ri].idx, FAIL_CANCELLED, false)),
+            );
+            return local_results;
+        }
+        tokio::select! {
+            _ = notified => {}
+            _ = tokio::time::sleep(wait) => {}
+        }
+    }
+    let mut read_guard = ReadGuard {
+        inner: inner.clone(),
+        bytes: span_bytes,
+        settled: false,
+    };
+    let _permit = match tokio::time::timeout_at(job.deadline.into(), inner.get_sem.acquire()).await
+    {
+        Ok(Ok(p)) => p,
+        _ => {
+            local_results.extend(
+                target_indices
+                    .iter()
+                    .map(|&ri| (rows[ri].idx, FAIL_CANCELLED, false)),
+            );
+            return local_results;
+        }
+    };
+    if Instant::now() >= job.deadline {
+        local_results.extend(
+            target_indices
+                .iter()
+                .map(|&ri| (rows[ri].idx, FAIL_CANCELLED, false)),
+        );
+        return local_results;
+    }
+    let (s3, mac_key) = match inner.get_s3_and_mac_key() {
+        Ok(v) => v,
+        Err(e) => {
+            inner.record_config_error(&format!("GET s3 unavailable: {e}"));
+            local_results.extend(
+                target_indices
+                    .iter()
+                    .map(|&ri| (rows[ri].idx, FAIL_CONFIG, false)),
+            );
+            return local_results;
+        }
+    };
+    let ns_id = inner.current_ns_id();
+    let first_row = &rows[target_indices[0]];
+    let bucket = if first_row.durability == "temp" {
+        inner
+            .get_temp_bucket()
+            .unwrap_or(inner.cfg.bucket.as_str())
+            .to_string()
+    } else {
+        inner.cfg.bucket.clone()
+    };
+    let now = Instant::now();
+    if now >= job.deadline {
+        local_results.extend(
+            target_indices
+                .iter()
+                .map(|&ri| (rows[ri].idx, FAIL_CANCELLED, false)),
+        );
+        return local_results;
+    }
+    let remaining = job.deadline.saturating_duration_since(now);
+    let timeout = Duration::from_millis(inner.cfg.io.get_timeout_ms.max(1)).min(remaining);
+    if timeout.is_zero() {
+        local_results.extend(
+            target_indices
+                .iter()
+                .map(|&ri| (rows[ri].idx, FAIL_CANCELLED, false)),
+        );
+        return local_results;
+    }
+    let target_rows = target_indices.len() as u64;
+    inner.metrics.add_get_segment(target_rows);
+    let req_start = Instant::now();
+    let result = tokio::time::timeout(
+        timeout,
+        s3.get_range_into(&bucket, &span.seg, start, end, targets, timeout),
+    )
+    .await;
+    let elapsed = req_start.elapsed().as_secs_f64();
+    let now_s = mono_now_ms() as f64 / 1000.0;
+    let res = match result {
+        Ok(r) => r,
+        Err(_) => Err(StoreError::Timeout("range get timeout".into())),
+    };
+    match res {
+        Ok(resp)
+            if (resp.status == 200 || resp.status == 206)
+                && resp.row_bytes.len() == target_indices.len()
+                && resp.row_xxh3.len() == target_indices.len() =>
+        {
+            if resp.range_ignored {
+                inner.metrics.inc_get_seg_range_ignored();
+            }
+            if Instant::now() >= job.deadline {
+                local_results.extend(
+                    target_indices
+                        .iter()
+                        .map(|&ri| (rows[ri].idx, FAIL_CANCELLED, false)),
+                );
+                return local_results;
+            }
+            let mut out = local_results;
+            let mut ok_bytes = 0u64;
+            for (pos, &ri) in target_indices.iter().enumerate() {
+                let row = &rows[ri];
+                let key = job.key(row.idx);
+                if resp.row_bytes[pos] != inner.row_bytes {
+                    inner.metrics.verify_fail("len");
+                    inner.mark_absent_raw_key(key, "len", true);
+                    out.push((row.idx, FAIL_CORRUPT, false));
+                    continue;
+                }
+                let digest = resp.row_xxh3[pos].as_str();
+                if !digest.eq_ignore_ascii_case(&row.xxh3) {
+                    inner.metrics.verify_fail("seg_xxh3");
+                    inner.mark_absent_raw_key(key, "seg_xxh3", true);
+                    out.push((row.idx, FAIL_CORRUPT, false));
+                    continue;
+                }
+                let mut mac_ok = true;
+                if let Some(mk) = mac_key.as_ref() {
+                    if !row.mac.is_empty() {
+                        let expected = kv_mac_hex_with_key(mk, &ns_id, &row.kid, &row.xxh3);
+                        if !expected.eq_ignore_ascii_case(&row.mac) {
+                            mac_ok = false;
+                        }
+                    }
+                }
+                if !mac_ok {
+                    inner.metrics.verify_fail("seg_mac");
+                    inner.mark_absent_raw_key(key, "seg_mac", true);
+                    out.push((row.idx, FAIL_CORRUPT, false));
+                    continue;
+                }
+                let rb = inner.row_bytes as u64;
+                inner.metrics.add_get_bytes(rb);
+                inner.metrics.add_zero_copy_get(rb);
+                inner.queue_access_raw(key);
+                if inner.presence.read().unwrap().has_cooldown_raw(key) {
+                    inner.presence.write().unwrap().clear_cooldown_raw(key);
+                }
+                ok_bytes += rb;
+                out.push((row.idx, FAIL_OK, false));
+            }
+            inner.breaker.lock().unwrap().record_success(now_s, elapsed);
+            read_guard.finish_success(ok_bytes);
+            out
+        }
+        Ok(_) => {
+            let deadline_expired = Instant::now() >= job.deadline;
+            if !deadline_expired {
+                inner.breaker.lock().unwrap().record_error(now_s, elapsed);
+            }
+            let code = if deadline_expired {
+                FAIL_CANCELLED
+            } else {
+                FAIL_TRANSIENT
+            };
+            let mut out = local_results;
+            out.extend(target_indices.iter().map(|&ri| (rows[ri].idx, code, false)));
+            out
+        }
+        Err(e) => {
+            let mut out = local_results;
+            if let StoreError::Status { status: 404, .. } = e {
+                for &ri in &target_indices {
+                    let row = &rows[ri];
+                    inner.mark_absent_raw_key(job.key(row.idx), "404", false);
+                    out.push((row.idx, FAIL_NOT_FOUND, false));
+                }
+                return out;
+            }
+            let deadline_expired = Instant::now() >= job.deadline;
+            if !deadline_expired {
+                inner.breaker.lock().unwrap().record_error(now_s, elapsed);
+            }
+            let code = if deadline_expired {
+                FAIL_CANCELLED
+            } else {
+                FAIL_TRANSIENT
+            };
+            out.extend(target_indices.iter().map(|&ri| (rows[ri].idx, code, false)));
+            out
+        }
+    }
+}
+
+async fn run_get_group_task(
+    task: GetGroupTask,
+    inner: Arc<EngineInner>,
+    job: Arc<GetJob>,
+) -> Vec<(usize, u8, bool)> {
+    match task {
+        GetGroupTask::Legacy(idx) => {
+            let (r, uncertain) = fetch_one(&inner, &job, idx).await;
+            vec![(idx, r, uncertain)]
+        }
+        GetGroupTask::Span(span) => fetch_segment_span(inner, job, span).await,
+    }
+}
+
+async fn run_get_job_segment(inner: Arc<EngineInner>, job: GetJob) -> CompletionData {
+    let job = Arc::new(job);
+    let n = job.len();
+    if n == 0 {
+        return build_segment_get_completion(&inner, &job, Vec::new());
+    }
+    if inner.closed.load(std::sync::atomic::Ordering::Relaxed)
+        || inner.draining.load(std::sync::atomic::Ordering::Relaxed)
+        || !inner.read_breaker_closed()
+        || Instant::now() >= job.deadline
+    {
+        return build_segment_get_completion(&inner, &job, vec![FAIL_CANCELLED; n]);
+    }
+    let mut outcomes = vec![FAIL_CANCELLED; n];
+    let mut valid: Vec<(usize, String)> = Vec::new();
+    for (idx, outcome) in outcomes.iter_mut().enumerate() {
+        let mut kid_buf = [0u8; 176];
+        let kid = key_id_from_offload_into(job.key(idx), &mut kid_buf)
+            .ok()
+            .and_then(|ln| std::str::from_utf8(&kid_buf[..ln]).ok())
+            .map(str::to_string);
+        match kid {
+            Some(k) => valid.push((idx, k)),
+            None => *outcome = FAIL_LOCAL,
+        }
+    }
+    if valid.is_empty() {
+        return build_segment_get_completion(&inner, &job, outcomes);
+    }
+    let ns_id = inner.current_ns_id();
+    let mut segmap_failed = false;
+    let entries: Vec<SegMapEntry> = match get_kvcat(&inner) {
+        Ok(kvcat) => {
+            let kids_req: Vec<String> = valid.iter().map(|(_, k)| k.clone()).collect();
+            let wait = job.deadline.saturating_duration_since(Instant::now());
+            if wait.is_zero() {
+                Err("timeout".to_string())
+            } else {
+                match tokio::time::timeout(wait, kvcat.segmap(&ns_id, &kids_req)).await {
+                    Ok(r) => r,
+                    Err(_) => Err("segmap timeout".to_string()),
+                }
+            }
+        }
+        Err(e) => Err(e),
+    }
+    .unwrap_or_else(|_e| {
+        segmap_failed = true;
+        Vec::new()
+    });
+    if segmap_failed {
+        inner.metrics.inc_get_seg_map_fail();
+        for &(idx, _) in &valid {
+            outcomes[idx] = FAIL_TRANSIENT;
+        }
+        return build_segment_get_completion(&inner, &job, outcomes);
+    }
+    let requested: HashSet<&str> = valid.iter().map(|(_, k)| k.as_str()).collect();
+    let mut seg_by_kid: HashMap<String, SegMapEntry> = HashMap::new();
+    for e in entries {
+        if e.seg.is_empty() || !requested.contains(e.key.as_str()) {
+            continue;
+        }
+        if !seg_by_kid.contains_key(&e.key) {
+            seg_by_kid.insert(e.key.clone(), e);
+        }
+    }
+    let region_opt = inner.slot_region.read().unwrap().clone();
+    let now_ms = mono_now_ms();
+    let mut legacy_indices: Vec<usize> = Vec::new();
+    let mut seg_rows_raw: Vec<(String, SegRow)> = Vec::new();
+    for (idx, kid) in valid {
+        let Some(entry) = seg_by_kid.get(&kid) else {
+            legacy_indices.push(idx);
+            continue;
+        };
+        let key = job.key(idx);
+        if inner.presence.read().unwrap().in_cooldown_raw(key, now_ms) {
+            outcomes[idx] = FAIL_LOCAL;
+            continue;
+        }
+        let slot = job.slots.get(idx).copied().unwrap_or(-1);
+        let region = match &region_opt {
+            Some(r) => r,
+            None => {
+                outcomes[idx] = FAIL_LOCAL;
+                continue;
+            }
+        };
+        if region.slot_slice(slot).is_err() {
+            outcomes[idx] = FAIL_LOCAL;
+            continue;
+        }
+        if Instant::now() >= job.deadline {
+            outcomes[idx] = FAIL_CANCELLED;
+            continue;
+        }
+        let prefetch_take = inner
+            .prefetch
+            .lock()
+            .unwrap()
+            .take_ready(key, &ns_id, Instant::now());
+        match prefetch_take {
+            crate::PrefetchTake::Ready(data) => {
+                let dst = match unsafe { region.slot_mut(slot) } {
+                    Ok(d) => d,
+                    Err(_) => {
+                        outcomes[idx] = FAIL_LOCAL;
+                        continue;
+                    }
+                };
+                if dst.len() == data.len() {
+                    dst.copy_from_slice(&data);
+                    let now_s = mono_now_ms() as f64 / 1000.0;
+                    inner.breaker.lock().unwrap().record_success(now_s, 0.0);
+                    if inner.presence.read().unwrap().has_cooldown_raw(key) {
+                        inner.presence.write().unwrap().clear_cooldown_raw(key);
+                    }
+                    let bytes = data.len() as u64;
+                    inner.metrics.inc_prefetch_hit();
+                    inner.metrics.add_get_bytes(bytes);
+                    inner.queue_access_raw(key);
+                    outcomes[idx] = FAIL_OK;
+                    continue;
+                }
+                inner.metrics.inc_prefetch_drop();
+            }
+            crate::PrefetchTake::Discard => {
+                inner.metrics.inc_prefetch_drop();
+            }
+            crate::PrefetchTake::InFlight | crate::PrefetchTake::Miss => {}
+        }
+        seg_rows_raw.push((
+            entry.seg.clone(),
+            SegRow {
+                idx,
+                kid,
+                slot,
+                off: entry.seg_off as u64,
+                xxh3: entry.xxh3.clone(),
+                mac: entry.mac.clone(),
+                durability: entry.durability.clone(),
+            },
+        ));
+    }
+    let row_bytes = inner.row_bytes as u64;
+    let mut seg_groups: HashMap<String, Vec<SegRow>> = HashMap::new();
+    if row_bytes == 0 {
+        for (_, row) in seg_rows_raw {
+            outcomes[row.idx] = FAIL_LOCAL;
+        }
+    } else {
+        for (seg, row) in seg_rows_raw {
+            seg_groups.entry(seg).or_default().push(row);
+        }
+    }
+    let mut seg_entries: Vec<(String, Vec<SegRow>)> = seg_groups.into_iter().collect();
+    seg_entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut spans: Vec<Arc<SegSpan>> = Vec::new();
+    let mut idx_span: HashMap<usize, usize> = HashMap::new();
+    let max_gap = inner.cfg.io.segment_gap_max_rows as u64;
+    for (seg, mut rows) in seg_entries {
+        rows.sort_by_key(|r| (r.off, r.idx));
+        let mut valid_rows: Vec<SegRow> = Vec::with_capacity(rows.len());
+        let mut prev_end: Option<u64> = None;
+        for r in rows {
+            let end = match r.off.checked_add(row_bytes) {
+                Some(e) => e,
+                None => {
+                    outcomes[r.idx] = FAIL_TRANSIENT;
+                    continue;
+                }
+            };
+            let aligned = r.off % row_bytes == 0;
+            let overlap = prev_end.map(|pe| r.off < pe).unwrap_or(false);
+            if !aligned || overlap {
+                outcomes[r.idx] = FAIL_TRANSIENT;
+                continue;
+            }
+            prev_end = Some(end);
+            valid_rows.push(r);
+        }
+        let mut cur: Vec<SegRow> = Vec::new();
+        let mut cur_slots: HashSet<i32> = HashSet::new();
+        let mut cur_last_off: u64 = 0;
+        for r in valid_rows {
+            if cur.is_empty() {
+                cur_last_off = r.off;
+                cur_slots.insert(r.slot);
+                cur.push(r);
+                continue;
+            }
+            let prev_span_end = cur_last_off + row_bytes;
+            let gap_bytes = r.off.saturating_sub(prev_span_end);
+            let can_merge = gap_bytes % row_bytes == 0
+                && gap_bytes / row_bytes <= max_gap
+                && !cur_slots.contains(&r.slot);
+            if can_merge {
+                cur_last_off = r.off;
+                cur_slots.insert(r.slot);
+                cur.push(r);
+            } else {
+                let done = std::mem::take(&mut cur);
+                cur_slots.clear();
+                emit_seg_span(&seg, done, &mut spans, &mut idx_span);
+                cur_last_off = r.off;
+                cur_slots.insert(r.slot);
+                cur.push(r);
+            }
+        }
+        emit_seg_span(&seg, cur, &mut spans, &mut idx_span);
+    }
+    let legacy_set: HashSet<usize> = legacy_indices.into_iter().collect();
+    let mut tasks: Vec<GetGroupTask> = Vec::new();
+    let mut emitted_spans: HashSet<usize> = HashSet::new();
+    for idx in 0..n {
+        if legacy_set.contains(&idx) {
+            tasks.push(GetGroupTask::Legacy(idx));
+        }
+        if let Some(&sid) = idx_span.get(&idx) {
+            if emitted_spans.insert(sid) {
+                tasks.push(GetGroupTask::Span(spans[sid].clone()));
+            }
+        }
+    }
+    let window = inner.cfg.io.max_inflight_reads.max(1);
+    let mut tasks: Vec<Option<GetGroupTask>> = tasks.into_iter().map(Some).collect();
+    let total = tasks.len();
+    let mut futs: FuturesUnordered<_> = FuturesUnordered::new();
+    let mut next = 0usize;
+    let mut failed = false;
+    let mut uncertain_flags = vec![false; n];
+    while can_spawn_next(
+        next,
+        total,
+        futs.len(),
+        window,
+        failed,
+        inner.read_breaker_closed(),
+        inner.draining.load(std::sync::atomic::Ordering::Relaxed),
+        inner.closed.load(std::sync::atomic::Ordering::Relaxed),
+        Instant::now(),
+        job.deadline,
+    ) {
+        let task = tasks[next].take().expect("get task present");
+        next += 1;
+        let inner2 = inner.clone();
+        let job2 = job.clone();
+        futs.push(run_get_group_task(task, inner2, job2));
+    }
+    while let Some(results) = futs.next().await {
+        for (idx, r, uncertain) in results {
+            outcomes[idx] = r;
+            uncertain_flags[idx] = uncertain;
+            if r != FAIL_OK {
+                failed = true;
+            }
+        }
+        while can_spawn_next(
+            next,
+            total,
+            futs.len(),
+            window,
+            failed,
+            inner.read_breaker_closed(),
+            inner.draining.load(std::sync::atomic::Ordering::Relaxed),
+            inner.closed.load(std::sync::atomic::Ordering::Relaxed),
+            Instant::now(),
+            job.deadline,
+        ) {
+            let task = tasks[next].take().expect("get task present");
+            next += 1;
+            let inner2 = inner.clone();
+            let job2 = job.clone();
+            futs.push(run_get_group_task(task, inner2, job2));
+        }
+    }
+    let release_token = if uncertain_flags.iter().any(|&u| u) {
+        inner.register_rdma_release()
+    } else {
+        0
+    };
+    let mut ok = Vec::with_capacity(n);
+    let mut ok_count = 0u64;
+    for r in &outcomes {
+        let is_ok = *r == FAIL_OK;
+        ok.push(is_ok);
+        if is_ok {
+            ok_count += 1;
+        }
+    }
+    CompletionData {
+        job_id: job.job_id,
+        ok,
+        failures: outcomes,
+        bytes: ok_count * inner.row_bytes as u64,
+        seconds: job.submitted.elapsed().as_secs_f64(),
+        finished_at: mono_finished_at(),
+        release_token,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn can_spawn_next(
     next: usize,
@@ -768,6 +1444,9 @@ fn can_spawn_next(
 }
 
 pub(crate) async fn run_get_job(inner: Arc<EngineInner>, job: GetJob) -> CompletionData {
+    if segment_reads_enabled(&inner) {
+        return run_get_job_segment(inner, job).await;
+    }
     let job = Arc::new(job);
     let n = job.len();
     let mut outcomes = vec![FAIL_CANCELLED; n];

@@ -85,6 +85,13 @@ _METRIC_DEFS: tuple[MetricDef, ...] = (
     MetricDef("dropped_publishes", "gauge", (), "Publishes dropped due to staleness or full queue"),
     MetricDef("dropped_publishes_stale_ns", "gauge", (), "Publishes dropped because namespace became stale"),
     MetricDef("dropped_publishes_queue_full", "gauge", (), "Publishes dropped because publish queue was full"),
+    MetricDef("put_seg_objects", "gauge", (), "PUT segment objects packed and uploaded"),
+    MetricDef("put_seg_chunks", "gauge", (), "PUT chunks uploaded inside segment objects"),
+    MetricDef("put_seg_fallbacks", "gauge", (), "PUT segment groups that fell back to per-key uploads"),
+    MetricDef("get_seg_requests", "gauge", (), "GET ranged segment requests issued"),
+    MetricDef("get_seg_chunks", "gauge", (), "GET chunks fetched via ranged segment requests"),
+    MetricDef("get_seg_range_ignored", "gauge", (), "Segment GETs served with HTTP 200 Range ignored"),
+    MetricDef("get_seg_map_fail", "gauge", (), "GET jobs failed due to kvcat segmap lookup failure"),
 )
 _DEFS_BY_NAME: dict[str, MetricDef] = {d.name: d for d in _METRIC_DEFS}
 

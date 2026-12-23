@@ -88,6 +88,32 @@ pub struct IntoResponse {
     pub rdma_declined: bool,
 }
 
+/// One destination row for a ranged segment GET. The caller guarantees rows
+/// are sorted by `abs_off`, non-overlapping, and lie inside the requested
+/// absolute byte range.
+pub struct RangeRowTarget<'a> {
+    pub abs_off: u64,
+    pub dst: &'a mut [u8],
+}
+
+/// Result of streaming a ranged GET into multiple row buffers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RangeIntoResult {
+    /// Actual response status (206 for a served range, 200 when the server
+    /// ignored Range and returned the whole object from offset 0).
+    pub status: u16,
+    /// Total response body bytes consumed from the HTTP stream (range length
+    /// for 206, full object length for 200).
+    pub bytes_read: u64,
+    /// Per-row xxh3 hex digests (16 lowercase hex chars), in input order.
+    pub row_xxh3: Vec<String>,
+    /// Per-row byte counts written, in input order.
+    pub row_bytes: Vec<usize>,
+    /// True when the server returned 200 (Range ignored) and the client
+    /// skipped from offset 0.
+    pub range_ignored: bool,
+}
+
 /// Outcome of a direct-to-slot GET that may carry RDMA request headers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GetIntoOutcome {

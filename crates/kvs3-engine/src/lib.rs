@@ -1464,6 +1464,34 @@ impl EngineInner {
             self.metrics.prefetch_drops.load(Ordering::Relaxed) as f64,
         );
         map.insert(
+            "put_seg_objects".into(),
+            self.metrics.put_seg_objects.load(Ordering::Relaxed) as f64,
+        );
+        map.insert(
+            "put_seg_chunks".into(),
+            self.metrics.put_seg_chunks.load(Ordering::Relaxed) as f64,
+        );
+        map.insert(
+            "put_seg_fallbacks".into(),
+            self.metrics.put_seg_fallbacks.load(Ordering::Relaxed) as f64,
+        );
+        map.insert(
+            "get_seg_requests".into(),
+            self.metrics.get_seg_requests.load(Ordering::Relaxed) as f64,
+        );
+        map.insert(
+            "get_seg_chunks".into(),
+            self.metrics.get_seg_chunks.load(Ordering::Relaxed) as f64,
+        );
+        map.insert(
+            "get_seg_range_ignored".into(),
+            self.metrics.get_seg_range_ignored.load(Ordering::Relaxed) as f64,
+        );
+        map.insert(
+            "get_seg_map_fail".into(),
+            self.metrics.get_seg_map_fail.load(Ordering::Relaxed) as f64,
+        );
+        map.insert(
             "fenced".into(),
             if fenced_ctrl || miss_only_flag {
                 1.0
@@ -5714,6 +5742,9 @@ mod tests {
                 class: "auto".into(),
                 xxh3: "00".into(),
                 durability: String::new(),
+                seg: String::new(),
+                seg_off: 0,
+                mac: String::new(),
             })
             .collect();
         inner.enqueue_publishes("ns-x", objs);
@@ -5864,6 +5895,9 @@ mod tests {
             class: "auto".into(),
             xxh3: String::new(),
             durability: String::new(),
+            seg: String::new(),
+            seg_off: 0,
+            mac: String::new(),
         };
         let d = Delta {
             seq: 2,
@@ -8207,6 +8241,9 @@ mod tests {
             class: "auto".into(),
             xxh3: "00".into(),
             durability: String::new(),
+            seg: String::new(),
+            seg_off: 0,
+            mac: String::new(),
         };
         let ns = inner.current_ns_id();
         inner.enqueue_publishes(&ns, vec![mk("k1", 8), mk("k1", 16)]);
@@ -8262,6 +8299,9 @@ mod tests {
             class: "auto".into(),
             xxh3: "00".into(),
             durability: String::new(),
+            seg: String::new(),
+            seg_off: 0,
+            mac: String::new(),
         };
         let ns = "ns-b";
         let orig: Vec<(String, ObjMeta)> = (0..600)
@@ -8371,6 +8411,9 @@ mod tests {
             class: "auto".into(),
             xxh3: "00".into(),
             durability: String::new(),
+            seg: String::new(),
+            seg_off: 0,
+            mac: String::new(),
         };
         inner.enqueue_publishes(&ns_now, vec![obj]);
         for _ in 0..5 {
@@ -8394,6 +8437,9 @@ mod tests {
             class: "auto".into(),
             xxh3: "00".into(),
             durability: String::new(),
+            seg: String::new(),
+            seg_off: 0,
+            mac: String::new(),
         };
         let engine = make_engine();
         let inner = engine.inner.clone();
@@ -9637,5 +9683,1119 @@ mod tests {
             assert!(rec.headers.contains_key("x-rustfs-nixl-buffer"));
         }
         assert_eq!(inner.metrics.rdma_fallbacks.load(Ordering::Relaxed), 1);
+    }
+
+    fn set_segment_io(mut cfg: Value, chunks: usize, max_bytes: u64, gap: u32) -> Value {
+        cfg["io"]["segment_max_chunks"] = json!(chunks);
+        cfg["io"]["segment_max_bytes"] = json!(max_bytes);
+        cfg["io"]["segment_gap_max_rows"] = json!(gap);
+        cfg
+    }
+
+    fn test_segment_key(ns: &str, key: &[u8], n: u32) -> String {
+        kvs3_common::key::segment_object_key(
+            ns,
+            &key[..32],
+            1_700_000_000_000,
+            "0123456789abcdef",
+            "job-5",
+            n,
+        )
+        .unwrap()
+    }
+
+    fn segmap_body(entries: Vec<Value>) -> String {
+        json!({"entries": entries}).to_string()
+    }
+
+    fn seg_entry(key: &str, seg: &str, off: u32, xxh3: &str, mac: &str, durability: &str) -> Value {
+        json!({
+            "key": key,
+            "seg": seg,
+            "seg_off": off,
+            "xxh3": xxh3,
+            "mac": mac,
+            "durability": durability,
+        })
+    }
+
+    async fn attach_segmap_kvcat(
+        inner: &Arc<EngineInner>,
+        status: u16,
+        body: String,
+        delay_ms: u64,
+    ) -> Arc<AtomicUsize> {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits2 = hits.clone();
+        let body = Arc::new(body);
+        let (url, _seen) = spawn_full_http_server(move |req| {
+            if req.path.contains("/segmap") {
+                hits2.fetch_add(1, Ordering::SeqCst);
+                let mut resp = FullResp::new(status).body(body.as_bytes().to_vec());
+                if delay_ms > 0 {
+                    resp = resp.delay(Duration::from_millis(delay_ms));
+                }
+                resp
+            } else if req.path.contains("/claim") {
+                FullResp::new(200).body(br#"{"results":["granted"]}"#.to_vec())
+            } else {
+                FullResp::new(404).body(b"{}".to_vec())
+            }
+        })
+        .await;
+        inner.control.lock().unwrap().kvcat = Some(Arc::new(KvcatClient::new(&url, None)));
+        hits
+    }
+
+    #[derive(Clone, Copy)]
+    enum SegS3Mode {
+        Range,
+        IgnoreRange,
+        Status(u16),
+        DelayRange(Duration),
+    }
+
+    fn parse_test_range(v: &str) -> Option<(usize, usize)> {
+        let rest = v.trim().strip_prefix("bytes=")?;
+        let (a, b) = rest.split_once('-')?;
+        Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+    }
+
+    async fn spawn_seg_s3(mode: SegS3Mode, object: Vec<u8>) -> (String, Arc<Mutex<Vec<FullReq>>>) {
+        let object = Arc::new(object);
+        spawn_full_http_server(move |req| {
+            if let SegS3Mode::Status(st) = mode {
+                return FullResp::new(st);
+            }
+            let obj: &[u8] = object.as_ref();
+            let delay = match mode {
+                SegS3Mode::DelayRange(d) => Some(d),
+                _ => None,
+            };
+            let mut resp = if matches!(mode, SegS3Mode::IgnoreRange) {
+                FullResp::new(200).body(obj.to_vec())
+            } else if let Some(rh) = req.headers.get("range") {
+                match parse_test_range(rh) {
+                    Some((s, e)) if s <= e && e < obj.len() => FullResp::new(206)
+                        .header("content-range", format!("bytes {s}-{e}/{}", obj.len()))
+                        .body(obj[s..=e].to_vec()),
+                    _ => {
+                        FullResp::new(416).header("content-range", format!("bytes */{}", obj.len()))
+                    }
+                }
+            } else {
+                FullResp::new(200).body(obj.to_vec())
+            };
+            if let Some(d) = delay {
+                resp = resp.delay(d);
+            }
+            resp
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_segment_get(
+        cfg: Value,
+        keys: Vec<Vec<u8>>,
+        entries: Vec<Value>,
+        object: Vec<u8>,
+        mode: SegS3Mode,
+        kv_status: u16,
+        kv_delay_ms: u64,
+        deadline_ms: Option<u64>,
+    ) -> (
+        Vec<u8>,
+        Vec<FullReq>,
+        Arc<EngineInner>,
+        CompletionData,
+        Arc<AtomicUsize>,
+    ) {
+        let n = keys.len();
+        let (url, seen) = spawn_seg_s3(mode, object).await;
+        let mut buf = Vec::new();
+        let (_engine, inner) = setup_get_engine(cfg, url, n, &mut buf);
+        let hits = attach_segmap_kvcat(&inner, kv_status, segmap_body(entries), kv_delay_ms).await;
+        let mut job = make_get_job(&inner, keys);
+        if let Some(ms) = deadline_ms {
+            job.deadline = Instant::now() + Duration::from_millis(ms);
+        }
+        let comp = get::run_get_job(inner.clone(), job).await;
+        let recs = seen.lock().unwrap().clone();
+        (buf, recs, inner, comp, hits)
+    }
+
+    async fn spawn_seg_put_server(
+        fail_seg_status: Option<u16>,
+        seg_delay_ms: u64,
+    ) -> (String, Arc<Mutex<Vec<FullReq>>>) {
+        spawn_full_http_server(move |req| {
+            if req.method != "PUT" {
+                return FullResp::new(404).body(b"{}".to_vec());
+            }
+            if req.path.contains("/seg/") {
+                if let Some(st) = fail_seg_status {
+                    return FullResp::new(st);
+                }
+                if seg_delay_ms > 0 {
+                    return FullResp::new(200).delay(Duration::from_millis(seg_delay_ms));
+                }
+            }
+            FullResp::new(200)
+        })
+        .await
+    }
+
+    #[test]
+    fn put_segment_grouping_helper_boundaries() {
+        let vals = vec![0usize, 1, 2, 3, 4];
+        assert!(put::group_upload_indices(&[], 2, 100, 8).is_empty());
+        assert_eq!(
+            put::group_upload_indices(&vals, 2, 1000, 8),
+            vec![vec![0, 1], vec![2, 3], vec![4]]
+        );
+        // max_bytes=16 with row_bytes=8 allows exactly 2 rows per group.
+        assert_eq!(
+            put::group_upload_indices(&vals, 8, 16, 8),
+            vec![vec![0, 1], vec![2, 3], vec![4]]
+        );
+        // max_bytes=8 allows only single-row groups.
+        assert_eq!(
+            put::group_upload_indices(&vals, 8, 8, 8),
+            vec![vec![0], vec![1], vec![2], vec![3], vec![4]]
+        );
+        assert_eq!(
+            put::group_upload_indices(&[7, 2], 3, 16, 8),
+            vec![vec![7, 2]]
+        );
+    }
+
+    #[tokio::test]
+    async fn put_segment_merges_two_keys_single_put_and_publishes_offsets() {
+        let row0: Vec<u8> = (0..8).map(|i| 0x10u8 + i).collect();
+        let row1: Vec<u8> = (0..8).map(|i| 0x20u8 + i).collect();
+        let cfg = set_segment_io(base_cfg(), 2, 268_435_456, 4);
+        let (s3_url, seen) = spawn_seg_put_server(None, 0).await;
+        let mut buf = Vec::new();
+        let (_engine, inner) = setup_put_engine(cfg, s3_url, 2, &mut buf, None);
+        buf[..8].copy_from_slice(&row0);
+        buf[8..16].copy_from_slice(&row1);
+        let mac_secret = b"seg-secret";
+        {
+            let mut c = inner.control.lock().unwrap();
+            c.mac_key = Some(mac_secret.to_vec());
+            c.mac_key_derived = Some(kvs3_common::xxh3::kv_mac_key_from_secret(mac_secret));
+        }
+        attach_granted_kvcat(&inner, 2).await;
+        let keys = vec![offload_key(1), offload_key(2)];
+        let kids: Vec<String> = keys.iter().map(|k| key_id_string(k).unwrap()).collect();
+        let job = make_put_job(&inner, keys);
+        let comp = put::run_put_job(inner.clone(), job).await;
+        assert_eq!(comp.failures, vec![FAIL_OK, FAIL_OK]);
+        assert_eq!(comp.ok, vec![true, true]);
+        assert_eq!(comp.bytes, 16);
+        assert_eq!(comp.release_token, 0);
+        // Slot contents are untouched by the packed PUT.
+        assert_eq!(&buf[0..8], row0.as_slice());
+        assert_eq!(&buf[8..16], row1.as_slice());
+        let recs = seen.lock().unwrap().clone();
+        assert_eq!(recs.len(), 1);
+        let rec = &recs[0];
+        assert_eq!(rec.method, "PUT");
+        assert!(
+            rec.path.starts_with("/kv-test-bucket/seg/ns-placeholder/"),
+            "{}",
+            rec.path
+        );
+        assert_eq!(
+            rec.headers.get("x-amz-meta-kv-seg").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            rec.headers.get("x-amz-meta-kv-ns").map(String::as_str),
+            Some("ns-placeholder")
+        );
+        assert_eq!(
+            rec.headers.get("x-amz-meta-kv-writer").map(String::as_str),
+            Some("inst-1")
+        );
+        assert_eq!(
+            rec.headers.get("x-amz-meta-kv-row").map(String::as_str),
+            Some("8")
+        );
+        assert_eq!(
+            rec.headers.get("x-amz-meta-kv-chunks").map(String::as_str),
+            Some("2")
+        );
+        assert_eq!(
+            rec.headers
+                .get("x-amz-meta-kv-durability")
+                .map(String::as_str),
+            Some("durable")
+        );
+        let mut body = row0.clone();
+        body.extend_from_slice(&row1);
+        assert_eq!(rec.body, body);
+        let ns_id = inner.current_ns_id();
+        let derived = kvs3_common::xxh3::kv_mac_key_from_secret(mac_secret);
+        let h0 = kvs3_common::xxh3::xxh3_hex(&row0);
+        let h1 = kvs3_common::xxh3::xxh3_hex(&row1);
+        {
+            let ctrl = inner.control.lock().unwrap();
+            assert_eq!(ctrl.pending_publishes.len(), 2);
+            let p0 = &ctrl.pending_publishes[0].1;
+            let p1 = &ctrl.pending_publishes[1].1;
+            assert_eq!(p0.key, kids[0]);
+            assert_eq!(p1.key, kids[1]);
+            assert_eq!(p0.seg, p1.seg);
+            assert!(!p0.seg.is_empty());
+            let parsed = kvs3_common::key::parse_segment_object_key(&p0.seg).unwrap();
+            assert_eq!(parsed.ns, ns_id);
+            assert_eq!(parsed.inst16.len(), 16);
+            assert_eq!(p0.seg_off, 0);
+            assert_eq!(p1.seg_off, 8);
+            assert_eq!(p0.xxh3, h0);
+            assert_eq!(p1.xxh3, h1);
+            assert_eq!(p0.len, 8);
+            assert_eq!(p0.durability, "durable");
+            assert_eq!(
+                p0.mac,
+                kvs3_common::xxh3::kv_mac_hex_with_key(&derived, &ns_id, &kids[0], &h0)
+            );
+            assert_eq!(
+                p1.mac,
+                kvs3_common::xxh3::kv_mac_hex_with_key(&derived, &ns_id, &kids[1], &h1)
+            );
+        }
+        assert_eq!(inner.metrics.put_seg_objects.load(Ordering::Relaxed), 1);
+        assert_eq!(inner.metrics.put_seg_chunks.load(Ordering::Relaxed), 2);
+        assert_eq!(inner.metrics.put_seg_fallbacks.load(Ordering::Relaxed), 0);
+        assert_eq!(inner.metrics.bytes_put.load(Ordering::Relaxed), 16);
+        let stats = inner.stats_map();
+        assert_eq!(stats.get("put_seg_objects"), Some(&1.0));
+        assert_eq!(stats.get("put_seg_chunks"), Some(&2.0));
+        assert_eq!(stats.get("put_seg_fallbacks"), Some(&0.0));
+    }
+
+    #[tokio::test]
+    async fn put_segment_temp_durability_uses_temp_bucket() {
+        let row0 = vec![0u8; 8];
+        let row1 = vec![1u8; 8];
+        let mut cfg = set_segment_io(base_cfg(), 2, 268_435_456, 4);
+        cfg["write_policy"]["durability"] = json!("temp");
+        cfg["write_policy"]["temp_bucket"] = json!("kv-temp-bucket");
+        let (s3_url, seen) = spawn_seg_put_server(None, 0).await;
+        let mut buf = Vec::new();
+        let (_engine, inner) = setup_put_engine(cfg, s3_url, 2, &mut buf, None);
+        buf[..8].copy_from_slice(&row0);
+        buf[8..16].copy_from_slice(&row1);
+        attach_granted_kvcat(&inner, 2).await;
+        let job = make_put_job(&inner, vec![offload_key(31), offload_key(32)]);
+        let comp = put::run_put_job(inner.clone(), job).await;
+        assert_eq!(comp.failures, vec![FAIL_OK, FAIL_OK]);
+        let recs = seen.lock().unwrap().clone();
+        assert_eq!(recs.len(), 1);
+        assert!(
+            recs[0]
+                .path
+                .starts_with("/kv-temp-bucket/seg/ns-placeholder/"),
+            "{}",
+            recs[0].path
+        );
+        assert_eq!(
+            recs[0]
+                .headers
+                .get("x-amz-meta-kv-durability")
+                .map(String::as_str),
+            Some("temp")
+        );
+        let ctrl = inner.control.lock().unwrap();
+        assert_eq!(ctrl.pending_publishes.len(), 2);
+        for (_, p) in ctrl.pending_publishes.iter() {
+            assert_eq!(p.durability, "temp");
+            assert!(!p.seg.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn put_segment_500_falls_back_to_per_key_puts() {
+        let row0: Vec<u8> = (0..8).map(|i| 0x30u8 + i).collect();
+        let row1: Vec<u8> = (0..8).map(|i| 0x40u8 + i).collect();
+        let cfg = set_segment_io(base_cfg(), 2, 268_435_456, 4);
+        let (s3_url, seen) = spawn_seg_put_server(Some(500), 0).await;
+        let mut buf = Vec::new();
+        let (_engine, inner) = setup_put_engine(cfg, s3_url, 2, &mut buf, None);
+        buf[..8].copy_from_slice(&row0);
+        buf[8..16].copy_from_slice(&row1);
+        attach_granted_kvcat(&inner, 2).await;
+        let keys = vec![offload_key(41), offload_key(42)];
+        let kids: Vec<String> = keys.iter().map(|k| key_id_string(k).unwrap()).collect();
+        let job = make_put_job(&inner, keys);
+        let comp = put::run_put_job(inner.clone(), job).await;
+        assert_eq!(comp.failures, vec![FAIL_OK, FAIL_OK]);
+        assert_eq!(comp.bytes, 16);
+        let recs = seen.lock().unwrap().clone();
+        assert_eq!(recs.len(), 3);
+        let seg_calls: Vec<&FullReq> = recs.iter().filter(|r| r.path.contains("/seg/")).collect();
+        assert_eq!(seg_calls.len(), 1);
+        let legacy: Vec<&FullReq> = recs.iter().filter(|r| !r.path.contains("/seg/")).collect();
+        assert_eq!(legacy.len(), 2);
+        for (i, kid) in kids.iter().enumerate() {
+            let rec = legacy.iter().find(|r| r.path.contains(kid)).unwrap();
+            assert!(rec.path.starts_with("/kv-test-bucket/kv/"), "{}", rec.path);
+            let expected = if i == 0 { &row0 } else { &row1 };
+            assert_eq!(&rec.body, expected);
+        }
+        assert_eq!(inner.metrics.put_seg_fallbacks.load(Ordering::Relaxed), 1);
+        assert_eq!(inner.metrics.put_seg_objects.load(Ordering::Relaxed), 0);
+        assert_eq!(inner.metrics.put_seg_chunks.load(Ordering::Relaxed), 0);
+        assert_eq!(inner.metrics.bytes_put.load(Ordering::Relaxed), 16);
+        let ctrl = inner.control.lock().unwrap();
+        assert_eq!(ctrl.pending_publishes.len(), 2);
+        for (_, p) in ctrl.pending_publishes.iter() {
+            assert!(p.seg.is_empty());
+            assert_eq!(p.seg_off, 0);
+            assert!(p.mac.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn put_segment_timeout_falls_back_to_per_key_puts() {
+        let mut cfg = set_segment_io(base_cfg(), 2, 268_435_456, 4);
+        cfg["io"]["put_timeout_ms"] = json!(100);
+        let (s3_url, seen) = spawn_seg_put_server(None, 300).await;
+        let mut buf = Vec::new();
+        let (_engine, inner) = setup_put_engine(cfg, s3_url, 2, &mut buf, None);
+        attach_granted_kvcat(&inner, 2).await;
+        let job = make_put_job(&inner, vec![offload_key(51), offload_key(52)]);
+        let comp = put::run_put_job(inner.clone(), job).await;
+        assert_eq!(comp.failures, vec![FAIL_OK, FAIL_OK]);
+        assert_eq!(inner.metrics.put_seg_fallbacks.load(Ordering::Relaxed), 1);
+        assert_eq!(inner.metrics.put_seg_objects.load(Ordering::Relaxed), 0);
+        let recs = seen.lock().unwrap().clone();
+        assert_eq!(recs.len(), 3);
+        assert_eq!(recs.iter().filter(|r| r.path.contains("/seg/")).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn put_segment_max_chunks_splits_three_keys_into_two_groups() {
+        let cfg = set_segment_io(base_cfg(), 2, 268_435_456, 4);
+        let (s3_url, seen) = spawn_seg_put_server(None, 0).await;
+        let mut buf = Vec::new();
+        let (_engine, inner) = setup_put_engine(cfg, s3_url, 3, &mut buf, None);
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        attach_granted_kvcat(&inner, 3).await;
+        let keys = vec![offload_key(61), offload_key(62), offload_key(63)];
+        let kids: Vec<String> = keys.iter().map(|k| key_id_string(k).unwrap()).collect();
+        let job = make_put_job(&inner, keys);
+        let comp = put::run_put_job(inner.clone(), job).await;
+        assert_eq!(comp.failures, vec![FAIL_OK, FAIL_OK, FAIL_OK]);
+        assert_eq!(comp.bytes, 24);
+        let recs = seen.lock().unwrap().clone();
+        assert_eq!(recs.len(), 2);
+        let seg_rec = recs.iter().find(|r| r.path.contains("/seg/")).unwrap();
+        assert_eq!(
+            seg_rec
+                .headers
+                .get("x-amz-meta-kv-chunks")
+                .map(String::as_str),
+            Some("2")
+        );
+        assert_eq!(seg_rec.body.len(), 16);
+        let legacy_rec = recs.iter().find(|r| !r.path.contains("/seg/")).unwrap();
+        assert!(legacy_rec.path.contains(&kids[2]), "{}", legacy_rec.path);
+        assert_eq!(legacy_rec.body.len(), 8);
+        assert_eq!(inner.metrics.put_seg_objects.load(Ordering::Relaxed), 1);
+        assert_eq!(inner.metrics.put_seg_chunks.load(Ordering::Relaxed), 2);
+        let ctrl = inner.control.lock().unwrap();
+        assert_eq!(ctrl.pending_publishes.len(), 3);
+        assert!(!ctrl.pending_publishes[0].1.seg.is_empty());
+        assert!(!ctrl.pending_publishes[1].1.seg.is_empty());
+        assert!(ctrl.pending_publishes[2].1.seg.is_empty());
+    }
+
+    #[tokio::test]
+    async fn put_segment_disabled_for_single_row_modes_and_rdma() {
+        let mut cases: Vec<(Value, usize)> = Vec::new();
+        cases.push((set_segment_io(base_cfg(), 0, 268_435_456, 4), 2));
+        cases.push((set_segment_io(base_cfg(), 1, 268_435_456, 4), 2));
+        cases.push((set_segment_io(base_cfg(), 2, 268_435_456, 4), 1));
+        for mode in ["get", "rdma"] {
+            let mut c = set_segment_io(base_cfg(), 2, 268_435_456, 4);
+            c["rdma"] = json!({"mode": mode});
+            cases.push((c, 2));
+        }
+        for (cfg, n_keys) in cases {
+            let (s3_url, seen) = spawn_seg_put_server(None, 0).await;
+            let mut buf = Vec::new();
+            let (_engine, inner) = setup_put_engine(cfg, s3_url, n_keys, &mut buf, None);
+            attach_granted_kvcat(&inner, n_keys).await;
+            let keys: Vec<Vec<u8>> = (0..n_keys).map(|i| offload_key(70 + i as u8)).collect();
+            let job = make_put_job(&inner, keys);
+            let comp = put::run_put_job(inner.clone(), job).await;
+            assert_eq!(comp.failures, vec![FAIL_OK; n_keys]);
+            let recs = seen.lock().unwrap().clone();
+            assert_eq!(recs.len(), n_keys);
+            for r in recs {
+                assert!(r.path.starts_with("/kv-test-bucket/kv/"), "{}", r.path);
+                assert!(!r.path.contains("/seg/"), "{}", r.path);
+            }
+            assert_eq!(inner.metrics.put_seg_objects.load(Ordering::Relaxed), 0);
+            assert_eq!(inner.metrics.put_seg_fallbacks.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn get_segment_contiguous_two_keys_single_range_request() {
+        let ns_id = "ns-placeholder";
+        let k1 = offload_key(101);
+        let k2 = offload_key(102);
+        let kid1 = key_id_string(&k1).unwrap();
+        let kid2 = key_id_string(&k2).unwrap();
+        let seg = test_segment_key(ns_id, &k1, 0);
+        let row0: Vec<u8> = (0..8).map(|i| 0x50u8 + i).collect();
+        let row1: Vec<u8> = (0..8).map(|i| 0x60u8 + i).collect();
+        let mut object = row0.clone();
+        object.extend_from_slice(&row1);
+        let h0 = kvs3_common::xxh3::xxh3_hex(&row0);
+        let h1 = kvs3_common::xxh3::xxh3_hex(&row1);
+        let entries = vec![
+            seg_entry(&kid1, &seg, 0, &h0, "", ""),
+            seg_entry(&kid2, &seg, 8, &h1, "", ""),
+        ];
+        let cfg = set_segment_io(base_cfg(), 2, 268_435_456, 4);
+        let (buf, recs, inner, comp, _hits) = run_segment_get(
+            cfg,
+            vec![k1, k2],
+            entries,
+            object,
+            SegS3Mode::Range,
+            200,
+            0,
+            None,
+        )
+        .await;
+        assert_eq!(comp.failures, vec![FAIL_OK, FAIL_OK]);
+        assert_eq!(comp.ok, vec![true, true]);
+        assert_eq!(comp.bytes, 16);
+        assert_eq!(comp.release_token, 0);
+        assert_eq!(&buf[0..8], row0.as_slice());
+        assert_eq!(&buf[8..16], row1.as_slice());
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].method, "GET");
+        assert!(
+            recs[0]
+                .path
+                .starts_with("/kv-test-bucket/seg/ns-placeholder/"),
+            "{}",
+            recs[0].path
+        );
+        assert_eq!(
+            recs[0].headers.get("range").map(String::as_str),
+            Some("bytes=0-15")
+        );
+        assert!(!recs[0].headers.contains_key("x-rustfs-nixl-buffer"));
+        assert_eq!(inner.metrics.get_seg_requests.load(Ordering::Relaxed), 1);
+        assert_eq!(inner.metrics.get_seg_chunks.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            inner.metrics.get_seg_range_ignored.load(Ordering::Relaxed),
+            0
+        );
+        assert_eq!(inner.metrics.get_seg_map_fail.load(Ordering::Relaxed), 0);
+        assert_eq!(inner.metrics.zero_copy_objects.load(Ordering::Relaxed), 2);
+        assert_eq!(inner.metrics.zero_copy_bytes.load(Ordering::Relaxed), 16);
+        assert_eq!(inner.metrics.bytes_get.load(Ordering::Relaxed), 16);
+        {
+            let b = inner.budget.lock().unwrap();
+            assert_eq!(b.inflight_read_bytes, 0);
+            assert_eq!(b.window_bytes(), 16.0);
+        }
+        {
+            let c = inner.control.lock().unwrap();
+            assert_eq!(c.report_buf.access.len(), 2);
+        }
+        let stats = inner.stats_map();
+        assert_eq!(stats.get("get_seg_requests"), Some(&1.0));
+        assert_eq!(stats.get("get_seg_chunks"), Some(&2.0));
+        assert_eq!(stats.get("get_seg_range_ignored"), Some(&0.0));
+        assert_eq!(stats.get("get_seg_map_fail"), Some(&0.0));
+    }
+
+    #[tokio::test]
+    async fn get_segment_gap_merge_split_and_zero_gap() {
+        let ns_id = "ns-placeholder";
+        // gap = 2 rows <= 4: one request covering bytes=0-31.
+        {
+            let k1 = offload_key(111);
+            let k2 = offload_key(112);
+            let kid1 = key_id_string(&k1).unwrap();
+            let kid2 = key_id_string(&k2).unwrap();
+            let seg = test_segment_key(ns_id, &k1, 0);
+            let mut object = vec![0u8; 32];
+            let row0: Vec<u8> = (0..8).map(|i| 0x11u8 + i).collect();
+            let row1: Vec<u8> = (0..8).map(|i| 0x21u8 + i).collect();
+            object[..8].copy_from_slice(&row0);
+            object[24..32].copy_from_slice(&row1);
+            let h0 = kvs3_common::xxh3::xxh3_hex(&row0);
+            let h1 = kvs3_common::xxh3::xxh3_hex(&row1);
+            let entries = vec![
+                seg_entry(&kid1, &seg, 0, &h0, "", ""),
+                seg_entry(&kid2, &seg, 24, &h1, "", ""),
+            ];
+            let cfg = set_segment_io(base_cfg(), 2, 268_435_456, 4);
+            let (buf, recs, _inner, comp, _) = run_segment_get(
+                cfg,
+                vec![k1, k2],
+                entries,
+                object,
+                SegS3Mode::Range,
+                200,
+                0,
+                None,
+            )
+            .await;
+            assert_eq!(comp.failures, vec![FAIL_OK, FAIL_OK]);
+            assert_eq!(recs.len(), 1);
+            assert_eq!(
+                recs[0].headers.get("range").map(String::as_str),
+                Some("bytes=0-31")
+            );
+            assert_eq!(&buf[0..8], row0.as_slice());
+            assert_eq!(&buf[8..16], row1.as_slice());
+        }
+        // gap = 5 rows > default 4: two separate requests.
+        {
+            let k1 = offload_key(113);
+            let k2 = offload_key(114);
+            let kid1 = key_id_string(&k1).unwrap();
+            let kid2 = key_id_string(&k2).unwrap();
+            let seg = test_segment_key(ns_id, &k1, 0);
+            let mut object = vec![0u8; 56];
+            let row0: Vec<u8> = (0..8).map(|i| 0x31u8 + i).collect();
+            let row1: Vec<u8> = (0..8).map(|i| 0x41u8 + i).collect();
+            object[..8].copy_from_slice(&row0);
+            object[48..56].copy_from_slice(&row1);
+            let h0 = kvs3_common::xxh3::xxh3_hex(&row0);
+            let h1 = kvs3_common::xxh3::xxh3_hex(&row1);
+            let entries = vec![
+                seg_entry(&kid1, &seg, 0, &h0, "", ""),
+                seg_entry(&kid2, &seg, 48, &h1, "", ""),
+            ];
+            let cfg = set_segment_io(base_cfg(), 2, 268_435_456, 4);
+            let (buf, recs, _inner, comp, _) = run_segment_get(
+                cfg,
+                vec![k1, k2],
+                entries,
+                object,
+                SegS3Mode::Range,
+                200,
+                0,
+                None,
+            )
+            .await;
+            assert_eq!(comp.failures, vec![FAIL_OK, FAIL_OK]);
+            assert_eq!(recs.len(), 2);
+            let ranges: std::collections::HashSet<String> = recs
+                .iter()
+                .filter_map(|r| r.headers.get("range").cloned())
+                .collect();
+            assert!(ranges.contains("bytes=0-7"), "{ranges:?}");
+            assert!(ranges.contains("bytes=48-55"), "{ranges:?}");
+            assert_eq!(&buf[0..8], row0.as_slice());
+            assert_eq!(&buf[8..16], row1.as_slice());
+        }
+        // segment_gap_max_rows = 0: even a 1-row gap is split.
+        {
+            let k1 = offload_key(115);
+            let k2 = offload_key(116);
+            let kid1 = key_id_string(&k1).unwrap();
+            let kid2 = key_id_string(&k2).unwrap();
+            let seg = test_segment_key(ns_id, &k1, 0);
+            let mut object = vec![0u8; 24];
+            let row0: Vec<u8> = (0..8).map(|i| 0x51u8 + i).collect();
+            let row1: Vec<u8> = (0..8).map(|i| 0x61u8 + i).collect();
+            object[..8].copy_from_slice(&row0);
+            object[16..24].copy_from_slice(&row1);
+            let h0 = kvs3_common::xxh3::xxh3_hex(&row0);
+            let h1 = kvs3_common::xxh3::xxh3_hex(&row1);
+            let entries = vec![
+                seg_entry(&kid1, &seg, 0, &h0, "", ""),
+                seg_entry(&kid2, &seg, 16, &h1, "", ""),
+            ];
+            let cfg = set_segment_io(base_cfg(), 2, 268_435_456, 0);
+            let (buf, recs, _inner, comp, _) = run_segment_get(
+                cfg,
+                vec![k1, k2],
+                entries,
+                object,
+                SegS3Mode::Range,
+                200,
+                0,
+                None,
+            )
+            .await;
+            assert_eq!(comp.failures, vec![FAIL_OK, FAIL_OK]);
+            assert_eq!(recs.len(), 2);
+            let ranges: std::collections::HashSet<String> = recs
+                .iter()
+                .filter_map(|r| r.headers.get("range").cloned())
+                .collect();
+            assert!(ranges.contains("bytes=0-7"), "{ranges:?}");
+            assert!(ranges.contains("bytes=16-23"), "{ranges:?}");
+            assert_eq!(&buf[0..8], row0.as_slice());
+            assert_eq!(&buf[8..16], row1.as_slice());
+        }
+    }
+
+    #[tokio::test]
+    async fn get_segment_range_ignored_200_fallback_counts() {
+        let ns_id = "ns-placeholder";
+        let k1 = offload_key(121);
+        let k2 = offload_key(122);
+        let kid1 = key_id_string(&k1).unwrap();
+        let kid2 = key_id_string(&k2).unwrap();
+        let seg = test_segment_key(ns_id, &k1, 0);
+        let row0: Vec<u8> = (0..8).map(|i| 0x71u8 + i).collect();
+        let row1: Vec<u8> = (0..8).map(|i| 0x81u8 + i).collect();
+        let mut object = row0.clone();
+        object.extend_from_slice(&row1);
+        let h0 = kvs3_common::xxh3::xxh3_hex(&row0);
+        let h1 = kvs3_common::xxh3::xxh3_hex(&row1);
+        let entries = vec![
+            seg_entry(&kid1, &seg, 0, &h0, "", ""),
+            seg_entry(&kid2, &seg, 8, &h1, "", ""),
+        ];
+        let cfg = set_segment_io(base_cfg(), 2, 268_435_456, 4);
+        let (buf, _recs, inner, comp, _) = run_segment_get(
+            cfg,
+            vec![k1, k2],
+            entries,
+            object.clone(),
+            SegS3Mode::IgnoreRange,
+            200,
+            0,
+            None,
+        )
+        .await;
+        assert_eq!(comp.failures, vec![FAIL_OK, FAIL_OK]);
+        assert_eq!(&buf[0..8], row0.as_slice());
+        assert_eq!(&buf[8..16], row1.as_slice());
+        assert_eq!(
+            inner.metrics.get_seg_range_ignored.load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(inner.metrics.get_seg_requests.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn get_segment_416_500_and_timeout_are_transient_without_absent() {
+        let ns_id = "ns-placeholder";
+        let k1 = offload_key(131);
+        let k2 = offload_key(132);
+        let kid1 = key_id_string(&k1).unwrap();
+        let kid2 = key_id_string(&k2).unwrap();
+        let seg = test_segment_key(ns_id, &k1, 0);
+        let row0 = vec![1u8; 8];
+        let row1 = vec![2u8; 8];
+        let h0 = kvs3_common::xxh3::xxh3_hex(&row0);
+        let h1 = kvs3_common::xxh3::xxh3_hex(&row1);
+        let entries = vec![
+            seg_entry(&kid1, &seg, 0, &h0, "", ""),
+            seg_entry(&kid2, &seg, 8, &h1, "", ""),
+        ];
+        let mut object = row0.clone();
+        object.extend_from_slice(&row1);
+        let cases = [
+            SegS3Mode::Status(416),
+            SegS3Mode::Status(500),
+            SegS3Mode::DelayRange(Duration::from_millis(300)),
+        ];
+        for mode in cases {
+            let mut cfg = set_segment_io(base_cfg(), 2, 268_435_456, 4);
+            cfg["io"]["get_timeout_ms"] = json!(100);
+            let (_buf, _recs, inner, comp, _) = run_segment_get(
+                cfg,
+                vec![k1.clone(), k2.clone()],
+                entries.clone(),
+                object.clone(),
+                mode,
+                200,
+                0,
+                None,
+            )
+            .await;
+            assert_eq!(comp.failures, vec![FAIL_TRANSIENT, FAIL_TRANSIENT]);
+            assert_eq!(comp.ok, vec![false, false]);
+            assert_eq!(comp.bytes, 0);
+            assert_eq!(comp.release_token, 0);
+            assert_eq!(
+                inner.presence.read().unwrap().absent_count(mono_now_ms()),
+                0
+            );
+            assert_eq!(inner.presence.read().unwrap().cooldown_count(), 0);
+            assert_eq!(inner.metrics.get_seg_requests.load(Ordering::Relaxed), 1);
+            assert_eq!(inner.metrics.get_seg_chunks.load(Ordering::Relaxed), 2);
+            let now_s = mono_now_ms() as f64 / 1000.0;
+            assert!(inner.breaker.lock().unwrap().window_counts(now_s).1 >= 1);
+            let b = inner.budget.lock().unwrap();
+            assert_eq!(b.inflight_read_bytes, 0);
+            assert_eq!(b.window_bytes(), 0.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn get_segment_404_marks_absent_not_found() {
+        let ns_id = "ns-placeholder";
+        let k1 = offload_key(141);
+        let kid1 = key_id_string(&k1).unwrap();
+        let seg = test_segment_key(ns_id, &k1, 0);
+        let row0 = vec![3u8; 8];
+        let h0 = kvs3_common::xxh3::xxh3_hex(&row0);
+        let entries = vec![seg_entry(&kid1, &seg, 0, &h0, "", "")];
+        let cfg = set_segment_io(base_cfg(), 2, 268_435_456, 4);
+        let (_buf, _recs, inner, comp, _) = run_segment_get(
+            cfg,
+            vec![k1],
+            entries,
+            row0,
+            SegS3Mode::Status(404),
+            200,
+            0,
+            None,
+        )
+        .await;
+        assert_eq!(comp.failures, vec![FAIL_NOT_FOUND]);
+        assert_eq!(
+            inner.presence.read().unwrap().absent_count(mono_now_ms()),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn get_segment_partial_row_xxh3_and_mac_verify() {
+        let ns_id = "ns-placeholder";
+        let mac_secret = b"get-seg-secret";
+        let derived = kvs3_common::xxh3::kv_mac_key_from_secret(mac_secret);
+        // Row 0 corrupt xxh3, row 1 good with valid MAC.
+        {
+            let k1 = offload_key(151);
+            let k2 = offload_key(152);
+            let kid1 = key_id_string(&k1).unwrap();
+            let kid2 = key_id_string(&k2).unwrap();
+            let seg = test_segment_key(ns_id, &k1, 0);
+            let row0: Vec<u8> = (0..8).map(|i| 0x91u8 + i).collect();
+            let row1: Vec<u8> = (0..8).map(|i| 0xA1u8 + i).collect();
+            let h0 = kvs3_common::xxh3::xxh3_hex(&row0);
+            let h1 = kvs3_common::xxh3::xxh3_hex(&row1);
+            let mac1 = kvs3_common::xxh3::kv_mac_hex_with_key(&derived, ns_id, &kid2, &h1);
+            let mut object = row0.clone();
+            object.extend_from_slice(&row1);
+            // Corrupt row0 in the response body while metadata keeps h0.
+            object[0] ^= 0xff;
+            let entries = vec![
+                seg_entry(&kid1, &seg, 0, &h0, "", ""),
+                seg_entry(&kid2, &seg, 8, &h1, &mac1, ""),
+            ];
+            let cfg = set_segment_io(base_cfg(), 2, 268_435_456, 4);
+            let (url, _seen) = spawn_seg_s3(SegS3Mode::Range, object.clone()).await;
+            let mut buf = Vec::new();
+            let (_engine, inner) = setup_get_engine(cfg, url, 2, &mut buf);
+            {
+                let mut c = inner.control.lock().unwrap();
+                c.mac_key = Some(mac_secret.to_vec());
+                c.mac_key_derived = Some(derived);
+            }
+            let hits = attach_segmap_kvcat(&inner, 200, segmap_body(entries), 0).await;
+            let job = make_get_job(&inner, vec![k1, k2]);
+            let comp = get::run_get_job(inner.clone(), job).await;
+            assert_eq!(comp.failures, vec![FAIL_CORRUPT, FAIL_OK]);
+            assert_eq!(comp.ok, vec![false, true]);
+            assert_eq!(comp.bytes, 8);
+            assert_eq!(
+                inner.presence.read().unwrap().absent_count(mono_now_ms()),
+                1
+            );
+            assert_eq!(inner.metrics.verify_fail_count("seg_xxh3"), 1);
+            assert_eq!(inner.metrics.verify_fail_count("seg_mac"), 0);
+            assert_eq!(inner.metrics.zero_copy_objects.load(Ordering::Relaxed), 1);
+            assert_eq!(&buf[8..16], row1.as_slice());
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+        }
+        // Row 0 bad MAC, row 1 good MAC (both xxh3 correct).
+        {
+            let k1 = offload_key(153);
+            let k2 = offload_key(154);
+            let kid1 = key_id_string(&k1).unwrap();
+            let kid2 = key_id_string(&k2).unwrap();
+            let seg = test_segment_key(ns_id, &k1, 0);
+            let row0: Vec<u8> = (0..8).map(|i| 0xB1u8 + i).collect();
+            let row1: Vec<u8> = (0..8).map(|i| 0xC1u8 + i).collect();
+            let h0 = kvs3_common::xxh3::xxh3_hex(&row0);
+            let h1 = kvs3_common::xxh3::xxh3_hex(&row1);
+            let mac0 = "deadbeef".to_string();
+            let mac1 = kvs3_common::xxh3::kv_mac_hex_with_key(&derived, ns_id, &kid2, &h1);
+            let mut object = row0.clone();
+            object.extend_from_slice(&row1);
+            let entries = vec![
+                seg_entry(&kid1, &seg, 0, &h0, &mac0, ""),
+                seg_entry(&kid2, &seg, 8, &h1, &mac1, ""),
+            ];
+            let cfg = set_segment_io(base_cfg(), 2, 268_435_456, 4);
+            let (url, _seen) = spawn_seg_s3(SegS3Mode::Range, object).await;
+            let mut buf = Vec::new();
+            let (_engine, inner) = setup_get_engine(cfg, url, 2, &mut buf);
+            {
+                let mut c = inner.control.lock().unwrap();
+                c.mac_key = Some(mac_secret.to_vec());
+                c.mac_key_derived = Some(derived);
+            }
+            attach_segmap_kvcat(&inner, 200, segmap_body(entries), 0).await;
+            let job = make_get_job(&inner, vec![k1, k2]);
+            let comp = get::run_get_job(inner.clone(), job).await;
+            assert_eq!(comp.failures, vec![FAIL_CORRUPT, FAIL_OK]);
+            assert_eq!(inner.metrics.verify_fail_count("seg_mac"), 1);
+            assert_eq!(
+                inner.presence.read().unwrap().absent_count(mono_now_ms()),
+                1
+            );
+            assert_eq!(&buf[8..16], row1.as_slice());
+        }
+    }
+
+    #[tokio::test]
+    async fn get_segment_temp_durability_uses_temp_bucket() {
+        let ns_id = "ns-placeholder";
+        let k1 = offload_key(161);
+        let kid1 = key_id_string(&k1).unwrap();
+        let seg = test_segment_key(ns_id, &k1, 0);
+        let row0 = vec![0x55u8; 8];
+        let h0 = kvs3_common::xxh3::xxh3_hex(&row0);
+        let entries = vec![seg_entry(&kid1, &seg, 0, &h0, "", "temp")];
+        let mut cfg = set_segment_io(base_cfg(), 2, 268_435_456, 4);
+        cfg["write_policy"]["temp_bucket"] = json!("kv-temp-bucket");
+        let (buf, recs, _inner, comp, _) = run_segment_get(
+            cfg,
+            vec![k1],
+            entries,
+            row0.clone(),
+            SegS3Mode::Range,
+            200,
+            0,
+            None,
+        )
+        .await;
+        assert_eq!(comp.failures, vec![FAIL_OK]);
+        assert_eq!(&buf[0..8], row0.as_slice());
+        assert_eq!(recs.len(), 1);
+        assert!(
+            recs[0]
+                .path
+                .starts_with("/kv-temp-bucket/seg/ns-placeholder/"),
+            "{}",
+            recs[0].path
+        );
+    }
+
+    #[tokio::test]
+    async fn get_segment_segmap_empty_and_legacy_entries_use_legacy_get() {
+        let ns_id = "ns-placeholder";
+        let k1 = offload_key(171);
+        let kid1 = key_id_string(&k1).unwrap();
+        let row0: Vec<u8> = (0..8).map(|i| 0xD1u8 + i).collect();
+        let h0 = kvs3_common::xxh3::xxh3_hex(&row0);
+        // Empty segmap response means legacy fetch_one handles the key.
+        let body0 = Vec::new();
+        let body_seg_empty = vec![json!({"key":kid1,"seg":"","seg_off":0})];
+        for entries_case in [body0, body_seg_empty] {
+            let (s3_url, seen) = spawn_full_http_server({
+                let ns_srv = ns_id.to_string();
+                let kid_srv = kid1.clone();
+                let row_srv = row0.clone();
+                let h_srv = h0.clone();
+                move |req| {
+                    if req.method == "GET" {
+                        FullResp::new(200)
+                            .header("x-amz-meta-kv-ns", ns_srv.clone())
+                            .header("x-amz-meta-kv-key", kid_srv.clone())
+                            .header("x-amz-meta-kv-parent", "-")
+                            .header("x-amz-meta-kv-xxh3", h_srv.clone())
+                            .body(row_srv.clone())
+                    } else {
+                        FullResp::new(404).body(b"{}".to_vec())
+                    }
+                }
+            })
+            .await;
+            let cfg = set_segment_io(base_cfg(), 2, 268_435_456, 4);
+            let mut buf = Vec::new();
+            let (_engine, inner) = setup_get_engine(cfg, s3_url, 1, &mut buf);
+            let hits = attach_segmap_kvcat(&inner, 200, segmap_body(entries_case), 0).await;
+            let job = make_get_job(&inner, vec![k1.clone()]);
+            let comp = get::run_get_job(inner.clone(), job).await;
+            assert_eq!(comp.failures, vec![FAIL_OK]);
+            assert_eq!(&buf[0..8], row0.as_slice());
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+            assert_eq!(inner.metrics.get_seg_requests.load(Ordering::Relaxed), 0);
+            let recs = seen.lock().unwrap().clone();
+            assert_eq!(recs.len(), 1);
+            assert!(
+                recs[0].path.starts_with("/kv-test-bucket/kv/"),
+                "{}",
+                recs[0].path
+            );
+            assert!(!recs[0].headers.contains_key("range"));
+        }
+    }
+
+    #[tokio::test]
+    async fn get_segment_segmap_failure_and_timeout_fail_job_without_s3() {
+        let ns_id = "ns-placeholder";
+        let k1 = offload_key(181);
+        let kid1 = key_id_string(&k1).unwrap();
+        let seg = test_segment_key(ns_id, &k1, 0);
+        let row0 = vec![0x77u8; 8];
+        let h0 = kvs3_common::xxh3::xxh3_hex(&row0);
+        let entries = vec![seg_entry(&kid1, &seg, 0, &h0, "", "")];
+        let cfg = set_segment_io(base_cfg(), 2, 268_435_456, 4);
+        // kvcat HTTP 500 -> whole job FAIL_TRANSIENT, no S3 request.
+        let (_buf, recs, inner, comp, hits) = run_segment_get(
+            cfg.clone(),
+            vec![k1.clone()],
+            entries.clone(),
+            row0.clone(),
+            SegS3Mode::Range,
+            500,
+            0,
+            None,
+        )
+        .await;
+        assert_eq!(comp.failures, vec![FAIL_TRANSIENT]);
+        assert_eq!(comp.ok, vec![false]);
+        assert_eq!(comp.bytes, 0);
+        assert_eq!(comp.release_token, 0);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(inner.metrics.get_seg_map_fail.load(Ordering::Relaxed), 1);
+        assert!(recs.is_empty(), "no S3 GET on segmap failure");
+        assert_eq!(
+            inner.presence.read().unwrap().absent_count(mono_now_ms()),
+            0
+        );
+        // Slow segmap past job deadline -> segmap fail transient.
+        let (_buf2, recs2, inner2, comp2, hits2) = run_segment_get(
+            cfg,
+            vec![k1],
+            entries,
+            row0,
+            SegS3Mode::Range,
+            200,
+            400,
+            Some(100),
+        )
+        .await;
+        assert_eq!(comp2.failures, vec![FAIL_TRANSIENT]);
+        assert_eq!(hits2.load(Ordering::SeqCst), 1);
+        assert_eq!(inner2.metrics.get_seg_map_fail.load(Ordering::Relaxed), 1);
+        assert!(recs2.is_empty());
+    }
+
+    #[tokio::test]
+    async fn get_segment_disabled_and_rdma_mode_skip_segmap() {
+        let ns_id = "ns-placeholder";
+        let k1 = offload_key(191);
+        let kid1 = key_id_string(&k1).unwrap();
+        let row0: Vec<u8> = (0..8).map(|i| 0xE1u8 + i).collect();
+        let h0 = kvs3_common::xxh3::xxh3_hex(&row0);
+        let cases: Vec<(Value, bool)> = vec![
+            (set_segment_io(base_cfg(), 0, 268_435_456, 4), false),
+            (set_segment_io(base_cfg(), 1, 268_435_456, 4), false),
+            (
+                {
+                    let mut c = set_segment_io(base_cfg(), 2, 268_435_456, 4);
+                    c["rdma"] = json!({"mode": "get"});
+                    c
+                },
+                true,
+            ),
+        ];
+        for (cfg, with_rdma) in cases {
+            let (s3_url, seen) = spawn_full_http_server({
+                let ns_srv = ns_id.to_string();
+                let kid_srv = kid1.clone();
+                let row_srv = row0.clone();
+                let h_srv = h0.clone();
+                move |req| {
+                    if req.method == "GET" {
+                        FullResp::new(200)
+                            .header("x-amz-meta-kv-ns", ns_srv.clone())
+                            .header("x-amz-meta-kv-key", kid_srv.clone())
+                            .header("x-amz-meta-kv-parent", "-")
+                            .header("x-amz-meta-kv-xxh3", h_srv.clone())
+                            .body(row_srv.clone())
+                    } else {
+                        FullResp::new(404).body(b"{}".to_vec())
+                    }
+                }
+            })
+            .await;
+            let mut buf = Vec::new();
+            let (_engine, inner) = setup_get_engine(cfg, s3_url, 1, &mut buf);
+            let hits = attach_segmap_kvcat(&inner, 500, "{}".to_string(), 0).await;
+            let job = make_get_job(&inner, vec![k1.clone()]);
+            let comp = get::run_get_job(inner.clone(), job).await;
+            assert_eq!(comp.failures, vec![FAIL_OK]);
+            assert_eq!(hits.load(Ordering::SeqCst), 0, "segmap must not be called");
+            assert_eq!(inner.metrics.get_seg_map_fail.load(Ordering::Relaxed), 0);
+            assert_eq!(&buf[0..8], row0.as_slice());
+            let recs = seen.lock().unwrap().clone();
+            assert_eq!(recs.len(), 1);
+            assert!(
+                recs[0].path.starts_with("/kv-test-bucket/kv/"),
+                "{}",
+                recs[0].path
+            );
+            assert!(!recs[0].headers.contains_key("range"));
+            if with_rdma {
+                assert!(recs[0].headers.contains_key("x-rustfs-nixl-buffer"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn get_segment_fail_fast_stops_later_tasks() {
+        let ns_id = "ns-placeholder";
+        let k1 = offload_key(201);
+        let k2 = offload_key(202);
+        let k3 = offload_key(203);
+        let kid1 = key_id_string(&k1).unwrap();
+        let kid2 = key_id_string(&k2).unwrap();
+        let seg = test_segment_key(ns_id, &k1, 0);
+        let row0 = vec![0x12u8; 8];
+        let row1 = vec![0x34u8; 8];
+        let h0 = kvs3_common::xxh3::xxh3_hex(&row0);
+        let h1 = kvs3_common::xxh3::xxh3_hex(&row1);
+        let mut object = row0.clone();
+        object.extend_from_slice(&row1);
+        let entries = vec![
+            seg_entry(&kid1, &seg, 0, &h0, "", ""),
+            seg_entry(&kid2, &seg, 8, &h1, "", ""),
+        ];
+        let mut cfg = set_segment_io(base_cfg(), 2, 268_435_456, 4);
+        cfg["io"]["max_inflight_reads"] = json!(1);
+        let (s3_url, seen) = spawn_seg_s3(SegS3Mode::Status(500), object).await;
+        let mut buf = Vec::new();
+        let (_engine, inner) = setup_get_engine(cfg, s3_url, 3, &mut buf);
+        attach_segmap_kvcat(&inner, 200, segmap_body(entries), 0).await;
+        let job = make_get_job(&inner, vec![k1, k2, k3]);
+        let comp = get::run_get_job(inner.clone(), job).await;
+        assert_eq!(
+            comp.failures,
+            vec![FAIL_TRANSIENT, FAIL_TRANSIENT, FAIL_CANCELLED]
+        );
+        let recs = seen.lock().unwrap().clone();
+        assert_eq!(recs.len(), 1, "later legacy task must not be dispatched");
+        assert!(recs[0].path.contains("/seg/"), "{}", recs[0].path);
+        let _ = ns_id;
     }
 }

@@ -27,6 +27,7 @@ pub fn router(state: Shared) -> Router {
         .route("/v1/ns/{ns}/claim", post(claim))
         .route("/v1/ns/{ns}/claim/release", post(release_claim))
         .route("/v1/ns/{ns}/publish", post(publish))
+        .route("/v1/ns/{ns}/segmap", post(segmap))
         .route("/v1/ns/{ns}/report", post(report))
         .route("/v1/ns/{ns}/register", post(register))
         .route("/v1/instances/{id}/heartbeat", post(heartbeat))
@@ -199,6 +200,19 @@ async fn publish(
     }
     let (published, skipped) = st.state.publish(&ns, &req.owner, &req.objs, real_now_ms());
     Json(PublishResponse { published, skipped }).into_response()
+}
+
+async fn segmap(
+    State(st): State<Shared>,
+    Path(ns): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<SegMapRequest>,
+) -> Response {
+    if let Err(r) = check_auth(&st, &headers) {
+        return r;
+    }
+    let entries = st.state.segmap(&ns, &req.keys);
+    Json(SegMapResponse { entries }).into_response()
 }
 
 async fn report(
@@ -471,6 +485,96 @@ mod tests {
         let (s, v) = send(&app, "GET", "/v1/ns/ns1/delta?since=0", None, None).await;
         assert_eq!(s, 410);
         assert_eq!(v["error"], "too_far_behind");
+    }
+
+    #[tokio::test]
+    async fn segmap_returns_only_present_segment_entries_in_request_order() {
+        let (app, state) = app(None);
+        let objs = json!([
+            {"key":"k1","len":4,"pos":1,"parent":"-","class":"auto","xxh3":"aa","durability":"temp","seg":"seg/ns1/aa/bb/100-inst-job-0.seg","seg_off":0,"mac":"m1"},
+            {"key":"k2","len":4,"pos":1,"parent":"-","class":"auto","xxh3":"bb"},
+            {"key":"k4","len":8,"pos":1,"parent":"-","class":"auto","xxh3":"cc","seg":"seg/ns1/aa/bb/100-inst-job-0.seg","seg_off":128,"mac":"m4"}
+        ]);
+        let (s, _) = send(
+            &app,
+            "POST",
+            "/v1/ns/ns1/publish",
+            None,
+            Some(json!({"owner":"i","objs":objs})),
+        )
+        .await;
+        assert_eq!(s, 200);
+        let (s, v) = send(
+            &app,
+            "POST",
+            "/v1/ns/ns1/segmap",
+            None,
+            Some(json!({"keys":["k1","missing","k2","k4"]})),
+        )
+        .await;
+        assert_eq!(s, 200);
+        let entries = v["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["key"], "k1");
+        assert_eq!(entries[0]["seg"], "seg/ns1/aa/bb/100-inst-job-0.seg");
+        assert_eq!(entries[0]["seg_off"], 0);
+        assert_eq!(entries[0]["mac"], "m1");
+        assert_eq!(entries[0]["durability"], "temp");
+        assert_eq!(entries[1]["key"], "k4");
+        assert_eq!(entries[1]["seg_off"], 128);
+        // Durable entry serializes empty durability (empty => durable).
+        assert_eq!(entries[1]["durability"], "");
+        // Tombstoned chunk is no longer returned.
+        state
+            .namespaces
+            .write()
+            .unwrap()
+            .get_mut("ns1")
+            .unwrap()
+            .tombstone("k1", 1000);
+        let (s, v) = send(
+            &app,
+            "POST",
+            "/v1/ns/ns1/segmap",
+            None,
+            Some(json!({"keys":["k1","k4"]})),
+        )
+        .await;
+        assert_eq!(s, 200);
+        let entries = v["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["key"], "k4");
+        // Unknown namespace returns an empty entries array.
+        let (s, v) = send(
+            &app,
+            "POST",
+            "/v1/ns/nope/segmap",
+            None,
+            Some(json!({"keys":["k1"]})),
+        )
+        .await;
+        assert_eq!(s, 200);
+        assert_eq!(v["entries"], json!([]));
+        // Auth uses the same data token as claim/report.
+        let (app_t, _) = self::app(Some("secret"));
+        let (s, _) = send(
+            &app_t,
+            "POST",
+            "/v1/ns/ns1/segmap",
+            None,
+            Some(json!({"keys":["k1"]})),
+        )
+        .await;
+        assert_eq!(s, 401);
+        let (s, _) = send(
+            &app_t,
+            "POST",
+            "/v1/ns/ns1/segmap",
+            Some("secret"),
+            Some(json!({"keys":["k1"]})),
+        )
+        .await;
+        assert_eq!(s, 200);
     }
 
     #[tokio::test]

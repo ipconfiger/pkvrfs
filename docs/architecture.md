@@ -98,12 +98,58 @@ orphans are adopted, not deleted). `write_durability_temp` gauge exports whether
 Without `temp_bucket`, temp objects stay in the main bucket and only TTL/grace differ; rollback
 is `durability=durable` and `temp_bucket=null` (temp objects still expire via TTL).
 
-Data layout: one chunk = one row = one S3 object, key
-kv/<ns_id>/<h0h1>/<h2h3>/<hash>-g<group>.kv. Metadata is
-x-amz-meta-kv-* (fmt/ns/key/len/xxh3/pos/parent/writer/class, durability, optional mac).
+**Segment packing (W10; default off):** with `io.segment_max_chunks >= 2` and resolved
+transport `http`, consecutive PUT rows (preserving request order, bounded by
+`segment_max_chunks` and `segment_max_bytes`, default 256 MiB) are copied once on the PUT side
+into one segment object; single-row groups stay on the legacy per-key PUT path. The segment key is
+`seg/{ns}/{h0h1}/{h2h3}/{ms}-{inst16}-{job_id}-{n}.seg` (uniquely parseable by
+`parse_segment_object_key`), the bucket follows `write_policy.durability`/temp_bucket routing,
+and the PUT carries `kv-seg/kv-ns/kv-writer/kv-row/kv-chunks/kv-durability` headers (signed as
+`x-amz-meta-*`). Each row publishes `ObjMeta{seg, seg_off, xxh3, mac, durability}` where
+`seg_off` is the row offset, `xxh3` is the row digest and `mac` is
+`kv_mac_hex_with_key(mac_key, ns, kid, xxh3)` when a MAC key is configured. Segment PUT uses
+401/403 credential reload and 503 retry; any non-200/timeout/error falls back to the existing
+per-key HTTP PUT path for every key in the group (after releasing the segment permit), so a
+successful segment is never rewritten (`put_seg_fallbacks` counts groups; a lost response or
+timeout can leave an orphan segment object that reconcile cleans after 1 hour). Segment PUT never
+uses RDMA (direct or multipart). Advisory claim mode that later discards publishes can likewise
+leave orphan segments for reconcile.
+
+On GET, segment mode performs one batched kvcat `POST /v1/ns/{ns}/segmap` lookup before legacy
+scheduling. A lookup failure/timeout fails the whole job as `FAIL_TRANSIENT` without any S3
+request (`get_seg_map_fail`); there is no legacy fallback. Only Present chunks with a non-empty
+`seg` become segment rows; all other valid keys still use the legacy `fetch_one` path. Rows are
+grouped by `seg`, sorted by `seg_off`, validated (alignment to row_bytes, no duplicates/overlap,
+u64 range), and split into spans when the gap exceeds `segment_gap_max_rows` or is not row
+aligned; each span issues one HTTP `Range: bytes=start-end` request through the engine's
+existing S3 client/connection pool and budget while holding one `get_sem` permit. Range 206
+validates Content-Range/Length; a server that ignores Range with 200 is streamed from offset 0
+while skipping gaps with a fixed buffer (`get_seg_range_ignored`, bandwidth amplification on that
+span). The S3 range primitive streams each row directly into its own vLLM slot via
+`RangeRowTarget` and computes per-row xxh3; there is no whole-span user-space buffer and
+`zero_copy_objects/zero_copy_bytes` are counted per row. Each row is verified against
+`entry.xxh3` and the optional `entry.mac` (computed with the live namespace and canonical kid);
+a corrupt row is marked absent/corrupt (`verify_fail("seg_xxh3"|"seg_mac")`, `FAIL_CORRUPT`)
+without blocking other rows in the same span, while 404 marks absent not-found and 416/5xx/timeout
+are `FAIL_TRANSIENT` without absent/cooldown. Legacy single-key tasks and span tasks share the
+existing bounded FuturesUnordered window and R2-35 fail-fast ordering (first non-OK stops
+dispatching new tasks); segment tasks use plain HTTP only, so RDMA modes and `segment_max_chunks<2`
+keep the unchanged legacy path. Budget reserves the span range length (q_max is raised to at least
+the span size) and settles only the successful row bytes on `finish_success`, releasing inflight
+bytes on error/cancel. kvcat tracks segment object refcounts from published `ObjMeta.seg` (GC
+keeps a segment while any chunk references it, deletes it when the last chunk is collected, and
+reconcile removes orphan segment objects older than 1 hour); `mocks3` supports Range 206/416 for
+tier-1 testing.
+
+Data layout: legacy one chunk = one row = one S3 object, key
+kv/<ns_id>/<h0h1>/<h2h3>/<hash>-g<group>.kv; segment mode packs multiple rows per
+seg/<ns_id>/<h0h1>/<h2h3>/<ms>-<inst16>-<job_id>-<n>.seg object as above. Legacy metadata is
+x-amz-meta-kv-* (fmt/ns/key/len/xxh3/pos/parent/writer/class, durability, optional mac); segment
+metadata is carried per chunk in `ObjMeta` (`seg/seg_off/mac`) served through kvcat segmap.
 Object size = tokens_per_chunk * KV bytes/token: measured Qwen1.5B test config uses
 64-token chunks * 28,672 B/token = 1,835,008 B; deployed large-model templates use ~16–20 MiB
 rows (for example 70B: 64 tokens * 327,680 B/token ≈ 20 MiB).
 
-Read succeeds only if status 200, fixed Content-Length == row_bytes (non-chunked), ns/key/parent
-match and body xxh3 matches. Bytes are written to the slot only after all checks pass.
+Read succeeds only if status 200 (legacy) or 206/200 range with per-row verification (segment),
+fixed Content-Length == row_bytes (non-chunked), ns/key/parent or segmap xxh3/mac checks match
+and body xxh3 matches. Bytes are written to the slot only after all checks pass.

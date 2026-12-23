@@ -51,6 +51,9 @@ fn profile_state(n: usize, total_bytes: Option<u64>) -> KvcatState {
                     hits: 0,
                     state: ObjState::Present,
                     durability: Durability::Durable,
+                    seg: String::new(),
+                    seg_off: 0,
+                    mac: String::new(),
                 },
             );
         }
@@ -190,6 +193,9 @@ async fn profile_persist_state_streaming() {
                     hits: 0,
                     state: ObjState::Present,
                     durability: Durability::Durable,
+                    seg: String::new(),
+                    seg_off: 0,
+                    mac: String::new(),
                 },
             );
         }

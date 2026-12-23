@@ -54,3 +54,32 @@ def test_prefetch_and_rdma_degrade_metrics():
     gauge_names = {d.name for d in defs if d.type == "gauge"}
     assert not (set(new) & counter_bases)
     assert not (gauge_names & counter_bases)
+
+
+def test_segment_metrics_are_unique_gauges():
+    defs = build_metric_definitions()
+    names = [d.name for d in defs]
+    assert len(names) == len(set(names))
+    by_name = {d.name: d for d in defs}
+    segment = [
+        "put_seg_objects",
+        "put_seg_chunks",
+        "put_seg_fallbacks",
+        "get_seg_requests",
+        "get_seg_chunks",
+        "get_seg_range_ignored",
+        "get_seg_map_fail",
+    ]
+    for name in segment:
+        assert name in by_name
+        assert by_name[name].type == "gauge"
+        assert by_name[name].labels == ()
+        assert by_name[name].help
+    counter_bases = {
+        d.name[:-len("_total")]
+        for d in defs
+        if d.type == "counter" and d.name.endswith("_total")
+    }
+    gauge_names = {d.name for d in defs if d.type == "gauge"}
+    assert not (set(segment) & counter_bases)
+    assert not (gauge_names & counter_bases)

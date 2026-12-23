@@ -14,7 +14,7 @@ use tokio::sync::Mutex;
 use super::sigv4::{self, build_query, Credentials};
 use super::{
     DeleteResult, GetIntoOutcome, GetObject, GetSpec, IntoResponse, ListEntry, ListResult,
-    ObjectStore, PutObjectResult, RdmaHeaders, StoreError,
+    ObjectStore, PutObjectResult, RangeIntoResult, RangeRowTarget, RdmaHeaders, StoreError,
 };
 use crate::xxh3::kv_mac_hex_with_key_into;
 use xxhash_rust::xxh3::Xxh3;
@@ -43,6 +43,8 @@ pub enum HttpError {
     VerifyHeader(String),
     #[error("http parse error: {0}")]
     Parse(String),
+    #[error("unexpected http status: {0}")]
+    HttpStatus(u16),
     #[error("timeout: {0}")]
     Timeout(String),
 }
@@ -380,6 +382,63 @@ impl HttpClient {
                     dst,
                     self.config.read_timeout,
                     rdma_requested,
+                )
+                .await
+            }
+            .await;
+            match attempt_res {
+                Ok((resp, can_pool)) => {
+                    if can_pool {
+                        self.return_pooled(authority, stream).await;
+                    }
+                    return Ok(resp);
+                }
+                Err(e) => {
+                    if from_pool && attempt == 0 && retryable_stale_error(&e) {
+                        force_fresh = true;
+                        last_err = Some(e);
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| HttpError::Io("request failed".into())))
+    }
+
+    /// GET a byte range and stream the response directly into caller row
+    /// buffers. Accepts 206 Partial Content (validated against the requested
+    /// range and Content-Range) or 200 OK from servers that ignore Range (the
+    /// client skips from offset 0). Gaps between rows are discarded through a
+    /// fixed small stack buffer; no full-range allocation is performed.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn request_range_parts(
+        &self,
+        method: &str,
+        authority: &str,
+        path: &str,
+        query: &str,
+        headers: &BTreeMap<String, String>,
+        start: u64,
+        end: u64,
+        rows: &mut [RangeRowTarget<'_>],
+    ) -> Result<RangeIntoResult, HttpError> {
+        let head = build_head(method, path, query, authority, headers, None);
+        let mut last_err: Option<HttpError> = None;
+        let mut force_fresh = false;
+        for attempt in 0..2 {
+            let (mut stream, from_pool) = self.acquire(authority, force_fresh).await?;
+            let attempt_res: Result<(RangeIntoResult, bool), HttpError> = async {
+                self.write_request(&mut stream, &head, None).await?;
+                let head_read = read_head(&mut stream, self.config.read_timeout).await?;
+                let rows_ref: &mut [RangeRowTarget<'_>] = &mut *rows;
+                perform_range(
+                    &mut stream,
+                    head_read,
+                    start,
+                    end,
+                    rows_ref,
+                    self.config.read_timeout,
                 )
                 .await
             }
@@ -944,6 +1003,203 @@ async fn perform_into(
     }
 }
 
+struct RangeBody<'a> {
+    stream: &'a mut TcpStream,
+    prefix: &'a [u8],
+    prefix_pos: usize,
+    remaining: usize,
+    expected: usize,
+    got: usize,
+    timeout: Duration,
+}
+
+impl<'a> RangeBody<'a> {
+    async fn read_into(&mut self, dst: &mut [u8]) -> Result<(), HttpError> {
+        let mut w = 0usize;
+        while w < dst.len() {
+            if self.prefix_pos < self.prefix.len() {
+                let avail = self.prefix.len() - self.prefix_pos;
+                let take = avail.min(dst.len() - w);
+                dst[w..w + take]
+                    .copy_from_slice(&self.prefix[self.prefix_pos..self.prefix_pos + take]);
+                self.prefix_pos += take;
+                w += take;
+                self.got += take;
+                self.remaining = self.remaining.saturating_sub(take);
+                continue;
+            }
+            if self.remaining == 0 {
+                return Err(HttpError::ShortBody {
+                    expected: self.expected,
+                    got: self.got,
+                });
+            }
+            let want = (dst.len() - w).min(self.remaining);
+            let n = read_timeout(self.stream, &mut dst[w..w + want], self.timeout).await?;
+            if n == 0 {
+                return Err(HttpError::ShortBody {
+                    expected: self.expected,
+                    got: self.got,
+                });
+            }
+            w += n;
+            self.got += n;
+            self.remaining -= n;
+        }
+        Ok(())
+    }
+
+    async fn discard(&mut self, mut n: usize) -> Result<(), HttpError> {
+        let mut tmp = [0u8; 8192];
+        while n > 0 {
+            let take = n.min(tmp.len());
+            self.read_into(&mut tmp[..take]).await?;
+            n -= take;
+        }
+        Ok(())
+    }
+}
+
+fn parse_content_range(v: &str) -> Option<(u64, u64, Option<u64>)> {
+    let rest = v.trim().strip_prefix("bytes ")?;
+    let (range, total) = rest.split_once('/')?;
+    let total_t = total.trim();
+    let total = if total_t == "*" {
+        None
+    } else {
+        Some(total_t.parse::<u64>().ok()?)
+    };
+    let (a, b) = range.trim().split_once('-')?;
+    let a = a.trim().parse::<u64>().ok()?;
+    let b = b.trim().parse::<u64>().ok()?;
+    Some((a, b, total))
+}
+
+async fn perform_range(
+    stream: &mut TcpStream,
+    head: HeadRead,
+    req_start: u64,
+    req_end: u64,
+    rows: &mut [RangeRowTarget<'_>],
+    timeout: Duration,
+) -> Result<(RangeIntoResult, bool), HttpError> {
+    let HeadRead {
+        buf,
+        header_len,
+        body_start,
+    } = head;
+    let (status, close, content_length, content_range) = {
+        let mut header_storage = [httparse::EMPTY_HEADER; 128];
+        let mut parsed = httparse::Response::new(&mut header_storage);
+        let status = match parsed.parse(&buf[..header_len]) {
+            Ok(httparse::Status::Complete(_)) => parsed.code.unwrap_or(0),
+            Ok(httparse::Status::Partial) => {
+                return Err(HttpError::Parse("partial response".into()))
+            }
+            Err(e) => return Err(HttpError::Parse(e.to_string())),
+        };
+        let raw = parsed.headers;
+        if let Some(te) = raw_header_value(raw, "transfer-encoding") {
+            if contains_ascii_ci(te, b"chunked") {
+                return Err(HttpError::Chunked);
+            }
+        }
+        let close = headers_request_close(raw);
+        let content_length =
+            raw_header_str(raw, "content-length").and_then(|v| v.parse::<usize>().ok());
+        let content_range = raw_header_str(raw, "content-range").map(|s| s.trim().to_string());
+        (status, close, content_length, content_range)
+    };
+    if status != 200 && status != 206 {
+        return Err(HttpError::HttpStatus(status));
+    }
+    let Some(cl) = content_length else {
+        return Err(HttpError::MissingContentLength);
+    };
+    let (range_ignored, stream_origin) = if status == 206 {
+        let cr = content_range.ok_or_else(|| HttpError::VerifyHeader("content-range".into()))?;
+        let (cs, ce, total) = parse_content_range(&cr)
+            .ok_or_else(|| HttpError::VerifyHeader("content-range".into()))?;
+        let total = total.ok_or_else(|| HttpError::VerifyHeader("content-range".into()))?;
+        if cs != req_start || ce != req_end || total <= req_end {
+            return Err(HttpError::VerifyHeader("content-range".into()));
+        }
+        let want = req_end
+            .checked_sub(req_start)
+            .and_then(|d| d.checked_add(1))
+            .ok_or_else(|| HttpError::Parse("range length overflow".into()))?;
+        if cl as u64 != want {
+            return Err(HttpError::LengthMismatch {
+                expected: want as usize,
+                got: cl,
+            });
+        }
+        (false, req_start)
+    } else {
+        // 200 OK: server ignored Range and returned the full object from 0.
+        for row in rows.iter() {
+            let len = row.dst.len() as u64;
+            let row_end = row
+                .abs_off
+                .checked_add(len)
+                .ok_or_else(|| HttpError::Parse("row offset overflow".into()))?;
+            if row_end > cl as u64 {
+                return Err(HttpError::LengthMismatch {
+                    expected: row_end as usize,
+                    got: cl,
+                });
+            }
+        }
+        (true, 0u64)
+    };
+    let body_prefix_raw = &buf[body_start..];
+    let extra_bytes = body_prefix_raw.len() > cl;
+    let usable_prefix = &body_prefix_raw[..body_prefix_raw.len().min(cl)];
+    let mut reader = RangeBody {
+        stream,
+        prefix: usable_prefix,
+        prefix_pos: 0,
+        remaining: cl,
+        expected: cl,
+        got: 0,
+        timeout,
+    };
+    let mut row_xxh3 = Vec::with_capacity(rows.len());
+    let mut row_bytes = Vec::with_capacity(rows.len());
+    let mut pos = stream_origin;
+    for row in rows.iter_mut() {
+        let len = row.dst.len() as u64;
+        if row.abs_off < pos {
+            return Err(HttpError::Parse("overlapping range rows".into()));
+        }
+        let gap = row.abs_off - pos;
+        if gap > 0 {
+            let gap =
+                usize::try_from(gap).map_err(|_| HttpError::Parse("range gap too large".into()))?;
+            reader.discard(gap).await?;
+        }
+        reader.read_into(row.dst).await?;
+        row_bytes.push(row.dst.len());
+        row_xxh3.push(format!("{:016x}", xxhash_rust::xxh3::xxh3_64(row.dst)));
+        pos = row.abs_off + len;
+    }
+    if reader.remaining > 0 {
+        let rest = reader.remaining;
+        reader.discard(rest).await?;
+    }
+    let can_pool = !close && !extra_bytes;
+    Ok((
+        RangeIntoResult {
+            status,
+            bytes_read: cl as u64,
+            row_xxh3,
+            row_bytes,
+            range_ignored,
+        },
+        can_pool,
+    ))
+}
+
 pub fn parse_url(url: &str) -> Result<(String, String, String), HttpError> {
     let rest = if let Some(r) = url.strip_prefix("http://") {
         r
@@ -1169,6 +1425,10 @@ fn http_err_to_store(e: HttpError) -> StoreError {
         HttpError::VerifyHeader(r) => StoreError::VerifyHeader(r),
         HttpError::Parse(s) => StoreError::Parse(s),
         HttpError::Timeout(s) => StoreError::Timeout(s),
+        HttpError::HttpStatus(status) => StoreError::Status {
+            status,
+            code: String::new(),
+        },
         other => StoreError::Http(other.to_string()),
     }
 }
@@ -1488,6 +1748,98 @@ impl S3Store {
             rdma_attempted: rdma.is_some(),
             rdma_fallback: false,
         })
+    }
+
+    /// Ranged GET streaming into multiple caller row buffers. Sends
+    /// `Range: bytes={start}-{end}` (signed with SigV4) and accepts either
+    /// 206 Partial Content (validated against Content-Range) or 200 OK from a
+    /// server that ignores Range (client streams/skips from offset 0 and sets
+    /// `range_ignored`). Rows must be sorted, non-overlapping and inside
+    /// [start, end]; gaps are discarded with a fixed small buffer. Returns
+    /// per-row xxh3 digests for engine-side verification. The timeout bounds
+    /// each endpoint attempt.
+    pub async fn get_range_into(
+        &self,
+        bucket: &str,
+        key: &str,
+        start: u64,
+        end: u64,
+        mut rows: Vec<RangeRowTarget<'_>>,
+        timeout: Duration,
+    ) -> Result<RangeIntoResult, StoreError> {
+        if rows.is_empty() {
+            return Err(StoreError::Http(
+                "range get requires at least one row".into(),
+            ));
+        }
+        if start > end {
+            return Err(StoreError::Http(format!("invalid range {start}-{end}")));
+        }
+        let range_end_excl = end
+            .checked_add(1)
+            .ok_or_else(|| StoreError::Http("range end overflow".into()))?;
+        let mut prev_end = start;
+        for (i, row) in rows.iter().enumerate() {
+            let len = row.dst.len() as u64;
+            let row_end = row
+                .abs_off
+                .checked_add(len)
+                .ok_or_else(|| StoreError::Http("row offset overflow".into()))?;
+            if row.abs_off < start || row_end > range_end_excl {
+                return Err(StoreError::Http(format!(
+                    "row {i} [{}, {}) outside range [{start}, {range_end_excl})",
+                    row.abs_off, row_end
+                )));
+            }
+            if row.abs_off < prev_end {
+                return Err(StoreError::Http(format!(
+                    "range rows overlap or are unsorted at row {i}"
+                )));
+            }
+            prev_end = row_end;
+        }
+        let raw_path = format!("/{bucket}/{key}");
+        let encoded = sigv4::canonical_uri(&raw_path);
+        let attempts = self.endpoints.len();
+        if attempts == 0 {
+            return Err(StoreError::Http("no endpoint".into()));
+        }
+        let total = match self.request_timeout {
+            Some(t) => t.min(timeout),
+            None => timeout,
+        };
+        let total = if total.is_zero() {
+            Duration::from_millis(1)
+        } else {
+            total
+        };
+        let mut last_err: Option<StoreError> = None;
+        for _ in 0..attempts {
+            let endpoint = self.endpoint().to_string();
+            let authority = endpoint.strip_prefix("http://").unwrap_or(&endpoint);
+            let mut extra = BTreeMap::new();
+            extra.insert("range".to_string(), format!("bytes={start}-{end}"));
+            let headers = self.signed_headers("GET", &raw_path, "", &endpoint, extra);
+            let fut = self.client.request_range_parts(
+                "GET",
+                authority,
+                &encoded,
+                "",
+                &headers,
+                start,
+                end,
+                rows.as_mut_slice(),
+            );
+            let res = match tokio::time::timeout(total, fut).await {
+                Ok(Ok(r)) => return Ok(r),
+                Ok(Err(e)) => http_err_to_store(e),
+                Err(_) => {
+                    StoreError::Timeout(format!("range get timeout after {}ms", total.as_millis()))
+                }
+            };
+            last_err = Some(res);
+        }
+        Err(last_err.unwrap_or_else(|| StoreError::Http("no endpoint".into())))
     }
 
     /// Initiate an S3 Multipart Upload: POST `/{bucket}/{key}?uploads=`
@@ -3287,5 +3639,364 @@ mod tests {
             .abort_multipart("b", "k", "u")
             .await
             .is_err());
+    }
+
+    fn range_store(url: String) -> S3Store {
+        S3Store::with_http_config(
+            vec![url],
+            "b",
+            "us-east-1",
+            creds(),
+            HttpConfig {
+                read_timeout: Duration::from_secs(2),
+                ..HttpConfig::default()
+            },
+        )
+    }
+
+    fn resp_206(start: u64, end: u64, total: u64, body: &[u8]) -> Vec<u8> {
+        let mut v = format!(
+            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{total}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        v.extend_from_slice(body);
+        v
+    }
+
+    fn resp_200(body: &[u8]) -> Vec<u8> {
+        let mut v =
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+        v.extend_from_slice(body);
+        v
+    }
+
+    async fn one_shot_server(resp: Vec<u8>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream.write_all(&resp).await;
+                drop(stream);
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    fn hex_xxh3(data: &[u8]) -> String {
+        format!("{:016x}", xxhash_rust::xxh3::xxh3_64(data))
+    }
+
+    #[tokio::test]
+    async fn range_206_streams_rows_gaps_signs_range_and_reuses_connection() {
+        let body = b"23456789ABCD";
+        let (url, seen) =
+            spawn_capture_server(vec![resp_206(2, 13, 16, body), resp_206(2, 13, 16, body)]).await;
+        let store = range_store(url);
+        for _ in 0..2 {
+            let mut b0 = [0u8; 4];
+            let mut b1 = [0u8; 4];
+            let rows = vec![
+                RangeRowTarget {
+                    abs_off: 2,
+                    dst: &mut b0,
+                },
+                RangeRowTarget {
+                    abs_off: 8,
+                    dst: &mut b1,
+                },
+            ];
+            let r = store
+                .get_range_into(
+                    "b",
+                    "seg/n/aa/bb/100-inst-job-0.seg",
+                    2,
+                    13,
+                    rows,
+                    Duration::from_secs(2),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r.status, 206);
+            assert_eq!(r.bytes_read, 12);
+            assert!(!r.range_ignored);
+            assert_eq!(r.row_bytes, vec![4, 4]);
+            assert_eq!(r.row_xxh3, vec![hex_xxh3(b"2345"), hex_xxh3(b"89AB")]);
+        }
+        // Both requests reused the single kept-alive connection and signed Range.
+        let captured = seen.lock().await.clone();
+        assert_eq!(captured.len(), 2);
+        let (method, path, query, headers, _body) = split_request(&captured[0]);
+        assert_eq!(method, "GET");
+        assert_eq!(path, "/b/seg/n/aa/bb/100-inst-job-0.seg");
+        assert!(query.is_empty());
+        assert_eq!(headers.get("range").map(String::as_str), Some("bytes=2-13"));
+        let parsed = sigv4::verify_request(
+            &method,
+            &path,
+            &query,
+            &headers,
+            &[],
+            &creds(),
+            "us-east-1",
+            sigv4::epoch_now(),
+            300,
+        )
+        .expect("range request signature");
+        assert!(parsed.signed_headers.iter().any(|h| h == "range"));
+    }
+
+    #[tokio::test]
+    async fn range_200_ignored_skips_from_zero_and_large_gap() {
+        let full = b"0123456789";
+        let (url, _seen) = spawn_capture_server(vec![resp_200(full)]).await;
+        let store = range_store(url);
+        let mut a = [0u8; 2];
+        let mut b = [0u8; 1];
+        let rows = vec![
+            RangeRowTarget {
+                abs_off: 4,
+                dst: &mut a,
+            },
+            RangeRowTarget {
+                abs_off: 7,
+                dst: &mut b,
+            },
+        ];
+        let r = store
+            .get_range_into("b", "seg/k", 4, 7, rows, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(r.status, 200);
+        assert!(r.range_ignored);
+        assert_eq!(r.bytes_read, 10);
+        assert_eq!(r.row_bytes, vec![2, 1]);
+        assert_eq!(r.row_xxh3, vec![hex_xxh3(b"45"), hex_xxh3(b"7")]);
+        // Large object/gap: discard uses a fixed buffer, row near the end is
+        // still written and hashed correctly.
+        let big: Vec<u8> = (0..200_000usize).map(|i| (i % 251) as u8).collect();
+        let (url2, _seen2) = spawn_capture_server(vec![resp_200(&big)]).await;
+        let store2 = range_store(url2);
+        let mut dst = [0u8; 100];
+        let rows = vec![RangeRowTarget {
+            abs_off: 199_900,
+            dst: &mut dst,
+        }];
+        let r2 = store2
+            .get_range_into("b", "seg/big", 0, 199_999, rows, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(r2.range_ignored);
+        assert_eq!(r2.bytes_read, 200_000);
+        assert_eq!(&dst[..], &big[199_900..200_000]);
+        assert_eq!(r2.row_xxh3, vec![hex_xxh3(&big[199_900..200_000])]);
+    }
+
+    #[tokio::test]
+    async fn range_errors_416_mismatch_short_timeout_and_input_validation() {
+        async fn run(
+            resp: Vec<u8>,
+            start: u64,
+            end: u64,
+            row_off: u64,
+            row_len: usize,
+            timeout: Duration,
+        ) -> Result<RangeIntoResult, StoreError> {
+            let url = one_shot_server(resp).await;
+            let store = range_store(url);
+            let mut buf = vec![0u8; row_len];
+            let rows = vec![RangeRowTarget {
+                abs_off: row_off,
+                dst: &mut buf,
+            }];
+            store
+                .get_range_into("b", "k", start, end, rows, timeout)
+                .await
+        }
+        // Content-Range start/length mismatch.
+        let body = b"23456789ABCD";
+        let err = run(
+            resp_206(0, 11, 16, body),
+            2,
+            13,
+            2,
+            4,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, StoreError::VerifyHeader(_)), "{err:?}");
+        // Content-Range total too small.
+        let err = run(
+            resp_206(2, 13, 10, body),
+            2,
+            13,
+            2,
+            4,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, StoreError::VerifyHeader(_)), "{err:?}");
+        // Content-Length does not match the requested range length.
+        let bad_len =
+            b"HTTP/1.1 206 Partial Content\r\nContent-Length: 11\r\nContent-Range: bytes 2-13/16\r\n\r\n23456789ABC"
+                .to_vec();
+        let err = run(bad_len, 2, 13, 2, 4, Duration::from_secs(2))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                StoreError::LengthMismatch {
+                    expected: 12,
+                    got: 11
+                }
+            ),
+            "{err:?}"
+        );
+        // Missing Content-Range on 206.
+        let mut no_cr = b"HTTP/1.1 206 Partial Content\r\nContent-Length: 12\r\n\r\n".to_vec();
+        no_cr.extend_from_slice(body);
+        let err = run(no_cr, 2, 13, 2, 4, Duration::from_secs(2))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StoreError::VerifyHeader(_)), "{err:?}");
+        // 416 -> StoreError::Status.
+        let resp = b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\n\r\n".to_vec();
+        let err = run(resp, 2, 13, 2, 4, Duration::from_secs(2))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, StoreError::Status { status: 416, .. }),
+            "{err:?}"
+        );
+        // Short body: declared 12 bytes, only 5 delivered before close.
+        let mut short = b"HTTP/1.1 206 Partial Content\r\nContent-Length: 12\r\nContent-Range: bytes 2-13/16\r\n\r\n".to_vec();
+        short.extend_from_slice(b"23456");
+        let err = run(short, 2, 13, 2, 4, Duration::from_secs(2))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, StoreError::ShortBody { expected: 12, .. }),
+            "{err:?}"
+        );
+        // 200 ignored but row extends past the returned body.
+        let err = run(resp_200(b"0123"), 0, 9, 2, 4, Duration::from_secs(2))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StoreError::LengthMismatch { .. }), "{err:?}");
+        // Timeout: server accepts and never replies.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        });
+        let store = range_store(format!("http://{addr}"));
+        let mut b = [0u8; 4];
+        let rows = vec![RangeRowTarget {
+            abs_off: 2,
+            dst: &mut b,
+        }];
+        let err = store
+            .get_range_into("b", "k", 2, 13, rows, Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StoreError::Timeout(_)), "{err:?}");
+        // Input validation errors happen before any network I/O.
+        let store = range_store("http://127.0.0.1:1".into());
+        let err = store
+            .get_range_into("b", "k", 0, 3, Vec::new(), Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StoreError::Http(_)), "{err:?}");
+        let mut b0 = [0u8; 4];
+        let rows = vec![RangeRowTarget {
+            abs_off: 0,
+            dst: &mut b0,
+        }];
+        let err = store
+            .get_range_into("b", "k", 5, 3, rows, Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StoreError::Http(_)), "{err:?}");
+        let mut b0 = [0u8; 4];
+        let rows = vec![RangeRowTarget {
+            abs_off: 2,
+            dst: &mut b0,
+        }];
+        let err = store
+            .get_range_into("b", "k", 0, 3, rows, Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StoreError::Http(_)), "{err:?}");
+        let mut b0 = [0u8; 4];
+        let mut b1 = [0u8; 4];
+        let rows = vec![
+            RangeRowTarget {
+                abs_off: 3,
+                dst: &mut b0,
+            },
+            RangeRowTarget {
+                abs_off: 4,
+                dst: &mut b1,
+            },
+        ];
+        let err = store
+            .get_range_into("b", "k", 0, 9, rows, Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StoreError::Http(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn range_stale_pooled_connection_retries_fresh() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let c2 = count.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let n = c2.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf).await;
+                    let resp = resp_206(2, 9, 16, b"23456789");
+                    let _ = stream.write_all(&resp).await;
+                    if n == 0 {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                });
+            }
+        });
+        let store = range_store(format!("http://{addr}"));
+        async fn call(store: &S3Store) {
+            let mut b = [0u8; 4];
+            let rows = vec![RangeRowTarget {
+                abs_off: 2,
+                dst: &mut b,
+            }];
+            let r = store
+                .get_range_into("b", "k", 2, 9, rows, Duration::from_secs(2))
+                .await
+                .unwrap();
+            assert_eq!(r.row_bytes, vec![4]);
+            assert_eq!(r.row_xxh3, vec![hex_xxh3(b"2345")]);
+        }
+        call(&store).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        call(&store).await;
+        assert_eq!(count.load(Ordering::SeqCst), 2);
     }
 }

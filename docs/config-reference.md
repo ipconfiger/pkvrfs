@@ -117,6 +117,13 @@
 | put_timeout_ms | 20000 | [100, 120000] |
 | link_bytes_per_s | 11500000000 | >= 1；链路有效容量 C；kvcat 不可达时 B_share 回退为 C/fleet_size；heartbeat 将其作为 read_demand 上报参与 max-min |
 | fleet_size | 1 | >= 1；单实例也可以配置为实际 fleet 规模；影响 C/N 回退与并发上限 |
+| segment_max_chunks | 0 | >= 0；0/1 关闭 segment 打包（默认），>= 2 启用（仅 resolved transport mode = http 时生效；get/rdma 保持 legacy 单行对象） |
+| segment_max_bytes | 268435456 | >= 0；单个 segment 对象最大字节数（默认 256 MiB；0 由引擎规范化为 256 MiB） |
+| segment_gap_max_rows | 4 | >= 0；ranged GET 允许跨过的空洞行数上限；0 表示仅相邻连续行合并为一个 range |
+
+Segment 打包（默认关闭）：开启条件为 `segment_max_chunks >= 2` 且 `rdma.resolved_mode == http`。PUT 将连续（按原顺序）的最多 `segment_max_chunks` 行且总字节 <= `segment_max_bytes` 打包为一个对象，单行组仍走 legacy 逐 key PUT；segment 对象 key 形如 `seg/{ns}/{h0h1}/{h2h3}/{ms}-{inst16}-{job_id}-{n}.seg`，请求头携带 `kv-seg/kv-ns/kv-writer/kv-row/kv-chunks/kv-durability`，逐行发布 `ObjMeta{seg, seg_off, mac, xxh3, durability}`；segment PUT 非 200/超时/错误时回退逐 key legacy PUT（不重复写成功对象；响应丢失可能留下孤儿 seg，由 kvcat reconcile 在创建时间 >1h 后清理）。GET 在调度前批量调用 kvcat `POST /v1/ns/{ns}/segmap`；命中 Present 且 `seg` 非空的 chunk 按 `seg` 分组、按 `seg_off` 升序合并为 span（空洞 <= `segment_gap_max_rows` 且整除 `row_bytes` 才合并），每个 span 发一个 HTTP `Range: bytes=start-end` 请求；仅接受 206 或 200（服务器忽略 Range 时从 0 流式跳过，计入 `get_seg_range_ignored`，会读取整段对象，带宽放大）；数据按行流式写入目标 slot，无整段用户态 buffer，逐行校验 `xxh3` 与 MAC，`zero_copy_*` 按行计数；segment 路径纯 HTTP，不使用 RDMA。kvcat segmap 不可用/超时会使整个 GET job 返回 `FAIL_TRANSIENT`（`get_seg_map_fail`），不会回退 legacy。GC 按 segment key refcount 管理对象（多个 chunk 共享同一 seg 对象），孤儿 seg 在 reconcile 中按创建时间超过 1 小时清理。混跑注意：kvcat 必须先升级提供 segmap；所有读写引擎都升级后再启用 segment，旧引擎读 segment 数据会按 legacy key 查到 404 并可能误标 absent，旧 kvcat 无 segmap 路由会让新引擎 GET 整 job FAIL_TRANSIENT；滚动升级期间保持 `segment_max_chunks=0`。
+
+Segment 相关 `stats_map` 指标（Python metrics 均定义为 gauge）：`put_seg_objects`、`put_seg_chunks`、`put_seg_fallbacks`、`get_seg_requests`、`get_seg_chunks`、`get_seg_range_ignored`、`get_seg_map_fail`。
 
 ### 2.5 breaker
 
@@ -355,7 +362,7 @@ kvcat HTTP 接口（实现参考 crates/kvs3-kvcat/src/api.rs；healthz/metrics 
 - GET /metrics
 - GET /v1/ns/<ns_id>/snapshot（data token）
 - GET /v1/ns/<ns_id>/delta（data token）
-- POST /v1/ns/<ns_id>/{register,claim,claim/release,publish,report}（data token）
+- POST /v1/ns/<ns_id>/{register,claim,claim/release,publish,segmap,report}（data token）
 - POST /v1/instances/<id>/heartbeat（data token）
 - GET /v1/epoch（data token）
 - POST /v1/admin/instances/<id>/flags（admin token；read_enabled/write_enabled）

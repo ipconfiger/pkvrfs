@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use kvs3_common::key::{key_id, parse_object_key};
+use kvs3_common::key::{key_id, parse_object_key, parse_segment_object_key, seg_prefix};
 use kvs3_common::proto::ObjMeta;
 use kvs3_common::s3::GetObject;
 
@@ -14,6 +14,10 @@ pub struct ReconcileReport {
     pub adopted: u64,
     pub isolated: u64,
     pub deleted: u64,
+    /// Segment objects scanned during the orphan-segment sweep.
+    pub seg_scanned: u64,
+    /// Unreferenced segment objects older than the 1h grace deleted.
+    pub seg_deleted: u64,
 }
 
 fn hdr<'a>(obj: &'a GetObject, name: &str) -> Option<&'a str> {
@@ -58,6 +62,9 @@ fn parse_adopt_meta(ns: &str, object_key: &str, head: &GetObject) -> Option<ObjM
         class,
         xxh3: xxh3.to_string(),
         durability,
+        seg: String::new(),
+        seg_off: 0,
+        mac: String::new(),
     })
 }
 
@@ -252,6 +259,7 @@ pub async fn reconcile_ns(
             _ => {}
         }
     }
+    sweep_segments(state, ns, now_ms, &mut report).await?;
     {
         let map = state.namespaces.read().unwrap();
         let p: u64 = map.values().map(|s| s.present_count()).sum();
@@ -262,6 +270,129 @@ pub async fn reconcile_ns(
         crate::state::Metrics::record_window(&mut v, t0.elapsed().as_secs_f64());
     }
     Ok(report)
+}
+
+/// Sweep unreferenced segment objects for one namespace. Only objects whose
+/// embedded creation timestamp is older than 1h are deleted (guards the
+/// PUT-before-publish window); objects referenced by any Present chunk are
+/// kept, and unparseable keys are ignored conservatively. LIST failures are
+/// returned as errors like the kv/ reconcile path.
+async fn sweep_segments(
+    state: &KvcatState,
+    ns: &str,
+    now_ms: u64,
+    report: &mut ReconcileReport,
+) -> Result<(), String> {
+    let store = state
+        .store
+        .clone()
+        .ok_or_else(|| "no object store".to_string())?;
+    const SEG_GRACE_MS: u64 = 3_600_000;
+    let cutoff = now_ms.saturating_sub(SEG_GRACE_MS);
+    let main_bucket = state.cfg.s3_bucket.clone();
+    let mut buckets = vec![main_bucket.clone()];
+    if let Some(tb) = state.cfg.temp_bucket.as_deref() {
+        let tb = tb.trim();
+        if !tb.is_empty() && tb != main_bucket {
+            buckets.push(tb.to_string());
+        }
+    }
+    let prefix = seg_prefix(ns);
+    for bucket in buckets {
+        let mut token: Option<String> = None;
+        let mut orphans: Vec<String> = Vec::new();
+        loop {
+            let res = state
+                .s3_timeout(store.list(&bucket, Some(&prefix), Some(1000), token.as_deref()))
+                .await
+                .map_err(|e| e.to_string())?;
+            if res.status != 200 {
+                return Err(format!("list seg status {}", res.status));
+            }
+            report.seg_scanned += res.keys.len() as u64;
+            let referenced: std::collections::HashSet<String> = {
+                let map = state.namespaces.read().unwrap();
+                let mut set = std::collections::HashSet::new();
+                if let Some(st) = map.get(ns) {
+                    for o in st.objs.values() {
+                        if matches!(o.state, ObjState::Present) && !o.seg.is_empty() {
+                            set.insert(o.seg.clone());
+                        }
+                    }
+                }
+                set
+            };
+            for entry in &res.keys {
+                let Ok(parts) = parse_segment_object_key(&entry.key) else {
+                    continue;
+                };
+                if parts.ns != ns || parts.ts_ms >= cutoff {
+                    continue;
+                }
+                if referenced.contains(&entry.key) || orphans.contains(&entry.key) {
+                    continue;
+                }
+                orphans.push(entry.key.clone());
+            }
+            match res.next_token {
+                Some(t) => token = Some(t),
+                None => break,
+            }
+        }
+        for chunk in orphans.chunks(1000) {
+            let keys: Vec<String> = {
+                let map = state.namespaces.read().unwrap();
+                let mut referenced = std::collections::HashSet::new();
+                if let Some(st) = map.get(ns) {
+                    for o in st.objs.values() {
+                        if matches!(o.state, ObjState::Present) && !o.seg.is_empty() {
+                            referenced.insert(o.seg.clone());
+                        }
+                    }
+                }
+                chunk
+                    .iter()
+                    .filter(|k| !referenced.contains(*k))
+                    .cloned()
+                    .collect()
+            };
+            if keys.is_empty() {
+                continue;
+            }
+            match state.s3_timeout(store.delete_objects(&bucket, &keys)).await {
+                Ok(r) if r.status == 200 => {
+                    let deleted: std::collections::HashSet<&str> =
+                        r.deleted.iter().map(|s| s.as_str()).collect();
+                    let no_such: std::collections::HashSet<&str> = r
+                        .errors
+                        .iter()
+                        .filter(|e| {
+                            e.code.eq_ignore_ascii_case("NoSuchKey")
+                                || e.code.eq_ignore_ascii_case("NoSuchVersion")
+                        })
+                        .map(|e| e.key.as_str())
+                        .collect();
+                    let n = keys
+                        .iter()
+                        .filter(|k| deleted.contains(k.as_str()) || no_such.contains(k.as_str()))
+                        .count() as u64;
+                    report.seg_deleted += n;
+                    state
+                        .metrics
+                        .delete_objects_total
+                        .fetch_add(n, Ordering::Relaxed);
+                }
+                Ok(r) => eprintln!(
+                    "kvs3-kvcat warning: seg sweep delete ns {ns} bucket {bucket} status {}",
+                    r.status
+                ),
+                Err(e) => eprintln!(
+                    "kvs3-kvcat warning: seg sweep delete ns {ns} bucket {bucket} failed: {e}"
+                ),
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Reconcile every known namespace (or a single one if provided).
@@ -293,6 +424,28 @@ pub async fn discover_namespaces(state: &KvcatState) -> Vec<String> {
                 if let Ok((ns, _, _)) = parse_object_key(&e.key) {
                     if !ns.is_empty() && !out.contains(&ns) {
                         out.push(ns);
+                    }
+                }
+            }
+            match res.next_token {
+                Some(t) => token = Some(t),
+                None => break,
+            }
+        }
+        // Also discover namespaces that only have packed segment objects.
+        let mut token: Option<String> = None;
+        loop {
+            let res = match state
+                .s3_timeout(store.list(&bucket, Some("seg/"), Some(1000), token.as_deref()))
+                .await
+            {
+                Ok(r) if r.status == 200 => r,
+                _ => break,
+            };
+            for e in &res.keys {
+                if let Ok(p) = parse_segment_object_key(&e.key) {
+                    if !p.ns.is_empty() && !out.contains(&p.ns) {
+                        out.push(p.ns);
                     }
                 }
             }
@@ -774,5 +927,91 @@ mod durability_tests {
             valid_meta("temp-only-ns", &k, Some("temp")),
         );
         assert_eq!(discover_namespaces(&state).await, vec!["temp-only-ns"]);
+    }
+
+    #[tokio::test]
+    async fn segment_sweep_deletes_only_old_unreferenced_and_discovery_finds_seg_namespaces() {
+        let store = Arc::new(MemoryStore::new());
+        let state = KvcatState::new(cfg(), Some(store.clone()));
+        let now = 100_000_000u64;
+        let h = vec![7u8; 32];
+        let old = kvs3_common::key::segment_object_key(
+            "ns",
+            &h,
+            now - 3_600_001,
+            "0000000000000001",
+            "job",
+            0,
+        )
+        .unwrap();
+        let recent = kvs3_common::key::segment_object_key(
+            "ns",
+            &h,
+            now - 1000,
+            "0000000000000001",
+            "job",
+            1,
+        )
+        .unwrap();
+        let referenced = kvs3_common::key::segment_object_key(
+            "ns",
+            &h,
+            now - 7_200_000,
+            "0000000000000001",
+            "job",
+            2,
+        )
+        .unwrap();
+        let temp_old = kvs3_common::key::segment_object_key(
+            "ns",
+            &h,
+            now - 3_600_001,
+            "0000000000000001",
+            "job",
+            3,
+        )
+        .unwrap();
+        let unknown = "seg/ns/aa/bb/not-a-timestamp-job-4.seg";
+        for k in [&old, &recent, &referenced] {
+            store.put_sync("kv", k, b"x".to_vec(), BTreeMap::new());
+        }
+        store.put_sync("kv-temp", &temp_old, b"x".to_vec(), BTreeMap::new());
+        store.put_sync("kv", unknown, b"x".to_vec(), BTreeMap::new());
+        let meta = ObjMeta {
+            key: key_id(&h, 0).unwrap(),
+            len: 4,
+            pos: 1,
+            parent: "-".into(),
+            class: "auto".into(),
+            xxh3: "aa".into(),
+            durability: String::new(),
+            seg: referenced.clone(),
+            seg_off: 0,
+            mac: "mm".into(),
+        };
+        state.publish("ns", "i", &[meta], now);
+        let r = reconcile_ns(&state, "ns", now).await.unwrap();
+        assert_eq!(r.scanned, 0);
+        assert_eq!(r.seg_scanned, 5);
+        assert_eq!(r.seg_deleted, 2);
+        assert!(store.get_sync("kv", &old).is_none());
+        assert!(store.get_sync("kv-temp", &temp_old).is_none());
+        assert!(store.get_sync("kv", &recent).is_some());
+        assert!(store.get_sync("kv", &referenced).is_some());
+        assert!(store.get_sync("kv", unknown).is_some());
+        // Segment-only namespace is discoverable via the seg/ prefix.
+        let store2 = Arc::new(MemoryStore::new());
+        let state2 = KvcatState::new(cfg(), Some(store2.clone()));
+        let seg_only = kvs3_common::key::segment_object_key(
+            "seg-only",
+            &h,
+            1234,
+            "0123456789abcdef",
+            "job",
+            0,
+        )
+        .unwrap();
+        store2.put_sync("kv", &seg_only, b"x".to_vec(), BTreeMap::new());
+        assert_eq!(discover_namespaces(&state2).await, vec!["seg-only"]);
     }
 }

@@ -13,7 +13,7 @@ default = []
 extension-module = ["pyo3/extension-module"]
 # Optional allocator experiment: off by default so the default build/test
 # surface is unchanged.
-jemalloc = ["dep:tikv-jemallocator"]
+jemalloc = ["dep:tikv-jemallocator", "tikv-jemallocator/disable_initial_exec_tls"]
 
 [dependencies]
 kvs3-common = { path = "../kvs3-common" }

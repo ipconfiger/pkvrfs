@@ -13,6 +13,12 @@ def test_defaults_and_to_json(creds_file):
     data = json.loads(cfg.to_json())
     assert data["type"] == "RustFSKVTier"
     assert data["io"]["threads"] == 10
+    assert data["io"]["segment_max_chunks"] == 0
+    assert data["io"]["segment_max_bytes"] == 268435456
+    assert data["io"]["segment_gap_max_rows"] == 4
+    assert cfg.io.segment_max_chunks == 0
+    assert cfg.io.segment_max_bytes == 268435456
+    assert cfg.io.segment_gap_max_rows == 4
     assert data["read_policy"]["prefill_cost"]["a_s_per_tok"] == 5e-5
     assert data["read_policy"]["prefetch_window"] == 0
     assert cfg.read_policy.prefetch_window == 0
@@ -43,6 +49,39 @@ def test_defaults_and_to_json(creds_file):
     assert cfg2.namespace.tenant_partition is None
     assert cfg2.read_policy.mode == "ttft"
     assert cfg2.read_policy.prefetch_window == 0
+
+
+def test_io_segment_config_fields(creds_file):
+    cfg = TierConfig.parse(tier_cfg_dict(creds_file))
+    assert cfg.io.segment_max_chunks == 0
+    assert cfg.io.segment_max_bytes == 268435456
+    assert cfg.io.segment_gap_max_rows == 4
+    data = json.loads(cfg.to_json())
+    assert data["io"]["segment_max_chunks"] == 0
+    assert data["io"]["segment_max_bytes"] == 268435456
+    assert data["io"]["segment_gap_max_rows"] == 4
+    # Explicit values (including 0 for bytes/gap) round-trip through to_json.
+    cfg2 = TierConfig.parse(tier_cfg_dict(
+        creds_file,
+        io={"segment_max_chunks": 8, "segment_max_bytes": 1048576, "segment_gap_max_rows": 0},
+    ))
+    assert cfg2.io.segment_max_chunks == 8
+    assert cfg2.io.segment_max_bytes == 1048576
+    assert cfg2.io.segment_gap_max_rows == 0
+    data2 = json.loads(cfg2.to_json())
+    assert data2["io"]["segment_max_chunks"] == 8
+    assert data2["io"]["segment_max_bytes"] == 1048576
+    assert data2["io"]["segment_gap_max_rows"] == 0
+    cfg3 = TierConfig.parse(tier_cfg_dict(creds_file, io={"segment_max_bytes": 0}))
+    assert cfg3.io.segment_max_bytes == 0
+    # Invalid types and negative values are rejected for every field.
+    for key in ("segment_max_chunks", "segment_max_bytes", "segment_gap_max_rows"):
+        for bad in (-1, True, 1.5, "4", None):
+            d = tier_cfg_dict(creds_file)
+            d["io"][key] = bad
+            with pytest.raises(ConfigError) as ei:
+                TierConfig.parse(d)
+            assert f"io.{key}" in str(ei.value)
 
 
 def test_read_policy_prefetch_window(creds_file):

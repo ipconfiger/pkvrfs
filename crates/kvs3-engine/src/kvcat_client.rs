@@ -290,6 +290,28 @@ impl KvcatClient {
         Ok(())
     }
 
+    /// Look up segment placement for chunk keys. Returns kvcat's Present
+    /// segment entries (non-empty `seg`), in request order; missing/legacy
+    /// chunks are omitted.
+    pub async fn segmap(&self, ns: &str, keys: &[String]) -> Result<Vec<SegMapEntry>, String> {
+        let req = SegMapRequest {
+            keys: keys.to_vec(),
+        };
+        let body = serde_json::to_vec(&req).map_err(|e| e.to_string())?;
+        let (status, resp): (u16, SegMapResponse) = self
+            .request_json_bytes_timeout(
+                "POST",
+                &format!("/v1/ns/{ns}/segmap"),
+                Some(&body),
+                self.timeout_ms,
+            )
+            .await?;
+        if status != 200 {
+            return Err(format!("segmap status {status}"));
+        }
+        Ok(resp.entries)
+    }
+
     pub async fn report(&self, ns: &str, req: &ReportRequest) -> Result<ReportResponse, String> {
         let body = serde_json::to_vec(req).map_err(|e| e.to_string())?;
         let (status, resp): (u16, ReportResponse) = self
@@ -363,6 +385,7 @@ impl KvcatClient {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -567,5 +590,37 @@ mod tests {
         let c = KvcatClient::new(&url, None);
         let e = c.publish("n", "i", &[]).await.unwrap_err();
         assert!(e.contains("413"), "{e}");
+        // Segmap lookup: request body keys, parsed entries, and error status.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(std::sync::Mutex::new(String::new()));
+        let captured2 = captured.clone();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                *captured2.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).to_string();
+                let body = r#"{"entries":[{"key":"k1","seg":"seg/ns/aa/bb/1-inst-j-0.seg","seg_off":64,"xxh3":"00","mac":"mm","durability":"temp"}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+        let c = KvcatClient::new(&format!("http://{addr}"), None);
+        let entries = c.segmap("ns", &["k1".to_string()]).await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].key, "k1");
+        assert_eq!(entries[0].seg_off, 64);
+        assert_eq!(entries[0].durability, "temp");
+        let req_text = captured.lock().unwrap().clone();
+        assert!(req_text.starts_with("POST /v1/ns/ns/segmap "), "{req_text}");
+        assert!(req_text.contains(r#""keys":["k1"]"#), "{req_text}");
+        let url = one_shot(r#"{"error":"x"}"#, "500 Error").await;
+        let c = KvcatClient::new(&url, None);
+        let e = c.segmap("ns", &["k".into()]).await.unwrap_err();
+        assert!(e.contains("500"), "{e}");
     }
 }
