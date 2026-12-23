@@ -29,6 +29,10 @@ pub struct EngineMetrics {
     pub rdma_put_fallbacks: AtomicU64,
     pub rdma_put_declines: AtomicU64,
     pub rdma_put_uncertain: AtomicU64,
+    pub rdma_degraded: AtomicU64,
+    pub prefetch_requests: AtomicU64,
+    pub prefetch_hits: AtomicU64,
+    pub prefetch_drops: AtomicU64,
     pub verify_fail: Mutex<HashMap<String, u64>>,
 }
 
@@ -160,6 +164,27 @@ impl EngineMetrics {
     pub fn inc_rdma_put_uncertain(&self) {
         self.rdma_put_uncertain.fetch_add(1, Ordering::Relaxed);
     }
+
+    /// Operator gauge: 1 while RDMA adaptive fallback is degraded, 0 otherwise.
+    pub fn set_rdma_degraded(&self, degraded: bool) {
+        self.rdma_degraded
+            .store(if degraded { 1 } else { 0 }, Ordering::Relaxed);
+    }
+
+    /// Record one scratch-prefetch key request accepted for consideration.
+    pub fn inc_prefetch_request(&self) {
+        self.prefetch_requests.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record one normal GET served from a ready prefetch cache entry.
+    pub fn inc_prefetch_hit(&self) {
+        self.prefetch_hits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record one prefetch key dropped (capacity/invalid/failed/stale).
+    pub fn inc_prefetch_drop(&self) {
+        self.prefetch_drops.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 #[cfg(test)]
@@ -232,5 +257,18 @@ mod tests {
         assert_eq!(m.rdma_put_fallbacks.load(Ordering::Relaxed), 1);
         assert_eq!(m.rdma_put_declines.load(Ordering::Relaxed), 1);
         assert_eq!(m.rdma_put_uncertain.load(Ordering::Relaxed), 1);
+        m.set_rdma_degraded(true);
+        assert_eq!(m.rdma_degraded.load(Ordering::Relaxed), 1);
+        m.set_rdma_degraded(false);
+        assert_eq!(m.rdma_degraded.load(Ordering::Relaxed), 0);
+        m.inc_prefetch_request();
+        m.inc_prefetch_request();
+        m.inc_prefetch_hit();
+        m.inc_prefetch_drop();
+        m.inc_prefetch_drop();
+        m.inc_prefetch_drop();
+        assert_eq!(m.prefetch_requests.load(Ordering::Relaxed), 2);
+        assert_eq!(m.prefetch_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(m.prefetch_drops.load(Ordering::Relaxed), 3);
     }
 }

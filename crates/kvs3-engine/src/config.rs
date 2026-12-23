@@ -191,6 +191,16 @@ pub struct RdmaConfig {
     pub transfer_timeout_ms: u64,
     pub release_margin_ms: u64,
     pub require: bool,
+    /// W12: automatically degrade RDMA to plain HTTP after repeated
+    /// decline/fallback/uncertain failures. Defaults to true.
+    #[serde(default = "default_true")]
+    pub adaptive_fallback: bool,
+    /// Consecutive RDMA failure threshold that triggers degradation.
+    /// 0 disables adaptive fallback.
+    pub decline_threshold: u32,
+    /// Degraded cooldown in milliseconds before one half-open probe is
+    /// allowed. 0 allows an immediate probe on the next RDMA request.
+    pub fallback_cooldown_ms: u64,
     /// Resolved effective mode filled by `EngineConfig::parse`.
     #[serde(skip)]
     pub resolved_mode: TransportMode,
@@ -206,6 +216,9 @@ impl Default for RdmaConfig {
             transfer_timeout_ms: 60_000,
             release_margin_ms: 5_000,
             require: false,
+            adaptive_fallback: true,
+            decline_threshold: 5,
+            fallback_cooldown_ms: 30_000,
             resolved_mode: TransportMode::Http,
         }
     }
@@ -450,6 +463,29 @@ mod tests {
         assert_eq!(cfg.rdma.transfer_timeout_ms, 60_000);
         assert_eq!(cfg.rdma.release_margin_ms, 5_000);
         assert!(!cfg.rdma.require);
+        assert!(cfg.rdma.adaptive_fallback);
+        assert_eq!(cfg.rdma.decline_threshold, 5);
+        assert_eq!(cfg.rdma.fallback_cooldown_ms, 30_000);
+        let cfg_rdma_adaptive = EngineConfig::parse(
+            r#"{"endpoints":["http://127.0.0.1:9100"],"bucket":"b1","rdma":{"adaptive_fallback":false,"decline_threshold":0,"fallback_cooldown_ms":0}}"#,
+            64,
+        )
+        .unwrap();
+        assert!(!cfg_rdma_adaptive.rdma.adaptive_fallback);
+        assert_eq!(cfg_rdma_adaptive.rdma.decline_threshold, 0);
+        assert_eq!(cfg_rdma_adaptive.rdma.fallback_cooldown_ms, 0);
+        let cfg_rdma_adaptive2 = EngineConfig::parse(
+            r#"{"endpoints":["http://127.0.0.1:9100"],"bucket":"b1","rdma":{"adaptive_fallback":true,"decline_threshold":7,"fallback_cooldown_ms":1234}}"#,
+            64,
+        )
+        .unwrap();
+        assert!(cfg_rdma_adaptive2.rdma.adaptive_fallback);
+        assert_eq!(cfg_rdma_adaptive2.rdma.decline_threshold, 7);
+        assert_eq!(cfg_rdma_adaptive2.rdma.fallback_cooldown_ms, 1234);
+        let def_rdma = RdmaConfig::default();
+        assert!(def_rdma.adaptive_fallback);
+        assert_eq!(def_rdma.decline_threshold, 5);
+        assert_eq!(def_rdma.fallback_cooldown_ms, 30_000);
         assert!(EngineConfig::parse("not json", 1).is_err());
         // RDMA config parse, defaults and validation.
         let cfg_rdma = EngineConfig::parse(

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ctypes
 import logging
+import os
 import sys
 import threading
 import time
@@ -103,9 +104,21 @@ def _deadline_outcome(c: Any) -> bool:
     return bool(getattr(c, "deadline_exceeded", False))
 
 
+_TRUE_ENV_VALUES = frozenset({"1", "true", "on"})
+
+
+def _parse_off_thread_env(value: Optional[str]) -> bool:
+    """Parse KVS3_OFF_THREAD_POLLING (1/true/on, case-insensitive; else off)."""
+    return value is not None and value.strip().lower() in _TRUE_ENV_VALUES
+
+
+def _off_thread_polling_default() -> bool:
+    return _parse_off_thread_env(os.environ.get("KVS3_OFF_THREAD_POLLING"))
+
+
 class RustFSKVTier(SecondaryTierManager):
     medium: ClassVar[Any] = Medium.STORAGE
-    tolerates_off_thread_polling: ClassVar[bool] = False
+    tolerates_off_thread_polling: ClassVar[bool] = _off_thread_polling_default()
     allows_deferred_primary: ClassVar[bool] = True
 
     def __init__(
@@ -181,6 +194,7 @@ class RustFSKVTier(SecondaryTierManager):
         self._verify_fail_reported: dict[str, float] = {}
         self._eng = _native.Engine(self._cfg.to_json(), self._ns.to_json(), row_bytes)
         self._req: dict[str, ReqState] = {}
+        self._prefetched: dict[str, set[bytes]] = {}
         self._jobs: dict[int, _Job] = {}
         self._done: list[JobResult] = []
         self._rel: dict[int, threading.Event] = {}
@@ -255,6 +269,7 @@ class RustFSKVTier(SecondaryTierManager):
         if self._miss_only:
             st.store_enabled = False
         self._req[ctx.req_id] = st
+        self._prefetched[ctx.req_id] = set()
         policy = OffloadPolicy.REQUEST_LEVEL if st.persist else OffloadPolicy.CHUNK_LEVEL
         return SecondaryTierRequestContext(
             receives_stores=bool(st.store_enabled and self._can_write()),
@@ -328,7 +343,42 @@ class RustFSKVTier(SecondaryTierManager):
             if not d:
                 st.cut_pos = pos if st.cut_pos is None else min(st.cut_pos, pos)
                 self._write.note_frontier(st, key, pos)
+        if d:
+            self._maybe_prefetch(st, ctx, key)
         return LookupResult.HIT if d else LookupResult.MISS
+
+    def _maybe_prefetch(self, st: ReqState, ctx: Any, key: bytes) -> None:
+        """Submit a bounded lookahead prefetch for keys after a lookup HIT.
+
+        Lookup happens without a vLLM-assigned primary slot, so this must never
+        call submit_load (writing primary memory without a slot would corrupt
+        vLLM state). When the native engine exposes submit_prefetch(), it only
+        asks the engine to warm its internal scratch prefetch cache; the real
+        load still happens later via submit_load once vLLM assigns chunk_ids.
+        Older engines without submit_prefetch safely skip the hint.
+        """
+        window = self._cfg.read_policy.prefetch_window
+        if window <= 0:
+            return
+        ordered, _pos, prev_map, index_map = st.prefix_info(ctx, self._cfg)
+        idx = index_map.get(key)
+        if idx is None:
+            return
+        prefetched = self._prefetched.setdefault(ctx.req_id, set())
+        next_keys = [
+            k for k in ordered[idx + 1: idx + 1 + window]
+            if k not in prefetched
+        ]
+        if not next_keys:
+            return
+        submit = getattr(self._eng, "submit_prefetch", None)
+        if submit is None:
+            return
+        parents = [prev_map.get(k, b"") for k in next_keys]
+        keys_blob, key_offsets = packed.encode_keys(next_keys)
+        parents_blob, parent_offsets = packed.encode_keys(parents)
+        submit(st.req_id, keys_blob, key_offsets, parents_blob, parent_offsets)
+        prefetched.update(next_keys)
 
     def submit_load(self, job):
         if not compat.materialize(job):
@@ -500,6 +550,10 @@ class RustFSKVTier(SecondaryTierManager):
 
     def on_request_finished(self, ctx):
         self._req.pop(ctx.req_id, None)
+        self._prefetched.pop(ctx.req_id, None)
+        clear = getattr(self._eng, "clear_prefetch", None)
+        if clear is not None:
+            clear(ctx.req_id)
 
     def take_events(self):
         if self._events is None:

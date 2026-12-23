@@ -90,6 +90,12 @@ fn d_gc_delete_batch_keys() -> usize {
 fn d_delta_resync_max_keys() -> usize {
     100_000
 }
+fn d_persist_interval_s() -> u64 {
+    30
+}
+fn d_persist_full_interval_s() -> u64 {
+    300
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -168,6 +174,14 @@ pub struct Config {
     pub s3_keepalive: bool,
     #[serde(default = "d_s3_max_conn_age_s")]
     pub s3_max_conn_age_s: u64,
+    /// Incremental (WAL) persistence interval in seconds. 0 falls back to the
+    /// default (30s) to avoid a busy persistence loop.
+    #[serde(default = "d_persist_interval_s")]
+    pub persist_interval_s: u64,
+    /// Full state-latest persistence interval in seconds. 0 disables periodic
+    /// full persists (incremental WAL only; shutdown still flushes full).
+    #[serde(default = "d_persist_full_interval_s")]
+    pub persist_full_interval_s: u64,
 }
 
 impl Default for Config {
@@ -219,6 +233,8 @@ impl Default for Config {
             s3_max_idle_conns: d_s3_max_idle(),
             s3_keepalive: true,
             s3_max_conn_age_s: d_s3_max_conn_age_s(),
+            persist_interval_s: d_persist_interval_s(),
+            persist_full_interval_s: d_persist_full_interval_s(),
         }
     }
 }
@@ -241,6 +257,20 @@ impl Config {
 
     pub fn ec_factor(&self) -> f64 {
         self.ec_factor.unwrap_or(1.25).max(1.0)
+    }
+
+    /// Effective incremental WAL cadence in seconds. 0 means the default (30s).
+    pub fn persist_interval_secs(&self) -> u64 {
+        if self.persist_interval_s == 0 {
+            d_persist_interval_s()
+        } else {
+            self.persist_interval_s
+        }
+    }
+
+    /// Full state-latest cadence in seconds. 0 disables periodic full persists.
+    pub fn persist_full_interval_secs(&self) -> u64 {
+        self.persist_full_interval_s
     }
 
     /// Load token files into memory (called by main before serving).
@@ -365,6 +395,10 @@ mod tests {
         let c = Config::default();
         assert_eq!(c.listen, "127.0.0.1:7070");
         assert_eq!(c.hw, 0.85);
+        assert_eq!(c.persist_interval_s, 30);
+        assert_eq!(c.persist_full_interval_s, 300);
+        assert_eq!(c.persist_interval_secs(), 30);
+        assert_eq!(c.persist_full_interval_secs(), 300);
         assert!((c.w_avg() - 995_700_000.0).abs() < 2_000_000.0);
         assert!(c.validate().is_err());
         let c2 = Config {
@@ -427,6 +461,8 @@ mod tests {
         assert_eq!(parsed.gc_delete_concurrency, 4);
         assert_eq!(parsed.gc_delete_batch_keys, 500);
         assert_eq!(parsed.s3_max_idle_conns, 16);
+        assert_eq!(parsed.persist_interval_s, 30);
+        assert_eq!(parsed.persist_full_interval_s, 300);
         let custom = Config::from_toml_str(
             "s3_endpoint=\"http://x\"\ns3_bucket=\"b\"\nkvcat_meta_bucket=\"m\"\ns3_timeout_ms=2500\ndelta_log_capacity=17\ns3_max_idle_conns=4\n",
         )
@@ -434,6 +470,26 @@ mod tests {
         assert_eq!(custom.s3_timeout_ms, 2500);
         assert_eq!(custom.delta_log_capacity, 17);
         assert_eq!(custom.s3_max_idle_conns, 4);
+        // Persistence cadence overrides and 0-interval handling.
+        let custom_persist = Config::from_toml_str(
+            "s3_endpoint=\"http://x\"\ns3_bucket=\"b\"\nkvcat_meta_bucket=\"m\"\npersist_interval_s=15\npersist_full_interval_s=600\n",
+        )
+        .unwrap();
+        assert_eq!(custom_persist.persist_interval_s, 15);
+        assert_eq!(custom_persist.persist_full_interval_s, 600);
+        assert_eq!(custom_persist.persist_interval_secs(), 15);
+        assert_eq!(custom_persist.persist_full_interval_secs(), 600);
+        let zero_inc = Config {
+            persist_interval_s: 0,
+            ..c2.clone()
+        };
+        assert_eq!(zero_inc.persist_interval_secs(), 30);
+        let zero_full = Config {
+            persist_full_interval_s: 0,
+            ..c2.clone()
+        };
+        assert_eq!(zero_full.persist_full_interval_secs(), 0);
+        assert!(zero_full.validate().is_ok());
         // GC / delta resync bounds: 0 disables only delta_resync_max_keys.
         let mut lc = c2.clone();
         lc.delta_resync_max_keys = 0;

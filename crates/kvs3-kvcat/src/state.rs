@@ -117,6 +117,20 @@ pub struct SnapshotCache {
 
 pub type LeafKey = (u8, u64, String);
 
+/// Random identity for a fresh NsState incarnation. Included in the persisted
+/// state and in WAL objects so a stale WAL left behind by a reclaimed
+/// namespace can never be replayed into a re-created namespace that happens
+/// to reuse the same sequence number.
+fn fresh_state_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let now = real_now_ms();
+    (now.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ ((std::process::id() as u64) << 32)
+        ^ n.wrapping_mul(0xBF58_476D_1CE4_E5B9))
+        | 1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NsState {
     pub objs: HashMap<String, Obj>,
@@ -128,6 +142,11 @@ pub struct NsState {
     pub snapshot: Option<Snapshot>,
     #[serde(skip)]
     pub filter: Option<Fuse16>,
+    /// Identity of this namespace incarnation, persisted with state-latest and
+    /// checked against the WAL base. Defaults to a fresh random id for legacy
+    /// state objects that predate this field.
+    #[serde(default = "fresh_state_id")]
+    pub state_id: u64,
     pub seq: u64,
     pub last_snapshot_adds: u64,
     #[serde(default = "d_true")]
@@ -179,6 +198,7 @@ impl Default for NsState {
             descriptor: None,
             snapshot: None,
             filter: None,
+            state_id: fresh_state_id(),
             seq: 0,
             last_snapshot_adds: 0,
             read_enabled: true,
@@ -566,6 +586,39 @@ impl NsState {
     }
 
     pub fn insert_present(&mut self, key: &str, meta: &ObjMeta, now_ms: u64, t_store: u64) -> bool {
+        self.insert_present_impl(key, meta, now_ms, t_store, true)
+    }
+
+    /// Replay a WAL add without emitting a delta or advancing `seq`.
+    pub fn replay_add_present(&mut self, meta: &ObjMeta, now_ms: u64) -> bool {
+        self.insert_present_impl(&meta.key, meta, now_ms, now_ms, false)
+    }
+
+    /// Replay a WAL remove without emitting a delta or advancing `seq`.
+    pub fn replay_remove(&mut self, key: &str, now_ms: u64) -> bool {
+        self.apply_tombstone(key, now_ms).is_some()
+    }
+
+    /// Retain a replayed WAL delta in the in-memory log (used for client delta
+    /// resync) without changing `seq`; the caller sets `seq` from the delta.
+    pub fn replay_log_delta(&mut self, delta: Delta) {
+        let added = delta.adds.len() as u64;
+        self.log.push_back(delta);
+        let cap = self.log_capacity.max(1);
+        while self.log.len() > cap {
+            self.log.pop_front();
+        }
+        self.last_snapshot_adds = self.last_snapshot_adds.saturating_add(added);
+    }
+
+    fn insert_present_impl(
+        &mut self,
+        key: &str,
+        meta: &ObjMeta,
+        now_ms: u64,
+        t_store: u64,
+        emit_delta: bool,
+    ) -> bool {
         self.gc_clear_retry(key);
         let existing = self.objs.get(key).cloned();
         let class = Class::parse(&meta.class);
@@ -603,8 +656,10 @@ impl NsState {
                     }
                     self.objs.insert(key.to_string(), new_obj.clone());
                     self.sync_leaf_for(key, now_ms);
-                    let meta_out = Self::add_obj_meta(&new_obj, key);
-                    self.append_delta(vec![meta_out], vec![]);
+                    if emit_delta {
+                        let meta_out = Self::add_obj_meta(&new_obj, key);
+                        self.append_delta(vec![meta_out], vec![]);
+                    }
                     true
                 } else {
                     // Re-publishing over a tombstone (re-write after GC).
@@ -619,8 +674,10 @@ impl NsState {
                     self.parent_inc(&new_obj.parent);
                     self.objs.insert(key.to_string(), new_obj.clone());
                     self.sync_leaf_for(key, now_ms);
-                    let meta_out = Self::add_obj_meta(&new_obj, key);
-                    self.append_delta(vec![meta_out], vec![]);
+                    if emit_delta {
+                        let meta_out = Self::add_obj_meta(&new_obj, key);
+                        self.append_delta(vec![meta_out], vec![]);
+                    }
                     true
                 }
             }
@@ -631,8 +688,10 @@ impl NsState {
                 self.parent_inc(&new_obj.parent);
                 self.objs.insert(key.to_string(), new_obj.clone());
                 self.sync_leaf_for(key, now_ms);
-                let meta_out = Self::add_obj_meta(&new_obj, key);
-                self.append_delta(vec![meta_out], vec![]);
+                if emit_delta {
+                    let meta_out = Self::add_obj_meta(&new_obj, key);
+                    self.append_delta(vec![meta_out], vec![]);
+                }
                 true
             }
         }
@@ -986,6 +1045,15 @@ pub struct KvcatState {
     /// Descriptor dirty generation captured by the last successful state put.
     pub persisted_state_dirty_gen: Mutex<HashMap<String, u64>>,
     pub persisted_snapshot_seq: Mutex<HashMap<String, u64>>,
+    /// Serializes full and incremental persistence (state/snapshot/WAL writes
+    /// and the persisted-seq markers) so a slow full persist cannot race an
+    /// incremental WAL overwrite.
+    pub persist_lock: tokio::sync::Mutex<()>,
+    /// Namespaces whose WAL object currently exists on disk (possibly empty).
+    pub wal_present: Mutex<HashSet<String>>,
+    /// Highest seq durably covered by the WAL on disk for the current state
+    /// base (base_seq of state-latest).
+    pub persisted_wal_seq: Mutex<HashMap<String, u64>>,
 }
 
 pub fn real_now_ms() -> u64 {
@@ -1028,6 +1096,9 @@ impl KvcatState {
             persisted_state_seq: Mutex::new(HashMap::new()),
             persisted_state_dirty_gen: Mutex::new(HashMap::new()),
             persisted_snapshot_seq: Mutex::new(HashMap::new()),
+            persist_lock: tokio::sync::Mutex::new(()),
+            wal_present: Mutex::new(HashSet::new()),
+            persisted_wal_seq: Mutex::new(HashMap::new()),
         }
     }
 
@@ -1351,6 +1422,28 @@ impl KvcatState {
         self.mark_snapshot_persisted(ns, seq);
     }
 
+    /// Record that a WAL object exists on disk for `ns`.
+    pub fn mark_wal_present(&self, ns: &str) {
+        self.wal_present.lock().unwrap().insert(ns.to_string());
+    }
+
+    /// Record that the WAL on disk currently covers up to `seq`.
+    pub fn mark_wal_persisted(&self, ns: &str, seq: u64) {
+        self.wal_present.lock().unwrap().insert(ns.to_string());
+        self.persisted_wal_seq
+            .lock()
+            .unwrap()
+            .insert(ns.to_string(), seq);
+    }
+
+    pub fn wal_is_present(&self, ns: &str) -> bool {
+        self.wal_present.lock().unwrap().contains(ns)
+    }
+
+    pub fn persisted_wal_seq(&self, ns: &str) -> Option<u64> {
+        self.persisted_wal_seq.lock().unwrap().get(ns).copied()
+    }
+
     /// Drop persisted seq bookkeeping when a namespace is reclaimed.
     pub fn forget_namespace_runtime(&self, ns: &str) {
         self.snapshot_caches.lock().unwrap().remove(ns);
@@ -1358,6 +1451,8 @@ impl KvcatState {
         self.persisted_state_seq.lock().unwrap().remove(ns);
         self.persisted_state_dirty_gen.lock().unwrap().remove(ns);
         self.persisted_snapshot_seq.lock().unwrap().remove(ns);
+        self.wal_present.lock().unwrap().remove(ns);
+        self.persisted_wal_seq.lock().unwrap().remove(ns);
     }
 
     pub fn delta(&self, ns: &str, since: u64) -> Result<Delta, TooFarBehind> {

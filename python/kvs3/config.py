@@ -32,7 +32,7 @@ _BREAKER_KEYS = {"error_rate", "p99_s", "open_s"}
 _READ_KEYS = {
     "mode", "gamma", "min_load_tokens", "deadline_beta", "deadline_floor_ms",
     "deadline_cap_ms", "ttft_budget_s", "t_fixed_s", "h2d_bytes_per_s_per_gpu",
-    "prefill_cost",
+    "prefill_cost", "prefetch_window",
 }
 _PREFILL_KEYS = {"a_s_per_tok", "b_s_per_tok2"}
 _WRITE_KEYS = {
@@ -200,6 +200,7 @@ class ReadPolicyConfig:
     t_fixed_s: float = 0.05
     h2d_bytes_per_s_per_gpu: int = 25000000000
     prefill_cost: PrefillCost = field(default_factory=lambda: PrefillCost(0.0, 0.0))
+    prefetch_window: int = 0
 
 
 @dataclass
@@ -333,6 +334,7 @@ class TierConfig:
                 "ttft_budget_s": self.read_policy.ttft_budget_s,
                 "t_fixed_s": self.read_policy.t_fixed_s,
                 "h2d_bytes_per_s_per_gpu": self.read_policy.h2d_bytes_per_s_per_gpu,
+                "prefetch_window": self.read_policy.prefetch_window,
                 "prefill_cost": {
                     "a_s_per_tok": self.read_policy.prefill_cost.a_s_per_tok,
                     "b_s_per_tok2": self.read_policy.prefill_cost.b_s_per_tok2,
@@ -515,6 +517,7 @@ class TierConfig:
             _fail("read_policy.ttft_budget_s", "must be > 0", budget)
         t_fixed = _get_float(rp_raw, "t_fixed_s", 0.05, 0.0, None, "read_policy")
         h2d = _get_int(rp_raw, "h2d_bytes_per_s_per_gpu", 25000000000, 1, None, "read_policy")
+        prefetch_window = _get_int(rp_raw, "prefetch_window", 0, 0, None, "read_policy")
         if "prefill_cost" not in rp_raw:
             _fail("read_policy.prefill_cost", "is required")
         pc_raw = _check_unknown(rp_raw["prefill_cost"], _PREFILL_KEYS, "read_policy.prefill_cost")
@@ -525,7 +528,10 @@ class TierConfig:
             a_s_per_tok=_get_float(pc_raw, "a_s_per_tok", 0.0, 0.0, None, "read_policy.prefill_cost"),
             b_s_per_tok2=_get_float(pc_raw, "b_s_per_tok2", 0.0, 0.0, None, "read_policy.prefill_cost"),
         )
-        read_policy = ReadPolicyConfig(mode, gamma, min_load, beta, floor_ms, cap_ms, budget, t_fixed, h2d, pc)
+        read_policy = ReadPolicyConfig(
+            mode, gamma, min_load, beta, floor_ms, cap_ms, budget, t_fixed, h2d, pc,
+            prefetch_window=prefetch_window,
+        )
 
         # write_policy
         wp_raw = _check_unknown(cfg.get("write_policy", {}), _WRITE_KEYS, "write_policy")

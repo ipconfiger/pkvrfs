@@ -15,6 +15,10 @@ use kvs3_common::s3::sigv4::{amz_date_from_epoch, epoch_now, Credentials};
 use kvs3_common::s3::ObjectStore;
 use kvs3_common::snapfmt::DecodedSnapshot;
 use kvs3_common::xxh3::kv_mac_key_from_secret;
+#[cfg(feature = "jemalloc")]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBytes, PyDict};
 use serde::Deserialize;
@@ -40,7 +44,7 @@ use budget::Budget;
 use config::*;
 use kvcat_client::{DeltaResult, KvcatClient};
 use metrics::EngineMetrics;
-use presence::Presence;
+use presence::{PresKey, Presence};
 use slots::SlotRegion;
 
 pub(crate) fn mono_now_ms() -> u64 {
@@ -146,11 +150,30 @@ pub(crate) const PENDING_RELEASES_CAP: usize = 4096;
 pub(crate) const REPORT_BUF_CAP: usize = 4096;
 /// Per-second successful-GET access reports buffered per engine instance.
 /// 16384 covers 16k GET/s/instance at 20MiB deployments with huge headroom;
-/// worst-case memory is ~1.5MB. Overflow is counted (report_access_dropped)
+/// worst-case memory is ~640KB (inline 36-byte keys, no per-object String).
+/// Overflow is counted (report_access_dropped)
 /// instead of silently dropped; >16k GET/s requires the ring/packed report
 /// follow-up described in R3_RESIDUAL_EVALUATION.
 pub(crate) const REPORT_ACCESS_CAP: usize = 16_384;
 pub(crate) const KEY_COOLDOWN_DEFAULT_MS: u64 = 60_000;
+
+/// W8 scratch prefetch cache limits. Entries (including in-flight reservations)
+/// are bounded both by count and by row_bytes * entries so concurrent prefetch
+/// requests cannot amplify engine memory use unboundedly.
+pub(crate) const PREFETCH_TTL: Duration = Duration::from_secs(10);
+pub(crate) const PREFETCH_MAX_ENTRIES: usize = 64;
+pub(crate) const PREFETCH_MAX_BYTES: usize = 256 * 1024 * 1024;
+/// Window covering the server's RDMA transfer timeout plus release margin.
+/// Uncertain RDMA GET/PUT outcomes must always wait this full window before a
+/// slot/buffer may be reused: RustFS NIXL S3-over-RDMA is server-initiated
+/// and the client has no NIXL transfer descriptor/batch completion to submit,
+/// so the server may still be reading/writing the registered slot memory.
+/// Never shorten this wait.
+pub(crate) fn rdma_uncertain_wait_ms(cfg: &EngineConfig) -> u64 {
+    cfg.rdma
+        .transfer_timeout_ms
+        .saturating_add(cfg.rdma.release_margin_ms)
+}
 
 /// Presence delta compaction: refetch/reapply a snapshot once enough deltas
 /// accumulate (max(4096, filter_keys/4)) or periodically when deltas exist.
@@ -503,7 +526,10 @@ pub(crate) struct QueueState {
 
 #[derive(Default)]
 pub(crate) struct ReportBuffer {
-    pub access: Vec<String>,
+    /// Compact presence keys (canonical 36-byte offload keys are inline,
+    /// zero heap allocation on the GET success path); formatted to kid strings
+    /// only by the 1 Hz report loop.
+    pub access: Vec<PresKey>,
     pub absent: Vec<AbsentReport>,
     pub corrupt: Vec<AbsentReport>,
     pub frontier: Vec<(Instant, FrontierReport)>,
@@ -589,6 +615,171 @@ impl Default for ControlState {
     }
 }
 
+/// W8 prefetch entry state. In-flight entries still reserve row_bytes of the
+/// cache byte budget so concurrent submissions are bounded.
+#[derive(Clone)]
+pub(crate) enum PrefetchState {
+    InFlight,
+    Ready { data: Arc<Vec<u8>> },
+}
+
+#[derive(Clone)]
+pub(crate) struct PrefetchEntry {
+    pub state: PrefetchState,
+    pub ns_id: String,
+    pub expires_at: Instant,
+    pub req_id: String,
+    /// Unique per-entry token so a stale task cannot overwrite a newer entry
+    /// for the same key after clear_prefetch/resubmit.
+    pub token: u64,
+}
+
+/// Outcome of consulting the prefetch cache from the normal GET path.
+pub(crate) enum PrefetchTake {
+    Miss,
+    InFlight,
+    Ready(Arc<Vec<u8>>),
+    /// Present but expired (already purged), wrong namespace or wrong length;
+    /// the entry was discarded and the normal S3 GET must run.
+    Discard,
+}
+
+pub(crate) struct PrefetchCache {
+    pub entries: HashMap<Vec<u8>, PrefetchEntry>,
+    /// Bumped on global invalidation (ns switch, drain, close). Tasks capture
+    /// the epoch and discard results if it changed.
+    pub epoch: u64,
+    pub next_token: u64,
+    pub row_bytes: usize,
+}
+
+impl PrefetchCache {
+    pub(crate) fn new(row_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            epoch: 0,
+            next_token: 0,
+            row_bytes,
+        }
+    }
+
+    pub(crate) fn purge_expired(&mut self, now: Instant) -> usize {
+        let before = self.entries.len();
+        self.entries.retain(|_, e| e.expires_at > now);
+        before - self.entries.len()
+    }
+
+    pub(crate) fn used_bytes(&self) -> usize {
+        // Ready entries always hold exactly row_bytes (validated before use);
+        // in-flight entries reserve the same amount.
+        self.entries.len().saturating_mul(self.row_bytes)
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.epoch = self.epoch.wrapping_add(1);
+    }
+
+    pub(crate) fn clear_req(&mut self, req_id: &str) {
+        self.entries.retain(|_, e| e.req_id != req_id);
+    }
+
+    /// Reserve room for one new row-sized entry by evicting the earliest
+    /// expiring Ready entries. In-flight entries are never evicted because
+    /// their task still owns a pending row-sized allocation. Returns false
+    /// when the new entry cannot fit and the prefetch must be skipped.
+    pub(crate) fn make_room(&mut self, now: Instant) -> bool {
+        self.purge_expired(now);
+        let bytes = self.row_bytes;
+        if bytes > PREFETCH_MAX_BYTES {
+            return false;
+        }
+        loop {
+            let too_many = self.entries.len() >= PREFETCH_MAX_ENTRIES;
+            let too_big = self.used_bytes().saturating_add(bytes) > PREFETCH_MAX_BYTES;
+            if !too_many && !too_big {
+                return true;
+            }
+            let victim = self
+                .entries
+                .iter()
+                .filter(|(_, e)| matches!(e.state, PrefetchState::Ready { .. }))
+                .min_by_key(|(_, e)| e.expires_at)
+                .map(|(k, _)| k.clone());
+            match victim {
+                Some(k) => {
+                    self.entries.remove(&k);
+                }
+                None => return false,
+            }
+        }
+    }
+
+    pub(crate) fn has_live_key(&mut self, key: &[u8], ns_id: &str, now: Instant) -> bool {
+        self.purge_expired(now);
+        match self.entries.get(key) {
+            Some(e) if e.ns_id == ns_id && e.expires_at > now => true,
+            Some(_) => {
+                // Stale namespace or expired entry: discard and allow a fresh
+                // reservation for the current namespace.
+                self.entries.remove(key);
+                false
+            }
+            None => false,
+        }
+    }
+
+    pub(crate) fn insert_in_flight(
+        &mut self,
+        key: Vec<u8>,
+        ns_id: String,
+        req_id: String,
+        now: Instant,
+        token: u64,
+    ) {
+        self.entries.insert(
+            key,
+            PrefetchEntry {
+                state: PrefetchState::InFlight,
+                ns_id,
+                expires_at: now + PREFETCH_TTL,
+                req_id,
+                token,
+            },
+        );
+    }
+
+    pub(crate) fn take_ready(&mut self, key: &[u8], ns_id: &str, now: Instant) -> PrefetchTake {
+        self.purge_expired(now);
+        let Some(e) = self.entries.get(key) else {
+            return PrefetchTake::Miss;
+        };
+        if e.ns_id != ns_id {
+            self.entries.remove(key);
+            return PrefetchTake::Discard;
+        }
+        match &e.state {
+            PrefetchState::InFlight => PrefetchTake::InFlight,
+            PrefetchState::Ready { data } => {
+                if data.len() != self.row_bytes {
+                    self.entries.remove(key);
+                    return PrefetchTake::Discard;
+                }
+                let data = data.clone();
+                self.entries.remove(key);
+                PrefetchTake::Ready(data)
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct RdmaDegradeState {
+    consecutive_failures: u32,
+    degraded: bool,
+    degraded_until_ms: u64,
+}
+
 pub(crate) struct EngineInner {
     pub cfg: EngineConfig,
     pub ns: RwLock<NsInfo>,
@@ -606,6 +797,8 @@ pub(crate) struct EngineInner {
     pub rdma: RwLock<Option<Arc<dyn rdma::RdmaTransport>>>,
     pub rdma_releases: Mutex<VecDeque<rdma::RdmaRelease>>,
     pub next_release_token: AtomicU64,
+    pub prefetch: Mutex<PrefetchCache>,
+    pub rdma_degrade: Mutex<RdmaDegradeState>,
     pub budget: Mutex<Budget>,
     pub control: Mutex<ControlState>,
     pub metrics: EngineMetrics,
@@ -631,6 +824,16 @@ impl EngineInner {
         // Always the namespace actually in use (also while fenced: the last
         // committed ns, never a placeholder) — R2-17.
         self.ns.read().unwrap().ns_id.clone()
+    }
+
+    /// One control-lock acquisition for the GET hot path: return the live S3
+    /// store and the pre-derived MAC key together instead of locking twice.
+    pub(crate) fn get_s3_and_mac_key(&self) -> Result<(Arc<S3Store>, Option<[u8; 32]>), String> {
+        let ctrl = self.control.lock().unwrap();
+        match ctrl.s3.clone() {
+            Some(s3) => Ok((s3, ctrl.mac_key_derived)),
+            None => Err("s3 not initialized".into()),
+        }
     }
 
     pub(crate) fn current_generation(&self) -> String {
@@ -681,15 +884,79 @@ impl EngineInner {
         )
     }
 
-    /// Whether the resolved transport mode permits safe multipart RDMA PUT
-    /// (rdma only; mode=get keeps PUT on HTTP).
-    pub(crate) fn rdma_put_enabled(&self) -> bool {
-        self.cfg.rdma.resolved_mode == crate::config::TransportMode::Rdma
+    /// W12 adaptive fallback is active only when enabled and threshold > 0.
+    pub(crate) fn rdma_adaptive_enabled(&self) -> bool {
+        self.cfg.rdma.adaptive_fallback && self.cfg.rdma.decline_threshold > 0
     }
 
-    /// Return the RDMA transport only when the effective mode enables RDMA GET.
+    /// True while RDMA is actively degraded and must be skipped for HTTP.
+    /// Once the cooldown elapses this returns false (half-open) so the first
+    /// RDMA request acts as a probe; a probe success clears degradation and a
+    /// probe failure re-enters a fresh cooldown.
+    pub(crate) fn rdma_degraded(&self) -> bool {
+        if !self.rdma_adaptive_enabled() {
+            return false;
+        }
+        let st = self.rdma_degrade.lock().unwrap();
+        st.degraded && mono_now_ms() < st.degraded_until_ms
+    }
+
+    /// Record one actual RDMA attempt failure (decline, HTTP fallback,
+    /// uncertain outcome, or local header-generation failure). Plain HTTP
+    /// activity never calls this.
+    pub(crate) fn note_rdma_failure(&self) {
+        if !self.rdma_adaptive_enabled() {
+            return;
+        }
+        let now = mono_now_ms();
+        let cooldown_ms = self.cfg.rdma.fallback_cooldown_ms;
+        let threshold = self.cfg.rdma.decline_threshold;
+        let mut st = self.rdma_degrade.lock().unwrap();
+        if st.degraded {
+            if now >= st.degraded_until_ms {
+                // Half-open probe failed: re-enter a fresh cooldown.
+                st.degraded_until_ms = now.saturating_add(cooldown_ms);
+                st.consecutive_failures = 0;
+            }
+            return;
+        }
+        st.consecutive_failures = st.consecutive_failures.saturating_add(1);
+        if st.consecutive_failures >= threshold {
+            st.degraded = true;
+            st.degraded_until_ms = now.saturating_add(cooldown_ms);
+            st.consecutive_failures = 0;
+            self.metrics.set_rdma_degraded(true);
+            eprintln!(
+                "kvs3-engine: RDMA adaptive fallback degraded after {threshold} consecutive failures for {cooldown_ms}ms; using HTTP"
+            );
+        }
+    }
+
+    /// Record one successful actual RDMA attempt (native GET transfer or
+    /// multipart RDMA PUT success). Clears degradation and resets the
+    /// consecutive failure counter.
+    pub(crate) fn note_rdma_success(&self) {
+        let mut st = self.rdma_degrade.lock().unwrap();
+        st.consecutive_failures = 0;
+        if st.degraded {
+            st.degraded = false;
+            st.degraded_until_ms = 0;
+            self.metrics.set_rdma_degraded(false);
+            eprintln!("kvs3-engine: RDMA adaptive fallback recovered; RDMA re-enabled");
+        }
+    }
+
+    /// Whether the resolved transport mode permits safe multipart RDMA PUT
+    /// (rdma only; mode=get keeps PUT on HTTP). Degraded RDMA routes PUTs to
+    /// plain HTTP.
+    pub(crate) fn rdma_put_enabled(&self) -> bool {
+        self.cfg.rdma.resolved_mode == crate::config::TransportMode::Rdma && !self.rdma_degraded()
+    }
+
+    /// Return the RDMA transport only when the effective mode enables RDMA GET
+    /// and adaptive fallback is not currently degraded.
     pub(crate) fn get_rdma_transport(&self) -> Option<Arc<dyn rdma::RdmaTransport>> {
-        if self.rdma_get_enabled() {
+        if self.rdma_get_enabled() && !self.rdma_degraded() {
             self.rdma.read().unwrap().clone()
         } else {
             None
@@ -699,6 +966,80 @@ impl EngineInner {
     pub(crate) fn clear_rdma_transport(&self) {
         *self.rdma.write().unwrap() = None;
         self.metrics.set_rdma_enabled(false);
+    }
+
+    /// Clear all prefetch entries and bump the cache epoch so in-flight tasks
+    /// discard their results. Called on ns switch, drain and close.
+    pub(crate) fn clear_prefetch_cache(&self) {
+        self.prefetch.lock().unwrap().clear();
+    }
+
+    /// Complete a prefetch task with validated row data. Returns false when
+    /// the entry was cleared/evicted/expired or the namespace/generation
+    /// changed; the caller accounts a prefetch drop.
+    pub(crate) fn complete_prefetch(
+        &self,
+        key: &[u8],
+        token: u64,
+        epoch: u64,
+        ns_id: &str,
+        data: Vec<u8>,
+    ) -> bool {
+        let now = Instant::now();
+        if self.closed.load(Ordering::Relaxed) || self.draining.load(Ordering::Relaxed) {
+            return false;
+        }
+        let mut c = self.prefetch.lock().unwrap();
+        if c.epoch != epoch {
+            return false;
+        }
+        if c.row_bytes != data.len() {
+            if let Some(e) = c.entries.get(key) {
+                if e.token == token && matches!(e.state, PrefetchState::InFlight) {
+                    c.entries.remove(key);
+                }
+            }
+            return false;
+        }
+        let Some(e) = c.entries.get_mut(key) else {
+            return false;
+        };
+        if e.token != token
+            || e.ns_id != ns_id
+            || !matches!(e.state, PrefetchState::InFlight)
+            || e.expires_at <= now
+        {
+            let matches_token = e.token == token;
+            if matches_token {
+                c.entries.remove(key);
+            }
+            return false;
+        }
+        e.state = PrefetchState::Ready {
+            data: Arc::new(data),
+        };
+        e.expires_at = now + PREFETCH_TTL;
+        true
+    }
+
+    /// Remove an in-flight/ready prefetch entry after a failed task. Returns
+    /// true when an entry with the same token was actually removed.
+    pub(crate) fn fail_prefetch(&self, key: &[u8], token: u64, epoch: u64) -> bool {
+        let mut c = self.prefetch.lock().unwrap();
+        if c.epoch != epoch {
+            return false;
+        }
+        match c.entries.get(key) {
+            Some(e) if e.token == token && matches!(e.state, PrefetchState::InFlight) => {
+                c.entries.remove(key);
+                true
+            }
+            Some(e) if e.token == token => {
+                c.entries.remove(key);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Register a deferred slot release for an uncertain RDMA GET. The token
@@ -758,14 +1099,20 @@ impl EngineInner {
         eprintln!("kvs3-engine: FAIL_CONFIG: {context}");
     }
 
-    /// Queue a successful-GET access report, taking ownership of the kid
-    /// String to avoid an extra allocation on the hot path. Overflow is
-    /// accounted in metrics instead of being silently dropped.
-    pub(crate) fn queue_access_owned(&self, key: String) {
+    /// Queue a successful-GET access report from the raw offload key. The
+    /// canonical 36-byte key is stored inline (PresKey::Raw) with no heap
+    /// allocation; kid strings are produced only by the 1 Hz report loop.
+    /// Overflow (and unparseable short keys) are accounted in metrics instead
+    /// of being silently dropped.
+    pub(crate) fn queue_access_raw(&self, key: &[u8]) {
+        let Some(pk) = PresKey::from_raw_bytes(key) else {
+            self.metrics.add_report_access_dropped(1);
+            return;
+        };
         let dropped = {
             let mut ctrl = self.control.lock().unwrap();
             if ctrl.report_buf.access.len() < REPORT_ACCESS_CAP {
-                ctrl.report_buf.access.push(key);
+                ctrl.report_buf.access.push(pk);
                 false
             } else {
                 true
@@ -1055,6 +1402,10 @@ impl EngineInner {
             self.metrics.rdma_enabled.load(Ordering::Relaxed) as f64,
         );
         map.insert(
+            "rdma_degraded".into(),
+            self.metrics.rdma_degraded.load(Ordering::Relaxed) as f64,
+        );
+        map.insert(
             "rdma_mode".into(),
             self.cfg.rdma.resolved_mode.code() as f64,
         );
@@ -1077,6 +1428,18 @@ impl EngineInner {
         map.insert(
             "rdma_put_uncertain".into(),
             self.metrics.rdma_put_uncertain.load(Ordering::Relaxed) as f64,
+        );
+        map.insert(
+            "prefetch_requests".into(),
+            self.metrics.prefetch_requests.load(Ordering::Relaxed) as f64,
+        );
+        map.insert(
+            "prefetch_hits".into(),
+            self.metrics.prefetch_hits.load(Ordering::Relaxed) as f64,
+        );
+        map.insert(
+            "prefetch_drops".into(),
+            self.metrics.prefetch_drops.load(Ordering::Relaxed) as f64,
         );
         map.insert(
             "fenced".into(),
@@ -1607,6 +1970,8 @@ async fn initial_init(inner: &Arc<EngineInner>) -> Result<(), String> {
     let snap = fetch_snapshot(inner, &kvcat, &s3, &new_ns.ns_id, true).await?;
     register_descriptor_for(inner, &kvcat, &s3, &new_ns, !fenced_cfg, false).await?;
     *inner.ns.write().unwrap() = new_ns;
+    // W8: a namespace change invalidates all scratch prefetch entries.
+    inner.clear_prefetch_cache();
     inner.apply_decoded_snapshot(snap)?;
     {
         let mut ctrl = inner.control.lock().unwrap();
@@ -1673,6 +2038,8 @@ async fn attempt_switch(
         ctrl.drain_counter != start_drain
     };
     *inner.ns.write().unwrap() = new_ns;
+    // W8: namespace switch invalidates prefetch entries whose ns_id is stale.
+    inner.clear_prefetch_cache();
     {
         let mut p = inner.presence.write().unwrap();
         p.reset();
@@ -2307,6 +2674,23 @@ async fn heartbeat_loop(inner: Arc<EngineInner>) {
     }
 }
 
+/// Convert buffered compact access keys to kid strings for ReportRequest.
+/// Runs only on the 1 Hz report batch path, never per GET object.
+fn access_report_kids(keys: &[PresKey]) -> Vec<String> {
+    keys.iter().map(PresKey::to_kid_string).collect()
+}
+
+/// Requeue access keys after a failed report, bounded by REPORT_ACCESS_CAP.
+/// Returns the number dropped due to a full buffer (accounted in metrics).
+fn requeue_access_keys(buf: &mut ReportBuffer, keys: Vec<PresKey>) -> u64 {
+    let room = REPORT_ACCESS_CAP.saturating_sub(buf.access.len());
+    let dropped = keys.len().saturating_sub(room) as u64;
+    if room > 0 {
+        buf.access.extend(keys.into_iter().take(room));
+    }
+    dropped
+}
+
 async fn report_loop(inner: Arc<EngineInner>) {
     let mut interval = tokio::time::interval(Duration::from_millis(1000));
     interval.tick().await;
@@ -2320,7 +2704,7 @@ async fn report_loop(inner: Arc<EngineInner>) {
         };
         let ns_id = inner.current_ns_id();
         let generation = inner.current_generation();
-        let req = {
+        let (req, access_keys) = {
             let mut ctrl = inner.control.lock().unwrap();
             let buf = std::mem::take(&mut ctrl.report_buf);
             let frontier: Vec<FrontierReport> = buf
@@ -2329,14 +2713,19 @@ async fn report_loop(inner: Arc<EngineInner>) {
                 .filter(|(at, _)| at.elapsed() <= Duration::from_secs(10))
                 .map(|(_, f)| f)
                 .collect();
-            ReportRequest {
-                instance: inner.cfg.instance_id.clone(),
-                applied_seq: ctrl.seq,
-                access: buf.access,
-                absent: buf.absent,
-                corrupt: buf.corrupt,
-                frontier,
-            }
+            let access_keys = buf.access;
+            let access = access_report_kids(&access_keys);
+            (
+                ReportRequest {
+                    instance: inner.cfg.instance_id.clone(),
+                    applied_seq: ctrl.seq,
+                    access,
+                    absent: buf.absent,
+                    corrupt: buf.corrupt,
+                    frontier,
+                },
+                access_keys,
+            )
         };
         if req.access.is_empty()
             && req.absent.is_empty()
@@ -2373,17 +2762,9 @@ async fn report_loop(inner: Arc<EngineInner>) {
                         .corrupt
                         .extend(req.corrupt.into_iter().take(r));
                 }
-                let r = REPORT_ACCESS_CAP.saturating_sub(ctrl.report_buf.access.len());
-                let access_dropped = req.access.len().saturating_sub(r);
+                let access_dropped = requeue_access_keys(&mut ctrl.report_buf, access_keys);
                 if access_dropped > 0 {
-                    inner
-                        .metrics
-                        .add_report_access_dropped(access_dropped as u64);
-                }
-                if r > 0 {
-                    ctrl.report_buf
-                        .access
-                        .extend(req.access.into_iter().take(r));
+                    inner.metrics.add_report_access_dropped(access_dropped);
                 }
             }
         }
@@ -3052,6 +3433,56 @@ impl Engine {
         self.inner.notify_dispatcher.notify_one();
         Ok(())
     }
+
+    /// W8: enqueue scratch prefetches for a batch of keys without touching
+    /// vLLM primary slots or blocking the calling Python thread. Each key is
+    /// reserved as an in-flight cache entry (counted against entries/bytes)
+    /// before its async HTTP GET task is spawned.
+    fn submit_prefetch_batch(&self, req_id: String, items: Vec<(Vec<u8>, Vec<u8>)>) {
+        let inner = &self.inner;
+        let handle = inner.rt_handle.lock().unwrap().clone();
+        let ns_id = inner.current_ns_id();
+        let mut to_spawn: Vec<(Vec<u8>, Vec<u8>, u64, u64)> = Vec::new();
+        {
+            let mut c = inner.prefetch.lock().unwrap();
+            let epoch = c.epoch;
+            let now = Instant::now();
+            for (key, parent) in items {
+                inner.metrics.inc_prefetch_request();
+                if handle.is_none()
+                    || inner.closed.load(Ordering::Relaxed)
+                    || inner.draining.load(Ordering::Relaxed)
+                {
+                    inner.metrics.inc_prefetch_drop();
+                    continue;
+                }
+                // Duplicate in-flight/ready entry for the same key in the
+                // current namespace is skipped without another S3 request.
+                if c.has_live_key(&key, &ns_id, now) {
+                    continue;
+                }
+                if !c.make_room(now) {
+                    inner.metrics.inc_prefetch_drop();
+                    continue;
+                }
+                c.next_token = c.next_token.wrapping_add(1);
+                let token = c.next_token;
+                c.insert_in_flight(key.clone(), ns_id.clone(), req_id.clone(), now, token);
+                to_spawn.push((key, parent, token, epoch));
+            }
+        }
+        let Some(handle) = handle else {
+            return;
+        };
+        for (key, parent, token, epoch) in to_spawn {
+            let inner2 = inner.clone();
+            let req2 = req_id.clone();
+            let ns2 = ns_id.clone();
+            handle.spawn(async move {
+                get::prefetch_one(inner2, key, parent, req2, ns2, token, epoch).await;
+            });
+        }
+    }
 }
 
 #[pymethods]
@@ -3089,6 +3520,8 @@ impl Engine {
             rdma: RwLock::new(None),
             rdma_releases: Mutex::new(VecDeque::new()),
             next_release_token: AtomicU64::new(0),
+            prefetch: Mutex::new(PrefetchCache::new(row_bytes)),
+            rdma_degrade: Mutex::new(RdmaDegradeState::default()),
             budget: Mutex::new(Budget::new(&cfg, mono_now_ms())),
             control: Mutex::new(ControlState {
                 fenced: fenced_cfg,
@@ -3456,6 +3889,47 @@ impl Engine {
         )
     }
 
+    /// W8 scratch prefetch: warm the engine-side prefetch cache for packed
+    /// keys/parents without writing any vLLM primary slot memory.
+    fn submit_prefetch(
+        &self,
+        req_id: String,
+        keys_blob: &Bound<'_, PyBytes>,
+        keys_offsets: Vec<u32>,
+        parents_blob: &Bound<'_, PyBytes>,
+        parents_offsets: Vec<u32>,
+    ) -> PyResult<()> {
+        let kb = keys_blob.as_bytes();
+        let pb = parents_blob.as_bytes();
+        let nk = validate_packed_offsets(kb.len(), &keys_offsets)
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        let np = validate_packed_offsets(pb.len(), &parents_offsets)
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        if np > nk {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "parents length {np} > keys length {nk}"
+            )));
+        }
+        let mut items = Vec::with_capacity(nk);
+        for i in 0..nk {
+            let key = kb[keys_offsets[i] as usize..keys_offsets[i + 1] as usize].to_vec();
+            let parent = if i < np {
+                pb[parents_offsets[i] as usize..parents_offsets[i + 1] as usize].to_vec()
+            } else {
+                Vec::new()
+            };
+            items.push((key, parent));
+        }
+        self.submit_prefetch_batch(req_id, items);
+        Ok(())
+    }
+
+    /// W8 best-effort cleanup for finished requests: drop any in-flight or
+    /// ready prefetch entries tagged with req_id.
+    fn clear_prefetch(&self, req_id: String) {
+        self.inner.prefetch.lock().unwrap().clear_req(&req_id);
+    }
+
     fn submit_put(
         &self,
         job: u64,
@@ -3588,6 +4062,7 @@ impl Engine {
         let inner = self.inner.clone();
         py.allow_threads(move || {
             inner.draining.store(true, Ordering::SeqCst);
+            inner.clear_prefetch_cache();
             if cancel_queued {
                 fail_queued_reads(&inner, FAIL_CANCELLED);
                 fail_queued_puts(&inner, FAIL_CANCELLED);
@@ -3683,6 +4158,7 @@ impl Engine {
                 return;
             }
             inner.draining.store(true, Ordering::SeqCst);
+            inner.clear_prefetch_cache();
             fail_queued_reads(&inner, FAIL_CANCELLED);
             fail_queued_puts(&inner, FAIL_CANCELLED);
             let handle = inner.rt_handle.lock().unwrap().clone();
@@ -4051,6 +4527,11 @@ mod tests {
         let job = make_get_job(&inner, vec![offload_key(1)]);
         let comp = get::run_get_job(inner.clone(), job).await;
         assert_eq!(comp.failures, vec![FAIL_TRANSIENT]);
+        {
+            let b = inner.budget.lock().unwrap();
+            assert_eq!(b.inflight_read_bytes, 0);
+            assert_eq!(b.window_bytes(), 0.0);
+        }
         let now_s = mono_now_ms() as f64 / 1000.0;
         assert!(inner.breaker.lock().unwrap().window_counts(now_s).1 >= 1);
 
@@ -4653,6 +5134,7 @@ mod tests {
         let job = make_get_job(&inner, vec![offload_key(1), offload_key(2), offload_key(3)]);
         let comp = get::run_get_job(inner.clone(), job).await;
         assert!(comp.failures.iter().all(|f| *f == FAIL_CANCELLED));
+        assert_eq!(inner.budget.lock().unwrap().inflight_read_bytes, 0);
 
         let engine2 = make_engine_v(cfg);
         let inner2 = engine2.inner.clone();
@@ -5197,7 +5679,8 @@ mod tests {
         // report_buf bounded; access has a larger per-second cap and overflow
         // is accounted rather than silently dropped.
         for i in 0..(REPORT_ACCESS_CAP + 10) {
-            inner.queue_access_owned(format!("k{i}"));
+            let k = offload_key((i % 199) as u8);
+            inner.queue_access_raw(&k);
         }
         for i in 0..(REPORT_BUF_CAP + 10) {
             inner.queue_absent(&format!("k{i}"), "404");
@@ -5215,6 +5698,56 @@ mod tests {
         assert_eq!(c.report_buf.frontier.len(), REPORT_BUF_CAP);
         drop(c);
         assert!(inner.stats_map().contains_key("report_access_dropped"));
+    }
+
+    #[test]
+    fn queue_access_raw_roundtrips_and_counts_short_key_drop() {
+        let engine = make_engine();
+        let inner = engine.inner.clone();
+        let k = offload_key(42);
+        let kid = key_id_string(&k).unwrap();
+        inner.queue_access_raw(&k);
+        {
+            let c = inner.control.lock().unwrap();
+            assert_eq!(c.report_buf.access.len(), 1);
+            assert_eq!(access_report_kids(&c.report_buf.access), vec![kid.clone()]);
+        }
+        assert_eq!(
+            inner.metrics.report_access_dropped.load(Ordering::Relaxed),
+            0
+        );
+        // Keys shorter than 4 bytes cannot be represented; accounted as dropped.
+        inner.queue_access_raw(&[1, 2, 3]);
+        assert_eq!(
+            inner.metrics.report_access_dropped.load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(inner.control.lock().unwrap().report_buf.access.len(), 1);
+        assert_eq!(
+            inner.stats_map().get("report_buf_access_len").copied(),
+            Some(1.0)
+        );
+    }
+
+    #[test]
+    fn report_failure_requeue_access_keys_respects_cap_and_counts_dropped() {
+        let pk = PresKey::from_raw_bytes(&offload_key(5)).unwrap();
+        let mut buf = ReportBuffer {
+            access: vec![pk.clone(); REPORT_ACCESS_CAP - 2],
+            ..Default::default()
+        };
+        let dropped = requeue_access_keys(&mut buf, vec![pk.clone(); 5]);
+        assert_eq!(dropped, 3);
+        assert_eq!(buf.access.len(), REPORT_ACCESS_CAP);
+        // Non-full requeue preserves order and converts back to kid strings.
+        let mut buf2 = ReportBuffer::default();
+        let keys: Vec<PresKey> = (1..=3u8)
+            .map(|i| PresKey::from_raw_bytes(&offload_key(i)).unwrap())
+            .collect();
+        let expected = access_report_kids(&keys);
+        assert_eq!(requeue_access_keys(&mut buf2, keys), 0);
+        assert_eq!(buf2.access.len(), 3);
+        assert_eq!(access_report_kids(&buf2.access), expected);
     }
     #[test]
     fn lookup_probe_flags_and_zero_alloc_cooldown_check() {
@@ -5320,6 +5853,18 @@ mod tests {
         assert_eq!(comp.bytes, 8);
         assert_eq!(inner.presence.read().unwrap().cooldown_count(), 0);
         assert_eq!(inner.metrics.zero_copy_objects.load(Ordering::Relaxed), 1);
+        // Success path settles inflight bytes and records window bytes once.
+        {
+            let b = inner.budget.lock().unwrap();
+            assert_eq!(b.inflight_read_bytes, 0);
+            assert_eq!(b.window_bytes(), 8.0);
+        }
+        // Access report stores the compact raw key and converts to kid at 1 Hz.
+        {
+            let c = inner.control.lock().unwrap();
+            assert_eq!(c.report_buf.access.len(), 1);
+            assert_eq!(access_report_kids(&c.report_buf.access), vec![kid.clone()]);
+        }
 
         // A pre-existing cooldown fast-fails without any S3 request.
         inner.presence.write().unwrap().mark_cooldown(
@@ -5382,8 +5927,13 @@ mod tests {
                 .await
                 .expect("budget waiters deadlocked");
         assert!(comp.failures.iter().all(|f| *f == FAIL_NOT_FOUND));
-        assert_eq!(inner.budget.lock().unwrap().inflight_read_bytes, 0);
+        {
+            let b = inner.budget.lock().unwrap();
+            assert_eq!(b.inflight_read_bytes, 0);
+            assert_eq!(b.window_bytes(), 0.0);
+        }
         assert_eq!(comp.bytes, 0);
+        assert!(inner.control.lock().unwrap().report_buf.access.is_empty());
     }
 
     #[tokio::test]
@@ -7787,5 +8337,889 @@ mod tests {
         let stats = inner2.stats_map();
         assert_eq!(stats.get("dropped_publishes_stale_ns"), Some(&2.0));
         assert_eq!(stats.get("dropped_publishes_queue_full"), Some(&0.0));
+    }
+
+    fn cfg_with_rdma_adaptive(threshold: u32, cooldown_ms: u64, adaptive: bool) -> Value {
+        let mut cfg = cfg_with_rdma(1000, 100);
+        cfg["rdma"]["adaptive_fallback"] = json!(adaptive);
+        cfg["rdma"]["decline_threshold"] = json!(threshold);
+        cfg["rdma"]["fallback_cooldown_ms"] = json!(cooldown_ms);
+        cfg
+    }
+
+    fn ensure_python() {
+        static INIT: OnceLock<()> = OnceLock::new();
+        INIT.get_or_init(pyo3::prepare_freethreaded_python);
+    }
+
+    fn prefetch_test_body(i: u8) -> Vec<u8> {
+        (0..8)
+            .map(|j| i.wrapping_mul(17).wrapping_add(j as u8))
+            .collect()
+    }
+
+    async fn wait_prefetch_ready(inner: &Arc<EngineInner>, key: &[u8], timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let ready = {
+                let c = inner.prefetch.lock().unwrap();
+                matches!(
+                    c.entries.get(key).map(|e| &e.state),
+                    Some(PrefetchState::Ready { .. })
+                )
+            };
+            if ready {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn wait_prefetch_absent(inner: &Arc<EngineInner>, key: &[u8], timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let absent = {
+                let c = inner.prefetch.lock().unwrap();
+                !c.entries.contains_key(key)
+            };
+            if absent {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn prefetch_hits_serve_get_without_second_s3_request() {
+        ensure_python();
+        let b0 = prefetch_test_body(1);
+        let b1 = prefetch_test_body(2);
+        let k0 = offload_key(40);
+        let k1 = offload_key(41);
+        let (kb, ko) = pack_keys(vec![k0.clone(), k1.clone()]);
+        let (pb, po) = pack_keys(vec![Vec::new(), k0.clone()]);
+        let engine = make_engine();
+        let inner = engine.inner.clone();
+        inner.ready.store(true, Ordering::SeqCst);
+        *inner.rt_handle.lock().unwrap() = Some(tokio::runtime::Handle::current());
+        let ns_id = inner.current_ns_id();
+        let kid0 = key_id_string(&k0).unwrap();
+        let kid1 = key_id_string(&k1).unwrap();
+        let obj0 = kvs3_common::key::object_key_from_offload(&ns_id, &k0).unwrap();
+        let obj1 = kvs3_common::key::object_key_from_offload(&ns_id, &k1).unwrap();
+        let xxh0 = kvs3_common::xxh3::xxh3_hex(&b0);
+        let xxh1 = kvs3_common::xxh3::xxh3_hex(&b1);
+        let entries = vec![
+            (
+                obj0.clone(),
+                kid0.clone(),
+                "-".to_string(),
+                b0.clone(),
+                xxh0,
+            ),
+            (obj1.clone(), kid1.clone(), kid0.clone(), b1.clone(), xxh1),
+        ];
+        let ns_srv = ns_id.clone();
+        let (url, seen) = spawn_full_http_server(move |req| {
+            for (obj, kid, parent, body, xxh) in &entries {
+                if req.path.contains(obj.as_str()) {
+                    return FullResp::new(200)
+                        .header("Content-Length", body.len().to_string())
+                        .header("x-amz-meta-kv-ns", ns_srv.clone())
+                        .header("x-amz-meta-kv-key", kid.clone())
+                        .header("x-amz-meta-kv-parent", parent.clone())
+                        .header("x-amz-meta-kv-xxh3", xxh.clone())
+                        .body(body.clone());
+                }
+            }
+            FullResp::new(404).header("Content-Length", "0")
+        })
+        .await;
+        inner.control.lock().unwrap().s3 = Some(Arc::new(S3Store::new(
+            vec![url],
+            "kv-test-bucket",
+            "us-east-1",
+            s3_creds(),
+        )));
+        let mut buf = vec![0u8; 16];
+        let region = Arc::new(unsafe { SlotRegion::new(buf.as_mut_ptr(), 2, 8) });
+        *inner.slot_region.write().unwrap() = Some(region);
+
+        // Submit twice: duplicate keys are skipped without extra S3 GETs.
+        Python::with_gil(|py| {
+            let kbpy = PyBytes::new(py, &kb);
+            let pbpy = PyBytes::new(py, &pb);
+            engine
+                .submit_prefetch("req-w8".into(), &kbpy, ko.clone(), &pbpy, po.clone())
+                .unwrap();
+            engine
+                .submit_prefetch("req-w8".into(), &kbpy, ko.clone(), &pbpy, po.clone())
+                .unwrap();
+        });
+        assert!(wait_prefetch_ready(&inner, &k0, Duration::from_secs(2)).await);
+        assert!(wait_prefetch_ready(&inner, &k1, Duration::from_secs(2)).await);
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert_eq!(inner.metrics.prefetch_requests.load(Ordering::Relaxed), 4);
+        assert_eq!(inner.metrics.prefetch_drops.load(Ordering::Relaxed), 0);
+
+        // submit_get via the FFI queue path, then run the queued job.
+        engine
+            .submit_get(
+                5,
+                vec![0, 1],
+                vec![k0.clone(), k1.clone()],
+                vec![4, 8],
+                vec![Vec::new(), k0.clone()],
+                0,
+                5.0,
+            )
+            .unwrap();
+        let job = {
+            let mut q = inner.queue.lock().unwrap();
+            q.reads.remove(0)
+        };
+        let comp = get::run_get_job(inner.clone(), job).await;
+        assert_eq!(comp.failures, vec![FAIL_OK, FAIL_OK]);
+        assert_eq!(comp.ok, vec![true, true]);
+        assert_eq!(comp.bytes, 16);
+        assert_eq!(comp.release_token, 0);
+        assert_eq!(&buf[0..8], &b0[..]);
+        assert_eq!(&buf[8..16], &b1[..]);
+        // No normal S3 GET was issued after the two prefetch requests.
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert_eq!(inner.metrics.prefetch_hits.load(Ordering::Relaxed), 2);
+        assert_eq!(inner.metrics.prefetch_drops.load(Ordering::Relaxed), 0);
+        assert_eq!(inner.metrics.bytes_get.load(Ordering::Relaxed), 16);
+        // Cache hit copies into the slot, so it is not counted as zero-copy.
+        assert_eq!(inner.metrics.zero_copy_objects.load(Ordering::Relaxed), 0);
+        assert_eq!(inner.metrics.zero_copy_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(inner.control.lock().unwrap().report_buf.access.len(), 2);
+        assert!(inner.prefetch.lock().unwrap().entries.is_empty());
+        let stats = inner.stats_map();
+        assert_eq!(stats.get("prefetch_requests"), Some(&4.0));
+        assert_eq!(stats.get("prefetch_hits"), Some(&2.0));
+        assert_eq!(stats.get("prefetch_drops"), Some(&0.0));
+    }
+
+    #[tokio::test]
+    async fn prefetch_failures_are_not_cached_and_normal_get_succeeds() {
+        ensure_python();
+        for case in 0..3u8 {
+            let body = prefetch_test_body(60 + case);
+            let k = offload_key(60 + case);
+            let kid = key_id_string(&k).unwrap();
+            let engine = make_engine();
+            let inner = engine.inner.clone();
+            inner.ready.store(true, Ordering::SeqCst);
+            *inner.rt_handle.lock().unwrap() = Some(tokio::runtime::Handle::current());
+            let ns_id = inner.current_ns_id();
+            let obj_key = kvs3_common::key::object_key_from_offload(&ns_id, &k).unwrap();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let calls_srv = calls.clone();
+            let body_srv = body.clone();
+            let ns_srv = ns_id.clone();
+            let kid_srv = kid.clone();
+            let obj_srv = obj_key.clone();
+            let (url, seen) = spawn_full_http_server(move |req| {
+                if !req.path.contains(obj_srv.as_str()) {
+                    return FullResp::new(404).header("Content-Length", "0");
+                }
+                let xxh = kvs3_common::xxh3::xxh3_hex(&body_srv);
+                let n = calls_srv.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    match case {
+                        0 => {
+                            let mut bad = body_srv.clone();
+                            bad[0] ^= 0xFF;
+                            FullResp::new(200)
+                                .header("Content-Length", bad.len().to_string())
+                                .header("x-amz-meta-kv-ns", ns_srv.clone())
+                                .header("x-amz-meta-kv-key", kid_srv.clone())
+                                .header("x-amz-meta-kv-parent", "-")
+                                .header("x-amz-meta-kv-xxh3", xxh)
+                                .body(bad)
+                        }
+                        1 => {
+                            let bad = vec![0u8; body_srv.len() - 1];
+                            FullResp::new(200)
+                                .header("Content-Length", bad.len().to_string())
+                                .header("x-amz-meta-kv-ns", ns_srv.clone())
+                                .header("x-amz-meta-kv-key", kid_srv.clone())
+                                .header("x-amz-meta-kv-parent", "-")
+                                .header("x-amz-meta-kv-xxh3", xxh)
+                                .body(bad)
+                        }
+                        _ => FullResp::new(200)
+                            .header("Content-Length", body_srv.len().to_string())
+                            .header("x-amz-meta-kv-ns", ns_srv.clone())
+                            .header("x-amz-meta-kv-key", kid_srv.clone())
+                            .header("x-amz-meta-kv-parent", "wrong-parent")
+                            .header("x-amz-meta-kv-xxh3", xxh)
+                            .body(body_srv.clone()),
+                    }
+                } else {
+                    FullResp::new(200)
+                        .header("Content-Length", body_srv.len().to_string())
+                        .header("x-amz-meta-kv-ns", ns_srv.clone())
+                        .header("x-amz-meta-kv-key", kid_srv.clone())
+                        .header("x-amz-meta-kv-parent", "-")
+                        .header("x-amz-meta-kv-xxh3", xxh)
+                        .body(body_srv.clone())
+                }
+            })
+            .await;
+            inner.control.lock().unwrap().s3 = Some(Arc::new(S3Store::new(
+                vec![url],
+                "kv-test-bucket",
+                "us-east-1",
+                s3_creds(),
+            )));
+            let mut buf = vec![0u8; 8];
+            let region = Arc::new(unsafe { SlotRegion::new(buf.as_mut_ptr(), 1, 8) });
+            *inner.slot_region.write().unwrap() = Some(region);
+            let (kb, ko) = pack_keys(vec![k.clone()]);
+            let (pb, po) = pack_keys(vec![Vec::new()]);
+            Python::with_gil(|py| {
+                let kbpy = PyBytes::new(py, &kb);
+                let pbpy = PyBytes::new(py, &pb);
+                engine
+                    .submit_prefetch("req-bad".into(), &kbpy, ko.clone(), &pbpy, po.clone())
+                    .unwrap();
+            });
+            assert!(wait_prefetch_absent(&inner, &k, Duration::from_secs(2)).await);
+            // Give the task a moment to account its drop and ensure it stays
+            // absent (no failure marking/ready promotion).
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            assert!(wait_prefetch_absent(&inner, &k, Duration::from_millis(50)).await);
+            assert_eq!(inner.metrics.prefetch_drops.load(Ordering::Relaxed), 1);
+            assert_eq!(inner.metrics.prefetch_hits.load(Ordering::Relaxed), 0);
+            // Prefetch failure must not mark absent/cooldown/corrupt or poison
+            // the breaker; a normal GET still fetches the valid body.
+            {
+                let now = mono_now_ms();
+                let p = inner.presence.read().unwrap();
+                assert!(!p.is_absent(&kid, now));
+                assert!(!p.in_cooldown(&kid, now));
+            }
+            {
+                let ctrl = inner.control.lock().unwrap();
+                assert!(ctrl.report_buf.corrupt.is_empty());
+                assert!(ctrl.report_buf.absent.is_empty());
+            }
+            let now_s = mono_now_ms() as f64 / 1000.0;
+            assert_eq!(inner.breaker.lock().unwrap().window_counts(now_s).1, 0);
+            let job = make_get_job(&inner, vec![k.clone()]);
+            let comp = get::run_get_job(inner.clone(), job).await;
+            assert_eq!(comp.failures, vec![FAIL_OK], "case {case}");
+            assert_eq!(comp.release_token, 0);
+            assert_eq!(&buf[..8], &body[..], "case {case}");
+            assert_eq!(seen.lock().unwrap().len(), 2, "case {case}");
+            assert_eq!(inner.metrics.prefetch_hits.load(Ordering::Relaxed), 0);
+            assert_eq!(inner.metrics.zero_copy_objects.load(Ordering::Relaxed), 1);
+            assert_eq!(inner.metrics.bytes_get.load(Ordering::Relaxed), 8);
+        }
+    }
+
+    #[test]
+    fn prefetch_cache_ttl_capacity_and_ns_rules() {
+        let now = Instant::now();
+        let mut c = PrefetchCache::new(8);
+        // Expired entries are purged on query/insertion paths.
+        c.entries.insert(
+            b"old".to_vec(),
+            PrefetchEntry {
+                state: PrefetchState::InFlight,
+                ns_id: "ns".into(),
+                expires_at: now - Duration::from_secs(1),
+                req_id: "r".into(),
+                token: 99,
+            },
+        );
+        assert_eq!(c.purge_expired(now), 1);
+        assert!(c.entries.is_empty());
+        // In-flight entries count against the row_bytes budget.
+        c.insert_in_flight(b"a".to_vec(), "ns".into(), "r".into(), now, 1);
+        assert_eq!(c.used_bytes(), 8);
+        assert!(c.has_live_key(b"a", "ns", now));
+        assert!(matches!(
+            c.take_ready(b"a", "ns", now),
+            PrefetchTake::InFlight
+        ));
+        // Wrong namespace is discarded.
+        assert!(matches!(
+            c.take_ready(b"a", "other", now),
+            PrefetchTake::Discard
+        ));
+        assert!(c.entries.is_empty());
+        // Wrong length Ready entry is discarded.
+        c.entries.insert(
+            b"b".to_vec(),
+            PrefetchEntry {
+                state: PrefetchState::Ready {
+                    data: Arc::new(vec![0u8; 7]),
+                },
+                ns_id: "ns".into(),
+                expires_at: now + PREFETCH_TTL,
+                req_id: "r".into(),
+                token: 2,
+            },
+        );
+        assert!(matches!(
+            c.take_ready(b"b", "ns", now),
+            PrefetchTake::Discard
+        ));
+        assert!(c.entries.is_empty());
+        // Valid Ready entry is returned once and removed.
+        c.entries.insert(
+            b"c".to_vec(),
+            PrefetchEntry {
+                state: PrefetchState::Ready {
+                    data: Arc::new(vec![7u8; 8]),
+                },
+                ns_id: "ns".into(),
+                expires_at: now + PREFETCH_TTL,
+                req_id: "r".into(),
+                token: 3,
+            },
+        );
+        match c.take_ready(b"c", "ns", now) {
+            PrefetchTake::Ready(d) => assert_eq!(*d, vec![7u8; 8]),
+            _ => panic!("expected ready hit"),
+        }
+        assert!(c.entries.is_empty());
+
+        // Entry-count cap evicts the earliest-expiring Ready entry.
+        let mut cap = PrefetchCache::new(8);
+        for i in 0..PREFETCH_MAX_ENTRIES {
+            cap.entries.insert(
+                format!("k{i:02}").into_bytes(),
+                PrefetchEntry {
+                    state: PrefetchState::Ready {
+                        data: Arc::new(vec![i as u8; 8]),
+                    },
+                    ns_id: "ns".into(),
+                    expires_at: now + Duration::from_millis(i as u64 + 1),
+                    req_id: "r".into(),
+                    token: i as u64,
+                },
+            );
+        }
+        assert_eq!(cap.entries.len(), PREFETCH_MAX_ENTRIES);
+        assert!(cap.make_room(now));
+        cap.insert_in_flight(b"new".to_vec(), "ns".into(), "r".into(), now, 1000);
+        assert_eq!(cap.entries.len(), PREFETCH_MAX_ENTRIES);
+        assert!(!cap.entries.contains_key(b"k00".as_slice()));
+        assert!(cap.entries.contains_key(b"k63".as_slice()));
+        assert!(cap.entries.contains_key(b"new".as_slice()));
+
+        // Byte cap: in-flight reservations can make the next entry not fit;
+        // in-flight entries are never evicted, so make_room skips instead.
+        let big_row = PREFETCH_MAX_BYTES / 2 + 1;
+        let mut big = PrefetchCache::new(big_row);
+        assert!(big.make_room(now));
+        big.insert_in_flight(b"x".to_vec(), "ns".into(), "r".into(), now, 1);
+        assert_eq!(big.used_bytes(), big_row);
+        assert!(!big.make_room(now));
+        let mut too_big = PrefetchCache::new(PREFETCH_MAX_BYTES + 1);
+        assert!(!too_big.make_room(now));
+    }
+
+    #[test]
+    fn prefetch_ffi_validation_clear_and_close_invalidation() {
+        ensure_python();
+        let engine = make_engine();
+        let inner = engine.inner.clone();
+        let k0 = offload_key(70);
+        let k1 = offload_key(71);
+        let (kb, ko) = pack_keys(vec![k0.clone(), k1.clone()]);
+        let (pb, po) = pack_keys(vec![Vec::new(), k0.clone()]);
+        Python::with_gil(|py| {
+            let kbpy = PyBytes::new(py, &kb);
+            let pbpy = PyBytes::new(py, &pb);
+            // Valid layout accepted; without a runtime handle keys are dropped
+            // safely instead of blocking/panicking.
+            engine
+                .submit_prefetch("r0".into(), &kbpy, ko.clone(), &pbpy, po.clone())
+                .unwrap();
+            assert_eq!(inner.metrics.prefetch_requests.load(Ordering::Relaxed), 2);
+            assert_eq!(inner.metrics.prefetch_drops.load(Ordering::Relaxed), 2);
+            // Fewer parents than keys pads empty parents.
+            let empty_pb = PyBytes::new(py, b"");
+            engine
+                .submit_prefetch("r0b".into(), &kbpy, ko.clone(), &empty_pb, vec![0u32])
+                .unwrap();
+            // Invalid packed layouts -> PyValueError.
+            let err = engine
+                .submit_prefetch(
+                    "bad".into(),
+                    &kbpy,
+                    vec![1, kb.len() as u32],
+                    &pbpy,
+                    po.clone(),
+                )
+                .unwrap_err();
+            assert!(err.is_instance_of::<pyo3::exceptions::PyValueError>(py));
+            let err2 = engine
+                .submit_prefetch("bad2".into(), &kbpy, vec![0], &pbpy, po.clone())
+                .unwrap_err();
+            assert!(err2.is_instance_of::<pyo3::exceptions::PyValueError>(py));
+            let err3 = engine
+                .submit_prefetch(
+                    "bad3".into(),
+                    &kbpy,
+                    ko.clone(),
+                    &pbpy,
+                    vec![1, pb.len() as u32],
+                )
+                .unwrap_err();
+            assert!(err3.is_instance_of::<pyo3::exceptions::PyValueError>(py));
+            let (pb2, po2) = pack_keys(vec![Vec::new(), k0.clone(), k1.clone()]);
+            let pb2py = PyBytes::new(py, &pb2);
+            let err4 = engine
+                .submit_prefetch("bad4".into(), &kbpy, ko.clone(), &pb2py, po2)
+                .unwrap_err();
+            assert!(err4.is_instance_of::<pyo3::exceptions::PyValueError>(py));
+        });
+        // clear_prefetch only removes entries tagged with that req_id.
+        {
+            let mut c = inner.prefetch.lock().unwrap();
+            let now = Instant::now();
+            for (key, req) in [(&k0, "r1"), (&k1, "r2")] {
+                c.entries.insert(
+                    key.clone(),
+                    PrefetchEntry {
+                        state: PrefetchState::Ready {
+                            data: Arc::new(vec![1u8; 8]),
+                        },
+                        ns_id: inner.current_ns_id(),
+                        expires_at: now + PREFETCH_TTL,
+                        req_id: req.into(),
+                        token: 1,
+                    },
+                );
+            }
+        }
+        engine.clear_prefetch("r1".into());
+        {
+            let c = inner.prefetch.lock().unwrap();
+            assert!(!c.entries.contains_key(&k0));
+            assert!(c.entries.contains_key(&k1));
+        }
+        // Global invalidation (ns switch/drain/close helper) clears + bumps epoch.
+        let epoch_before = inner.prefetch.lock().unwrap().epoch;
+        inner.clear_prefetch_cache();
+        {
+            let c = inner.prefetch.lock().unwrap();
+            assert!(c.entries.is_empty());
+            assert_eq!(c.epoch, epoch_before + 1);
+        }
+    }
+
+    #[test]
+    fn prefetch_cleared_on_close() {
+        ensure_python();
+        let engine = make_engine();
+        let inner = engine.inner.clone();
+        let k = offload_key(72);
+        {
+            let mut c = inner.prefetch.lock().unwrap();
+            c.entries.insert(
+                k.clone(),
+                PrefetchEntry {
+                    state: PrefetchState::Ready {
+                        data: Arc::new(vec![1u8; 8]),
+                    },
+                    ns_id: inner.current_ns_id(),
+                    expires_at: Instant::now() + PREFETCH_TTL,
+                    req_id: "r".into(),
+                    token: 1,
+                },
+            );
+        }
+        Python::with_gil(|py| engine.close(py));
+        assert!(inner.closed.load(Ordering::Relaxed));
+        assert!(inner.prefetch.lock().unwrap().entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn prefetch_wrong_ns_discard_and_inflight_clear() {
+        ensure_python();
+        // Wrong-namespace Ready entry is discarded and normal GET runs.
+        let body = prefetch_test_body(73);
+        let k = offload_key(73);
+        let kid = key_id_string(&k).unwrap();
+        let engine = make_engine();
+        let inner = engine.inner.clone();
+        inner.ready.store(true, Ordering::SeqCst);
+        let ns_id = inner.current_ns_id();
+        let obj_key = kvs3_common::key::object_key_from_offload(&ns_id, &k).unwrap();
+        let body_srv = body.clone();
+        let ns_srv = ns_id.clone();
+        let kid_srv = kid.clone();
+        let obj_srv = obj_key.clone();
+        let (url, seen) = spawn_full_http_server(move |req| {
+            if req.path.contains(obj_srv.as_str()) {
+                let xxh = kvs3_common::xxh3::xxh3_hex(&body_srv);
+                FullResp::new(200)
+                    .header("Content-Length", body_srv.len().to_string())
+                    .header("x-amz-meta-kv-ns", ns_srv.clone())
+                    .header("x-amz-meta-kv-key", kid_srv.clone())
+                    .header("x-amz-meta-kv-parent", "-")
+                    .header("x-amz-meta-kv-xxh3", xxh)
+                    .body(body_srv.clone())
+            } else {
+                FullResp::new(404).header("Content-Length", "0")
+            }
+        })
+        .await;
+        inner.control.lock().unwrap().s3 = Some(Arc::new(S3Store::new(
+            vec![url],
+            "kv-test-bucket",
+            "us-east-1",
+            s3_creds(),
+        )));
+        let mut buf = vec![0u8; 8];
+        let region = Arc::new(unsafe { SlotRegion::new(buf.as_mut_ptr(), 1, 8) });
+        *inner.slot_region.write().unwrap() = Some(region);
+        {
+            let mut c = inner.prefetch.lock().unwrap();
+            c.entries.insert(
+                k.clone(),
+                PrefetchEntry {
+                    state: PrefetchState::Ready {
+                        data: Arc::new(vec![0xEEu8; 8]),
+                    },
+                    ns_id: "stale-ns".into(),
+                    expires_at: Instant::now() + PREFETCH_TTL,
+                    req_id: "stale".into(),
+                    token: 1,
+                },
+            );
+        }
+        let job = make_get_job(&inner, vec![k.clone()]);
+        let comp = get::run_get_job(inner.clone(), job).await;
+        assert_eq!(comp.failures, vec![FAIL_OK]);
+        assert_eq!(&buf[..8], &body[..]);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert_eq!(inner.metrics.prefetch_hits.load(Ordering::Relaxed), 0);
+        assert_eq!(inner.metrics.prefetch_drops.load(Ordering::Relaxed), 1);
+        assert!(inner.prefetch.lock().unwrap().entries.is_empty());
+
+        // clear_prefetch removes in-flight entries; late results are discarded.
+        *inner.rt_handle.lock().unwrap() = Some(tokio::runtime::Handle::current());
+        let body2 = prefetch_test_body(74);
+        let k2 = offload_key(74);
+        let kid2 = key_id_string(&k2).unwrap();
+        let ns2 = inner.current_ns_id();
+        let obj2 = kvs3_common::key::object_key_from_offload(&ns2, &k2).unwrap();
+        let body2_srv = body2.clone();
+        let ns2_srv = ns2.clone();
+        let obj2_srv = obj2.clone();
+        let (url2, _seen2) = spawn_full_http_server(move |req| {
+            if req.path.contains(obj2_srv.as_str()) {
+                let xxh = kvs3_common::xxh3::xxh3_hex(&body2_srv);
+                FullResp::new(200)
+                    .header("Content-Length", body2_srv.len().to_string())
+                    .header("x-amz-meta-kv-ns", ns2_srv.clone())
+                    .header("x-amz-meta-kv-key", kid2.clone())
+                    .header("x-amz-meta-kv-parent", "-")
+                    .header("x-amz-meta-kv-xxh3", xxh)
+                    .body(body2_srv.clone())
+                    .delay(Duration::from_millis(20))
+            } else {
+                FullResp::new(404).header("Content-Length", "0")
+            }
+        })
+        .await;
+        inner.control.lock().unwrap().s3 = Some(Arc::new(S3Store::new(
+            vec![url2],
+            "kv-test-bucket",
+            "us-east-1",
+            s3_creds(),
+        )));
+        let (kb, ko) = pack_keys(vec![k2.clone()]);
+        let (pb, po) = pack_keys(vec![Vec::new()]);
+        let drops_before = inner.metrics.prefetch_drops.load(Ordering::Relaxed);
+        Python::with_gil(|py| {
+            let kbpy = PyBytes::new(py, &kb);
+            let pbpy = PyBytes::new(py, &pb);
+            engine
+                .submit_prefetch("req-clear".into(), &kbpy, ko.clone(), &pbpy, po.clone())
+                .unwrap();
+        });
+        engine.clear_prefetch("req-clear".into());
+        assert!(!inner.prefetch.lock().unwrap().entries.contains_key(&k2));
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(!inner.prefetch.lock().unwrap().entries.contains_key(&k2));
+        assert!(inner.metrics.prefetch_drops.load(Ordering::Relaxed) > drops_before);
+    }
+
+    #[test]
+    fn rdma_adaptive_state_machine_threshold_cooldown_and_half_open() {
+        let engine = make_engine_v(cfg_with_rdma_adaptive(2, 30_000, true));
+        let inner = engine.inner.clone();
+        inner.set_rdma_transport(Arc::new(crate::rdma::SimulatedRdmaTransport::new()));
+        assert!(!inner.rdma_degraded());
+        assert!(inner.get_rdma_transport().is_some());
+        assert!(inner.rdma_put_enabled());
+        assert_eq!(inner.metrics.rdma_degraded.load(Ordering::Relaxed), 0);
+        // One failure is below threshold=2; success resets the counter.
+        inner.note_rdma_failure();
+        assert!(!inner.rdma_degraded());
+        inner.note_rdma_success();
+        inner.note_rdma_failure();
+        assert!(!inner.rdma_degraded());
+        inner.note_rdma_failure();
+        assert!(inner.rdma_degraded());
+        assert!(inner.get_rdma_transport().is_none());
+        assert!(!inner.rdma_put_enabled());
+        assert_eq!(inner.metrics.rdma_degraded.load(Ordering::Relaxed), 1);
+        assert_eq!(inner.stats_map().get("rdma_degraded"), Some(&1.0));
+        // Failures during an active cooldown keep it degraded.
+        inner.note_rdma_failure();
+        assert!(inner.rdma_degraded());
+        // Cooldown elapsed -> half-open probe is allowed.
+        inner.rdma_degrade.lock().unwrap().degraded_until_ms = mono_now_ms().saturating_sub(1);
+        assert!(!inner.rdma_degraded());
+        assert!(inner.get_rdma_transport().is_some());
+        assert!(inner.rdma_put_enabled());
+        // Half-open probe failure re-enters cooldown.
+        inner.note_rdma_failure();
+        assert!(inner.rdma_degraded());
+        assert!(inner.get_rdma_transport().is_none());
+        assert_eq!(inner.metrics.rdma_degraded.load(Ordering::Relaxed), 1);
+        // Half-open probe success clears degradation and resets failures.
+        inner.rdma_degrade.lock().unwrap().degraded_until_ms = mono_now_ms().saturating_sub(1);
+        assert!(!inner.rdma_degraded());
+        inner.note_rdma_success();
+        assert!(!inner.rdma_degraded());
+        assert_eq!(inner.metrics.rdma_degraded.load(Ordering::Relaxed), 0);
+        assert_eq!(inner.stats_map().get("rdma_degraded"), Some(&0.0));
+        inner.note_rdma_failure();
+        assert!(!inner.rdma_degraded());
+
+        // adaptive_fallback=false and threshold=0 disable degradation entirely.
+        for (adaptive, threshold) in [(false, 5u32), (true, 0u32)] {
+            let eng = make_engine_v(cfg_with_rdma_adaptive(threshold, 1000, adaptive));
+            let inn = eng.inner.clone();
+            inn.set_rdma_transport(Arc::new(crate::rdma::SimulatedRdmaTransport::new()));
+            for _ in 0..20 {
+                inn.note_rdma_failure();
+            }
+            assert!(!inn.rdma_degraded());
+            assert!(inn.get_rdma_transport().is_some());
+            assert!(inn.rdma_put_enabled());
+            assert_eq!(inn.metrics.rdma_degraded.load(Ordering::Relaxed), 0);
+        }
+        // cooldown=0 allows immediate half-open retries after threshold.
+        let eng0 = make_engine_v(cfg_with_rdma_adaptive(1, 0, true));
+        let inn0 = eng0.inner.clone();
+        inn0.note_rdma_failure();
+        assert_eq!(inn0.metrics.rdma_degraded.load(Ordering::Relaxed), 1);
+        assert!(!inn0.rdma_degraded());
+        inn0.note_rdma_success();
+        assert_eq!(inn0.metrics.rdma_degraded.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn rdma_get_adaptive_degrade_skips_rdma_and_half_open_recovers() {
+        let body: Vec<u8> = (0..8).map(|i| 0x90u8 + i as u8).collect();
+        let engine = make_engine_v(cfg_with_rdma_adaptive(2, 60_000, true));
+        let inner = engine.inner.clone();
+        let k = offload_key(80);
+        let kid = key_id_string(&k).unwrap();
+        let ns_id = inner.current_ns_id();
+        let mode = Arc::new(AtomicUsize::new(0));
+        let mode_srv = mode.clone();
+        let body_srv = body.clone();
+        let ns_srv = ns_id.clone();
+        let kid_srv = kid.clone();
+        let (url, seen) = spawn_full_http_server(move |req| {
+            if req.headers.contains_key("x-rustfs-nixl-buffer") {
+                if mode_srv.load(Ordering::SeqCst) == 1 {
+                    let buf_h = req.headers.get("x-rustfs-nixl-buffer").unwrap();
+                    let (addr, len) = parse_rdma_buffer(buf_h);
+                    assert_eq!(len, body_srv.len());
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(body_srv.as_ptr(), addr as *mut u8, len);
+                    }
+                    let xxh = kvs3_common::xxh3::xxh3_hex(&body_srv);
+                    FullResp::new(200)
+                        .header("Content-Length", "0")
+                        .header("x-amz-rdma-reply", "200")
+                        .header("x-amz-rdma-bytes-transferred", body_srv.len().to_string())
+                        .header("x-amz-meta-kv-ns", ns_srv.clone())
+                        .header("x-amz-meta-kv-key", kid_srv.clone())
+                        .header("x-amz-meta-kv-parent", "-")
+                        .header("x-amz-meta-kv-xxh3", xxh)
+                } else {
+                    FullResp::new(200)
+                        .header("Content-Length", "0")
+                        .header("x-amz-rdma-reply", "501")
+                }
+            } else {
+                let xxh = kvs3_common::xxh3::xxh3_hex(&body_srv);
+                FullResp::new(200)
+                    .header("Content-Length", body_srv.len().to_string())
+                    .header("x-amz-meta-kv-ns", ns_srv.clone())
+                    .header("x-amz-meta-kv-key", kid_srv.clone())
+                    .header("x-amz-meta-kv-parent", "-")
+                    .header("x-amz-meta-kv-xxh3", xxh)
+                    .body(body_srv.clone())
+            }
+        })
+        .await;
+        inner.ready.store(true, Ordering::SeqCst);
+        inner.control.lock().unwrap().s3 = Some(Arc::new(S3Store::new(
+            vec![url],
+            "kv-test-bucket",
+            "us-east-1",
+            s3_creds(),
+        )));
+        let mut buf = vec![0u8; 8];
+        let region = Arc::new(unsafe { SlotRegion::new(buf.as_mut_ptr(), 1, 8) });
+        *inner.slot_region.write().unwrap() = Some(region);
+        inner.set_rdma_transport(Arc::new(crate::rdma::SimulatedRdmaTransport::new()));
+        for _ in 0..2 {
+            let job = make_get_job(&inner, vec![k.clone()]);
+            let comp = get::run_get_job(inner.clone(), job).await;
+            assert_eq!(comp.failures, vec![FAIL_OK]);
+        }
+        assert_eq!(inner.metrics.rdma_declines.load(Ordering::Relaxed), 2);
+        assert_eq!(inner.metrics.rdma_fallbacks.load(Ordering::Relaxed), 2);
+        assert!(inner.rdma_degraded());
+        assert!(inner.get_rdma_transport().is_none());
+        assert!(!inner.rdma_put_enabled());
+        assert_eq!(inner.metrics.rdma_degraded.load(Ordering::Relaxed), 1);
+        {
+            let recs = seen.lock().unwrap();
+            let rdma_reqs = recs
+                .iter()
+                .filter(|r| r.headers.contains_key("x-rustfs-nixl-buffer"))
+                .count();
+            assert_eq!(rdma_reqs, 2);
+        }
+        // Degraded GET skips RDMA headers entirely.
+        let job = make_get_job(&inner, vec![k.clone()]);
+        let comp = get::run_get_job(inner.clone(), job).await;
+        assert_eq!(comp.failures, vec![FAIL_OK]);
+        {
+            let recs = seen.lock().unwrap();
+            let rdma_reqs = recs
+                .iter()
+                .filter(|r| r.headers.contains_key("x-rustfs-nixl-buffer"))
+                .count();
+            assert_eq!(rdma_reqs, 2);
+            assert_eq!(recs.len(), 5);
+        }
+        // Half-open probe succeeds over RDMA and clears degradation.
+        inner.rdma_degrade.lock().unwrap().degraded_until_ms = mono_now_ms().saturating_sub(1);
+        assert!(!inner.rdma_degraded());
+        assert!(inner.get_rdma_transport().is_some());
+        mode.store(1, Ordering::SeqCst);
+        let job = make_get_job(&inner, vec![k.clone()]);
+        let comp = get::run_get_job(inner.clone(), job).await;
+        assert_eq!(comp.failures, vec![FAIL_OK]);
+        assert_eq!(&buf[..8], &body[..]);
+        assert_eq!(inner.metrics.rdma_get_objects.load(Ordering::Relaxed), 1);
+        assert_eq!(inner.metrics.rdma_degraded.load(Ordering::Relaxed), 0);
+        assert!(!inner.rdma_degraded());
+        assert!(inner.get_rdma_transport().is_some());
+        {
+            let recs = seen.lock().unwrap();
+            let rdma_reqs = recs
+                .iter()
+                .filter(|r| r.headers.contains_key("x-rustfs-nixl-buffer"))
+                .count();
+            assert_eq!(rdma_reqs, 3);
+        }
+        assert_eq!(inner.stats_map().get("rdma_degraded"), Some(&0.0));
+    }
+
+    #[tokio::test]
+    async fn rdma_put_adaptive_degrade_skips_multipart_and_recovers_on_probe() {
+        let pattern = put_pattern();
+        let (url, seen, _parts) = spawn_mpu_s3(200, MockPart::Reply501, MockComplete::Ok).await;
+        let mut cfg = base_cfg();
+        cfg["rdma"] = json!({
+            "mode": "rdma",
+            "adaptive_fallback": true,
+            "decline_threshold": 1,
+            "fallback_cooldown_ms": 60_000,
+            "transfer_timeout_ms": 1000,
+            "release_margin_ms": 10
+        });
+        let mut buf = Vec::new();
+        let (_engine, inner) = setup_put_engine(
+            cfg,
+            url,
+            1,
+            &mut buf,
+            Some(Arc::new(crate::rdma::SimulatedRdmaTransport::new())),
+        );
+        buf.copy_from_slice(&pattern);
+        attach_granted_kvcat(&inner, 1).await;
+        assert!(inner.rdma_put_enabled());
+        let job = make_put_job(&inner, vec![offload_key(90)]);
+        let comp = put::run_put_job(inner.clone(), job).await;
+        assert_eq!(comp.failures, vec![FAIL_OK]);
+        assert_eq!(comp.release_token, 0);
+        assert_eq!(inner.metrics.rdma_put_declines.load(Ordering::Relaxed), 1);
+        assert_eq!(inner.metrics.rdma_put_fallbacks.load(Ordering::Relaxed), 1);
+        assert!(inner.rdma_degraded());
+        assert!(!inner.rdma_put_enabled());
+        assert_eq!(inner.metrics.rdma_degraded.load(Ordering::Relaxed), 1);
+        let first_reqs = seen.lock().unwrap().len();
+        assert_eq!(first_reqs, 4);
+        assert!(seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.method == "POST" && r.path.contains("uploads=")));
+        // Next PUT skips RDMA multipart entirely and uses one plain HTTP PUT.
+        attach_granted_kvcat(&inner, 1).await;
+        let job2 = make_put_job(&inner, vec![offload_key(91)]);
+        let comp2 = put::run_put_job(inner.clone(), job2).await;
+        assert_eq!(comp2.failures, vec![FAIL_OK]);
+        {
+            let recs = seen.lock().unwrap();
+            assert_eq!(recs.len(), first_reqs + 1);
+            let last = recs.last().unwrap();
+            assert_eq!(last.method, "PUT");
+            assert!(!last.path.contains('?'));
+            assert!(!last.headers.contains_key("x-rustfs-nixl-buffer"));
+        }
+        assert_eq!(inner.metrics.rdma_put_declines.load(Ordering::Relaxed), 1);
+        assert_eq!(inner.metrics.rdma_put_fallbacks.load(Ordering::Relaxed), 1);
+        // Half-open probe against a healthy RDMA multipart server succeeds.
+        inner.rdma_degrade.lock().unwrap().degraded_until_ms = mono_now_ms().saturating_sub(1);
+        assert!(inner.rdma_put_enabled());
+        let (happy_url, happy_seen, _) =
+            spawn_mpu_s3(200, MockPart::RdmaOk, MockComplete::Ok).await;
+        inner.control.lock().unwrap().s3 = Some(Arc::new(S3Store::new(
+            vec![happy_url],
+            "kv-test-bucket",
+            "us-east-1",
+            s3_creds(),
+        )));
+        attach_granted_kvcat(&inner, 1).await;
+        let job3 = make_put_job(&inner, vec![offload_key(92)]);
+        let comp3 = put::run_put_job(inner.clone(), job3).await;
+        assert_eq!(comp3.failures, vec![FAIL_OK]);
+        assert_eq!(inner.metrics.rdma_put_objects.load(Ordering::Relaxed), 1);
+        assert_eq!(inner.metrics.rdma_degraded.load(Ordering::Relaxed), 0);
+        assert!(!inner.rdma_degraded());
+        assert!(inner.rdma_put_enabled());
+        assert!(happy_seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.method == "POST" && r.path.contains("uploads=")));
     }
 }

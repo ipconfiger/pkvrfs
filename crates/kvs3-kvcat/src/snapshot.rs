@@ -5,9 +5,14 @@ use std::time::Duration;
 use kvs3_common::ns::Descriptor;
 use kvs3_common::proto::{Delta, Snapshot};
 use kvs3_common::s3::{GetObject, ListResult, ObjectStore, StoreError};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::state::{real_now_ms, Claim, Frontier, KvcatState, NsState, Obj};
+
+/// Upper bounds for an incremental WAL object. Exceeding either falls back to
+/// a full state-latest persist so the WAL never grows unbounded.
+const WAL_MAX_BYTES: usize = 32 * 1024 * 1024;
+const WAL_MAX_OPS: usize = 200_000;
 
 pub fn snap_key(bucket: &str, ns: &str) -> String {
     format!("kvcat-meta/{bucket}/{ns}/snap-latest")
@@ -15,6 +20,13 @@ pub fn snap_key(bucket: &str, ns: &str) -> String {
 
 pub fn state_key(bucket: &str, ns: &str) -> String {
     format!("kvcat-meta/{bucket}/{ns}/state-latest.zst")
+}
+
+/// Incremental WAL object stored alongside state-latest. It carries the deltas
+/// after `base_seq` (the seq of state-latest) so restarts only replay the
+/// tail instead of persisting a full state clone every interval.
+pub fn wal_key(bucket: &str, ns: &str) -> String {
+    format!("kvcat-meta/{bucket}/{ns}/wal-latest.zst")
 }
 
 pub fn legacy_snap_key(ns: &str) -> String {
@@ -67,11 +79,105 @@ struct PersistedNsState {
     log: VecDeque<Delta>,
     descriptor: Option<Descriptor>,
     snapshot: Option<Snapshot>,
+    state_id: u64,
     seq: u64,
     last_snapshot_adds: u64,
     read_enabled: bool,
     write_enabled: bool,
     last_active_ms: u64,
+}
+
+/// Incremental WAL payload: all deltas with `seq > base_seq`, where
+/// `base_seq` is the seq of state-latest on disk. `base_state_id` ties the
+/// WAL to the exact NsState incarnation that produced the base state so a
+/// stale WAL from a reclaimed namespace is ignored instead of replayed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersistedWal {
+    pub base_seq: u64,
+    #[serde(default)]
+    pub base_state_id: u64,
+    #[serde(default)]
+    pub deltas: Vec<Delta>,
+}
+
+fn encode_zstd_json<T: Serialize>(v: &T) -> Result<Vec<u8>, String> {
+    let mut enc = zstd::stream::Encoder::new(Vec::new(), 3).map_err(|e| e.to_string())?;
+    serde_json::to_writer(&mut enc, v).map_err(|e| e.to_string())?;
+    enc.finish().map_err(|e| e.to_string())
+}
+
+fn decode_wal_bytes(body: &[u8], ns: &str) -> Option<PersistedWal> {
+    let raw = match zstd::stream::decode_all(body) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("kvs3-kvcat warning: WAL decode for ns {ns} failed: {e}; ignoring WAL");
+            return None;
+        }
+    };
+    match serde_json::from_slice(&raw) {
+        Ok(w) => Some(w),
+        Err(e) => {
+            eprintln!("kvs3-kvcat warning: WAL parse for ns {ns} failed: {e}; ignoring WAL");
+            None
+        }
+    }
+}
+
+/// Replay a WAL onto a loaded base NsState. Validation happens before any
+/// mutation so an invalid WAL leaves the base state untouched.
+///
+/// - `base_seq` must equal the base state seq and `base_state_id` (when
+///   present) must match the state incarnation.
+/// - Delta seqs must be strictly contiguous starting at `base_seq + 1`.
+/// - Adds/rems are applied without emitting new deltas or bumping seq per
+///   operation; the final seq is the last replayed delta seq.
+///
+/// Returns the resulting seq.
+pub fn apply_wal_to_ns(
+    ns_state: &mut NsState,
+    wal: &PersistedWal,
+    now_ms: u64,
+) -> Result<u64, String> {
+    if wal.base_seq != ns_state.seq {
+        return Err(format!(
+            "wal base_seq {} != state seq {}",
+            wal.base_seq, ns_state.seq
+        ));
+    }
+    if wal.base_state_id != 0 && wal.base_state_id != ns_state.state_id {
+        return Err(format!(
+            "wal base_state_id {} != state state_id {}",
+            wal.base_state_id, ns_state.state_id
+        ));
+    }
+    if wal.deltas.is_empty() {
+        return Ok(ns_state.seq);
+    }
+    let mut expected = wal.base_seq;
+    for d in &wal.deltas {
+        if expected == u64::MAX || d.seq != expected + 1 {
+            return Err(format!(
+                "wal delta seq {} is not contiguous after {}",
+                d.seq, expected
+            ));
+        }
+        expected = d.seq;
+    }
+    for d in &wal.deltas {
+        for m in &d.adds {
+            ns_state.replay_add_present(m, now_ms);
+        }
+        for k in &d.removes {
+            ns_state.replay_remove(k, now_ms);
+        }
+        ns_state.seq = d.seq;
+        ns_state.replay_log_delta(d.clone());
+    }
+    // The persisted snapshot/filter (if any) described the base state only.
+    ns_state.snapshot = None;
+    ns_state.filter = None;
+    ns_state.rebuild_indexes();
+    Ok(expected)
 }
 
 impl PersistedNsState {
@@ -86,6 +192,7 @@ impl PersistedNsState {
             // Lazily generated snapshots are not duplicated into state JSON;
             // load_state can rebuild the filter from present keys when needed.
             snapshot: st.snapshot.clone(),
+            state_id: st.state_id,
             seq: st.seq,
             last_snapshot_adds: st.last_snapshot_adds,
             read_enabled: st.read_enabled,
@@ -131,25 +238,36 @@ pub async fn persist_snapshot(state: &KvcatState, ns: &str, now_ms: u64) -> Resu
 }
 
 pub async fn persist_state(state: &KvcatState, ns: &str) -> Result<(), String> {
+    let _guard = state.persist_lock.lock().await;
+    persist_state_inner(state, ns).await
+}
+
+/// Full state-latest persist (caller must hold `persist_lock`). After the
+/// state PUT succeeds, any WAL on disk is overwritten with an empty WAL
+/// anchored at the new state seq.
+async fn persist_state_inner(state: &KvcatState, ns: &str) -> Result<(), String> {
     if state.ns_persist_failed(ns) {
         return Err(format!(
             "ns {ns} failed to load; refusing to overwrite persisted state"
         ));
     }
     let store = state.store.clone().ok_or("no object store")?;
-    let (seq, dirty_gen, view) = {
+    let (seq, dirty_gen, state_id, view) = {
         let map = state.namespaces.read().unwrap();
         let st = map.get(ns).ok_or_else(|| format!("unknown ns {ns}"))?;
         if state.state_persisted_matches(ns, st.seq, st.meta_dirty_gen) {
             return Ok(());
         }
-        (st.seq, st.meta_dirty_gen, PersistedNsState::from_ns(st))
+        (
+            st.seq,
+            st.meta_dirty_gen,
+            st.state_id,
+            PersistedNsState::from_ns(st),
+        )
     };
     // Stream JSON directly into the zstd encoder to avoid a large
     // uncompressed serde_json Vec intermediate buffer.
-    let mut enc = zstd::stream::Encoder::new(Vec::new(), 3).map_err(|e| e.to_string())?;
-    serde_json::to_writer(&mut enc, &view).map_err(|e| e.to_string())?;
-    let compressed = enc.finish().map_err(|e| e.to_string())?;
+    let compressed = encode_zstd_json(&view)?;
     let resp = state
         .s3_timeout(store.put(
             &state.cfg.kvcat_meta_bucket,
@@ -163,10 +281,39 @@ pub async fn persist_state(state: &KvcatState, ns: &str) -> Result<(), String> {
         return Err(format!("state put status {}", resp.status));
     }
     state.mark_state_persisted_with_generation(ns, seq, dirty_gen);
+    if state.wal_is_present(ns) {
+        let empty = PersistedWal {
+            base_seq: seq,
+            base_state_id: state_id,
+            deltas: Vec::new(),
+        };
+        let body = encode_zstd_json(&empty)?;
+        let resp = state
+            .s3_timeout(store.put(
+                &state.cfg.kvcat_meta_bucket,
+                &wal_key(&state.cfg.s3_bucket, ns),
+                &body,
+                &Default::default(),
+            ))
+            .await
+            .map_err(|e| e.to_string())?;
+        if resp.status != 200 {
+            return Err(format!("wal clear put status {}", resp.status));
+        }
+        state.mark_wal_persisted(ns, seq);
+    }
     Ok(())
 }
 
+/// Full persist cycle: snapshot + state-latest per namespace, then clears any
+/// WAL via `persist_state_inner`. Caller must hold `persist_lock` when
+/// calling from the incremental path; this public entry takes it itself.
 pub async fn persist_all(state: &KvcatState, now_ms: u64) -> Vec<String> {
+    let _guard = state.persist_lock.lock().await;
+    persist_all_locked(state, now_ms).await
+}
+
+async fn persist_all_locked(state: &KvcatState, now_ms: u64) -> Vec<String> {
     let namespaces: Vec<String> = state.namespaces.read().unwrap().keys().cloned().collect();
     let mut errors = Vec::new();
     let failed: Vec<String> = state
@@ -184,7 +331,7 @@ pub async fn persist_all(state: &KvcatState, now_ms: u64) -> Vec<String> {
         if let Err(e) = persist_snapshot(state, &ns, now_ms).await {
             errors.push(format!("snapshot {ns}: {e}"));
         }
-        if let Err(e) = persist_state(state, &ns).await {
+        if let Err(e) = persist_state_inner(state, &ns).await {
             errors.push(format!("state {ns}: {e}"));
         }
     }
@@ -195,6 +342,173 @@ pub async fn persist_all(state: &KvcatState, now_ms: u64) -> Vec<String> {
         }
     }
     errors
+}
+
+enum IncrementalPlan {
+    Skip,
+    Full,
+    Wal {
+        base_seq: u64,
+        seq: u64,
+        state_id: u64,
+        deltas: Vec<Delta>,
+    },
+}
+
+/// Incremental persistence: write only the deltas after the persisted
+/// state-latest seq into `wal-latest.zst`, falling back to a full persist
+/// when there is no base state, the log was trimmed past the base, descriptor
+/// metadata changed (not carried by WAL), or the WAL would be oversized.
+pub async fn persist_incremental_all(state: &KvcatState, now_ms: u64) -> Vec<String> {
+    let _guard = state.persist_lock.lock().await;
+    let namespaces: Vec<String> = state.namespaces.read().unwrap().keys().cloned().collect();
+    let mut errors = Vec::new();
+    for ns in namespaces {
+        if state.ns_persist_failed(&ns) {
+            errors.push(format!("skipping failed-load ns {ns}"));
+            continue;
+        }
+        if let Err(e) = persist_incremental_ns_locked(state, &ns, now_ms).await {
+            errors.push(format!("wal/{ns}: {e}"));
+        }
+    }
+    let failed: Vec<String> = state
+        .failed_namespaces
+        .lock()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    for ns in failed {
+        let msg = format!("skipping failed-load ns {ns}");
+        if !errors.iter().any(|e| e == &msg) {
+            errors.push(msg);
+        }
+    }
+    errors
+}
+
+async fn persist_incremental_ns_locked(
+    state: &KvcatState,
+    ns: &str,
+    now_ms: u64,
+) -> Result<(), String> {
+    let store = state.store.clone().ok_or("no object store")?;
+    let plan = {
+        let map = state.namespaces.read().unwrap();
+        let st = map.get(ns).ok_or_else(|| format!("unknown ns {ns}"))?;
+        if state.state_persisted_matches(ns, st.seq, st.meta_dirty_gen) {
+            IncrementalPlan::Skip
+        } else {
+            let base = state.persisted_state_seq(ns);
+            let dirty_base = state.persisted_state_dirty_gen(ns);
+            let wal_covers =
+                state.wal_is_present(ns) && state.persisted_wal_seq(ns) == Some(st.seq);
+            if wal_covers && dirty_base == Some(st.meta_dirty_gen) {
+                IncrementalPlan::Skip
+            } else {
+                match base {
+                    None => IncrementalPlan::Full,
+                    Some(base) => {
+                        if dirty_base != Some(st.meta_dirty_gen) || base > st.seq {
+                            IncrementalPlan::Full
+                        } else {
+                            let mut deltas = Vec::new();
+                            let mut expected = base;
+                            let mut ops = 0usize;
+                            let mut bytes = 0usize;
+                            let mut full = false;
+                            for d in st.log.iter().filter(|d| d.seq > base) {
+                                if expected == u64::MAX || d.seq != expected + 1 {
+                                    full = true;
+                                    break;
+                                }
+                                expected = d.seq;
+                                ops = ops.saturating_add(d.adds.len() + d.removes.len());
+                                for a in &d.adds {
+                                    bytes = bytes.saturating_add(
+                                        a.key.len()
+                                            + a.parent.len()
+                                            + a.xxh3.len()
+                                            + a.class.len()
+                                            + 32,
+                                    );
+                                }
+                                for r in &d.removes {
+                                    bytes = bytes.saturating_add(r.len() + 8);
+                                }
+                                deltas.push(d.clone());
+                            }
+                            if !full
+                                && (expected != st.seq
+                                    || ops > WAL_MAX_OPS
+                                    || bytes > WAL_MAX_BYTES)
+                            {
+                                full = true;
+                            }
+                            if full {
+                                IncrementalPlan::Full
+                            } else {
+                                IncrementalPlan::Wal {
+                                    base_seq: base,
+                                    seq: st.seq,
+                                    state_id: st.state_id,
+                                    deltas,
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    match plan {
+        IncrementalPlan::Skip => Ok(()),
+        IncrementalPlan::Full => {
+            // Fall back to a full cycle for this namespace so state-latest and
+            // snap-latest move together (the WAL cannot represent claims,
+            // descriptor metadata or trimmed log history).
+            let mut errors = Vec::new();
+            if let Err(e) = persist_snapshot(state, ns, now_ms).await {
+                errors.push(format!("snapshot {ns}: {e}"));
+            }
+            if let Err(e) = persist_state_inner(state, ns).await {
+                errors.push(format!("state {ns}: {e}"));
+            }
+            if errors.is_empty() {
+                Ok(())
+            } else {
+                Err(errors.join("; "))
+            }
+        }
+        IncrementalPlan::Wal {
+            base_seq,
+            seq,
+            state_id,
+            deltas,
+        } => {
+            let wal = PersistedWal {
+                base_seq,
+                base_state_id: state_id,
+                deltas,
+            };
+            let compressed = encode_zstd_json(&wal)?;
+            let resp = state
+                .s3_timeout(store.put(
+                    &state.cfg.kvcat_meta_bucket,
+                    &wal_key(&state.cfg.s3_bucket, ns),
+                    &compressed,
+                    &Default::default(),
+                ))
+                .await
+                .map_err(|e| e.to_string())?;
+            if resp.status != 200 {
+                return Err(format!("wal put status {}", resp.status));
+            }
+            state.mark_wal_persisted(ns, seq);
+            Ok(())
+        }
+    }
 }
 
 pub async fn load_state_at(
@@ -216,6 +530,39 @@ pub async fn load_state_at(
     Some(ns_state)
 }
 
+/// Fetch and decode a WAL object. Returns `(existed, parsed)` where
+/// `existed` is true whenever the object might be present on disk (so a later
+/// full persist clears it). All decode/GET failures are logged and ignored:
+/// the WAL is an optimization, the base state remains authoritative.
+async fn load_wal_at(
+    store: &Arc<dyn ObjectStore>,
+    meta_bucket: &str,
+    key: &str,
+    timeout_ms: u64,
+    ns: &str,
+) -> (bool, Option<PersistedWal>) {
+    let ms = timeout_ms.max(1);
+    match tokio::time::timeout(Duration::from_millis(ms), store.get(meta_bucket, key)).await {
+        Ok(Ok(r)) if r.status == 404 => (false, None),
+        Ok(Ok(r)) if r.status == 200 => (true, decode_wal_bytes(&r.body, ns)),
+        Ok(Ok(r)) => {
+            eprintln!(
+                "kvs3-kvcat warning: WAL get for ns {ns} status {}; ignoring WAL",
+                r.status
+            );
+            (true, None)
+        }
+        Ok(Err(e)) => {
+            eprintln!("kvs3-kvcat warning: WAL get for ns {ns} failed: {e}; ignoring WAL");
+            (true, None)
+        }
+        Err(_) => {
+            eprintln!("kvs3-kvcat warning: WAL get for ns {ns} timed out; ignoring WAL");
+            (true, None)
+        }
+    }
+}
+
 pub async fn load_state(
     store: &Arc<dyn ObjectStore>,
     meta_bucket: &str,
@@ -223,10 +570,17 @@ pub async fn load_state(
     ns: &str,
 ) -> Option<NsState> {
     let primary = load_state_at(store, meta_bucket, &state_key(bucket, ns)).await;
-    if primary.is_some() {
-        return primary;
+    let mut ns_state = match primary {
+        Some(s) => s,
+        None => load_state_at(store, meta_bucket, &legacy_state_key(ns)).await?,
+    };
+    let (_existed, wal) = load_wal_at(store, meta_bucket, &wal_key(bucket, ns), 10_000, ns).await;
+    if let Some(wal) = wal {
+        if let Err(e) = apply_wal_to_ns(&mut ns_state, &wal, real_now_ms()) {
+            eprintln!("kvs3-kvcat warning: ignoring WAL for ns {ns}: {e}");
+        }
     }
-    load_state_at(store, meta_bucket, &legacy_state_key(ns)).await
+    Some(ns_state)
 }
 
 /// List namespaces persisted for `bucket`. Any LIST error is returned as Err so
@@ -432,11 +786,35 @@ pub async fn load_all_persisted_checked(state: &Arc<KvcatState>) -> Result<usize
                 continue;
             }
         };
-        ns_state.ensure_filter();
+        let now_ms = real_now_ms();
         ns_state.set_log_capacity(state.cfg.delta_log_capacity);
+        ns_state.ensure_filter();
         ns_state.rebuild_indexes();
         if ns_state.last_active_ms == 0 {
-            ns_state.last_active_ms = real_now_ms();
+            ns_state.last_active_ms = now_ms;
+        }
+        let base_seq = ns_state.seq;
+        let (wal_present, wal) = load_wal_at(
+            &store,
+            &state.cfg.kvcat_meta_bucket,
+            &wal_key(&state.cfg.s3_bucket, &ns),
+            state.cfg.s3_timeout_ms,
+            &ns,
+        )
+        .await;
+        let mut replayed = false;
+        if let Some(wal) = wal {
+            match apply_wal_to_ns(&mut ns_state, &wal, now_ms) {
+                Ok(final_seq) => {
+                    replayed = final_seq != base_seq;
+                    if replayed {
+                        ns_state.ensure_filter();
+                    }
+                }
+                Err(e) => {
+                    eprintln!("kvs3-kvcat warning: ignoring WAL for ns {ns}: {e}");
+                }
+            }
         }
         let loaded_seq = ns_state.seq;
         {
@@ -447,9 +825,23 @@ pub async fn load_all_persisted_checked(state: &Arc<KvcatState>) -> Result<usize
                 .namespaces
                 .store(map.len() as u64, std::sync::atomic::Ordering::Relaxed);
         }
-        // Both files were persisted at this seq: avoid rewriting them until a
-        // delta advances the namespace.
-        state.mark_loaded_persisted(&ns, loaded_seq);
+        if replayed {
+            // state-latest/snap-latest are at `base_seq`; the replayed WAL
+            // covers up to `loaded_seq`. Full persist is still due until
+            // state-latest catches up.
+            state.mark_state_persisted_with_generation(&ns, base_seq, 0);
+            state.mark_snapshot_persisted(&ns, base_seq);
+            if wal_present {
+                state.mark_wal_persisted(&ns, loaded_seq);
+            }
+        } else {
+            // Both files were persisted at this seq: avoid rewriting them
+            // until a delta advances the namespace.
+            state.mark_loaded_persisted(&ns, loaded_seq);
+            if wal_present {
+                state.mark_wal_persisted(&ns, base_seq);
+            }
+        }
         state.clear_ns_failed(&ns);
         loaded += 1;
     }
@@ -469,6 +861,7 @@ mod tests {
     use serde_json::json;
 
     use crate::config::Config;
+    use crate::state::ObjState;
 
     fn cfg() -> Config {
         Config {
@@ -1115,5 +1508,329 @@ mod tests {
         let loaded = map.get("old").unwrap();
         assert!(loaded.filter.is_some());
         assert!(loaded.filter.as_ref().unwrap().contains(b"k1"));
+    }
+
+    #[tokio::test]
+    async fn incremental_wal_roundtrip_and_full_compaction() {
+        let store = Arc::new(MemoryStore::new());
+        let state = Arc::new(KvcatState::new(cfg(), Some(store.clone())));
+        state.ensure_ns("ns1");
+        state.claim("ns1", "i", 60, &["k1".into()], 0);
+        state.publish("ns1", "i", &[meta("k1")], 100);
+        let errs = persist_all(&state, 200).await;
+        assert!(errs.is_empty(), "{errs:?}");
+        let base_writes = store.write_count();
+
+        // seq 2: publish k2, seq 3: tombstone k1.
+        state.publish("ns1", "i", &[meta("k2")], 300);
+        {
+            let mut map = state.namespaces.write().unwrap();
+            assert!(map.get_mut("ns1").unwrap().tombstone("k1", 400));
+        }
+        let errs = persist_incremental_all(&state, 500).await;
+        assert!(errs.is_empty(), "{errs:?}");
+        assert_eq!(
+            store.write_count(),
+            base_writes + 1,
+            "incremental writes only the WAL object"
+        );
+        assert_eq!(state.persisted_state_seq("ns1"), Some(1));
+        assert_eq!(state.persisted_wal_seq("ns1"), Some(3));
+        assert!(state.wal_is_present("ns1"));
+        let wal_obj = store.get_sync("meta", &wal_key("kv", "ns1")).unwrap();
+        let wal = decode_wal_bytes(&wal_obj.body, "ns1").unwrap();
+        assert_eq!(wal.base_seq, 1);
+        assert_eq!(wal.deltas.len(), 2);
+        assert_eq!(wal.deltas[0].seq, 2);
+        assert_eq!(wal.deltas[1].seq, 3);
+        // No new changes since the WAL write: skip.
+        let errs = persist_incremental_all(&state, 550).await;
+        assert!(errs.is_empty(), "{errs:?}");
+        assert_eq!(store.write_count(), base_writes + 1);
+
+        // Restart: base state-latest (seq 1) + WAL (deltas 2, 3).
+        let loader = Arc::new(KvcatState::new(cfg(), Some(store.clone())));
+        assert_eq!(load_all_persisted_checked(&loader).await.unwrap(), 1);
+        {
+            let map = loader.namespaces.read().unwrap();
+            let ns = map.get("ns1").unwrap();
+            assert_eq!(ns.seq, 3);
+            assert!(matches!(
+                ns.objs.get("k2").unwrap().state,
+                ObjState::Present
+            ));
+            assert!(matches!(
+                ns.objs.get("k1").unwrap().state,
+                ObjState::Tomb { .. }
+            ));
+            assert_eq!(ns.present_count(), 1);
+            assert!(ns.present_keys.contains("k2"));
+            assert!(!ns.present_keys.contains("k1"));
+            assert!(ns.leaf_index.iter().any(|(_, _, k)| k == "k2"));
+            assert!(!ns.leaf_index.iter().any(|(_, _, k)| k == "k1"));
+            assert_eq!(ns.log.len(), 3, "base log + replayed deltas");
+            assert!(ns.snapshot.is_none());
+        }
+        assert_eq!(loader.persisted_state_seq("ns1"), Some(1));
+        assert_eq!(loader.persisted_wal_seq("ns1"), Some(3));
+        // load_state replays the same WAL.
+        let store_dyn: Arc<dyn ObjectStore> = store.clone();
+        let via_helper = load_state(&store_dyn, "meta", "kv", "ns1").await.unwrap();
+        assert_eq!(via_helper.seq, 3);
+        assert_eq!(via_helper.present_count(), 1);
+        assert!(via_helper.objs.contains_key("k2"));
+
+        // Full persist compacts the WAL (empty, base_seq = 3).
+        let w2 = store.write_count();
+        let errs = persist_all(&loader, 600).await;
+        assert!(errs.is_empty(), "{errs:?}");
+        assert_eq!(store.write_count(), w2 + 3, "snapshot + state + empty WAL");
+        let wal_obj = store.get_sync("meta", &wal_key("kv", "ns1")).unwrap();
+        let wal = decode_wal_bytes(&wal_obj.body, "ns1").unwrap();
+        assert_eq!(wal.base_seq, 3);
+        assert!(wal.deltas.is_empty());
+        assert_eq!(loader.persisted_state_seq("ns1"), Some(3));
+        assert_eq!(loader.persisted_wal_seq("ns1"), Some(3));
+        let errs = persist_all(&loader, 650).await;
+        assert!(errs.is_empty(), "{errs:?}");
+        assert_eq!(store.write_count(), w2 + 3, "clean after full persist");
+
+        // Reload: state is already at seq 3, empty WAL replays nothing.
+        let loader2 = Arc::new(KvcatState::new(cfg(), Some(store.clone())));
+        assert_eq!(load_all_persisted_checked(&loader2).await.unwrap(), 1);
+        {
+            let map = loader2.namespaces.read().unwrap();
+            let ns = map.get("ns1").unwrap();
+            assert_eq!(ns.seq, 3);
+            assert_eq!(ns.present_count(), 1);
+            assert!(matches!(
+                ns.objs.get("k2").unwrap().state,
+                ObjState::Present
+            ));
+        }
+        assert_eq!(loader2.persisted_state_seq("ns1"), Some(3));
+        assert_eq!(loader2.persisted_wal_seq("ns1"), Some(3));
+    }
+
+    #[tokio::test]
+    async fn incremental_without_base_state_falls_back_to_full() {
+        let store = Arc::new(MemoryStore::new());
+        let state = Arc::new(KvcatState::new(cfg(), Some(store.clone())));
+        state.ensure_ns("ns1");
+        state.claim("ns1", "i", 60, &["k1".into()], 0);
+        state.publish("ns1", "i", &[meta("k1")], 100);
+        assert_eq!(state.persisted_state_seq("ns1"), None);
+        let w = store.write_count();
+        let errs = persist_incremental_all(&state, 200).await;
+        assert!(errs.is_empty(), "{errs:?}");
+        // No WAL existed: full fallback writes snapshot + state only.
+        assert_eq!(store.write_count(), w + 2);
+        assert!(store.get_sync("meta", &state_key("kv", "ns1")).is_some());
+        assert!(store.get_sync("meta", &wal_key("kv", "ns1")).is_none());
+        assert_eq!(state.persisted_state_seq("ns1"), Some(1));
+        assert!(!state.wal_is_present("ns1"));
+    }
+
+    #[tokio::test]
+    async fn invalid_wal_is_ignored() {
+        let store = Arc::new(MemoryStore::new());
+        let state = Arc::new(KvcatState::new(cfg(), Some(store.clone())));
+        state.ensure_ns("ns1");
+        state.claim("ns1", "i", 60, &["k1".into()], 0);
+        state.publish("ns1", "i", &[meta("k1")], 100);
+        let errs = persist_all(&state, 200).await;
+        assert!(errs.is_empty(), "{errs:?}");
+        let base_state_id = {
+            let map = state.namespaces.read().unwrap();
+            map.get("ns1").unwrap().state_id
+        };
+        let wal_key_ns = wal_key("kv", "ns1");
+
+        // 1) base_seq mismatch.
+        let mismatch = PersistedWal {
+            base_seq: 99,
+            base_state_id,
+            deltas: vec![Delta {
+                seq: 100,
+                adds: vec![meta("ghost")],
+                removes: vec![],
+            }],
+        };
+        store.put_sync(
+            "meta",
+            &wal_key_ns,
+            encode_zstd_json(&mismatch).unwrap(),
+            Default::default(),
+        );
+        let loader = Arc::new(KvcatState::new(cfg(), Some(store.clone())));
+        assert_eq!(load_all_persisted_checked(&loader).await.unwrap(), 1);
+        {
+            let map = loader.namespaces.read().unwrap();
+            let ns = map.get("ns1").unwrap();
+            assert_eq!(ns.seq, 1);
+            assert!(!ns.objs.contains_key("ghost"));
+            assert_eq!(ns.present_count(), 1);
+        }
+        assert_eq!(loader.persisted_state_seq("ns1"), Some(1));
+
+        // 2) Corrupt zstd body.
+        store.put_sync(
+            "meta",
+            &wal_key_ns,
+            b"not-zstd".to_vec(),
+            Default::default(),
+        );
+        let loader = Arc::new(KvcatState::new(cfg(), Some(store.clone())));
+        assert_eq!(load_all_persisted_checked(&loader).await.unwrap(), 1);
+        {
+            let map = loader.namespaces.read().unwrap();
+            let ns = map.get("ns1").unwrap();
+            assert_eq!(ns.seq, 1);
+            assert!(!ns.objs.contains_key("ghost"));
+        }
+
+        // 3) Non-contiguous delta seqs (skip seq 2).
+        let gap = PersistedWal {
+            base_seq: 1,
+            base_state_id,
+            deltas: vec![Delta {
+                seq: 3,
+                adds: vec![meta("ghost")],
+                removes: vec![],
+            }],
+        };
+        store.put_sync(
+            "meta",
+            &wal_key_ns,
+            encode_zstd_json(&gap).unwrap(),
+            Default::default(),
+        );
+        let loader = Arc::new(KvcatState::new(cfg(), Some(store.clone())));
+        assert_eq!(load_all_persisted_checked(&loader).await.unwrap(), 1);
+        {
+            let map = loader.namespaces.read().unwrap();
+            let ns = map.get("ns1").unwrap();
+            assert_eq!(ns.seq, 1);
+            assert!(!ns.objs.contains_key("ghost"));
+        }
+
+        // 4) Wrong namespace incarnation (stale WAL after reclaim/recreate).
+        let stale = PersistedWal {
+            base_seq: 1,
+            base_state_id: base_state_id ^ 0xFF,
+            deltas: vec![Delta {
+                seq: 2,
+                adds: vec![meta("ghost")],
+                removes: vec![],
+            }],
+        };
+        store.put_sync(
+            "meta",
+            &wal_key_ns,
+            encode_zstd_json(&stale).unwrap(),
+            Default::default(),
+        );
+        let loader = Arc::new(KvcatState::new(cfg(), Some(store.clone())));
+        assert_eq!(load_all_persisted_checked(&loader).await.unwrap(), 1);
+        {
+            let map = loader.namespaces.read().unwrap();
+            let ns = map.get("ns1").unwrap();
+            assert_eq!(ns.seq, 1);
+            assert!(!ns.objs.contains_key("ghost"));
+            assert_eq!(ns.present_count(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn log_overflow_triggers_full_persist() {
+        let mut c = cfg();
+        c.delta_log_capacity = 2;
+        let store = Arc::new(MemoryStore::new());
+        let state = Arc::new(KvcatState::new(c.clone(), Some(store.clone())));
+        state.ensure_ns("ns1");
+        state.claim("ns1", "i", 60, &["k1".into()], 0);
+        state.publish("ns1", "i", &[meta("k1")], 100);
+        assert!(persist_all(&state, 200).await.is_empty());
+        // Publish 3 more keys: seq 4, log capacity 2 drops delta seq 2 (the
+        // first delta after the persisted base seq 1).
+        state.publish("ns1", "i", &[meta("k2")], 210);
+        state.publish("ns1", "i", &[meta("k3")], 220);
+        state.publish("ns1", "i", &[meta("k4")], 230);
+        let w = store.write_count();
+        let errs = persist_incremental_all(&state, 300).await;
+        assert!(errs.is_empty(), "{errs:?}");
+        // Full fallback writes snapshot + state (no WAL existed).
+        assert_eq!(store.write_count(), w + 2);
+        assert!(store.get_sync("meta", &wal_key("kv", "ns1")).is_none());
+        assert_eq!(state.persisted_state_seq("ns1"), Some(4));
+        let store_dyn: Arc<dyn ObjectStore> = store.clone();
+        let loaded = load_state(&store_dyn, "meta", "kv", "ns1").await.unwrap();
+        assert_eq!(loaded.seq, 4);
+        assert_eq!(loaded.present_count(), 4);
+    }
+
+    #[tokio::test]
+    async fn wal_keys_excluded_from_namespace_and_foreign_lists() {
+        let store = Arc::new(MemoryStore::new());
+        let state = Arc::new(KvcatState::new(cfg(), Some(store.clone())));
+        state.ensure_ns("ns1");
+        state.claim("ns1", "i", 60, &["k1".into()], 0);
+        state.publish("ns1", "i", &[meta("k1")], 100);
+        assert!(persist_all(&state, 200).await.is_empty());
+        // WAL-looking keys without state-latest must not be namespaces or
+        // foreign partitions.
+        store.put_sync(
+            "meta",
+            &wal_key("kv", "ns2"),
+            b"x".to_vec(),
+            Default::default(),
+        );
+        store.put_sync(
+            "meta",
+            &wal_key("other", "ns9"),
+            b"x".to_vec(),
+            Default::default(),
+        );
+        let store_dyn: Arc<dyn ObjectStore> = store.clone();
+        let list = list_persisted_namespaces(&store_dyn, "meta", "kv").await;
+        assert_eq!(list, vec!["ns1".to_string()]);
+        let foreign = foreign_partition_buckets(&store_dyn, "meta", "kv", 1000)
+            .await
+            .unwrap();
+        assert!(foreign.is_empty(), "{foreign:?}");
+    }
+
+    #[tokio::test]
+    async fn incremental_failure_does_not_mark_wal_clean() {
+        let store = Arc::new(FailOnceStore {
+            inner: MemoryStore::new(),
+            fail_next: std::sync::atomic::AtomicBool::new(false),
+        });
+        let state = Arc::new(KvcatState::new(cfg(), Some(store.clone())));
+        state.ensure_ns("ns1");
+        state.claim("ns1", "i", 60, &["k1".into()], 0);
+        state.publish("ns1", "i", &[meta("k1")], 100);
+        assert!(persist_all(&state, 200).await.is_empty());
+        state.publish("ns1", "i", &[meta("k2")], 300);
+        store
+            .fail_next
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let errs = persist_incremental_all(&state, 400).await;
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert!(errs[0].contains("wal put status 500"), "{errs:?}");
+        assert_eq!(state.persisted_wal_seq("ns1"), None);
+        assert!(!state.wal_is_present("ns1"));
+        // Retry succeeds and the WAL replays k2 on load.
+        let errs = persist_incremental_all(&state, 450).await;
+        assert!(errs.is_empty(), "{errs:?}");
+        assert_eq!(state.persisted_wal_seq("ns1"), Some(2));
+        assert!(state.wal_is_present("ns1"));
+        let loader = Arc::new(KvcatState::new(cfg(), Some(store.clone())));
+        assert_eq!(load_all_persisted_checked(&loader).await.unwrap(), 1);
+        let map = loader.namespaces.read().unwrap();
+        let ns = map.get("ns1").unwrap();
+        assert_eq!(ns.seq, 2);
+        assert_eq!(ns.present_count(), 2);
+        assert!(ns.objs.contains_key("k2"));
     }
 }

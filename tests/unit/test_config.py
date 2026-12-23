@@ -14,6 +14,8 @@ def test_defaults_and_to_json(creds_file):
     assert data["type"] == "RustFSKVTier"
     assert data["io"]["threads"] == 10
     assert data["read_policy"]["prefill_cost"]["a_s_per_tok"] == 5e-5
+    assert data["read_policy"]["prefetch_window"] == 0
+    assert cfg.read_policy.prefetch_window == 0
     assert cfg.deadline_cap_s == 20.0
     assert data["tokens_per_chunk"] == 0
     assert data["write_policy"]["allow_unclaimed_writes"] is False
@@ -40,6 +42,19 @@ def test_defaults_and_to_json(creds_file):
     assert cfg2.namespace.weights_epoch == "static"
     assert cfg2.namespace.tenant_partition is None
     assert cfg2.read_policy.mode == "ttft"
+    assert cfg2.read_policy.prefetch_window == 0
+
+
+def test_read_policy_prefetch_window(creds_file):
+    d = tier_cfg_dict(creds_file, read_policy={"prefetch_window": 4})
+    c = TierConfig.parse(d)
+    assert c.read_policy.prefetch_window == 4
+    assert json.loads(c.to_json())["read_policy"]["prefetch_window"] == 4
+    for bad in (-1, True, "4", 1.5, None):
+        d = tier_cfg_dict(creds_file, read_policy={"prefetch_window": bad})
+        with pytest.raises(ConfigError) as ei:
+            TierConfig.parse(d)
+        assert "prefetch_window" in str(ei.value)
 
 
 def test_credentials_env_and_file(creds_file, monkeypatch):

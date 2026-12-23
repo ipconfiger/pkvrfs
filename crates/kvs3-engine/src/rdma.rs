@@ -393,6 +393,10 @@ pub struct NixlRdmaTransport {
     reg_dlist: *mut c_void,
     registered: bool,
     agent_name: String,
+    /// Pre-encoded once at transport initialization so request_headers avoids
+    /// repeated base64 work. RustFS NIXL S3-over-RDMA is server-initiated:
+    /// the client has no NIXL transfer descriptor/batch completion API to
+    /// submit, so headers only describe the registered slot range.
     metadata_b64: String,
     region_addr: usize,
     region_len: usize,

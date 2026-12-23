@@ -295,14 +295,23 @@ async fn async_main() {
             }
         });
     }
-    // Persistence loop (5 min).
+    // Persistence loop: incremental WAL every persist_interval_s (default 30s),
+    // full state+snapshot every persist_full_interval_s (default 300s; 0
+    // disables periodic full persists, shutdown still flushes full).
     {
         let st = state.clone();
         let mut rx = shutdown_rx.clone();
+        let inc_s = st.cfg.persist_interval_secs();
+        let full_s = st.cfg.persist_full_interval_secs();
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(300));
+            let mut interval = tokio::time::interval(Duration::from_secs(inc_s));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             interval.tick().await;
+            let mut next_full = if full_s > 0 {
+                Some(tokio::time::Instant::now() + Duration::from_secs(full_s))
+            } else {
+                None
+            };
             loop {
                 tokio::select! {
                     _ = interval.tick() => {}
@@ -313,9 +322,19 @@ async fn async_main() {
                         continue;
                     }
                 }
-                let errs = snapshot::persist_all(&st, real_now_ms()).await;
-                for e in errs {
-                    eprintln!("persist error: {e}");
+                let now = tokio::time::Instant::now();
+                let do_full = next_full.map(|t| now >= t).unwrap_or(false);
+                if do_full {
+                    next_full = Some(now + Duration::from_secs(full_s));
+                    let errs = snapshot::persist_all(&st, real_now_ms()).await;
+                    for e in errs {
+                        eprintln!("persist error: {e}");
+                    }
+                } else {
+                    let errs = snapshot::persist_incremental_all(&st, real_now_ms()).await;
+                    for e in errs {
+                        eprintln!("persist error: {e}");
+                    }
                 }
             }
         });

@@ -159,6 +159,7 @@ async fn try_rdma_put(
         Err(e) => {
             eprintln!("kvs3-engine: RDMA PUT headers unavailable ({e}); using HTTP PUT");
             inner.metrics.inc_rdma_put_fallback();
+            inner.note_rdma_failure();
             return RdmaPutAction::Fallback;
         }
     };
@@ -183,6 +184,7 @@ async fn try_rdma_put(
                 return RdmaPutAction::Cancelled;
             }
             inner.metrics.inc_rdma_put_fallback();
+            inner.note_rdma_failure();
             return RdmaPutAction::Fallback;
         }
         Ok(Err(e)) => {
@@ -193,6 +195,7 @@ async fn try_rdma_put(
                 return RdmaPutAction::Cancelled;
             }
             inner.metrics.inc_rdma_put_fallback();
+            inner.note_rdma_failure();
             return RdmaPutAction::Fallback;
         }
         Err(_) => {
@@ -203,6 +206,7 @@ async fn try_rdma_put(
                 return RdmaPutAction::Cancelled;
             }
             inner.metrics.inc_rdma_put_fallback();
+            inner.note_rdma_failure();
             return RdmaPutAction::Fallback;
         }
     };
@@ -233,22 +237,23 @@ async fn try_rdma_put(
             );
             inner.metrics.inc_rdma_put_decline();
             inner.metrics.inc_rdma_put_fallback();
+            inner.note_rdma_failure();
             abort_best_effort(s3, bucket, obj_key, &upload_id).await;
             return RdmaPutAction::Fallback;
         }
         UploadPartRdmaResult::Uncertain { reason } => {
             inner.metrics.inc_rdma_put_uncertain();
-            let wait_ms = inner
-                .cfg
-                .rdma
-                .transfer_timeout_ms
-                .saturating_add(inner.cfg.rdma.release_margin_ms);
+            inner.note_rdma_failure();
+            let wait_ms = crate::rdma_uncertain_wait_ms(&inner.cfg);
             eprintln!(
                 "kvs3-engine: RDMA UploadPart uncertain ({reason}) for bucket {bucket}; waiting {wait_ms}ms for source buffer window before abort/fallback"
             );
-            // The server/NIC may still be reading the slot buffer. Wait the
-            // full bounded transfer+margin window while this task keeps the
-            // slot and region alive, even if the job was already cancelled.
+            // The server/NIC may still be reading the slot buffer. RustFS
+            // NIXL S3-over-RDMA is server-initiated and the client has no
+            // NIXL transfer descriptor/batch completion to submit, so wait
+            // the full bounded transfer+margin window while this task keeps
+            // the slot and region alive, even if the job was already
+            // cancelled. Never shorten this wait.
             tokio::time::sleep(Duration::from_millis(wait_ms)).await;
             abort_best_effort(s3, bucket, obj_key, &upload_id).await;
             if rdma_put_cancelled(inner, job_deadline) {
@@ -274,7 +279,10 @@ async fn try_rdma_put(
         Err(_) => Err("complete timeout".into()),
     };
     match complete_res {
-        Ok(200) => RdmaPutAction::Success,
+        Ok(200) => {
+            inner.note_rdma_success();
+            RdmaPutAction::Success
+        }
         Ok(status) if (400..500).contains(&status) && status != 408 && status != 429 => {
             // CompleteMultipartUpload rejected the completion: the object key
             // is confirmed not created, so an HTTP PUT fallback is safe.
@@ -286,6 +294,7 @@ async fn try_rdma_put(
                 return RdmaPutAction::Cancelled;
             }
             inner.metrics.inc_rdma_put_fallback();
+            inner.note_rdma_failure();
             RdmaPutAction::Fallback
         }
         Ok(status) => {
@@ -296,6 +305,7 @@ async fn try_rdma_put(
             );
             abort_best_effort(s3, bucket, obj_key, &upload_id).await;
             inner.metrics.inc_rdma_put_uncertain();
+            inner.note_rdma_failure();
             if rdma_put_cancelled(inner, job_deadline) {
                 RdmaPutAction::Cancelled
             } else {
@@ -310,6 +320,7 @@ async fn try_rdma_put(
             );
             abort_best_effort(s3, bucket, obj_key, &upload_id).await;
             inner.metrics.inc_rdma_put_uncertain();
+            inner.note_rdma_failure();
             if rdma_put_cancelled(inner, job_deadline) {
                 RdmaPutAction::Cancelled
             } else {

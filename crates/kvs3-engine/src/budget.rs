@@ -72,6 +72,11 @@ impl Budget {
         self.window_bytes += bytes as f64;
     }
 
+    /// Bytes accumulated in the current sampling window (test/diagnostic hook).
+    pub(crate) fn window_bytes(&self) -> f64 {
+        self.window_bytes
+    }
+
     /// Called when a read item had to wait for the byte budget.
     pub fn note_read_blocked(&mut self) {
         self.window_waiting = true;

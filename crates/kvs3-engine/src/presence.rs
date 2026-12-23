@@ -17,7 +17,7 @@ const KID_SMALL_MAX: usize = 16;
 const KID_BUF_LEN: usize = 176;
 
 #[derive(Debug, Clone)]
-enum PresKey {
+pub(crate) enum PresKey {
     /// Canonical 36-byte offload key (inline, zero heap allocation).
     Raw([u8; RAW_KEY_LEN]),
     /// Non-canonical-length raw offload key (>= 4 bytes, length != 36).
@@ -31,7 +31,7 @@ enum PresKey {
 impl PresKey {
     /// Convert a raw offload key to the compact key representation.
     /// Production 36-byte keys are copied inline with no heap allocation.
-    fn from_raw(offload_key: &[u8]) -> Option<Self> {
+    pub(crate) fn from_raw(offload_key: &[u8]) -> Option<Self> {
         if offload_key.len() < 4 {
             return None;
         }
@@ -61,6 +61,11 @@ impl PresKey {
         }
     }
 
+    /// Public alias used by the GET success path's report buffer.
+    pub(crate) fn from_raw_bytes(offload_key: &[u8]) -> Option<Self> {
+        Self::from_raw(offload_key)
+    }
+
     /// Pass the kid bytes of this key to \`f\`. Raw keys are formatted on the
     /// stack (heap fallback only for extraordinarily long non-canonical hashes).
     fn with_kid_slice<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
@@ -86,6 +91,16 @@ impl PresKey {
             Self::KidSmall(buf, len) => f(&buf[..*len as usize]),
             Self::KidHeap(bytes) => f(&bytes[..]),
         }
+    }
+
+    /// Borrow this key's kid string while its stack buffer is live.
+    pub(crate) fn with_kid_str<R>(&self, f: impl FnOnce(&str) -> R) -> R {
+        self.with_kid_slice(|b| f(std::str::from_utf8(b).unwrap_or("")))
+    }
+
+    /// Format this key as a kid string (used only by the 1 Hz report path).
+    pub(crate) fn to_kid_string(&self) -> String {
+        self.with_kid_str(|s| s.to_string())
     }
 }
 
@@ -945,5 +960,24 @@ mod tests {
         set2.insert(PresKey::from_raw(b"k1-g").unwrap());
         set2.insert(PresKey::from_kid("k1-g"));
         assert_eq!(set2.len(), 2);
+    }
+
+    #[test]
+    fn report_access_key_roundtrips_to_kid_string() {
+        let mut raw = vec![0xabu8; 32];
+        raw.extend_from_slice(&7u32.to_be_bytes());
+        let pk = PresKey::from_raw_bytes(&raw).unwrap();
+        assert!(matches!(pk, PresKey::Raw(_)));
+        let kid = key_id_from_offload(&raw).unwrap();
+        assert_eq!(pk.to_kid_string(), kid);
+        assert_eq!(pk.with_kid_str(|s| s.to_string()), kid);
+        // Short keys (<4 bytes) are rejected; GET success keys are canonical
+        // 36-byte offload keys so this path only guards the API contract.
+        assert!(PresKey::from_raw_bytes(&raw[..3]).is_none());
+        // Non-canonical raw lengths still format like key_id_from_offload.
+        let short = vec![1u8, 2, 3, 4, 5];
+        let ps = PresKey::from_raw_bytes(&short).unwrap();
+        assert!(matches!(ps, PresKey::RawVar(_)));
+        assert_eq!(ps.to_kid_string(), key_id_from_offload(&short).unwrap());
     }
 }

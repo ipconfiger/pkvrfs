@@ -11,6 +11,9 @@ crate-type = ["cdylib", "rlib"]
 [features]
 default = []
 extension-module = ["pyo3/extension-module"]
+# Optional allocator experiment: off by default so the default build/test
+# surface is unchanged.
+jemalloc = ["dep:tikv-jemallocator"]
 
 [dependencies]
 kvs3-common = { path = "../kvs3-common" }
@@ -22,3 +25,4 @@ thiserror.workspace = true
 libc.workspace = true
 futures.workspace = true
 hex.workspace = true
+tikv-jemallocator = { version = "0.6", optional = true }

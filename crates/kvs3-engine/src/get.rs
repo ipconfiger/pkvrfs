@@ -18,10 +18,33 @@ use crate::{
 struct ReadGuard {
     inner: Arc<EngineInner>,
     bytes: u64,
+    /// True once finish_success has returned the inflight bytes and recorded
+    /// the completed GET window bytes in one budget-lock acquisition.
+    settled: bool,
+}
+
+impl ReadGuard {
+    /// Success path: release inflight bytes and record completed GET bytes
+    /// under a single budget lock, then wake one budget waiter.
+    fn finish_success(&mut self, bytes: u64) {
+        if self.settled {
+            return;
+        }
+        {
+            let mut b = self.inner.budget.lock().unwrap();
+            b.inflight_read_bytes = b.inflight_read_bytes.saturating_sub(self.bytes);
+            b.on_get_bytes(bytes);
+        }
+        self.settled = true;
+        self.inner.notify_budget.notify_one();
+    }
 }
 
 impl Drop for ReadGuard {
     fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
         {
             let mut b = self.inner.budget.lock().unwrap();
             b.inflight_read_bytes = b.inflight_read_bytes.saturating_sub(self.bytes);
@@ -94,12 +117,163 @@ async fn fetch_one(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize) -> (
     let (code, uncertain) = fetch_one_inner(inner, job, idx).await;
     if uncertain {
         inner.metrics.inc_rdma_uncertain();
+        inner.note_rdma_failure();
         if code == FAIL_OK {
             // An uncertain RDMA outcome must never be reported as success.
             return (FAIL_TRANSIENT, true);
         }
     }
     (code, uncertain)
+}
+
+fn prefetch_fail(inner: &Arc<EngineInner>, key: &[u8], token: u64, epoch: u64) {
+    let _ = inner.fail_prefetch(key, token, epoch);
+    inner.metrics.inc_prefetch_drop();
+}
+
+/// W8 async scratch prefetch task for one key. Reuses the normal GET
+/// verification path (ns_id, canonical key id, object key, parent, MAC key,
+/// expected length) over plain HTTP into a scratch Vec<u8> (never RDMA and
+/// never a vLLM primary slot). Only validated data is promoted to Ready;
+/// failures remove the entry and count prefetch_drops without touching
+/// presence, cooldowns or breakers.
+pub(crate) async fn prefetch_one(
+    inner: Arc<EngineInner>,
+    key: Vec<u8>,
+    parent: Vec<u8>,
+    _req_id: String,
+    ns_id: String,
+    token: u64,
+    epoch: u64,
+) {
+    if inner.closed.load(std::sync::atomic::Ordering::Relaxed)
+        || inner.draining.load(std::sync::atomic::Ordering::Relaxed)
+        || inner.current_ns_id() != ns_id
+    {
+        prefetch_fail(&inner, &key, token, epoch);
+        return;
+    }
+    {
+        let c = inner.prefetch.lock().unwrap();
+        let live = c.epoch == epoch
+            && matches!(
+                c.entries.get(&key),
+                Some(e)
+                    if e.token == token
+                        && e.ns_id == ns_id
+                        && e.expires_at > Instant::now()
+                        && matches!(e.state, crate::PrefetchState::InFlight)
+            );
+        if !live {
+            drop(c);
+            prefetch_fail(&inner, &key, token, epoch);
+            return;
+        }
+    }
+    let mut kid_buf = [0u8; 176];
+    let kid = match key_id_from_offload_into(&key, &mut kid_buf)
+        .ok()
+        .and_then(|n| std::str::from_utf8(&kid_buf[..n]).ok())
+    {
+        Some(k) => k,
+        None => {
+            prefetch_fail(&inner, &key, token, epoch);
+            return;
+        }
+    };
+    let mut parent_buf = [0u8; 176];
+    let expected_parent: &str = if parent.is_empty() {
+        "-"
+    } else {
+        match key_id_from_offload_into(&parent, &mut parent_buf)
+            .ok()
+            .and_then(|n| std::str::from_utf8(&parent_buf[..n]).ok())
+        {
+            Some(k) => k,
+            None => {
+                prefetch_fail(&inner, &key, token, epoch);
+                return;
+            }
+        }
+    };
+    let (s3, mac_key) = match inner.get_s3_and_mac_key() {
+        Ok(v) => v,
+        Err(_) => {
+            prefetch_fail(&inner, &key, token, epoch);
+            return;
+        }
+    };
+    let mut obj_buf = [0u8; 512];
+    let obj_owned: String;
+    let obj_key: &str = match object_key_from_offload_into(&ns_id, &key, &mut obj_buf) {
+        Ok(n) => match std::str::from_utf8(&obj_buf[..n]) {
+            Ok(s) => s,
+            Err(_) => {
+                prefetch_fail(&inner, &key, token, epoch);
+                return;
+            }
+        },
+        Err(kvs3_common::key::KeyError::BufferTooSmall(_)) => {
+            obj_owned = match object_key_from_offload(&ns_id, &key) {
+                Ok(k) => k,
+                Err(_) => {
+                    prefetch_fail(&inner, &key, token, epoch);
+                    return;
+                }
+            };
+            &obj_owned
+        }
+        Err(_) => {
+            prefetch_fail(&inner, &key, token, epoch);
+            return;
+        }
+    };
+    let row_bytes = inner.row_bytes;
+    let spec = GetSpec {
+        expected_len: row_bytes,
+        ns_id: &ns_id,
+        key_id: kid,
+        parent: expected_parent,
+        mac_key,
+    };
+    let mut buf = vec![0u8; row_bytes];
+    let deadline = Instant::now() + Duration::from_millis(inner.cfg.io.get_timeout_ms.max(1));
+    let outcome = match tokio::time::timeout_at(
+        deadline.into(),
+        s3.get_into_rdma(&inner.cfg.bucket, obj_key, &spec, &mut buf, None),
+    )
+    .await
+    {
+        Ok(o) => o,
+        Err(_) => {
+            prefetch_fail(&inner, &key, token, epoch);
+            return;
+        }
+    };
+    let ok = match &outcome.result {
+        Ok(resp) => {
+            !outcome.uncertain
+                && !resp.rdma
+                && !resp.rdma_fallback
+                && resp.status == 200
+                && resp.bytes_read == row_bytes
+        }
+        Err(_) => false,
+    };
+    if !ok {
+        prefetch_fail(&inner, &key, token, epoch);
+        return;
+    }
+    if inner.closed.load(std::sync::atomic::Ordering::Relaxed)
+        || inner.draining.load(std::sync::atomic::Ordering::Relaxed)
+        || inner.current_ns_id() != ns_id
+    {
+        prefetch_fail(&inner, &key, token, epoch);
+        return;
+    }
+    if !inner.complete_prefetch(&key, token, epoch, &ns_id, buf) {
+        inner.metrics.inc_prefetch_drop();
+    }
 }
 
 async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize) -> (u8, bool) {
@@ -144,12 +318,8 @@ async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize
     }
     // EF-4 residual: byte budget is reserved BEFORE the global object permit,
     // and Notified is registered before the budget check (no lost wakeups).
-    let qmax = inner
-        .budget
-        .lock()
-        .unwrap()
-        .q_max()
-        .max((inner.row_bytes * K_WAY) as f64);
+    // q_max and the fit check share ONE budget lock per attempt instead of
+    // taking a separate q_max lock before the loop.
     loop {
         if Instant::now() >= job.deadline {
             return (FAIL_CANCELLED, false);
@@ -159,6 +329,7 @@ async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize
         notified.as_mut().enable();
         let fits = {
             let mut b = inner.budget.lock().unwrap();
+            let qmax = b.q_max().max((inner.row_bytes * K_WAY) as f64);
             let fits = (b.inflight_read_bytes as f64) + (inner.row_bytes as f64) <= qmax;
             if fits {
                 b.inflight_read_bytes += inner.row_bytes as u64;
@@ -179,9 +350,10 @@ async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize
             _ = tokio::time::sleep(wait) => {}
         }
     }
-    let _guard = ReadGuard {
+    let mut read_guard = ReadGuard {
         inner: inner.clone(),
         bytes: inner.row_bytes as u64,
+        settled: false,
     };
     let _permit = match tokio::time::timeout_at(job.deadline.into(), inner.get_sem.acquire()).await
     {
@@ -189,14 +361,10 @@ async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize
         _ => return (FAIL_CANCELLED, false),
     };
 
+    if Instant::now() >= job.deadline {
+        return (FAIL_CANCELLED, false);
+    }
     let start = Instant::now();
-    let s3 = match get_s3(inner) {
-        Ok(s) => s,
-        Err(e) => {
-            inner.record_config_error(&format!("GET s3 unavailable: {e}"));
-            return (FAIL_CONFIG, false);
-        }
-    };
     // Borrow the namespace id on the stack (copy under the read lock, then
     // release the guard before any await) to avoid a per-object String clone.
     let mut ns_buf = [0u8; 256];
@@ -211,6 +379,54 @@ async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize
         }
     };
     let ns_id: &str = ns_borrow.as_ref();
+    // W8: consult the scratch prefetch cache after slot/budget/permit are
+    // secured and before constructing any S3 request. A Ready entry is copied
+    // into the slot and settled like a successful GET (counted as bytes_get,
+    // not zero-copy). InFlight falls through to a normal S3 GET without
+    // waiting; stale/wrong-ns/wrong-length entries are discarded.
+    match inner
+        .prefetch
+        .lock()
+        .unwrap()
+        .take_ready(key, ns_id, Instant::now())
+    {
+        crate::PrefetchTake::Ready(data) => {
+            let dst = match unsafe { region.slot_mut(slot) } {
+                Ok(d) => d,
+                Err(_) => return (FAIL_LOCAL, false),
+            };
+            if dst.len() != data.len() {
+                inner.metrics.inc_prefetch_drop();
+            } else {
+                dst.copy_from_slice(&data);
+                let elapsed = start.elapsed().as_secs_f64();
+                let now_s = mono_now_ms() as f64 / 1000.0;
+                inner.breaker.lock().unwrap().record_success(now_s, elapsed);
+                if inner.presence.read().unwrap().has_cooldown_raw(key) {
+                    inner.presence.write().unwrap().clear_cooldown_raw(key);
+                }
+                let bytes = data.len() as u64;
+                inner.metrics.inc_prefetch_hit();
+                inner.metrics.add_get_bytes(bytes);
+                read_guard.finish_success(bytes);
+                inner.queue_access_raw(key);
+                return (FAIL_OK, false);
+            }
+        }
+        crate::PrefetchTake::InFlight | crate::PrefetchTake::Miss => {}
+        crate::PrefetchTake::Discard => {
+            inner.metrics.inc_prefetch_drop();
+        }
+    }
+    // One control-lock acquisition yields both the S3 store and the derived
+    // MAC key (previously two separate control locks on every GET).
+    let (s3, mac_key) = match inner.get_s3_and_mac_key() {
+        Ok(v) => v,
+        Err(e) => {
+            inner.record_config_error(&format!("GET s3 unavailable: {e}"));
+            return (FAIL_CONFIG, false);
+        }
+    };
     // Stack-format object key (kv/{ns}/{hex2}/{hex2}/{hex}-g{group}.kv) and
     // borrow it for the S3 call instead of allocating 4 Strings per object.
     let mut obj_buf = [0u8; 512];
@@ -245,7 +461,6 @@ async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize
             }
         }
     };
-    let mac_key = inner.control.lock().unwrap().mac_key_derived;
     let spec = GetSpec {
         expected_len: inner.row_bytes,
         ns_id,
@@ -270,6 +485,7 @@ async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize
             Err(e) => {
                 eprintln!("kvs3-engine: RDMA headers unavailable ({e}); using HTTP GET");
                 inner.metrics.inc_rdma_fallback();
+                inner.note_rdma_failure();
                 None
             }
         },
@@ -297,15 +513,18 @@ async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize
         if r.rdma_declined {
             inner.metrics.inc_rdma_decline();
             inner.metrics.inc_rdma_fallback();
+            inner.note_rdma_failure();
             let (r2, f2) =
                 call_get_into(inner, &s3, obj_key, &spec, dst, fetch_deadline, None).await;
             res = r2;
             flags = f2;
         } else if r.rdma_fallback || flags.rdma_fallback {
             inner.metrics.inc_rdma_fallback();
+            inner.note_rdma_failure();
         }
     } else if flags.rdma_fallback {
         inner.metrics.inc_rdma_fallback();
+        inner.note_rdma_failure();
     }
     // C-2 residual: on 401/403 signature errors reload credentials once and
     // retry the (still not body-written) request over plain HTTP.
@@ -427,11 +646,15 @@ async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize
     let bytes = resp.bytes_read as u64;
     if resp.rdma {
         inner.metrics.add_rdma_get(bytes);
+        inner.note_rdma_success();
     }
     inner.metrics.add_get_bytes(bytes);
     inner.metrics.add_zero_copy_get(bytes);
-    inner.budget.lock().unwrap().on_get_bytes(bytes);
-    inner.queue_access_owned(kid.to_string());
+    // Single budget lock: release inflight bytes and record window bytes.
+    read_guard.finish_success(bytes);
+    // Zero-allocation access report: store the compact raw key; kid strings
+    // are formatted by the 1 Hz report loop.
+    inner.queue_access_raw(key);
     (FAIL_OK, uncertain)
 }
 
@@ -628,5 +851,64 @@ mod tests {
         assert!(!can_spawn_next(
             4, 4, 0, 8, false, true, false, false, now, deadline
         ));
+    }
+
+    fn test_engine() -> crate::Engine {
+        let cfg = r#"{"endpoints":["http://127.0.0.1:1"],"bucket":"kv-test-bucket","region":"us-east-1","catalog_url":"http://127.0.0.1:2","catalog_meta_bucket":"kvcat-meta","startup_probe":"warn","instance_id":"inst-1","namespace":{"model_fp":"aa","hash_algo":"sha256_cbor","weights_epoch":"static"},"io":{"threads":1,"max_inflight_reads":4,"max_inflight_puts":2,"get_timeout_ms":200,"put_timeout_ms":300,"link_bytes_per_s":1000000,"fleet_size":1},"breaker":{"error_rate":0.05,"p99_s":2.0,"open_s":30.0},"write_policy":{"static_rate_bytes_s":1000,"max_pending_bytes":1000000,"write_burst_bytes":1000000},"row_bytes":8,"tokens_per_chunk":1,"tp_size":1}"#;
+        let ns = r#"{"ns_id":"ns-placeholder","fields":{"model_fp":"aa","hash_algo":"sha256_cbor","weights_epoch":"static"}}"#;
+        crate::Engine::new(cfg, ns, 8).unwrap()
+    }
+
+    #[test]
+    fn read_guard_finish_success_settles_once_and_drop_releases_inflight() {
+        let engine = test_engine();
+        let inner = engine.inner.clone();
+        // Success path: one lock releases inflight and records window bytes.
+        inner.budget.lock().unwrap().inflight_read_bytes = 8;
+        {
+            let mut g = ReadGuard {
+                inner: inner.clone(),
+                bytes: 8,
+                settled: false,
+            };
+            g.finish_success(8);
+            // Idempotent: a second call must not double-release/double-count.
+            g.finish_success(8);
+        }
+        {
+            let b = inner.budget.lock().unwrap();
+            assert_eq!(b.inflight_read_bytes, 0);
+            assert_eq!(b.window_bytes(), 8.0);
+        }
+        // Cancelled/error path: Drop releases inflight, window stays untouched.
+        inner.budget.lock().unwrap().inflight_read_bytes = 8;
+        {
+            let _g = ReadGuard {
+                inner: inner.clone(),
+                bytes: 8,
+                settled: false,
+            };
+        }
+        {
+            let b = inner.budget.lock().unwrap();
+            assert_eq!(b.inflight_read_bytes, 0);
+            assert_eq!(b.window_bytes(), 8.0);
+        }
+        // finish_success releases the reserved row bytes and records bytes.
+        inner.budget.lock().unwrap().inflight_read_bytes = 16;
+        {
+            let mut g = ReadGuard {
+                inner: inner.clone(),
+                bytes: 8,
+                settled: false,
+            };
+            g.finish_success(7);
+        }
+        {
+            let b = inner.budget.lock().unwrap();
+            assert_eq!(b.inflight_read_bytes, 8);
+            assert_eq!(b.window_bytes(), 15.0);
+        }
+        inner.budget.lock().unwrap().inflight_read_bytes = 0;
     }
 }
