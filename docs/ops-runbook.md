@@ -11,6 +11,19 @@ The items below are operational failure modes and switches.
 - RB-3 Capacity: GC runs every 5 s; at EW (92%) writes stop, reads continue; retire old
   namespaces via `POST /v1/admin/ns/{ns}/retire` with the admin token:
   `curl -fsS -X POST -H "Authorization: Bearer $(cat /etc/kvs3/kvcat-admin.token)" http://<kvcat-host>:7070/v1/admin/ns/{ns}/retire`.
+  Large-namespace retire warning: retiring a namespace with ~1,000,000 objects merges all
+  removals into one delta (~70MB JSON), which exceeds the engine's 64MiB response-body limit
+  (`MAX_RESPONSE_BODY`). Engines then retry `GET /v1/ns/{ns}/delta` at 1Hz without advancing
+  their presence (no data is deleted, but lookups keep missing/recomputing) until the delta
+  is evicted from the 8000-entry log (410 → binary snapshot reload) or the engine restarts.
+  If an engine stays stale after a very large retire, restart that engine instance to force
+  a snapshot reload, or drive new publishes to push the old delta out; prefer retiring in
+  smaller batches / when engines can tolerate a reload. (Next-round fix: cap merged delta key
+  count and return `TooFarBehind` before serialization.)
+- High-QPS access reports: the engine buffers successful-GET access reports per second
+  (cap 16,384) and exposes `vllm:kv_offload_rustfs_report_access_dropped` /
+  `report_buf_access_len`. A nonzero drop counter means kvcat LRU/access tracking is missing
+  hot keys; reduce per-instance GET rate, or plan the ring/packed-report follow-up.
 - RB-4 Suspected bad KV: request-level kv_load_tiers: [], max_load_tokens: 0 or
   kvs3.class=never; run namespace canary; bump epoch / switch tenant_partition.
   `POST /v1/admin/epoch/bump` requires the admin Bearer token (same header as above).

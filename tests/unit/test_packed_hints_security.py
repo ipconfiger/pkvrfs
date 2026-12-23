@@ -296,6 +296,7 @@ def test_metrics_metadata_import_error_fallback(monkeypatch):
     for required in ("queue_seconds", "service_seconds", "breaker_write_state", "fenced",
                      "miss_only", "ready", "read_enabled", "write_enabled",
                      "zero_copy_objects", "zero_copy_bytes",
+                     "report_buf_access_len", "report_access_dropped",
                      "load_failure_total", "store_jobs_total", "hints_rejected_total"):
         assert required in names
 

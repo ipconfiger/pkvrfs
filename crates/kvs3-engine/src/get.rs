@@ -330,7 +330,7 @@ async fn fetch_one(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize) -> u
     inner.metrics.add_get_bytes(bytes);
     inner.metrics.add_zero_copy_get(bytes);
     inner.budget.lock().unwrap().on_get_bytes(bytes);
-    inner.queue_access(&kid);
+    inner.queue_access_owned(kid);
     FAIL_OK
 }
 

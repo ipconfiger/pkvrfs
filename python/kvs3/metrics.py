@@ -57,6 +57,8 @@ def build_metric_definitions() -> list[MetricDef]:
         MetricDef("hints_rejected_total", "counter", ("reason",), "Rejected client hint payloads"),
         MetricDef("zero_copy_objects", "gauge", (), "GET objects written directly into slots"),
         MetricDef("zero_copy_bytes", "gauge", (), "Bytes written directly into slots"),
+        MetricDef("report_buf_access_len", "gauge", (), "Buffered access reports awaiting next report"),
+        MetricDef("report_access_dropped", "gauge", (), "Access reports dropped due to buffer overflow"),
     ]
 
 

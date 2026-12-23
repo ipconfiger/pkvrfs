@@ -1,5 +1,11 @@
 # Protocol
 
+Transport: all data-plane (S3) and control-plane (kvcat) protocols below run over HTTP/1.1
+on TCP. The RDMA data path (ST-4) is not implemented; `release_token` is always 0 and
+`await_releases` is a no-op today. A GET streams the response body directly into the vLLM
+slot after header validation (single kernel socket→user copy, streaming xxh3, no user-space
+body buffer).
+
 kvcat HTTP/1.1 JSON routes (all also implemented by the test fake). Unless noted,
 routes require `Authorization: Bearer <data token>` (admin routes use the admin token);
 `/v1/healthz` and `/metrics` are unauthenticated.

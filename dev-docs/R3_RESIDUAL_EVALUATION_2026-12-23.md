@@ -59,6 +59,9 @@
    - descriptor-only dirty 持久化；
    - `submit_put_typed`（保留旧接口）与 `submit_get` packed FFI（大 job 收益明确）；
    - GC 指标 + 失败退避/参数护栏；补 `gc_max_tombstones_per_tick` 配置文档。
+### 执行状态（后续提交）
+- 已完成“立即”项：`report_access_dropped` 指标 + `queue_access_owned`（消除 1 String/成功 GET）+ access 缓冲上限 4096→16384（约 1.5MB 最坏内存，覆盖 16k GET/s/实例，超限计数不再静默）；`vllm:kv_offload_rustfs_report_access_dropped` / `report_buf_access_len` 已加入指标定义；`ops-runbook` 增加百万对象 retire 排障与 report 丢弃告警；README/architecture/protocol 补齐 RDMA 未实现说明；`loopback_bench.py` 计时污染已修。
+
 3. **条件/可选（需门控）**：
    - GC 独立 worker/批内并发：先做 RustFS 1.0.7 warp delete 并发/回收实测；
    - header 借用视图 + SigV4 分配合并、GET GetSpec 借用、Presence RawKey：仅在小对象高 QPS / 内存 >100MB / CPU profile 触发时；

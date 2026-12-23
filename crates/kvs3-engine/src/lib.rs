@@ -147,6 +147,12 @@ pub(crate) const FRONTIER_COUNTS_CAP: usize = 4096;
 pub(crate) const PENDING_PUBLISHES_CAP: usize = 4096;
 pub(crate) const PENDING_RELEASES_CAP: usize = 4096;
 pub(crate) const REPORT_BUF_CAP: usize = 4096;
+/// Per-second successful-GET access reports buffered per engine instance.
+/// 16384 covers 16k GET/s/instance at 20MiB deployments with huge headroom;
+/// worst-case memory is ~1.5MB. Overflow is counted (report_access_dropped)
+/// instead of silently dropped; >16k GET/s requires the ring/packed report
+/// follow-up described in R3_RESIDUAL_EVALUATION.
+pub(crate) const REPORT_ACCESS_CAP: usize = 16_384;
 pub(crate) const KEY_COOLDOWN_DEFAULT_MS: u64 = 60_000;
 
 /// Format an offload key id on the stack and pass the borrowed &str to `f`.
@@ -381,10 +387,21 @@ impl EngineInner {
         eprintln!("kvs3-engine: FAIL_CONFIG: {context}");
     }
 
-    pub(crate) fn queue_access(&self, key: &str) {
-        let mut ctrl = self.control.lock().unwrap();
-        if ctrl.report_buf.access.len() < REPORT_BUF_CAP {
-            ctrl.report_buf.access.push(key.to_string());
+    /// Queue a successful-GET access report, taking ownership of the kid
+    /// String to avoid an extra allocation on the hot path. Overflow is
+    /// accounted in metrics instead of being silently dropped.
+    pub(crate) fn queue_access_owned(&self, key: String) {
+        let dropped = {
+            let mut ctrl = self.control.lock().unwrap();
+            if ctrl.report_buf.access.len() < REPORT_ACCESS_CAP {
+                ctrl.report_buf.access.push(key);
+                false
+            } else {
+                true
+            }
+        };
+        if dropped {
+            self.metrics.add_report_access_dropped(1);
         }
     }
 
@@ -654,6 +671,10 @@ impl EngineInner {
         map.insert("pending_publishes_len".into(), pending_publishes_len as f64);
         map.insert("pending_releases_len".into(), pending_releases_len as f64);
         map.insert("report_buf_access_len".into(), report_sizes.0 as f64);
+        map.insert(
+            "report_access_dropped".into(),
+            self.metrics.report_access_dropped.load(Ordering::Relaxed) as f64,
+        );
         map.insert("report_buf_absent_len".into(), report_sizes.1 as f64);
         map.insert("report_buf_corrupt_len".into(), report_sizes.2 as f64);
         map.insert("report_buf_frontier_len".into(), report_sizes.3 as f64);
@@ -1814,7 +1835,13 @@ async fn report_loop(inner: Arc<EngineInner>) {
                         .corrupt
                         .extend(req.corrupt.into_iter().take(r));
                 }
-                let r = room(ctrl.report_buf.access.len());
+                let r = REPORT_ACCESS_CAP.saturating_sub(ctrl.report_buf.access.len());
+                let access_dropped = req.access.len().saturating_sub(r);
+                if access_dropped > 0 {
+                    inner
+                        .metrics
+                        .add_report_access_dropped(access_dropped as u64);
+                }
                 if r > 0 {
                     ctrl.report_buf
                         .access
@@ -3552,6 +3579,7 @@ mod tests {
             "pending_publishes_len",
             "pending_releases_len",
             "report_buf_access_len",
+            "report_access_dropped",
             "report_buf_absent_len",
             "report_buf_corrupt_len",
             "report_buf_frontier_len",
@@ -4284,18 +4312,27 @@ mod tests {
             PENDING_PUBLISHES_CAP
         );
         assert_eq!(inner.metrics.dropped_publishes.load(Ordering::Relaxed), 5);
-        // report_buf bounded.
+        // report_buf bounded; access has a larger per-second cap and overflow
+        // is accounted rather than silently dropped.
+        for i in 0..(REPORT_ACCESS_CAP + 10) {
+            inner.queue_access_owned(format!("k{i}"));
+        }
         for i in 0..(REPORT_BUF_CAP + 10) {
-            inner.queue_access(&format!("k{i}"));
             inner.queue_absent(&format!("k{i}"), "404");
             inner.queue_corrupt(&format!("k{i}"), "len");
             inner.queue_frontier(format!("k{i}"), "req");
         }
+        assert_eq!(
+            inner.metrics.report_access_dropped.load(Ordering::Relaxed),
+            10
+        );
         let c = inner.control.lock().unwrap();
-        assert_eq!(c.report_buf.access.len(), REPORT_BUF_CAP);
+        assert_eq!(c.report_buf.access.len(), REPORT_ACCESS_CAP);
         assert_eq!(c.report_buf.absent.len(), REPORT_BUF_CAP);
         assert_eq!(c.report_buf.corrupt.len(), REPORT_BUF_CAP);
         assert_eq!(c.report_buf.frontier.len(), REPORT_BUF_CAP);
+        drop(c);
+        assert!(inner.stats_map().contains_key("report_access_dropped"));
     }
     #[test]
     fn lookup_probe_flags_and_zero_alloc_cooldown_check() {

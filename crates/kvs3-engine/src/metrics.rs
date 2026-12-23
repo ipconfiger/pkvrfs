@@ -11,6 +11,7 @@ pub struct EngineMetrics {
     pub absent_ops: AtomicU64,
     pub config_errors: AtomicU64,
     pub dropped_publishes: AtomicU64,
+    pub report_access_dropped: AtomicU64,
     pub verify_fail: Mutex<HashMap<String, u64>>,
 }
 
@@ -25,6 +26,10 @@ impl EngineMetrics {
 
     pub fn dropped_publish(&self, n: u64) {
         self.dropped_publishes.fetch_add(n, Ordering::Relaxed);
+    }
+
+    pub fn add_report_access_dropped(&self, n: u64) {
+        self.report_access_dropped.fetch_add(n, Ordering::Relaxed);
     }
 
     pub fn verify_fail(&self, reason: &str) {
@@ -92,5 +97,8 @@ mod tests {
         assert_eq!(m.config_error_count(), 2);
         m.dropped_publish(3);
         assert_eq!(m.dropped_publishes.load(Ordering::Relaxed), 3);
+        m.add_report_access_dropped(2);
+        m.add_report_access_dropped(5);
+        assert_eq!(m.report_access_dropped.load(Ordering::Relaxed), 7);
     }
 }

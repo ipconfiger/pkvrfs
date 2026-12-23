@@ -45,6 +45,11 @@ vLLM is mocked by tests/mock_vllm (v0.35.0 shape) for unit/contract/CI tests; bo
 real vLLM 0.35.0 e2e (Qwen1.5B on RTX 4090) and real RustFS deployment (tested 1.0.7,
 baseline 1.1.0) paths are documented in docs/install-deploy.md.
 
+**Transport scope / unimplemented features:** the RDMA data path (ST-4) is not implemented.
+All data and control traffic currently uses HTTP/1.1 over TCP (S3 + kvcat); the engine's
+`release_token`/`await_releases` fields are placeholders reserved for a future asynchronous
+transport. See docs/architecture.md and docs/protocol.md.
+
 ## Quick start: Tier-1 local mock environment
 
 ~~~bash
