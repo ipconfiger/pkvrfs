@@ -80,6 +80,7 @@
 | breaker | object / {} | 见 2.5 |
 | read_policy | object / {} | 见 2.6 |
 | write_policy | object / {} | 见 2.7 |
+| rdma | object / {} | 可选 RDMA GET（RustFS NIXL），默认关闭；见 2.8 |
 
 ### 2.2 backpressure（5 个子键全部必填）
 
@@ -153,6 +154,20 @@
 | max_pending_bytes | 8589934592 | >= 0；全局在途写字节上限（约 8 GiB）；0 表示不限制（Python 与引擎语义一致） |
 | write_burst_bytes | 0（自动） | >= 0；写令牌桶容量/允许透支上限，0 选择 max(static_rate*4, 4GiB) |
 | allow_unclaimed_writes | false | claim 不可用/超时是否允许本地判重后写入；默认 false（避免 lockless 并发写） |
+
+### 2.8 rdma（可选 GET-only NIXL RDMA）
+| 字段 | 默认 | 约束/说明 |
+|---|---|---|
+| enabled | false | true 时 Engine.start 动态加载 libnixl_capi.so 并注册槽位区域（NIXL agent + UCX backend）；PUT/控制面始终 HTTP |
+| agent_name | null | NIXL agent 名；缺省 `kvs3-<instance_id>`；非空可打印 ASCII、≤128 字节 |
+| transfer_timeout_ms | 60000 | 不确定 RDMA GET 的 deferred_release 等待基准（对应 RustFS `RUSTFS_NIXL_TRANSFER_TIMEOUT_SECS`，默认 60s）；≥1 |
+| release_margin_ms | 5000 | deferred_release 额外余量；≥0 |
+| require | false | false 时 NIXL 库/UCX 不可用会告警并回退 HTTP；true 时 Engine.start 返回错误 |
+
+服务端要求：RustFS 以 `--features nixl` 构建并设置 `RUSTFS_NIXL_ENABLE=true`（见 RustFS 官方
+nixl-s3-over-rdma 文档）；客户端需有 NIXL 1.6 C API（`libnixl_capi.so` + UCX 插件，置于
+`LD_LIBRARY_PATH`）、RDMA 网卡与无损网络配置，并提高 memlock 限制（`LimitMEMLOCK=infinity`）。
+RDMA 被拒绝/忽略时自动回退 HTTP；不确定失败通过 `release_token`/`deferred_release` 延迟槽位释放。
 
 ## 3. 完整最小配置示例（请替换尖括号占位）
 

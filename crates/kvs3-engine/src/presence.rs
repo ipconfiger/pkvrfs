@@ -1,9 +1,164 @@
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 
 use crate::config::ABSENT_TTL_S;
 use kvs3_common::fuse16::Fuse16;
+use kvs3_common::key::{key_id_from_offload, key_id_from_offload_into, key_id_into};
 
 pub const KEY_COOLDOWN_CAP: usize = 4096;
+
+/// Length of the canonical production offload key: 32-byte block hash plus
+/// 4-byte big-endian group index.
+const RAW_KEY_LEN: usize = 36;
+const RAW_HASH_LEN: usize = 32;
+/// Maximum inline length for non-canonical kid strings.
+const KID_SMALL_MAX: usize = 16;
+/// Stack buffer used to format a kid from an offload key (same as lib::with_key_id).
+const KID_BUF_LEN: usize = 176;
+
+#[derive(Debug, Clone)]
+enum PresKey {
+    /// Canonical 36-byte offload key (inline, zero heap allocation).
+    Raw([u8; RAW_KEY_LEN]),
+    /// Non-canonical-length raw offload key (>= 4 bytes, length != 36).
+    RawVar(Box<[u8]>),
+    /// Non-canonical kid string of at most 16 bytes (inline).
+    KidSmall([u8; KID_SMALL_MAX], u8),
+    /// Non-canonical kid string longer than 16 bytes.
+    KidHeap(Box<[u8]>),
+}
+
+impl PresKey {
+    /// Convert a raw offload key to the compact key representation.
+    /// Production 36-byte keys are copied inline with no heap allocation.
+    fn from_raw(offload_key: &[u8]) -> Option<Self> {
+        if offload_key.len() < 4 {
+            return None;
+        }
+        if offload_key.len() == RAW_KEY_LEN {
+            let mut raw = [0u8; RAW_KEY_LEN];
+            raw.copy_from_slice(offload_key);
+            Some(Self::Raw(raw))
+        } else {
+            Some(Self::RawVar(offload_key.into()))
+        }
+    }
+
+    /// Convert a kid string to the compact key representation. Canonical kids
+    /// (64 lowercase hex chars + "-g" + canonical u32 decimal) parse into the
+    /// same inline Raw key as their 36-byte offload key, with no allocation.
+    fn from_kid(kid: &str) -> Self {
+        let bytes = kid.as_bytes();
+        if let Some(raw) = parse_canonical_kid(bytes) {
+            return Self::Raw(raw);
+        }
+        if bytes.len() <= KID_SMALL_MAX {
+            let mut buf = [0u8; KID_SMALL_MAX];
+            buf[..bytes.len()].copy_from_slice(bytes);
+            Self::KidSmall(buf, bytes.len() as u8)
+        } else {
+            Self::KidHeap(bytes.into())
+        }
+    }
+
+    /// Pass the kid bytes of this key to \`f\`. Raw keys are formatted on the
+    /// stack (heap fallback only for extraordinarily long non-canonical hashes).
+    fn with_kid_slice<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+        match self {
+            Self::Raw(raw) => {
+                let group = u32::from_be_bytes([raw[32], raw[33], raw[34], raw[35]]);
+                let mut buf = [0u8; KID_BUF_LEN];
+                match key_id_into(&raw[..RAW_HASH_LEN], group, &mut buf) {
+                    Ok(n) => f(&buf[..n]),
+                    Err(_) => f(&[]),
+                }
+            }
+            Self::RawVar(bytes) => {
+                let mut buf = [0u8; KID_BUF_LEN];
+                match key_id_from_offload_into(bytes, &mut buf) {
+                    Ok(n) => f(&buf[..n]),
+                    Err(_) => match key_id_from_offload(bytes) {
+                        Ok(s) => f(s.as_bytes()),
+                        Err(_) => f(&[]),
+                    },
+                }
+            }
+            Self::KidSmall(buf, len) => f(&buf[..*len as usize]),
+            Self::KidHeap(bytes) => f(&bytes[..]),
+        }
+    }
+}
+
+fn hex_val(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
+    }
+}
+
+/// Strictly parse a canonical kid string emitted by \`key_id\`: 64 lowercase hex
+/// chars, "-g", and a canonical decimal u32 (no leading zeros). Returns the
+/// inline 32-byte hash + 4-byte big-endian group representation.
+fn parse_canonical_kid(b: &[u8]) -> Option<[u8; RAW_KEY_LEN]> {
+    if b.len() < 64 + 2 + 1 || b.len() > 64 + 2 + 10 {
+        return None;
+    }
+    if b[64] != b'-' || b[65] != b'g' {
+        return None;
+    }
+    let group_s = &b[66..];
+    if group_s.len() > 1 && group_s[0] == b'0' {
+        return None;
+    }
+    let mut group = 0u32;
+    for &c in group_s {
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        group = group.checked_mul(10)?.checked_add(u32::from(c - b'0'))?;
+    }
+    let mut out = [0u8; RAW_KEY_LEN];
+    for i in 0..RAW_HASH_LEN {
+        let hi = hex_val(b[i * 2])?;
+        let lo = hex_val(b[i * 2 + 1])?;
+        out[i] = (hi << 4) | lo;
+    }
+    out[RAW_HASH_LEN..].copy_from_slice(&group.to_be_bytes());
+    Some(out)
+}
+
+impl PartialEq for PresKey {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Raw(a), Self::Raw(b)) => a == b,
+            (Self::RawVar(a), Self::RawVar(b)) => a == b,
+            (Self::KidSmall(a, la), Self::KidSmall(b, lb)) => {
+                la == lb && a[..*la as usize] == b[..*lb as usize]
+            }
+            (Self::KidHeap(a), Self::KidHeap(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for PresKey {}
+
+impl Hash for PresKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        // Raw-key and kid-string domains are tagged separately so equal bytes
+        // in the two domains never alias. Length is hashed explicitly.
+        let (domain, bytes): (u8, &[u8]) = match self {
+            Self::Raw(b) => (0, &b[..]),
+            Self::RawVar(b) => (0, &b[..]),
+            Self::KidSmall(b, len) => (1, &b[..*len as usize]),
+            Self::KidHeap(b) => (1, &b[..]),
+        };
+        state.write_u8(domain);
+        state.write_usize(bytes.len());
+        state.write(bytes);
+    }
+}
 
 #[derive(Debug, Clone)]
 struct AbsentEntry {
@@ -24,12 +179,12 @@ pub struct Presence {
     snapshot: Option<Fuse16>,
     snapshot_seq: u64,
     snapshot_keys: u64,
-    adds: HashMap<String, u64>,
-    removes: HashMap<String, u64>,
-    own_writes: HashSet<String>,
-    pending_writes: HashSet<String>,
-    absent: HashMap<String, AbsentEntry>,
-    cooldown: HashMap<String, CooldownEntry>,
+    adds: HashMap<PresKey, u64>,
+    removes: HashMap<PresKey, u64>,
+    own_writes: HashSet<PresKey>,
+    pending_writes: HashSet<PresKey>,
+    absent: HashMap<PresKey, AbsentEntry>,
+    cooldown: HashMap<PresKey, CooldownEntry>,
 }
 
 impl Presence {
@@ -44,42 +199,101 @@ impl Presence {
         self.adds.retain(|_, s| *s > seq);
         self.removes.retain(|_, s| *s > seq);
         if let Some(f) = &self.snapshot {
-            self.own_writes.retain(|k| !f.contains(k.as_bytes()));
+            self.own_writes
+                .retain(|k| !k.with_kid_slice(|kid| f.contains(kid)));
         }
+    }
+
+    fn apply_add_key(&mut self, key: PresKey, seq: u64) {
+        self.removes.remove(&key);
+        let clear_absent = self.absent.get(&key).is_some_and(|a| seq > a.seq);
+        if clear_absent {
+            self.absent.remove(&key);
+        }
+        self.cooldown.remove(&key);
+        self.adds.insert(key, seq);
     }
 
     pub fn apply_add(&mut self, key: &str, seq: u64) {
-        self.removes.remove(key);
-        self.adds.insert(key.to_string(), seq);
-        if let Some(a) = self.absent.get(key) {
-            if seq > a.seq {
-                self.absent.remove(key);
-            }
+        self.apply_add_key(PresKey::from_kid(key), seq);
+    }
+
+    pub fn apply_add_raw(&mut self, offload_key: &[u8], seq: u64) {
+        if let Some(key) = PresKey::from_raw(offload_key) {
+            self.apply_add_key(key, seq);
         }
-        self.cooldown.remove(key);
+    }
+
+    fn apply_remove_key(&mut self, key: PresKey, seq: u64) {
+        self.adds.remove(&key);
+        self.own_writes.remove(&key);
+        self.removes.insert(key, seq);
     }
 
     pub fn apply_remove(&mut self, key: &str, seq: u64) {
-        self.adds.remove(key);
-        self.own_writes.remove(key);
-        self.removes.insert(key.to_string(), seq);
+        self.apply_remove_key(PresKey::from_kid(key), seq);
+    }
+
+    pub fn apply_remove_raw(&mut self, offload_key: &[u8], seq: u64) {
+        if let Some(key) = PresKey::from_raw(offload_key) {
+            self.apply_remove_key(key, seq);
+        }
+    }
+
+    fn add_own_write_key(&mut self, key: PresKey) {
+        self.own_writes.insert(key);
     }
 
     pub fn add_own_write(&mut self, key: &str) {
-        self.own_writes.insert(key.to_string());
+        self.add_own_write_key(PresKey::from_kid(key));
+    }
+
+    pub fn add_own_write_raw(&mut self, offload_key: &[u8]) {
+        if let Some(key) = PresKey::from_raw(offload_key) {
+            self.add_own_write_key(key);
+        }
+    }
+
+    fn add_pending_write_key(&mut self, key: PresKey) {
+        self.pending_writes.insert(key);
     }
 
     pub fn add_pending_write(&mut self, key: &str) {
-        self.pending_writes.insert(key.to_string());
+        self.add_pending_write_key(PresKey::from_kid(key));
     }
 
-    pub fn remove_pending_write(&mut self, key: &str) {
+    pub fn add_pending_write_raw(&mut self, offload_key: &[u8]) {
+        if let Some(key) = PresKey::from_raw(offload_key) {
+            self.add_pending_write_key(key);
+        }
+    }
+
+    fn remove_pending_write_key(&mut self, key: &PresKey) {
         self.pending_writes.remove(key);
     }
 
+    pub fn remove_pending_write(&mut self, key: &str) {
+        self.remove_pending_write_key(&PresKey::from_kid(key));
+    }
+
+    pub fn remove_pending_write_raw(&mut self, offload_key: &[u8]) {
+        if let Some(key) = PresKey::from_raw(offload_key) {
+            self.remove_pending_write_key(&key);
+        }
+    }
+
+    fn mark_absent_key(&mut self, key: PresKey, seq: u64, now_ms: u64) {
+        self.absent.insert(key, AbsentEntry { seq, at_ms: now_ms });
+    }
+
     pub fn mark_absent(&mut self, key: &str, seq: u64, now_ms: u64) {
-        self.absent
-            .insert(key.to_string(), AbsentEntry { seq, at_ms: now_ms });
+        self.mark_absent_key(PresKey::from_kid(key), seq, now_ms);
+    }
+
+    pub fn mark_absent_raw(&mut self, offload_key: &[u8], seq: u64, now_ms: u64) {
+        if let Some(key) = PresKey::from_raw(offload_key) {
+            self.mark_absent_key(key, seq, now_ms);
+        }
     }
 
     pub fn prune_expired(&mut self, now_ms: u64) {
@@ -92,9 +306,9 @@ impl Presence {
     /// Record a bounded local cooldown for a key that failed deterministically
     /// (FAIL_LOCAL / parent mismatch etc.). A key in cooldown fast-fails without
     /// issuing another S3 request until it expires or a success clears it.
-    pub fn mark_cooldown(&mut self, key: &str, now_ms: u64, ttl_ms: u64, reason: &str) {
+    fn mark_cooldown_key(&mut self, key: PresKey, now_ms: u64, ttl_ms: u64, reason: &str) {
         self.cooldown.retain(|_, c| c.until_ms > now_ms);
-        if !self.cooldown.contains_key(key) && self.cooldown.len() >= KEY_COOLDOWN_CAP {
+        if !self.cooldown.contains_key(&key) && self.cooldown.len() >= KEY_COOLDOWN_CAP {
             // Evict the entry expiring soonest to keep the map bounded.
             if let Some(old) = self
                 .cooldown
@@ -106,7 +320,7 @@ impl Presence {
             }
         }
         self.cooldown.insert(
-            key.to_string(),
+            key,
             CooldownEntry {
                 until_ms: now_ms.saturating_add(ttl_ms),
                 reason: reason.to_string(),
@@ -114,28 +328,71 @@ impl Presence {
         );
     }
 
-    pub fn in_cooldown(&self, key: &str, now_ms: u64) -> bool {
-        self.cooldown
-            .get(key)
-            .map(|c| c.until_ms > now_ms)
-            .unwrap_or(false)
+    pub fn mark_cooldown(&mut self, key: &str, now_ms: u64, ttl_ms: u64, reason: &str) {
+        self.mark_cooldown_key(PresKey::from_kid(key), now_ms, ttl_ms, reason);
     }
 
-    pub fn cooldown_reason(&self, key: &str, now_ms: u64) -> Option<&str> {
+    pub fn mark_cooldown_raw(
+        &mut self,
+        offload_key: &[u8],
+        now_ms: u64,
+        ttl_ms: u64,
+        reason: &str,
+    ) {
+        if let Some(key) = PresKey::from_raw(offload_key) {
+            self.mark_cooldown_key(key, now_ms, ttl_ms, reason);
+        }
+    }
+
+    fn in_cooldown_key(&self, key: &PresKey, now_ms: u64) -> bool {
+        self.cooldown.get(key).is_some_and(|c| c.until_ms > now_ms)
+    }
+
+    pub fn in_cooldown(&self, key: &str, now_ms: u64) -> bool {
+        self.in_cooldown_key(&PresKey::from_kid(key), now_ms)
+    }
+
+    pub fn in_cooldown_raw(&self, offload_key: &[u8], now_ms: u64) -> bool {
+        PresKey::from_raw(offload_key).is_some_and(|key| self.in_cooldown_key(&key, now_ms))
+    }
+
+    fn cooldown_reason_key(&self, key: &PresKey, now_ms: u64) -> Option<&str> {
         self.cooldown
             .get(key)
             .filter(|c| c.until_ms > now_ms)
             .map(|c| c.reason.as_str())
     }
 
+    pub fn cooldown_reason(&self, key: &str, now_ms: u64) -> Option<&str> {
+        self.cooldown_reason_key(&PresKey::from_kid(key), now_ms)
+    }
+
     /// Read-lock friendly existence check used before taking the presence
     /// write lock to clear a cooldown on the GET success path.
-    pub fn has_cooldown(&self, key: &str) -> bool {
+    fn has_cooldown_key(&self, key: &PresKey) -> bool {
         self.cooldown.contains_key(key)
     }
 
-    pub fn clear_cooldown(&mut self, key: &str) {
+    pub fn has_cooldown(&self, key: &str) -> bool {
+        self.has_cooldown_key(&PresKey::from_kid(key))
+    }
+
+    pub fn has_cooldown_raw(&self, offload_key: &[u8]) -> bool {
+        PresKey::from_raw(offload_key).is_some_and(|key| self.has_cooldown_key(&key))
+    }
+
+    fn clear_cooldown_key(&mut self, key: &PresKey) {
         self.cooldown.remove(key);
+    }
+
+    pub fn clear_cooldown(&mut self, key: &str) {
+        self.clear_cooldown_key(&PresKey::from_kid(key));
+    }
+
+    pub fn clear_cooldown_raw(&mut self, offload_key: &[u8]) {
+        if let Some(key) = PresKey::from_raw(offload_key) {
+            self.clear_cooldown_key(&key);
+        }
     }
 
     pub fn cooldown_count(&self) -> usize {
@@ -146,19 +403,22 @@ impl Presence {
         *self = Presence::default();
     }
 
-    fn is_absent_now(&self, key: &str, now_ms: u64) -> bool {
+    fn is_absent_now_key(&self, key: &PresKey, now_ms: u64) -> bool {
         self.absent
             .get(key)
-            .map(|a| now_ms.saturating_sub(a.at_ms) < ABSENT_TTL_S * 1000)
-            .unwrap_or(false)
+            .is_some_and(|a| now_ms.saturating_sub(a.at_ms) < ABSENT_TTL_S * 1000)
     }
 
     pub fn is_absent(&self, key: &str, now_ms: u64) -> bool {
-        self.is_absent_now(key, now_ms)
+        self.is_absent_now_key(&PresKey::from_kid(key), now_ms)
     }
 
-    pub fn maybe_present(&self, key: &str, now_ms: u64) -> bool {
-        if self.is_absent_now(key, now_ms) {
+    pub fn is_absent_raw(&self, offload_key: &[u8], now_ms: u64) -> bool {
+        PresKey::from_raw(offload_key).is_some_and(|key| self.is_absent_now_key(&key, now_ms))
+    }
+
+    fn maybe_present_key(&self, key: &PresKey, now_ms: u64) -> bool {
+        if self.is_absent_now_key(key, now_ms) {
             return false;
         }
         if self.removes.contains_key(key) {
@@ -167,10 +427,25 @@ impl Presence {
         if self.adds.contains_key(key) || self.own_writes.contains(key) {
             return true;
         }
-        self.snapshot
-            .as_ref()
-            .map(|f| f.contains(key.as_bytes()))
-            .unwrap_or(false)
+        match &self.snapshot {
+            Some(f) => key.with_kid_slice(|kid| f.contains(kid)),
+            None => false,
+        }
+    }
+
+    pub fn maybe_present(&self, key: &str, now_ms: u64) -> bool {
+        self.maybe_present_key(&PresKey::from_kid(key), now_ms)
+    }
+
+    pub fn maybe_present_raw(&self, offload_key: &[u8], now_ms: u64) -> bool {
+        PresKey::from_raw(offload_key).is_some_and(|key| self.maybe_present_key(&key, now_ms))
+    }
+
+    fn maybe_present_for_write_key(&self, key: &PresKey, now_ms: u64) -> bool {
+        if self.maybe_present_key(key, now_ms) {
+            return true;
+        }
+        self.pending_writes.contains(key)
     }
 
     /// Presence for write-side prefix closure/dedup: a key whose PUT was
@@ -178,10 +453,12 @@ impl Presence {
     /// Read lookup must keep using maybe_present() so it never fetches an
     /// object that is still being uploaded.
     pub fn maybe_present_for_write(&self, key: &str, now_ms: u64) -> bool {
-        if self.maybe_present(key, now_ms) {
-            return true;
-        }
-        self.pending_writes.contains(key)
+        self.maybe_present_for_write_key(&PresKey::from_kid(key), now_ms)
+    }
+
+    pub fn maybe_present_for_write_raw(&self, offload_key: &[u8], now_ms: u64) -> bool {
+        PresKey::from_raw(offload_key)
+            .is_some_and(|key| self.maybe_present_for_write_key(&key, now_ms))
     }
 
     pub fn filter_keys(&self) -> u64 {
@@ -222,6 +499,19 @@ mod tests {
     fn filter(keys: &[&str]) -> Fuse16 {
         let ks: Vec<Vec<u8>> = keys.iter().map(|k| k.as_bytes().to_vec()).collect();
         Fuse16::build(&ks).unwrap()
+    }
+
+    fn raw_for(tag: u8, group: u32) -> [u8; RAW_KEY_LEN] {
+        let mut raw = [0u8; RAW_KEY_LEN];
+        for (i, b) in raw[..RAW_HASH_LEN].iter_mut().enumerate() {
+            *b = tag.wrapping_mul(31).wrapping_add(i as u8);
+        }
+        raw[RAW_HASH_LEN..].copy_from_slice(&group.to_be_bytes());
+        raw
+    }
+
+    fn kid_for(raw: &[u8]) -> String {
+        key_id_from_offload(raw).unwrap()
     }
 
     #[test]
@@ -345,5 +635,249 @@ mod tests {
         }
         assert!(p.cooldown_count() <= KEY_COOLDOWN_CAP);
         assert!(p.in_cooldown(&format!("k{}", KEY_COOLDOWN_CAP + 99), 1000));
+    }
+
+    #[test]
+    fn canonical_kid_and_raw_keys_interoperate() {
+        let raw = raw_for(7, 3);
+        let kid = kid_for(&raw);
+        let mut p = Presence::new();
+        p.apply_add(&kid, 5);
+        assert!(p.maybe_present(&kid, 0));
+        assert!(p.maybe_present_raw(&raw, 0));
+        p.apply_remove_raw(&raw, 6);
+        assert!(!p.maybe_present(&kid, 0));
+        assert!(!p.maybe_present_raw(&raw, 0));
+        // Clear the remove tombstone before testing own-write visibility.
+        p.apply_add_raw(&raw, 7);
+
+        p.add_own_write_raw(&raw);
+        assert_eq!(p.own_write_count(), 1);
+        assert!(p.maybe_present(&kid, 0));
+        assert!(p.maybe_present_raw(&raw, 0));
+        p.apply_remove(&kid, 8);
+        assert!(!p.maybe_present_raw(&raw, 0));
+
+        p.add_pending_write(&kid);
+        assert!(p.maybe_present_for_write_raw(&raw, 0));
+        assert!(!p.maybe_present_raw(&raw, 0));
+        p.remove_pending_write_raw(&raw);
+        assert!(!p.maybe_present_for_write(&kid, 0));
+        p.add_pending_write_raw(&raw);
+        assert!(p.maybe_present_for_write(&kid, 0));
+
+        p.mark_absent_raw(&raw, 10, 1000);
+        assert!(p.is_absent(&kid, 1000));
+        assert!(p.is_absent_raw(&raw, 1000));
+        assert!(!p.maybe_present_raw(&raw, 1000));
+        p.apply_add(&kid, 11);
+        assert!(!p.is_absent_raw(&raw, 1000));
+        assert!(p.maybe_present_raw(&raw, 1000));
+
+        p.mark_cooldown_raw(&raw, 2000, 60_000, "rawre");
+        assert!(p.in_cooldown(&kid, 2000));
+        assert!(p.has_cooldown(&kid));
+        assert_eq!(p.cooldown_reason(&kid, 2000), Some("rawre"));
+        p.clear_cooldown(&kid);
+        assert!(!p.in_cooldown_raw(&raw, 2000));
+        p.mark_cooldown(&kid, 2000, 60_000, "kidre");
+        assert!(p.in_cooldown_raw(&raw, 2000));
+        assert!(p.has_cooldown_raw(&raw));
+        p.clear_cooldown_raw(&raw);
+        assert!(!p.has_cooldown(&kid));
+        assert_eq!(p.cooldown_count(), 0);
+
+        p.mark_cooldown_raw(&raw, 3000, 60_000, "x");
+        p.apply_add_raw(&raw, 12);
+        assert!(!p.in_cooldown_raw(&raw, 3000));
+        assert!(p.maybe_present(&kid, 3000));
+    }
+
+    #[test]
+    fn noncanonical_kids_and_raw_variants_behave_and_stay_distinct() {
+        let mut p = Presence::new();
+        p.apply_add("k1", 1);
+        assert!(p.maybe_present("k1", 0));
+        // Short kid bytes live in the kid-string domain, not the raw domain.
+        assert!(!p.maybe_present_raw(b"k1", 0));
+
+        let long_kid = "x".repeat(40);
+        p.apply_add(&long_kid, 1);
+        assert!(p.maybe_present(&long_kid, 0));
+        p.mark_cooldown(&long_kid, 1000, 5000, "r");
+        assert!(p.in_cooldown(&long_kid, 1000));
+        p.mark_absent(&long_kid, 2, 1000);
+        assert!(p.is_absent(&long_kid, 1000));
+        p.apply_remove(&long_kid, 3);
+        assert!(!p.maybe_present(&long_kid, 0));
+
+        let raw20: Vec<u8> = (0..20).collect();
+        let raw64: Vec<u8> = (0..64).map(|i| i as u8).collect();
+        let kid20 = kid_for(&raw20);
+        let mut q = Presence::new();
+        q.apply_add_raw(&raw20, 1);
+        assert!(q.maybe_present_raw(&raw20, 0));
+        // A non-canonical raw key and its formatted kid string are separate domains.
+        assert!(!q.maybe_present(&kid20, 0));
+        q.apply_add(&kid20, 2);
+        assert!(q.maybe_present(&kid20, 0));
+        assert_eq!(q.add_count(), 2);
+        q.apply_remove_raw(&raw20, 3);
+        assert!(!q.maybe_present_raw(&raw20, 0));
+        assert!(q.maybe_present(&kid20, 0));
+        // Same raw bytes map to the same map entry.
+        q.add_own_write_raw(&raw20);
+        q.add_own_write_raw(&raw20);
+        assert_eq!(q.own_write_count(), 1);
+        q.remove_pending_write_raw(&raw64);
+        q.add_own_write_raw(&raw64);
+        assert_eq!(q.own_write_count(), 2);
+        assert!(q.maybe_present_for_write_raw(&raw64, 0));
+        q.mark_cooldown_raw(&raw64, 1000, 60_000, "local");
+        assert!(q.in_cooldown_raw(&raw64, 1000));
+        q.clear_cooldown_raw(&raw64);
+        assert!(!q.has_cooldown_raw(&raw64));
+    }
+
+    #[test]
+    fn snapshot_filter_matches_raw_and_kid_domains_by_kid_bytes() {
+        let raw = raw_for(11, 7);
+        let kid = kid_for(&raw);
+        let raw20: Vec<u8> = (0..20).map(|i| i + 5).collect();
+        let kid20 = kid_for(&raw20);
+        let f = filter(&[&kid, &kid20, "k1"]);
+        let mut p = Presence::new();
+        p.apply_snapshot(10, Some(f), 3);
+        assert!(p.maybe_present(&kid, 0));
+        assert!(p.maybe_present_raw(&raw, 0));
+        assert!(p.maybe_present("k1", 0));
+        assert!(p.maybe_present_raw(&raw20, 0));
+
+        // Own writes are cleared when the new snapshot already contains them,
+        // formatted into the kid domain for raw keys and used directly for kids.
+        p.add_own_write_raw(&raw);
+        p.add_own_write_raw(&raw20);
+        p.add_own_write("k1");
+        p.add_own_write("k2");
+        assert_eq!(p.own_write_count(), 4);
+        p.apply_snapshot(11, Some(filter(&[&kid, &kid20, "k1"])), 3);
+        assert_eq!(p.own_write_count(), 1);
+        assert!(p.maybe_present("k2", 0));
+
+        // Own writes survive a snapshot that does not contain them.
+        p.apply_snapshot(12, None, 0);
+        assert_eq!(p.own_write_count(), 1);
+
+        // Adds/removes with seq <= snapshot are dropped; newer retained.
+        p.apply_add_raw(&raw, 13);
+        p.apply_remove_raw(&raw20, 14);
+        p.apply_snapshot(13, None, 0);
+        assert_eq!(p.add_count(), 0);
+        assert_eq!(p.remove_count(), 1);
+        p.apply_snapshot(14, None, 0);
+        assert_eq!(p.remove_count(), 0);
+    }
+
+    #[test]
+    fn raw_short_and_empty_inputs_are_rejected_without_mutation() {
+        let mut p = Presence::new();
+        for bad in [&[][..], &[1][..], &[1, 2, 3][..]] {
+            assert!(!p.maybe_present_raw(bad, 0));
+            assert!(!p.maybe_present_for_write_raw(bad, 0));
+            assert!(!p.is_absent_raw(bad, 0));
+            assert!(!p.in_cooldown_raw(bad, 0));
+            assert!(!p.has_cooldown_raw(bad));
+        }
+        p.apply_add_raw(&[], 1);
+        p.apply_add_raw(&[1, 2, 3], 1);
+        p.apply_remove_raw(&[], 1);
+        p.add_own_write_raw(&[]);
+        p.add_pending_write_raw(&[1, 2]);
+        p.remove_pending_write_raw(&[]);
+        p.mark_absent_raw(&[1, 2, 3], 1, 1000);
+        p.mark_cooldown_raw(&[], 1000, 5000, "bad");
+        p.clear_cooldown_raw(&[]);
+        assert_eq!(p.add_count(), 0);
+        assert_eq!(p.remove_count(), 0);
+        assert_eq!(p.own_write_count(), 0);
+        assert_eq!(p.absent_count(1000), 0);
+        assert_eq!(p.cooldown_count(), 0);
+
+        // A 4-byte raw key (empty hash) stays in the raw domain: usable through
+        // raw APIs and never panics when snapshot filtering formats kid bytes.
+        let four = [0u8, 0, 0, 1];
+        p.apply_add_raw(&four, 1);
+        assert!(p.maybe_present_raw(&four, 0));
+        p.add_own_write_raw(&four);
+        assert_eq!(p.own_write_count(), 1);
+        p.apply_snapshot(1, Some(filter(&["other"])), 1);
+        assert_eq!(p.own_write_count(), 1);
+    }
+
+    #[test]
+    fn raw_absent_prune_and_cooldown_cap_eviction() {
+        let mut p = Presence::new();
+        let raw = raw_for(3, 1);
+        p.mark_absent_raw(&raw, 1, 1000);
+        assert!(p.is_absent_raw(&raw, 1000));
+        let ttl_ms = ABSENT_TTL_S * 1000;
+        p.prune_expired(1000 + ttl_ms);
+        assert!(!p.is_absent_raw(&raw, 1000 + ttl_ms));
+        assert_eq!(p.absent_count(1000 + ttl_ms), 0);
+
+        let mut q = Presence::new();
+        for i in 0..(KEY_COOLDOWN_CAP as u32 + 100) {
+            let raw = raw_for(17, i);
+            q.mark_cooldown_raw(&raw, 1000, 1000 + u64::from(i), "local");
+        }
+        assert_eq!(q.cooldown_count(), KEY_COOLDOWN_CAP);
+        let last = raw_for(17, KEY_COOLDOWN_CAP as u32 + 99);
+        assert!(q.in_cooldown_raw(&last, 1000));
+        assert!(q.has_cooldown_raw(&last));
+        assert!(q.cooldown_reason_key(&PresKey::from_raw(&last).unwrap(), 1000) == Some("local"));
+        assert!(!q.in_cooldown_raw(&raw_for(17, 0), 1000));
+        q.mark_cooldown_raw(&last, 2000, 10, "short");
+        q.prune_expired(2010);
+        assert!(!q.has_cooldown_raw(&last));
+    }
+
+    #[test]
+    fn pres_key_layout_is_compact_and_zero_heap_for_canonical_keys() {
+        assert!(std::mem::size_of::<PresKey>() <= 40);
+        let raw = raw_for(1, 2);
+        let kid = kid_for(&raw);
+        assert!(matches!(PresKey::from_kid(&kid), PresKey::Raw(_)));
+        assert!(matches!(PresKey::from_raw(&raw), Some(PresKey::Raw(_))));
+        assert!(matches!(
+            PresKey::from_raw(&raw[..20]),
+            Some(PresKey::RawVar(_))
+        ));
+        assert!(matches!(PresKey::from_kid("k1"), PresKey::KidSmall(_, 2)));
+        let long = "y".repeat(40);
+        assert!(matches!(PresKey::from_kid(&long), PresKey::KidHeap(_)));
+        assert!(PresKey::from_raw(&raw[..3]).is_none());
+
+        // Non-canonical spellings are stored as kid strings, not canonical Raw.
+        let upper = kid.to_uppercase();
+        assert!(matches!(PresKey::from_kid(&upper), PresKey::KidHeap(_)));
+        let extra = format!("{kid}x");
+        assert!(matches!(PresKey::from_kid(&extra), PresKey::KidHeap(_)));
+        let leading_zero = format!("{}-g00", &kid[..64]);
+        assert!(matches!(
+            PresKey::from_kid(&leading_zero),
+            PresKey::KidHeap(_)
+        ));
+
+        // Canonical kid and raw key are the same HashMap key.
+        let mut set = HashSet::new();
+        set.insert(PresKey::from_kid(&kid));
+        set.insert(PresKey::from_raw(&raw).unwrap());
+        assert_eq!(set.len(), 1);
+
+        // Raw and kid domains remain distinct even with identical bytes.
+        let mut set2 = HashSet::new();
+        set2.insert(PresKey::from_raw(b"k1-g").unwrap());
+        set2.insert(PresKey::from_kid("k1-g"));
+        assert_eq!(set2.len(), 2);
     }
 }

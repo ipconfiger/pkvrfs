@@ -67,8 +67,8 @@
 - 已执行“条件/可选”组中门控通过/可安全落地项：
   - **GC 门控实测（真实 RustFS 1.0.7，隔离桶 1KB 对象）**：1000-key DeleteObjects 单批 7.8–8.8s，conc1 ~119 obj/s，conc4 ~236 obj/s（~2×，服务端饱和 ~237）；500-key 批 conc4 ~237 obj/s。门控通过，已实现 `gc_delete_concurrency`（默认 4，1..=16）与 `gc_delete_batch_keys`（默认 500，100..=1000）锁外并发批删除、backlog 时 GC 等待 5s→500ms（空闲仍 5s）；保留退避/毒键/并发 republish 安全检查与指标。按实测预期 purge 吞吐 ~91→210–237 obj/s（>2×）。
   - **GET/HTTP/SigV4 微效率**：GetSpec 改借用 + MAC 派生缓存每次启动一次（栈 `kv_mac_hex_with_key_into` 0 堆分配）；GET 200 响应头改为 httparse Header slice 直接借用校验（成功路径无 BTreeMap），PUT/delete/list 走 fast response；SigV4 复用 lower map/零小写分配、canonical 直接拼接、单 endpoint 不 clone extra。实测 alloc：sign GET 33→15、PUT 68→39；MAC verify 1→0 alloc；`get_into` 65→25、`put`(9 meta) 124→60、`request_into_parts` 25→4；sign GET/PUT 1.09→0.57µs / 2.58→1.82µs。
-  - **Presence RawKey**：门控未满足（真机 ns 当前仅 9 对象，无 >50 万键/内存 >100MB 证据），按评估触发条件保留；实现时须保持 snapshot kid 域兼容。
-  - **RDMA**：门控未满足（无真实 100GbE perf/原型 CPU↓≥30% 数据）；不实现；文档已补齐 RDMA 未实现说明。
+  - **Presence RawKey**：已在后续提交中实现（不再等待门控）：Presence 6 个集合改为 40B 内联 `PresKey`（36B raw key 零堆分配/零插入 alloc；canonical kid 零分配解析为同一 raw 键，非规范/长键安全 fallback），新增 `*_raw` 热路径 API 并迁移 GET/PUT/packed FFI 调用点；结构尺寸与互操作/边界测试覆盖，预计每键内存 119–153B→~78–103B（省 25–35%）。
+  - **RDMA GET**：已在后续提交中实现软件全路径（不再等待生产 perf 门控）：`rdma.enabled` 配置；运行时 `dlopen("libnixl_capi.so")` 动态加载 NIXL 1.6 C API（agent + UCX backend + DRAM slot region 注册 + 本地 metadata base64），按 RustFS NIXL 线上协议发送签名 `x-rustfs-nixl-agent/metadata/buffer`；解析 `x-amz-rdma-reply` 200/206 + `x-amz-rdma-bytes-transferred` 的 Content-Length=0 回复，槽位响应后重算 xxh3/MAC；无 reply 走普通 HTTP body、501/decline 重试 plain HTTP；超时/IO/5xx 不确定态失败并登记 `release_token`（`released_tokens`/`await_releases` 真实实现，供 Python `deferred_release`）；指标与配置覆盖；本机以模拟 RDMA transport + 模拟服务端槽位直写测试覆盖全部路径（无 NIXL 库 fail-open、require 报错），真实 RDMA/NIXL 硬件联调需在生产环境按 RustFS nixl 构建/无损网络完成（验证机仅作功能冒烟，不作为生产硬件证据）。
 
 3. **条件/可选（需门控）**：
    - GC 独立 worker/批内并发：先做 RustFS 1.0.7 warp delete 并发/回收实测；

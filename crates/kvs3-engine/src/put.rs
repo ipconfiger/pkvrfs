@@ -27,10 +27,10 @@ impl Drop for WriteBytesGuard {
     }
 }
 
-fn remove_pending(inner: &Arc<EngineInner>, kids: &[Option<String>]) {
+fn remove_pending(inner: &Arc<EngineInner>, keys: &[Vec<u8>]) {
     let mut p = inner.presence.write().unwrap();
-    for kid in kids.iter().flatten() {
-        p.remove_pending_write(kid);
+    for key in keys {
+        p.remove_pending_write_raw(key);
     }
 }
 
@@ -344,7 +344,7 @@ pub(crate) async fn run_put_job(inner: Arc<EngineInner>, job: PutJob) -> Complet
                 .unwrap()
                 .record_error(now_s, start.elapsed().as_secs_f64());
         }
-        remove_pending(&inner, &kids);
+        remove_pending(&inner, &job.keys);
         drop(write_guard.take());
         let comp = CompletionData {
             job_id: job.job_id,
@@ -389,7 +389,7 @@ pub(crate) async fn run_put_job(inner: Arc<EngineInner>, job: PutJob) -> Complet
                 outcomes[i] = FAIL_SKIPPED;
             }
         }
-        remove_pending(&inner, &kids);
+        remove_pending(&inner, &job.keys);
         drop(write_guard.take());
         let comp = CompletionData {
             job_id: job.job_id,
@@ -461,7 +461,7 @@ pub(crate) async fn run_put_job(inner: Arc<EngineInner>, job: PutJob) -> Complet
                 .presence
                 .read()
                 .unwrap()
-                .maybe_present(&kid, mono_now_ms());
+                .maybe_present_raw(&job.keys[i], mono_now_ms());
             if present {
                 outcomes[i] = FAIL_OK;
                 ok[i] = true;
@@ -531,7 +531,7 @@ pub(crate) async fn run_put_job(inner: Arc<EngineInner>, job: PutJob) -> Complet
                         futs.push(upload_one(task));
                     }
                     let mut publish_slots: Vec<Option<ObjMeta>> = vec![None; n];
-                    let mut success_ids: Vec<String> = Vec::new();
+                    let mut success_indices: Vec<usize> = Vec::new();
                     while let Some(res) = futs.next().await {
                         let idx = res.idx;
                         outcomes[idx] = res.code;
@@ -540,9 +540,7 @@ pub(crate) async fn run_put_job(inner: Arc<EngineInner>, job: PutJob) -> Complet
                             if let Some(p) = res.publish {
                                 publish_slots[idx] = Some(p);
                             }
-                            if let Some(kid) = &kids[idx] {
-                                success_ids.push(kid.clone());
-                            }
+                            success_indices.push(idx);
                             release_ids[idx] = None;
                         }
                         if next < total && futs.len() < window {
@@ -570,14 +568,14 @@ pub(crate) async fn run_put_job(inner: Arc<EngineInner>, job: PutJob) -> Complet
                     // pending-write cleanup before completing the job.
                     {
                         let mut p = inner.presence.write().unwrap();
-                        for kid in &success_ids {
-                            p.add_own_write(kid);
+                        for idx in &success_indices {
+                            p.add_own_write_raw(&job.keys[*idx]);
                         }
-                        for kid in kids.iter().flatten() {
-                            p.remove_pending_write(kid);
+                        for key in &job.keys {
+                            p.remove_pending_write_raw(key);
                         }
                     }
-                    let written_count = success_ids.len() as u64;
+                    let written_count = success_indices.len() as u64;
                     let release_keys: Vec<String> = release_ids.into_iter().flatten().collect();
                     let comp = CompletionData {
                         job_id: job.job_id,
@@ -612,7 +610,7 @@ pub(crate) async fn run_put_job(inner: Arc<EngineInner>, job: PutJob) -> Complet
         }
     }
 
-    remove_pending(&inner, &kids);
+    remove_pending(&inner, &job.keys);
     let release_keys: Vec<String> = release_ids.into_iter().flatten().collect();
     // No upload path reached the success branch, so no bytes were written by
     // this job (exists/dedup keys count as ok but transfer 0 bytes).

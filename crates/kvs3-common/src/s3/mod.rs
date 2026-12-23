@@ -60,6 +60,15 @@ pub struct GetSpec<'a> {
     pub mac_key: Option<[u8; 32]>,
 }
 
+/// Extra HTTP headers for a RustFS NIXL RDMA GET request. All three are
+/// covered by the request's SigV4 signature.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RdmaHeaders {
+    pub agent: String,
+    pub metadata: String,
+    pub buffer: String,
+}
+
 /// Result of HTTP response read directly into a caller buffer.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IntoResponse {
@@ -70,6 +79,27 @@ pub struct IntoResponse {
     pub bytes_read: usize,
     /// Streaming xxh3 hex digest of the body (only for successful 200).
     pub xxh3: String,
+    /// Body bytes were written into dst by the server's native RDMA transfer
+    /// (HTTP body was empty; metadata came from response headers).
+    pub rdma: bool,
+    /// RDMA headers were attached but the server served the body over HTTP.
+    pub rdma_fallback: bool,
+    /// Server explicitly declined RDMA; the caller should retry plain HTTP.
+    pub rdma_declined: bool,
+}
+
+/// Outcome of a direct-to-slot GET that may carry RDMA request headers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GetIntoOutcome {
+    pub result: Result<IntoResponse, StoreError>,
+    /// RDMA headers were sent and the outcome is uncertain: the server/NIC may
+    /// still write into dst, so the slot must not be reused until a deferred
+    /// release timeout has elapsed.
+    pub uncertain: bool,
+    /// RDMA headers were attached to the request.
+    pub rdma_attempted: bool,
+    /// Server declined or ignored RDMA (HTTP fallback was used or required).
+    pub rdma_fallback: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

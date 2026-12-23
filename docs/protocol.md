@@ -1,10 +1,21 @@
 # Protocol
 
-Transport: all data-plane (S3) and control-plane (kvcat) protocols below run over HTTP/1.1
-on TCP. The RDMA data path (ST-4) is not implemented; `release_token` is always 0 and
-`await_releases` is a no-op today. A GET streams the response body directly into the vLLM
-slot after header validation (single kernel socket→user copy, streaming xxh3, no user-space
-body buffer).
+Transport: all control-plane (kvcat) protocols and all PUT data-plane requests run over
+HTTP/1.1 on TCP. GET defaults to HTTP/1.1 streaming directly into the vLLM slot after header
+validation (single kernel socket→user copy, streaming xxh3, no user-space body buffer).
+
+Optional RDMA GET (RustFS NIXL wire protocol, default off via `rdma.enabled`): client adds
+signed headers `x-rustfs-nixl-agent`, `x-rustfs-nixl-metadata` (base64 of NIXL local metadata)
+and `x-rustfs-nixl-buffer` (`<dram|vram>:<device>:<address>:<length>`, host slots use
+`dram:0:0x<addr>:<len>`). On success RustFS replies with empty body (`Content-Length: 0`),
+`x-amz-rdma-reply: 200` (or `206` for ranged GET), `x-amz-rdma-bytes-transferred: <n>` and the
+normal `x-amz-meta-kv-*` metadata; bytes are already in the slot, so the client verifies
+`bytes-transferred == row_bytes` and recomputes xxh3/MAC over the slot. If `x-amz-rdma-reply`
+is omitted the server streamed a normal HTTP body and the client validates it as usual; if the
+server declines (`x-amz-rdma-reply: 501` or S3 error) the engine retries once over plain HTTP.
+Uncertain RDMA outcomes (timeout/connection/5xx after headers were sent) fail the key and return
+a `release_token`, delivered through `deferred_release` only after the transfer timeout + margin
+(`released_tokens()`) and awaited by `await_releases()` on drain/shutdown. PUT never uses RDMA.
 
 kvcat HTTP/1.1 JSON routes (all also implemented by the test fake). Unless noted,
 routes require `Authorization: Bearer <data token>` (admin routes use the admin token);

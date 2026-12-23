@@ -57,6 +57,13 @@ def build_metric_definitions() -> list[MetricDef]:
         MetricDef("hints_rejected_total", "counter", ("reason",), "Rejected client hint payloads"),
         MetricDef("zero_copy_objects", "gauge", (), "GET objects written directly into slots"),
         MetricDef("zero_copy_bytes", "gauge", (), "Bytes written directly into slots"),
+        MetricDef("rdma_get_objects", "gauge", (), "GET objects completed via RDMA native transfer"),
+        MetricDef("rdma_get_bytes", "gauge", (), "Bytes transferred via RDMA native transfer"),
+        MetricDef("rdma_fallbacks", "gauge", (), "RDMA requests served over HTTP fallback"),
+        MetricDef("rdma_declines", "gauge", (), "RDMA requests explicitly declined by server"),
+        MetricDef("rdma_uncertain", "gauge", (), "Uncertain RDMA GET outcomes (deferred release)"),
+        MetricDef("rdma_pending_releases", "gauge", (), "Pending RDMA deferred release tokens"),
+        MetricDef("rdma_enabled", "gauge", (), "RDMA transport enabled flag"),
         MetricDef("report_buf_access_len", "gauge", (), "Buffered access reports awaiting next report"),
         MetricDef("report_access_dropped", "gauge", (), "Access reports dropped due to buffer overflow"),
     ]

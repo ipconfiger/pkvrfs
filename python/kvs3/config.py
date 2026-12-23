@@ -19,7 +19,7 @@ _TOP_KEYS = {
     "catalog_url", "startup_probe", "namespace", "io", "breaker",
     "read_policy", "write_policy", "catalog_token_file", "catalog_meta_bucket",
     "instance_id", "trust_client_hints", "gateway_hmac_key_file",
-    "allow_hybrid", "mac_key_file",
+    "allow_hybrid", "mac_key_file", "rdma",
 }
 _BP_REQUIRED_KEYS = {"backpressure_cls", "policy_cls", "high_water_s", "low_water_s"}
 _BP_KEYS = _BP_REQUIRED_KEYS | {"failure_threshold"}
@@ -39,6 +39,10 @@ _WRITE_KEYS = {
     "admission", "min_store_prompt_tokens", "frontier_window_tokens",
     "session_decode_blocks", "prefix_closed", "static_rate_bytes_s",
     "max_pending_bytes", "allow_unclaimed_writes",
+}
+_RDMA_KEYS = {
+    "enabled", "agent_name", "transfer_timeout_ms", "release_margin_ms",
+    "require",
 }
 
 
@@ -210,6 +214,19 @@ class WritePolicyConfig:
 
 
 @dataclass
+class RdmaConfig:
+    enabled: bool = False
+    agent_name: Optional[str] = None
+    transfer_timeout_ms: int = 60000
+    release_margin_ms: int = 5000
+    require: bool = False
+
+
+def _printable_ascii(name: str) -> bool:
+    return all(0x20 <= ord(ch) <= 0x7E for ch in name)
+
+
+@dataclass
 class TierConfig:
     type: str
     module_path: str
@@ -234,6 +251,7 @@ class TierConfig:
     trust_client_hints: str = "signed"
     gateway_hmac_key_file: Optional[str] = None
     allow_hybrid: bool = False
+    rdma: RdmaConfig = field(default_factory=lambda: RdmaConfig())
     # Runtime fields injected by RustFSKVTier (not part of config validation).
     tokens_per_chunk: int = 0
     tp_size: int = 1
@@ -311,6 +329,13 @@ class TierConfig:
                 "allow_unclaimed_writes": self.write_policy.allow_unclaimed_writes,
             },
             "mac_key_file": self.mac_key_file,
+            "rdma": {
+                "enabled": self.rdma.enabled,
+                "agent_name": self.rdma.agent_name,
+                "transfer_timeout_ms": self.rdma.transfer_timeout_ms,
+                "release_margin_ms": self.rdma.release_margin_ms,
+                "require": self.rdma.require,
+            },
             "tokens_per_chunk": self.tokens_per_chunk,
             "tp_size": self.tp_size,
             "instance_id": self.instance_id,
@@ -494,6 +519,29 @@ class TierConfig:
             allow_unclaimed_writes=_get_bool(wp_raw, "allow_unclaimed_writes", False, "write_policy"),
         )
 
+        # rdma (optional; disabled by default so existing configs keep HTTP)
+        rdma_raw = _check_unknown(cfg.get("rdma", {}), _RDMA_KEYS, "rdma")
+        rdma_enabled = _get_bool(rdma_raw, "enabled", False, "rdma")
+        rdma_agent_name = rdma_raw.get("agent_name", None)
+        if rdma_agent_name is not None:
+            if (not isinstance(rdma_agent_name, str) or not rdma_agent_name
+                    or len(rdma_agent_name) > 128 or not rdma_agent_name.isascii()
+                    or not _printable_ascii(rdma_agent_name)):
+                _fail(
+                    "rdma.agent_name",
+                    "must be a non-empty printable ASCII string of at most 128 bytes",
+                    rdma_agent_name,
+                )
+        rdma = RdmaConfig(
+            enabled=rdma_enabled,
+            agent_name=rdma_agent_name,
+            transfer_timeout_ms=_get_int(
+                rdma_raw, "transfer_timeout_ms", 60000, 1, None, "rdma"),
+            release_margin_ms=_get_int(
+                rdma_raw, "release_margin_ms", 5000, 0, None, "rdma"),
+            require=_get_bool(rdma_raw, "require", False, "rdma"),
+        )
+
         # Python-only trust/gateway compatibility settings.
         trust_client_hints = cfg.get("trust_client_hints", "signed")
         if trust_client_hints not in ("signed", "all", "none"):
@@ -538,7 +586,7 @@ class TierConfig:
             read_policy=read_policy, write_policy=write_policy,
             mac_key_file=mac_key_file, trust_client_hints=trust_client_hints,
             gateway_hmac_key_file=gateway_hmac_key_file, allow_hybrid=allow_hybrid,
-            instance_id=instance_id_cfg,
+            rdma=rdma, instance_id=instance_id_cfg,
         )
 
 

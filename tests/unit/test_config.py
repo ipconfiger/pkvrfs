@@ -319,3 +319,92 @@ def test_catalog_token_file_and_meta_bucket_validation(creds_file, tmp_path, mon
         d2["catalog_meta_bucket"] = bad_bucket
         with pytest.raises(ConfigError):
             TierConfig.parse(d2)
+
+
+def test_rdma_config_defaults_to_json_and_overrides(creds_file):
+    cfg = TierConfig.parse(tier_cfg_dict(creds_file))
+    assert cfg.rdma.enabled is False
+    assert cfg.rdma.agent_name is None
+    assert cfg.rdma.transfer_timeout_ms == 60000
+    assert cfg.rdma.release_margin_ms == 5000
+    assert cfg.rdma.require is False
+    data = json.loads(cfg.to_json())
+    assert data["rdma"] == {
+        "enabled": False,
+        "agent_name": None,
+        "transfer_timeout_ms": 60000,
+        "release_margin_ms": 5000,
+        "require": False,
+    }
+    d = tier_cfg_dict(creds_file, rdma={
+        "enabled": True,
+        "agent_name": "agent-1",
+        "transfer_timeout_ms": 123,
+        "release_margin_ms": 7,
+        "require": True,
+    })
+    cfg2 = TierConfig.parse(d)
+    assert cfg2.rdma.enabled is True
+    assert cfg2.rdma.agent_name == "agent-1"
+    assert cfg2.rdma.transfer_timeout_ms == 123
+    assert cfg2.rdma.release_margin_ms == 7
+    assert cfg2.rdma.require is True
+    assert json.loads(cfg2.to_json())["rdma"] == {
+        "enabled": True,
+        "agent_name": "agent-1",
+        "transfer_timeout_ms": 123,
+        "release_margin_ms": 7,
+        "require": True,
+    }
+    # Only enabled given: nested keys keep defaults.
+    d3 = tier_cfg_dict(creds_file)
+    d3["rdma"] = {"enabled": True}
+    cfg3 = TierConfig.parse(d3)
+    assert cfg3.rdma.enabled is True
+    assert cfg3.rdma.agent_name is None
+    assert cfg3.rdma.transfer_timeout_ms == 60000
+    assert cfg3.rdma.release_margin_ms == 5000
+    assert cfg3.rdma.require is False
+
+    # Boundary values accepted.
+    d4 = tier_cfg_dict(creds_file)
+    d4["rdma"] = {"agent_name": "a" * 128, "transfer_timeout_ms": 1, "release_margin_ms": 0}
+    cfg4 = TierConfig.parse(d4)
+    assert cfg4.rdma.agent_name == "a" * 128
+    assert cfg4.rdma.transfer_timeout_ms == 1
+    assert cfg4.rdma.release_margin_ms == 0
+
+
+def test_rdma_config_validation(creds_file):
+    d = tier_cfg_dict(creds_file)
+    d["rdma"] = {"zzz": 1}
+    with pytest.raises(ConfigError) as ei:
+        TierConfig.parse(d)
+    assert "rdma.zzz" in str(ei.value)
+    for bad in [[], 5, "x", None]:
+        d = tier_cfg_dict(creds_file)
+        d["rdma"] = bad
+        with pytest.raises(ConfigError):
+            TierConfig.parse(d)
+    for bad in ["", "x" * 129, "中文", "bad\x01name", 5, True]:
+        d = tier_cfg_dict(creds_file)
+        d["rdma"] = {"agent_name": bad}
+        with pytest.raises(ConfigError) as ei:
+            TierConfig.parse(d)
+        assert "rdma.agent_name" in str(ei.value)
+    for key, bad in [
+        ("enabled", "yes"),
+        ("enabled", 1),
+        ("transfer_timeout_ms", 0),
+        ("transfer_timeout_ms", True),
+        ("transfer_timeout_ms", "x"),
+        ("release_margin_ms", -1),
+        ("release_margin_ms", True),
+        ("release_margin_ms", "x"),
+        ("require", 1),
+        ("require", "no"),
+    ]:
+        d = tier_cfg_dict(creds_file)
+        d["rdma"] = {key: bad}
+        with pytest.raises(ConfigError):
+            TierConfig.parse(d)

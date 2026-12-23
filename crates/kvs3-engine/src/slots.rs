@@ -92,6 +92,13 @@ impl SlotRegion {
         Ok(unsafe { std::slice::from_raw_parts(self.base.add(off), self.row_bytes) })
     }
 
+    /// Raw address of a slot inside the shared region (used to describe the
+    /// destination buffer to the RDMA transport).
+    pub fn slot_addr(&self, slot: i32) -> Result<usize, SlotError> {
+        let off = self.check(slot)?;
+        Ok(self.base as usize + off)
+    }
+
     /// # Safety
     /// The caller must own this slot exclusively for the duration of the returned
     /// mutable slice (submit_load -> JobResult / submit_put pin contract) and must

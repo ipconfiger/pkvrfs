@@ -20,14 +20,19 @@ vLLM keeps GPU↔CPU DMA, the CPU primary tier and promotion/cascade orchestrati
 4. **mocks3** — tier-1 S3 subset with SigV4, key-name validation, metadata echo, fixed-length
    bodies, fault rules and admin API.
 
-**Transport / unimplemented features:** all data and control traffic is HTTP/1.1 over TCP
-(S3 data path + kvcat control path). The RDMA data path (ST-4) is **not implemented**;
-`crates/kvs3-engine/src/rdma.rs` is an unused placeholder, completions carry
-`release_token: 0`, and `await_releases` is a no-op. Python tier code already consumes
-deferred-release events so a future transport can be added without changing the lookup/store
-contract, but no RDMA/NIXL transport is shipped today. GET currently performs exactly one
-kernel socket-to-user copy per body (plus zero-copy streaming xxh3); io_uring would not remove
-that kernel copy.
+**Transport:** all control traffic and all PUTs use HTTP/1.1 over TCP. GET defaults to
+HTTP/1.1 with direct-to-slot streaming xxh3 (one kernel socket-to-user copy). An optional GET-only
+RDMA path (`rdma.enabled`, default off) is implemented in `crates/kvs3-engine/src/rdma.rs`:
+it dynamically loads the NIXL C API (`libnixl_capi.so`), creates a NIXL agent with the UCX backend,
+registers the slot region as DRAM, and sends `x-rustfs-nixl-agent`/`-metadata`/`-buffer` headers on
+signed S3 GET requests. RustFS (built `--features nixl`, `RUSTFS_NIXL_ENABLE=true`) writes the
+object directly into the advertised slot and replies `x-amz-rdma-reply: 200/206` +
+`x-amz-rdma-bytes-transferred` with an empty HTTP body; the engine verifies metadata, bytes and
+xxh3/MAC on the slot, declines/ignores fall back to normal HTTP GET, and uncertain RDMA failures
+use `release_token`/`deferred_release`/`await_releases` (bounded by
+`RUSTFS_NIXL_TRANSFER_TIMEOUT_SECS` + margin). PUT never uses RDMA. If the NIXL library or UCX
+plugin is unavailable the engine logs a warning and stays on HTTP (unless `rdma.require=true`).
+The local presence filter now stores compact inline raw offload keys instead of heap Strings.
 
 Data layout: one chunk = one row = one S3 object, key
 kv/<ns_id>/<h0h1>/<h2h3>/<hash>-g<group>.kv. Metadata is

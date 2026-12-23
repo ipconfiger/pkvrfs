@@ -13,8 +13,8 @@ use tokio::sync::Mutex;
 
 use super::sigv4::{self, build_query, Credentials};
 use super::{
-    DeleteResult, GetObject, GetSpec, IntoResponse, ListEntry, ListResult, ObjectStore,
-    PutObjectResult, StoreError,
+    DeleteResult, GetIntoOutcome, GetObject, GetSpec, IntoResponse, ListEntry, ListResult,
+    ObjectStore, PutObjectResult, RdmaHeaders, StoreError,
 };
 use crate::xxh3::kv_mac_hex_with_key_into;
 use xxhash_rust::xxh3::Xxh3;
@@ -343,6 +343,28 @@ impl HttpClient {
         spec: &GetSpec<'_>,
         dst: &mut [u8],
     ) -> Result<IntoResponse, HttpError> {
+        self.request_into_parts_rdma(
+            method, authority, path, query, headers, body, spec, dst, false,
+        )
+        .await
+    }
+
+    /// Like `request_into_parts`, but when `rdma_requested` is true the caller
+    /// attached the RustFS NIXL request headers. The response may be a native
+    /// RDMA reply, an HTTP fallback body, or an explicit RDMA decline.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn request_into_parts_rdma(
+        &self,
+        method: &str,
+        authority: &str,
+        path: &str,
+        query: &str,
+        headers: &BTreeMap<String, String>,
+        body: Option<&[u8]>,
+        spec: &GetSpec<'_>,
+        dst: &mut [u8],
+        rdma_requested: bool,
+    ) -> Result<IntoResponse, HttpError> {
         let head = build_head(method, path, query, authority, headers, body);
         let mut last_err: Option<HttpError> = None;
         let mut force_fresh = false;
@@ -351,7 +373,15 @@ impl HttpClient {
             let attempt_res: Result<(IntoResponse, bool), HttpError> = async {
                 self.write_request(&mut stream, &head, body).await?;
                 let head_read = read_head(&mut stream, self.config.read_timeout).await?;
-                perform_into(&mut stream, head_read, spec, dst, self.config.read_timeout).await
+                perform_into(
+                    &mut stream,
+                    head_read,
+                    spec,
+                    dst,
+                    self.config.read_timeout,
+                    rdma_requested,
+                )
+                .await
             }
             .await;
             match attempt_res {
@@ -606,17 +636,70 @@ fn build_headers_map(raw: &[httparse::Header<'_>]) -> BTreeMap<String, String> {
     headers
 }
 
+fn validate_kv_headers(
+    raw: &[httparse::Header<'_>],
+    spec: &GetSpec<'_>,
+) -> Result<[u8; 16], HttpError> {
+    if raw_header_str(raw, "x-amz-meta-kv-ns") != Some(spec.ns_id) {
+        return Err(HttpError::VerifyHeader("ns".into()));
+    }
+    if raw_header_str(raw, "x-amz-meta-kv-key") != Some(spec.key_id) {
+        return Err(HttpError::VerifyHeader("key".into()));
+    }
+    if raw_header_str(raw, "x-amz-meta-kv-parent") != Some(spec.parent) {
+        return Err(HttpError::VerifyHeader("parent".into()));
+    }
+    let header_xxh3_raw = raw_header_value(raw, "x-amz-meta-kv-xxh3").unwrap_or(b"");
+    if header_xxh3_raw.len() != 16 || !header_xxh3_raw.iter().all(|b| b.is_ascii_hexdigit()) {
+        return Err(HttpError::VerifyHeader("xxh3".into()));
+    }
+    let mut header_xxh3 = [0u8; 16];
+    header_xxh3.copy_from_slice(header_xxh3_raw);
+    let header_xxh3_str = std::str::from_utf8(&header_xxh3).unwrap_or("");
+    if let Some(derived) = spec.mac_key.as_ref() {
+        let mut expected_mac = [0u8; 64];
+        kv_mac_hex_with_key_into(
+            derived,
+            spec.ns_id,
+            spec.key_id,
+            header_xxh3_str,
+            &mut expected_mac,
+        );
+        if raw_header_value(raw, "x-amz-meta-kv-mac") != Some(&expected_mac[..]) {
+            return Err(HttpError::VerifyHeader("mac".into()));
+        }
+    } else if let Some(provided) = raw_header_value(raw, "x-amz-meta-kv-mac") {
+        if provided.is_empty() {
+            return Err(HttpError::VerifyHeader("mac".into()));
+        }
+    }
+    Ok(header_xxh3)
+}
+
+fn headers_request_close(raw: &[httparse::Header<'_>]) -> bool {
+    raw_header_value(raw, "connection")
+        .map(|v| contains_ascii_ci(v, b"close"))
+        .unwrap_or(false)
+}
+
 enum HeadAction {
     Error {
         status: u16,
         headers: BTreeMap<String, String>,
         content_length: Option<usize>,
+        rdma_declined: bool,
     },
     Ok {
         status: u16,
         close: bool,
         content_length: usize,
         header_xxh3: [u8; 16],
+        rdma_fallback: bool,
+    },
+    RdmaOk {
+        close: bool,
+        bytes_read: usize,
+        xxh3: String,
     },
 }
 
@@ -626,6 +709,7 @@ async fn perform_into(
     spec: &GetSpec<'_>,
     dst: &mut [u8],
     timeout: Duration,
+    rdma_requested: bool,
 ) -> Result<(IntoResponse, bool), HttpError> {
     let HeadRead {
         buf,
@@ -650,15 +734,85 @@ async fn perform_into(
                 return Err(HttpError::Chunked);
             }
         }
+        let rdma_reply_raw = raw_header_value(raw, "x-amz-rdma-reply");
+        let rdma_reply: Option<u16> = match rdma_reply_raw {
+            Some(v) => {
+                let parsed_code = std::str::from_utf8(v)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u16>().ok());
+                match parsed_code {
+                    Some(code) => Some(code),
+                    None => {
+                        if rdma_requested {
+                            return Err(HttpError::Parse("invalid x-amz-rdma-reply header".into()));
+                        }
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
         if status != 200 {
             let headers = build_headers_map(raw);
             let content_length = headers
                 .get("content-length")
                 .and_then(|v| v.parse::<usize>().ok());
+            let rdma_declined = rdma_requested && rdma_reply_raw.is_some();
             HeadAction::Error {
                 status,
                 headers,
                 content_length,
+                rdma_declined,
+            }
+        } else if rdma_requested && rdma_reply.is_some() {
+            let reply = rdma_reply.unwrap_or(0);
+            if reply == 200 || reply == 206 {
+                if let Some(cl) = raw_header_str(raw, "content-length") {
+                    if cl.parse::<usize>() != Ok(0) {
+                        return Err(HttpError::Parse("rdma reply must not carry a body".into()));
+                    }
+                }
+                let expected = spec.expected_len;
+                if expected > 0 {
+                    let bt = raw_header_str(raw, "x-amz-rdma-bytes-transferred")
+                        .and_then(|s| s.parse::<usize>().ok());
+                    if bt != Some(expected) {
+                        return Err(HttpError::VerifyHeader("len".into()));
+                    }
+                } else if let Some(bt) = raw_header_str(raw, "x-amz-rdma-bytes-transferred") {
+                    if bt.parse::<usize>().ok() != Some(0) {
+                        return Err(HttpError::VerifyHeader("len".into()));
+                    }
+                }
+                let header_xxh3 = validate_kv_headers(raw, spec)?;
+                if dst.len() < expected {
+                    return Err(HttpError::LengthMismatch {
+                        expected,
+                        got: dst.len(),
+                    });
+                }
+                let digest_buf = format_u64_hex16(xxhash_rust::xxh3::xxh3_64(&dst[..expected]));
+                if !header_xxh3.eq_ignore_ascii_case(&digest_buf) {
+                    return Err(HttpError::VerifyHeader("xxh3".into()));
+                }
+                let close = headers_request_close(raw);
+                let xxh3 = String::from_utf8(digest_buf.to_vec()).unwrap_or_default();
+                HeadAction::RdmaOk {
+                    close,
+                    bytes_read: expected,
+                    xxh3,
+                }
+            } else {
+                let headers = build_headers_map(raw);
+                let content_length = headers
+                    .get("content-length")
+                    .and_then(|v| v.parse::<usize>().ok());
+                HeadAction::Error {
+                    status,
+                    headers,
+                    content_length,
+                    rdma_declined: true,
+                }
             }
         } else {
             let content_length = raw_header_str(raw, "content-length")
@@ -670,48 +824,14 @@ async fn perform_into(
                     got: content_length,
                 });
             }
-            if raw_header_str(raw, "x-amz-meta-kv-ns") != Some(spec.ns_id) {
-                return Err(HttpError::VerifyHeader("ns".into()));
-            }
-            if raw_header_str(raw, "x-amz-meta-kv-key") != Some(spec.key_id) {
-                return Err(HttpError::VerifyHeader("key".into()));
-            }
-            if raw_header_str(raw, "x-amz-meta-kv-parent") != Some(spec.parent) {
-                return Err(HttpError::VerifyHeader("parent".into()));
-            }
-            let header_xxh3_raw = raw_header_value(raw, "x-amz-meta-kv-xxh3").unwrap_or(b"");
-            if header_xxh3_raw.len() != 16 || !header_xxh3_raw.iter().all(|b| b.is_ascii_hexdigit())
-            {
-                return Err(HttpError::VerifyHeader("xxh3".into()));
-            }
-            let mut header_xxh3 = [0u8; 16];
-            header_xxh3.copy_from_slice(header_xxh3_raw);
-            let header_xxh3_str = std::str::from_utf8(&header_xxh3).unwrap_or("");
-            if let Some(derived) = spec.mac_key.as_ref() {
-                let mut expected_mac = [0u8; 64];
-                kv_mac_hex_with_key_into(
-                    derived,
-                    spec.ns_id,
-                    spec.key_id,
-                    header_xxh3_str,
-                    &mut expected_mac,
-                );
-                if raw_header_value(raw, "x-amz-meta-kv-mac") != Some(&expected_mac[..]) {
-                    return Err(HttpError::VerifyHeader("mac".into()));
-                }
-            } else if let Some(provided) = raw_header_value(raw, "x-amz-meta-kv-mac") {
-                if provided.is_empty() {
-                    return Err(HttpError::VerifyHeader("mac".into()));
-                }
-            }
-            let close = raw_header_value(raw, "connection")
-                .map(|v| contains_ascii_ci(v, b"close"))
-                .unwrap_or(false);
+            let header_xxh3 = validate_kv_headers(raw, spec)?;
+            let close = headers_request_close(raw);
             HeadAction::Ok {
                 status,
                 close,
                 content_length,
                 header_xxh3,
+                rdma_fallback: rdma_requested,
             }
         }
     };
@@ -720,6 +840,7 @@ async fn perform_into(
             status,
             headers,
             content_length,
+            rdma_declined,
         } => {
             let mut error_body = Vec::new();
             let prefix = &buf[body_start..];
@@ -747,14 +868,35 @@ async fn perform_into(
                 error_body,
                 bytes_read: 0,
                 xxh3: String::new(),
+                rdma: false,
+                rdma_fallback: false,
+                rdma_declined,
             };
             Ok((resp, false))
+        }
+        HeadAction::RdmaOk {
+            close,
+            bytes_read,
+            xxh3,
+        } => {
+            let resp = IntoResponse {
+                status: 200,
+                headers: BTreeMap::new(),
+                error_body: Vec::new(),
+                bytes_read,
+                xxh3,
+                rdma: true,
+                rdma_fallback: false,
+                rdma_declined: false,
+            };
+            Ok((resp, !close))
         }
         HeadAction::Ok {
             status,
             close,
             content_length,
             header_xxh3,
+            rdma_fallback,
         } => {
             let prefix = &buf[body_start..];
             if prefix.len() > content_length || dst.len() < content_length {
@@ -791,6 +933,9 @@ async fn perform_into(
                 error_body: Vec::new(),
                 bytes_read: filled,
                 xxh3,
+                rdma: false,
+                rdma_fallback,
+                rdma_declined: false,
             };
             // A successful response can be pooled only when the server did not
             // request Connection: close.
@@ -1028,6 +1173,39 @@ fn http_err_to_store(e: HttpError) -> StoreError {
     }
 }
 
+fn classify_rdma_outcome(
+    res: Result<IntoResponse, StoreError>,
+    rdma_attempted: bool,
+) -> GetIntoOutcome {
+    match res {
+        Ok(resp) => {
+            let uncertain = rdma_attempted && resp.status >= 500 && !resp.rdma_declined;
+            let rdma_fallback = resp.rdma_fallback || resp.rdma_declined;
+            GetIntoOutcome {
+                result: Ok(resp),
+                uncertain,
+                rdma_attempted,
+                rdma_fallback,
+            }
+        }
+        Err(store) => {
+            // A completed RDMA reply that failed metadata/xxh3/length checks is
+            // a corrupt object, not an uncertain in-flight native transfer.
+            let uncertain = rdma_attempted
+                && !matches!(
+                    store,
+                    StoreError::VerifyHeader(_) | StoreError::LengthMismatch { .. }
+                );
+            GetIntoOutcome {
+                result: Err(store),
+                uncertain,
+                rdma_attempted,
+                rdma_fallback: false,
+            }
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, Default)]
 struct XmlList {
     #[serde(rename = "Contents", default)]
@@ -1248,24 +1426,68 @@ impl S3Store {
         spec: &GetSpec<'_>,
         dst: &mut [u8],
     ) -> Result<IntoResponse, StoreError> {
+        self.get_into_rdma(bucket, key, spec, dst, None)
+            .await
+            .result
+    }
+
+    /// Direct-to-slot GET that optionally attaches the RustFS NIXL RDMA
+    /// request headers (signed with SigV4). A server may write the row
+    /// directly into `dst` (empty HTTP body + x-amz-rdma-reply), fall back to
+    /// an ordinary HTTP body, or explicitly decline so the caller can retry
+    /// plain HTTP. Errors after RDMA headers were sent are reported as
+    /// `uncertain` so the caller can defer slot reuse.
+    pub async fn get_into_rdma(
+        &self,
+        bucket: &str,
+        key: &str,
+        spec: &GetSpec<'_>,
+        dst: &mut [u8],
+        rdma: Option<&RdmaHeaders>,
+    ) -> GetIntoOutcome {
         let raw_path = format!("/{bucket}/{key}");
         let encoded = sigv4::canonical_uri(&raw_path);
-        let mut last_err = None;
+        let mut last_outcome: Option<GetIntoOutcome> = None;
         let attempts = self.endpoints.len();
         for _ in 0..attempts {
             let endpoint = self.endpoint();
-            let headers = self.signed_headers("GET", &raw_path, "", endpoint, BTreeMap::new());
-            let authority = endpoint.strip_prefix("http://").unwrap_or(endpoint);
-            let fut = self
-                .client
-                .request_into_parts("GET", authority, &encoded, "", &headers, None, spec, dst);
-            let res = await_http(self.request_timeout, fut).await;
-            match res {
-                Ok(resp) => return Ok(resp),
-                Err(e) => last_err = Some(e),
+            let mut extra = BTreeMap::new();
+            if let Some(h) = rdma {
+                extra.insert("x-rustfs-nixl-agent".to_string(), h.agent.clone());
+                extra.insert("x-rustfs-nixl-metadata".to_string(), h.metadata.clone());
+                extra.insert("x-rustfs-nixl-buffer".to_string(), h.buffer.clone());
             }
+            let headers = self.signed_headers("GET", &raw_path, "", endpoint, extra);
+            let authority = endpoint.strip_prefix("http://").unwrap_or(endpoint);
+            let fut = self.client.request_into_parts_rdma(
+                "GET",
+                authority,
+                &encoded,
+                "",
+                &headers,
+                None,
+                spec,
+                dst,
+                rdma.is_some(),
+            );
+            let res = await_http(self.request_timeout, fut).await;
+            let outcome = classify_rdma_outcome(res, rdma.is_some());
+            if outcome.uncertain {
+                // A native transfer may still land in dst; do not fail over to
+                // another endpoint and overwrite a racing slot.
+                return outcome;
+            }
+            if outcome.result.is_ok() {
+                return outcome;
+            }
+            last_outcome = Some(outcome);
         }
-        Err(last_err.unwrap_or_else(|| StoreError::Http("no endpoint".into())))
+        last_outcome.unwrap_or_else(|| GetIntoOutcome {
+            result: Err(StoreError::Http("no endpoint".into())),
+            uncertain: false,
+            rdma_attempted: rdma.is_some(),
+            rdma_fallback: false,
+        })
     }
 }
 

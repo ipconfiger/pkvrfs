@@ -12,6 +12,13 @@ pub struct EngineMetrics {
     pub config_errors: AtomicU64,
     pub dropped_publishes: AtomicU64,
     pub report_access_dropped: AtomicU64,
+    pub rdma_get_objects: AtomicU64,
+    pub rdma_get_bytes: AtomicU64,
+    pub rdma_fallbacks: AtomicU64,
+    pub rdma_declines: AtomicU64,
+    pub rdma_uncertain: AtomicU64,
+    pub rdma_pending_releases: AtomicU64,
+    pub rdma_enabled: AtomicU64,
     pub verify_fail: Mutex<HashMap<String, u64>>,
 }
 
@@ -67,6 +74,35 @@ impl EngineMetrics {
         self.zero_copy_objects.fetch_add(1, Ordering::Relaxed);
         self.zero_copy_bytes.fetch_add(n, Ordering::Relaxed);
     }
+
+    /// Record one successful RDMA GET object (data written into the slot by
+    /// the server's native transfer).
+    pub fn add_rdma_get(&self, n: u64) {
+        self.rdma_get_objects.fetch_add(1, Ordering::Relaxed);
+        self.rdma_get_bytes.fetch_add(n, Ordering::Relaxed);
+    }
+
+    pub fn inc_rdma_fallback(&self) {
+        self.rdma_fallbacks.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_rdma_decline(&self) {
+        self.rdma_declines.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_rdma_uncertain(&self) {
+        self.rdma_uncertain.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn set_rdma_pending_releases(&self, n: usize) {
+        self.rdma_pending_releases
+            .store(n as u64, Ordering::Relaxed);
+    }
+
+    pub fn set_rdma_enabled(&self, enabled: bool) {
+        self.rdma_enabled
+            .store(if enabled { 1 } else { 0 }, Ordering::Relaxed);
+    }
 }
 
 #[cfg(test)]
@@ -100,5 +136,21 @@ mod tests {
         m.add_report_access_dropped(2);
         m.add_report_access_dropped(5);
         assert_eq!(m.report_access_dropped.load(Ordering::Relaxed), 7);
+        m.add_rdma_get(13);
+        m.add_rdma_get(0);
+        assert_eq!(m.rdma_get_objects.load(Ordering::Relaxed), 2);
+        assert_eq!(m.rdma_get_bytes.load(Ordering::Relaxed), 13);
+        m.inc_rdma_fallback();
+        m.inc_rdma_decline();
+        m.inc_rdma_uncertain();
+        m.set_rdma_pending_releases(3);
+        m.set_rdma_enabled(true);
+        assert_eq!(m.rdma_fallbacks.load(Ordering::Relaxed), 1);
+        assert_eq!(m.rdma_declines.load(Ordering::Relaxed), 1);
+        assert_eq!(m.rdma_uncertain.load(Ordering::Relaxed), 1);
+        assert_eq!(m.rdma_pending_releases.load(Ordering::Relaxed), 3);
+        assert_eq!(m.rdma_enabled.load(Ordering::Relaxed), 1);
+        m.set_rdma_enabled(false);
+        assert_eq!(m.rdma_enabled.load(Ordering::Relaxed), 0);
     }
 }

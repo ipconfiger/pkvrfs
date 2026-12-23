@@ -508,3 +508,53 @@ def test_en14_qmax_with_tmp(tmp_path):
         assert h.row(0) == bytes(ROW_BYTES)
     finally:
         h.close()
+
+
+def test_rdma_fail_open_http_and_require_start_error(harness, tmp_path):
+    import ctypes.util
+    lib_present = ctypes.util.find_library("nixl_capi") is not None
+    # enabled=true with require=false must keep working over HTTP when NIXL is
+    # unavailable (fail-open default).
+    h = harness(overrides={"rdma": {
+        "enabled": True, "require": False,
+        "transfer_timeout_ms": 100, "release_margin_ms": 10,
+    }})
+    k = make_key(81)
+    h.fill(0, 0x81)
+    assert h.put(k, 0).ok == [True]
+    res = h.get([k], [1])
+    assert res.ok == [True] and h.row(1) == bytes([0x81] * ROW_BYTES)
+    assert res.release_token == 0
+    if lib_present:
+        pytest.skip("libnixl_capi present; require=true failure path not exercised")
+    # require=true must fail Engine.start when the NIXL library cannot load.
+    s3 = MockS3()
+    fake = FakeKvcat()
+    try:
+        creds = write_creds(str(tmp_path / "creds-rdma.json"))
+        d = tier_cfg_dict(
+            creds, endpoints=[s3.url], bucket="kv-engine",
+            catalog_url=fake.url,
+            read_policy={"min_load_tokens": 4,
+                         "prefill_cost": {"a_s_per_tok": 0.02, "b_s_per_tok2": 1e-8}},
+            write_policy={"min_store_prompt_tokens": 8},
+            rdma={"enabled": True, "require": True},
+        )
+        cfg = TierConfig.parse(d)
+        cfg.row_bytes = ROW_BYTES
+        cfg.tokens_per_chunk = TOKENS_PER_CHUNK
+        cfg.tp_size = 1
+        cfg.instance_id = "inst-rdma"
+        spec = make_spec(block_size_bytes=ROW_BYTES, tokens_per_chunk=TOKENS_PER_CHUNK,
+                         instance_id="inst-rdma")
+        ns = Namespace.build(spec, cfg)
+        buf = bytearray(2 * ROW_BYTES)
+        eng = _native.Engine(cfg.to_json(), ns.to_json(), ROW_BYTES)
+        try:
+            with pytest.raises(RuntimeError, match="rdma.require"):
+                eng.start(ctypes.addressof(ctypes.c_char.from_buffer(buf)), 2)
+        finally:
+            safe_engine_close(eng)
+    finally:
+        fake.stop()
+        s3.stop()

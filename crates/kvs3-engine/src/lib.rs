@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -60,9 +60,9 @@ pub(crate) fn packed_present_flags(
     for i in 0..n {
         let seg = &blob[offsets[i] as usize..offsets[i + 1] as usize];
         let present = if for_write {
-            with_key_id(seg, |kid| p.maybe_present_for_write(kid, now)).unwrap_or(false)
+            p.maybe_present_for_write_raw(seg, now)
         } else {
-            with_key_id(seg, |kid| p.maybe_present(kid, now)).unwrap_or(false)
+            p.maybe_present_raw(seg, now)
         };
         out.push(if present { 1 } else { 0 });
     }
@@ -79,7 +79,7 @@ pub(crate) fn packed_absent_flags(
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
         let seg = &blob[offsets[i] as usize..offsets[i + 1] as usize];
-        let absent = with_key_id(seg, |kid| p.is_absent(kid, now)).unwrap_or(false);
+        let absent = p.is_absent_raw(seg, now);
         out.push(if absent { 1 } else { 0 });
     }
     Ok(out)
@@ -96,11 +96,7 @@ pub(crate) fn packed_contiguous_present(
     let mut count = 0usize;
     for i in start.min(n)..n {
         let seg = &blob[offsets[i] as usize..offsets[i + 1] as usize];
-        let present = match with_key_id(seg, |kid| p.maybe_present(kid, now)) {
-            Some(v) => v,
-            None => break,
-        };
-        if !present {
+        if !p.maybe_present_raw(seg, now) {
             break;
         }
         count += 1;
@@ -496,7 +492,9 @@ pub(crate) struct EngineInner {
     pub slot_region: RwLock<Option<Arc<SlotRegion>>>,
     pub queue: Mutex<QueueState>,
     pub completions: Mutex<VecDeque<CompletionData>>,
-    pub released: Mutex<VecDeque<u64>>,
+    pub rdma: RwLock<Option<Arc<dyn rdma::RdmaTransport>>>,
+    pub rdma_releases: Mutex<VecDeque<rdma::RdmaRelease>>,
+    pub next_release_token: AtomicU64,
     pub budget: Mutex<Budget>,
     pub control: Mutex<ControlState>,
     pub metrics: EngineMetrics,
@@ -557,6 +555,68 @@ impl EngineInner {
     pub(crate) fn push_completion(&self, c: CompletionData) {
         self.completions.lock().unwrap().push_back(c);
         self.notify_dispatcher.notify_one();
+    }
+
+    pub(crate) fn set_rdma_transport(&self, t: Arc<dyn rdma::RdmaTransport>) {
+        *self.rdma.write().unwrap() = Some(t);
+        self.metrics.set_rdma_enabled(true);
+    }
+
+    pub(crate) fn clear_rdma_transport(&self) {
+        *self.rdma.write().unwrap() = None;
+        self.metrics.set_rdma_enabled(false);
+    }
+
+    /// Register a deferred slot release for an uncertain RDMA GET. The token
+    /// becomes visible from released_tokens() only after the transfer timeout
+    /// plus release margin have elapsed.
+    pub(crate) fn register_rdma_release(&self) -> u64 {
+        let token = self.next_release_token.fetch_add(1, Ordering::SeqCst) + 1;
+        let ready_at_ms = mono_now_ms()
+            .saturating_add(self.cfg.rdma.transfer_timeout_ms)
+            .saturating_add(self.cfg.rdma.release_margin_ms);
+        let mut q = self.rdma_releases.lock().unwrap();
+        q.push_back(rdma::RdmaRelease { token, ready_at_ms });
+        self.metrics.set_rdma_pending_releases(q.len());
+        token
+    }
+
+    pub(crate) fn take_ready_rdma_releases(&self) -> Vec<u64> {
+        let now = mono_now_ms();
+        let mut q = self.rdma_releases.lock().unwrap();
+        let mut ready = Vec::new();
+        let mut still_pending = VecDeque::with_capacity(q.len());
+        while let Some(r) = q.pop_front() {
+            if r.ready_at_ms <= now {
+                ready.push(r.token);
+            } else {
+                still_pending.push_back(r);
+            }
+        }
+        *q = still_pending;
+        self.metrics.set_rdma_pending_releases(q.len());
+        ready
+    }
+
+    /// Block (without holding the Python GIL, caller handles that) until every
+    /// pending RDMA release timestamp has elapsed. Bounded by the maximum
+    /// ready_at time; tokens stay queued until released_tokens() drains them.
+    pub(crate) fn await_rdma_releases(&self) {
+        loop {
+            let wait_ms = {
+                let q = self.rdma_releases.lock().unwrap();
+                if q.is_empty() {
+                    return;
+                }
+                let now = mono_now_ms();
+                let max_ready = q.iter().map(|r| r.ready_at_ms).max().unwrap_or(now);
+                if max_ready <= now {
+                    return;
+                }
+                max_ready - now
+            };
+            std::thread::sleep(Duration::from_millis(wait_ms.clamp(1, 5)));
+        }
     }
 
     pub(crate) fn record_config_error(&self, context: &str) {
@@ -627,6 +687,24 @@ impl EngineInner {
         } else {
             self.queue_absent(key, reason);
         }
+    }
+
+    /// Raw offload-key variant of mark_absent: marks the compact presence key
+    /// directly and only formats the kid string for the report buffer.
+    pub(crate) fn mark_absent_raw_key(&self, key: &[u8], reason: &str, corrupt: bool) {
+        let seq = self.control.lock().unwrap().seq;
+        self.presence
+            .write()
+            .unwrap()
+            .mark_absent_raw(key, seq, mono_now_ms());
+        self.metrics.absent_ops.fetch_add(1, Ordering::Relaxed);
+        let _ = with_key_id(key, |kid| {
+            if corrupt {
+                self.queue_corrupt(kid, reason);
+            } else {
+                self.queue_absent(kid, reason);
+            }
+        });
     }
 
     pub(crate) fn enqueue_publishes(&self, ns_id: &str, objs: Vec<ObjMeta>) {
@@ -811,6 +889,34 @@ impl EngineInner {
         map.insert(
             "zero_copy_bytes".into(),
             self.metrics.zero_copy_bytes.load(Ordering::Relaxed) as f64,
+        );
+        map.insert(
+            "rdma_get_objects".into(),
+            self.metrics.rdma_get_objects.load(Ordering::Relaxed) as f64,
+        );
+        map.insert(
+            "rdma_get_bytes".into(),
+            self.metrics.rdma_get_bytes.load(Ordering::Relaxed) as f64,
+        );
+        map.insert(
+            "rdma_fallbacks".into(),
+            self.metrics.rdma_fallbacks.load(Ordering::Relaxed) as f64,
+        );
+        map.insert(
+            "rdma_declines".into(),
+            self.metrics.rdma_declines.load(Ordering::Relaxed) as f64,
+        );
+        map.insert(
+            "rdma_uncertain".into(),
+            self.metrics.rdma_uncertain.load(Ordering::Relaxed) as f64,
+        );
+        map.insert(
+            "rdma_pending_releases".into(),
+            self.metrics.rdma_pending_releases.load(Ordering::Relaxed) as f64,
+        );
+        map.insert(
+            "rdma_enabled".into(),
+            self.metrics.rdma_enabled.load(Ordering::Relaxed) as f64,
         );
         map.insert(
             "fenced".into(),
@@ -1540,11 +1646,10 @@ async fn background_init(inner: Arc<EngineInner>) {
 
 pub(crate) fn release_put_accounting(inner: &Arc<EngineInner>, job: &PutJob) {
     let bytes = (job.keys.len() as u64).saturating_mul(inner.row_bytes as u64);
-    let kids: Vec<String> = job.keys.iter().filter_map(|k| key_id_string(k)).collect();
     {
         let mut p = inner.presence.write().unwrap();
-        for kid in &kids {
-            p.remove_pending_write(kid);
+        for key in &job.keys {
+            p.remove_pending_write_raw(key);
         }
     }
     let mut b = inner.budget.lock().unwrap();
@@ -2645,10 +2750,8 @@ impl Engine {
         }
         {
             let mut p = self.inner.presence.write().unwrap();
-            // Stack-format each key id directly under one presence write lock
-            // instead of allocating a Vec<String> of pending ids.
             for k in &keys {
-                let _ = with_key_id(k, |kid| p.add_pending_write(kid));
+                p.add_pending_write_raw(k);
             }
         }
         q.puts.push_back(PutJob {
@@ -2696,7 +2799,9 @@ impl Engine {
                 active_puts: 0,
             }),
             completions: Mutex::new(VecDeque::new()),
-            released: Mutex::new(VecDeque::new()),
+            rdma: RwLock::new(None),
+            rdma_releases: Mutex::new(VecDeque::new()),
+            next_release_token: AtomicU64::new(0),
             budget: Mutex::new(Budget::new(&cfg, mono_now_ms())),
             control: Mutex::new(ControlState {
                 fenced: fenced_cfg,
@@ -2766,6 +2871,22 @@ impl Engine {
             *inner.rt_handle.lock().unwrap() = Some(handle.clone());
             let region =
                 Arc::new(unsafe { SlotRegion::new(region_addr as *mut u8, rows, inner.row_bytes) });
+            let region_bytes = rows.saturating_mul(inner.row_bytes);
+            if inner.cfg.rdma.enabled {
+                match rdma::create_transport(&inner.cfg, region_addr, region_bytes) {
+                    Some(t) => inner.set_rdma_transport(t),
+                    None => {
+                        if inner.cfg.rdma.require {
+                            *inner.rt_handle.lock().unwrap() = None;
+                            rt.shutdown_background();
+                            return Err(
+                                "rdma.require=true but RDMA transport initialization failed"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                }
+            }
             *inner.slot_region.write().unwrap() = Some(region);
             handle.spawn(dispatcher_loop(inner.clone()));
             if inner.cfg.startup_probe == "fail" {
@@ -2795,31 +2916,27 @@ impl Engine {
     }
 
     fn maybe_present(&self, key: &[u8]) -> bool {
-        let now = mono_now_ms();
-        with_key_id(key, |kid| {
-            self.inner.presence.read().unwrap().maybe_present(kid, now)
-        })
-        .unwrap_or(false)
+        self.inner
+            .presence
+            .read()
+            .unwrap()
+            .maybe_present_raw(key, mono_now_ms())
     }
 
     fn maybe_present_for_write(&self, key: &[u8]) -> bool {
-        let now = mono_now_ms();
-        with_key_id(key, |kid| {
-            self.inner
-                .presence
-                .read()
-                .unwrap()
-                .maybe_present_for_write(kid, now)
-        })
-        .unwrap_or(false)
+        self.inner
+            .presence
+            .read()
+            .unwrap()
+            .maybe_present_for_write_raw(key, mono_now_ms())
     }
 
     fn is_absent(&self, key: &[u8]) -> bool {
-        let now = mono_now_ms();
-        with_key_id(key, |kid| {
-            self.inner.presence.read().unwrap().is_absent(kid, now)
-        })
-        .unwrap_or(false)
+        self.inner
+            .presence
+            .read()
+            .unwrap()
+            .is_absent_raw(key, mono_now_ms())
     }
 
     /// Single-key lookup probe returning bit flags:
@@ -2827,21 +2944,18 @@ impl Engine {
     /// Uses a stack key id and one presence read lock (zero allocations).
     fn lookup_probe(&self, key: &[u8]) -> u32 {
         let now = mono_now_ms();
-        with_key_id(key, |kid| {
-            let p = self.inner.presence.read().unwrap();
-            let mut flags = 0u32;
-            if p.maybe_present(kid, now) {
-                flags |= 1;
-            }
-            if p.is_absent(kid, now) {
-                flags |= 2;
-            }
-            if p.in_cooldown(kid, now) {
-                flags |= 4;
-            }
-            flags
-        })
-        .unwrap_or(0)
+        let p = self.inner.presence.read().unwrap();
+        let mut flags = 0u32;
+        if p.maybe_present_raw(key, now) {
+            flags |= 1;
+        }
+        if p.is_absent_raw(key, now) {
+            flags |= 2;
+        }
+        if p.in_cooldown_raw(key, now) {
+            flags |= 4;
+        }
+        flags
     }
 
     /// Batch zero-copy presence query: keys is a concatenated bytes blob and
@@ -2916,9 +3030,7 @@ impl Engine {
             .map_err(pyo3::exceptions::PyValueError::new_err)?;
         for i in 0..n {
             let seg = &blob[offsets[i] as usize..offsets[i + 1] as usize];
-            let _ = with_key_id(seg, |kid| {
-                self.inner.mark_absent_key(kid, "404", false);
-            });
+            self.inner.mark_absent_raw_key(seg, "404", false);
         }
         Ok(())
     }
@@ -2946,11 +3058,7 @@ impl Engine {
         let p = self.inner.presence.read().unwrap();
         let mut count = 0;
         for k in keys.iter().skip(start) {
-            let present = match with_key_id(k, |kid| p.maybe_present(kid, now)) {
-                Some(v) => v,
-                None => break,
-            };
-            if !present {
+            if !p.maybe_present_raw(k, now) {
                 break;
             }
             count += 1;
@@ -3123,15 +3231,12 @@ impl Engine {
     }
 
     fn released_tokens(&self) -> Vec<u64> {
-        let mut q = self.inner.released.lock().unwrap();
-        q.drain(..).collect()
+        self.inner.take_ready_rdma_releases()
     }
 
     fn mark_absent(&self, keys: Vec<Vec<u8>>) {
         for key in &keys {
-            let _ = with_key_id(key, |kid| {
-                self.inner.mark_absent_key(kid, "404", false);
-            });
+            self.inner.mark_absent_raw_key(key, "404", false);
         }
     }
 
@@ -3236,7 +3341,7 @@ impl Engine {
     fn await_releases(&self, py: Python<'_>) {
         let inner = self.inner.clone();
         py.allow_threads(move || {
-            let _ = inner;
+            inner.await_rdma_releases();
         });
     }
 
@@ -3328,6 +3433,7 @@ impl Engine {
                     );
                 }
             }
+            inner.clear_rdma_transport();
             *inner.slot_region.write().unwrap() = None;
             *inner.rt_handle.lock().unwrap() = None;
             let rt = runtime.lock().unwrap().take();
@@ -3356,6 +3462,7 @@ mod tests {
     use super::*;
     use kvs3_common::proto::Snapshot;
     use kvs3_common::s3::sigv4::Credentials;
+    use kvs3_common::s3::GetSpec;
     use kvs3_common::snapfmt::encode_snapshot_binary;
     use serde_json::{json, Value};
     use std::os::unix::fs::PermissionsExt;
@@ -5066,6 +5173,7 @@ mod tests {
         assert_eq!(comp.failures, vec![FAIL_OK, FAIL_OK, FAIL_OK]);
         assert!(comp.ok.iter().all(|b| *b));
         assert_eq!(comp.bytes, 24);
+        assert_eq!(comp.release_token, 0);
         // 3 keys with window 2 and 150ms server delay overlap; sequential would
         // take 450ms and max concurrency would be 1.
         assert!(
@@ -5181,5 +5289,656 @@ mod tests {
         assert!(inner.metrics.config_error_count() >= 1);
         let now_s = mono_now_ms() as f64 / 1000.0;
         assert!(inner.write_breaker.lock().unwrap().window_counts(now_s).1 >= 2);
+    }
+
+    #[derive(Clone)]
+    struct FullReq {
+        method: String,
+        path: String,
+        headers: BTreeMap<String, String>,
+        body: Vec<u8>,
+    }
+
+    struct FullResp {
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+        delay: Option<Duration>,
+    }
+
+    impl FullResp {
+        fn new(status: u16) -> Self {
+            Self {
+                status,
+                headers: Vec::new(),
+                body: Vec::new(),
+                delay: None,
+            }
+        }
+        fn header(mut self, k: &str, v: impl Into<String>) -> Self {
+            self.headers.push((k.to_string(), v.into()));
+            self
+        }
+        fn body(mut self, b: Vec<u8>) -> Self {
+            self.body = b;
+            self
+        }
+        fn delay(mut self, d: Duration) -> Self {
+            self.delay = Some(d);
+            self
+        }
+    }
+
+    async fn read_http_request_full(s: &mut TcpStream) -> FullReq {
+        let bytes = read_http_request(s).await;
+        let head_end = bytes
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .map(|p| p + 4)
+            .unwrap_or(bytes.len());
+        let text = String::from_utf8_lossy(&bytes[..head_end.min(bytes.len())]);
+        let mut lines = text.lines();
+        let first = lines.next().unwrap_or("");
+        let mut parts = first.split(' ');
+        let method = parts.next().unwrap_or("").to_string();
+        let path = parts.next().unwrap_or("").to_string();
+        let mut headers = BTreeMap::new();
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            }
+        }
+        FullReq {
+            method,
+            path,
+            headers,
+            body: bytes[head_end.min(bytes.len())..].to_vec(),
+        }
+    }
+
+    async fn spawn_full_http_server<F>(handler: F) -> (String, Arc<Mutex<Vec<FullReq>>>)
+    where
+        F: Fn(&FullReq) -> FullResp + Send + Sync + 'static,
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        let handler = Arc::new(handler);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let handler = handler.clone();
+                let seen = seen2.clone();
+                tokio::spawn(async move {
+                    let rec = read_http_request_full(&mut s).await;
+                    seen.lock().unwrap().push(rec.clone());
+                    let resp = handler(&rec);
+                    if let Some(d) = resp.delay {
+                        tokio::time::sleep(d).await;
+                    }
+                    let reason = match resp.status {
+                        200 => "OK",
+                        206 => "Partial Content",
+                        404 => "Not Found",
+                        409 => "Conflict",
+                        500 => "Internal Server Error",
+                        501 => "Not Implemented",
+                        _ => "Status",
+                    };
+                    let mut head = format!("HTTP/1.1 {} {}\r\n", resp.status, reason);
+                    let mut has_cl = false;
+                    for (k, v) in &resp.headers {
+                        if k.eq_ignore_ascii_case("content-length") {
+                            has_cl = true;
+                        }
+                        head.push_str(&format!("{k}: {v}\r\n"));
+                    }
+                    if !has_cl {
+                        head.push_str(&format!("Content-Length: {}\r\n", resp.body.len()));
+                    }
+                    head.push_str("Connection: close\r\n\r\n");
+                    let _ = s.write_all(head.as_bytes()).await;
+                    let _ = s.write_all(&resp.body).await;
+                });
+            }
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    fn parse_rdma_buffer(buffer: &str) -> (usize, usize) {
+        let parts: Vec<&str> = buffer.split(':').collect();
+        assert_eq!(parts.len(), 4, "buffer header {buffer}");
+        assert_eq!(parts[0], "dram");
+        let addr = match parts[2].strip_prefix("0x") {
+            Some(hex) => usize::from_str_radix(hex, 16).unwrap(),
+            None => parts[2].parse::<usize>().unwrap(),
+        };
+        let len = parts[3].parse::<usize>().unwrap();
+        (addr, len)
+    }
+
+    fn cfg_with_rdma(timeout_ms: u64, margin_ms: u64) -> Value {
+        let mut cfg = base_cfg();
+        cfg["rdma"] = json!({
+            "enabled": true,
+            "transfer_timeout_ms": timeout_ms,
+            "release_margin_ms": margin_ms
+        });
+        cfg
+    }
+
+    fn setup_get_engine(
+        cfg: Value,
+        endpoint: String,
+        rows: usize,
+        buf: &mut Vec<u8>,
+    ) -> (Engine, Arc<EngineInner>) {
+        let engine = make_engine_v(cfg);
+        let inner = engine.inner.clone();
+        inner.ready.store(true, Ordering::SeqCst);
+        inner.control.lock().unwrap().s3 = Some(Arc::new(S3Store::new(
+            vec![endpoint],
+            "kv-test-bucket",
+            "us-east-1",
+            s3_creds(),
+        )));
+        *buf = vec![0u8; rows * 8];
+        let region = Arc::new(unsafe { SlotRegion::new(buf.as_mut_ptr(), rows, 8) });
+        *inner.slot_region.write().unwrap() = Some(region);
+        inner.set_rdma_transport(Arc::new(crate::rdma::SimulatedRdmaTransport::new()));
+        (engine, inner)
+    }
+
+    #[tokio::test]
+    async fn rdma_get_happy_path_writes_slot_and_signs_headers() {
+        let body: Vec<u8> = (0..8).map(|i| 0xA0u8 + i as u8).collect();
+        let engine = make_engine();
+        let inner = engine.inner.clone();
+        let k = offload_key(21);
+        let kid = key_id_string(&k).unwrap();
+        let ns_id = inner.current_ns_id();
+        let body_srv = body.clone();
+        let ns_srv = ns_id.clone();
+        let kid_srv = kid.clone();
+        let (url, seen) = spawn_full_http_server(move |req| {
+            let buf_h = req
+                .headers
+                .get("x-rustfs-nixl-buffer")
+                .expect("rdma buffer header");
+            let (addr, len) = parse_rdma_buffer(buf_h);
+            assert_eq!(len, body_srv.len());
+            unsafe {
+                std::ptr::copy_nonoverlapping(body_srv.as_ptr(), addr as *mut u8, len);
+            }
+            let xxh = kvs3_common::xxh3::xxh3_hex(&body_srv);
+            FullResp::new(200)
+                .header("Content-Length", "0")
+                .header("x-amz-rdma-reply", "200")
+                .header("x-amz-rdma-bytes-transferred", body_srv.len().to_string())
+                .header("x-amz-meta-kv-ns", ns_srv.clone())
+                .header("x-amz-meta-kv-key", kid_srv.clone())
+                .header("x-amz-meta-kv-parent", "-")
+                .header("x-amz-meta-kv-xxh3", xxh)
+        })
+        .await;
+        inner.ready.store(true, Ordering::SeqCst);
+        inner.control.lock().unwrap().s3 = Some(Arc::new(S3Store::new(
+            vec![url],
+            "kv-test-bucket",
+            "us-east-1",
+            s3_creds(),
+        )));
+        let mut buf = vec![0u8; 8];
+        let region = Arc::new(unsafe { SlotRegion::new(buf.as_mut_ptr(), 1, 8) });
+        *inner.slot_region.write().unwrap() = Some(region);
+        inner.set_rdma_transport(Arc::new(crate::rdma::SimulatedRdmaTransport::new()));
+        let job = make_get_job(&inner, vec![k]);
+        let comp = get::run_get_job(inner.clone(), job).await;
+        assert_eq!(comp.failures, vec![FAIL_OK]);
+        assert_eq!(comp.ok, vec![true]);
+        assert_eq!(comp.bytes, 8);
+        assert_eq!(comp.release_token, 0);
+        assert_eq!(&buf[..8], &body[..]);
+        assert_eq!(inner.metrics.rdma_get_objects.load(Ordering::Relaxed), 1);
+        assert_eq!(inner.metrics.rdma_get_bytes.load(Ordering::Relaxed), 8);
+        assert_eq!(inner.metrics.zero_copy_objects.load(Ordering::Relaxed), 1);
+        assert_eq!(inner.metrics.rdma_fallbacks.load(Ordering::Relaxed), 0);
+        assert_eq!(inner.metrics.rdma_declines.load(Ordering::Relaxed), 0);
+        assert_eq!(inner.metrics.rdma_uncertain.load(Ordering::Relaxed), 0);
+        assert!(engine.released_tokens().is_empty());
+        let stats = inner.stats_map();
+        assert_eq!(stats.get("rdma_get_objects"), Some(&1.0));
+        assert_eq!(stats.get("rdma_get_bytes"), Some(&8.0));
+        assert_eq!(stats.get("rdma_enabled"), Some(&1.0));
+        let records = seen.lock().unwrap();
+        assert_eq!(records.len(), 1);
+        let rec = &records[0];
+        assert_eq!(rec.method, "GET");
+        assert_eq!(
+            rec.headers.get("x-rustfs-nixl-agent").map(String::as_str),
+            Some("sim")
+        );
+        assert_eq!(
+            rec.headers
+                .get("x-rustfs-nixl-metadata")
+                .map(String::as_str),
+            Some("c2ltLW1k")
+        );
+        assert!(rec
+            .headers
+            .get("x-rustfs-nixl-buffer")
+            .unwrap()
+            .starts_with("dram:0:0x"));
+        let verified = kvs3_common::s3::sigv4::verify_request(
+            "GET",
+            &rec.path,
+            "",
+            &rec.headers,
+            &rec.body,
+            &s3_creds(),
+            "us-east-1",
+            kvs3_common::s3::sigv4::epoch_now(),
+            300,
+        );
+        assert!(
+            verified.is_ok(),
+            "RDMA headers must be signed: {verified:?}"
+        );
+        let parsed = verified.unwrap();
+        for h in [
+            "x-rustfs-nixl-agent",
+            "x-rustfs-nixl-metadata",
+            "x-rustfs-nixl-buffer",
+        ] {
+            assert!(
+                parsed.signed_headers.iter().any(|s| s == h),
+                "header {h} missing from signed headers {:?}",
+                parsed.signed_headers
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rdma_get_validation_failures_are_corrupt_without_release_token() {
+        let body: Vec<u8> = (0..8).map(|i| 0x30u8 + i as u8).collect();
+        for case in 0..2 {
+            let engine = make_engine();
+            let inner = engine.inner.clone();
+            let k = offload_key(22 + case as u8);
+            let kid = key_id_string(&k).unwrap();
+            let ns_id = inner.current_ns_id();
+            let body_srv = body.clone();
+            let ns_srv = ns_id.clone();
+            let kid_srv = kid.clone();
+            let (url, _seen) = spawn_full_http_server(move |req| {
+                let buf_h = req.headers.get("x-rustfs-nixl-buffer").unwrap();
+                let (addr, len) = parse_rdma_buffer(buf_h);
+                let content = if case == 0 {
+                    vec![0xEEu8; len]
+                } else {
+                    body_srv.clone()
+                };
+                unsafe {
+                    std::ptr::copy_nonoverlapping(content.as_ptr(), addr as *mut u8, len);
+                }
+                let xxh = kvs3_common::xxh3::xxh3_hex(&body_srv);
+                let bt = if case == 0 { "8" } else { "7" };
+                FullResp::new(200)
+                    .header("Content-Length", "0")
+                    .header("x-amz-rdma-reply", "200")
+                    .header("x-amz-rdma-bytes-transferred", bt)
+                    .header("x-amz-meta-kv-ns", ns_srv.clone())
+                    .header("x-amz-meta-kv-key", kid_srv.clone())
+                    .header("x-amz-meta-kv-parent", "-")
+                    .header("x-amz-meta-kv-xxh3", xxh)
+            })
+            .await;
+            inner.ready.store(true, Ordering::SeqCst);
+            inner.control.lock().unwrap().s3 = Some(Arc::new(S3Store::new(
+                vec![url],
+                "kv-test-bucket",
+                "us-east-1",
+                s3_creds(),
+            )));
+            let mut buf = vec![0u8; 8];
+            let region = Arc::new(unsafe { SlotRegion::new(buf.as_mut_ptr(), 1, 8) });
+            *inner.slot_region.write().unwrap() = Some(region);
+            inner.set_rdma_transport(Arc::new(crate::rdma::SimulatedRdmaTransport::new()));
+            let job = make_get_job(&inner, vec![k]);
+            let comp = get::run_get_job(inner.clone(), job).await;
+            assert_eq!(comp.failures, vec![FAIL_CORRUPT], "case {case}");
+            assert_eq!(comp.release_token, 0);
+            assert_eq!(inner.metrics.rdma_uncertain.load(Ordering::Relaxed), 0);
+            let (reason_expected, reason) = {
+                let ctrl = inner.control.lock().unwrap();
+                assert_eq!(ctrl.report_buf.corrupt.len(), 1, "case {case}");
+                let reason = ctrl.report_buf.corrupt[0].reason.clone();
+                drop(ctrl);
+                assert!(inner
+                    .presence
+                    .read()
+                    .unwrap()
+                    .is_absent(&kid, mono_now_ms()));
+                (if case == 0 { "xxh3" } else { "len" }, reason)
+            };
+            assert_eq!(reason, reason_expected, "case {case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn rdma_ignored_headers_fall_back_to_http_body() {
+        let body: Vec<u8> = (0..8).map(|i| 0x40u8 + i as u8).collect();
+        let engine = make_engine();
+        let inner = engine.inner.clone();
+        let k = offload_key(24);
+        let kid = key_id_string(&k).unwrap();
+        let ns_id = inner.current_ns_id();
+        let body_srv = body.clone();
+        let (url, seen) = spawn_full_http_server(move |_req| {
+            let xxh = kvs3_common::xxh3::xxh3_hex(&body_srv);
+            FullResp::new(200)
+                .header("Content-Length", "8")
+                .header("x-amz-meta-kv-ns", ns_id.clone())
+                .header("x-amz-meta-kv-key", kid.clone())
+                .header("x-amz-meta-kv-parent", "-")
+                .header("x-amz-meta-kv-xxh3", xxh)
+                .body(body_srv.clone())
+        })
+        .await;
+        inner.ready.store(true, Ordering::SeqCst);
+        inner.control.lock().unwrap().s3 = Some(Arc::new(S3Store::new(
+            vec![url],
+            "kv-test-bucket",
+            "us-east-1",
+            s3_creds(),
+        )));
+        let mut buf = vec![0u8; 8];
+        let region = Arc::new(unsafe { SlotRegion::new(buf.as_mut_ptr(), 1, 8) });
+        *inner.slot_region.write().unwrap() = Some(region);
+        inner.set_rdma_transport(Arc::new(crate::rdma::SimulatedRdmaTransport::new()));
+        let job = make_get_job(&inner, vec![k]);
+        let comp = get::run_get_job(inner.clone(), job).await;
+        assert_eq!(comp.failures, vec![FAIL_OK]);
+        assert_eq!(comp.release_token, 0);
+        assert_eq!(&buf[..8], &body[..]);
+        assert_eq!(inner.metrics.rdma_fallbacks.load(Ordering::Relaxed), 1);
+        assert_eq!(inner.metrics.rdma_get_objects.load(Ordering::Relaxed), 0);
+        assert_eq!(inner.metrics.zero_copy_objects.load(Ordering::Relaxed), 1);
+        let records = seen.lock().unwrap();
+        assert_eq!(records.len(), 1);
+        assert!(records[0].headers.contains_key("x-rustfs-nixl-buffer"));
+    }
+
+    #[tokio::test]
+    async fn rdma_decline_retries_plain_http_and_succeeds() {
+        let body: Vec<u8> = (0..8).map(|i| 0x50u8 + i as u8).collect();
+        for decline_status in [501u16, 200u16] {
+            let engine = make_engine();
+            let inner = engine.inner.clone();
+            let k = offload_key(25);
+            let kid = key_id_string(&k).unwrap();
+            let ns_id = inner.current_ns_id();
+            let body_srv = body.clone();
+            let ns_srv = ns_id.clone();
+            let kid_srv = kid.clone();
+            let (url, seen) = spawn_full_http_server(move |req| {
+                if req.headers.contains_key("x-rustfs-nixl-buffer") {
+                    FullResp::new(decline_status)
+                        .header("Content-Length", "0")
+                        .header("x-amz-rdma-reply", "501")
+                } else {
+                    let xxh = kvs3_common::xxh3::xxh3_hex(&body_srv);
+                    FullResp::new(200)
+                        .header("Content-Length", "8")
+                        .header("x-amz-meta-kv-ns", ns_srv.clone())
+                        .header("x-amz-meta-kv-key", kid_srv.clone())
+                        .header("x-amz-meta-kv-parent", "-")
+                        .header("x-amz-meta-kv-xxh3", xxh)
+                        .body(body_srv.clone())
+                }
+            })
+            .await;
+            inner.ready.store(true, Ordering::SeqCst);
+            inner.control.lock().unwrap().s3 = Some(Arc::new(S3Store::new(
+                vec![url],
+                "kv-test-bucket",
+                "us-east-1",
+                s3_creds(),
+            )));
+            let mut buf = vec![0u8; 8];
+            let region = Arc::new(unsafe { SlotRegion::new(buf.as_mut_ptr(), 1, 8) });
+            *inner.slot_region.write().unwrap() = Some(region);
+            inner.set_rdma_transport(Arc::new(crate::rdma::SimulatedRdmaTransport::new()));
+            let job = make_get_job(&inner, vec![k]);
+            let comp = get::run_get_job(inner.clone(), job).await;
+            assert_eq!(comp.failures, vec![FAIL_OK], "status {decline_status}");
+            assert_eq!(comp.release_token, 0);
+            assert_eq!(&buf[..8], &body[..]);
+            assert_eq!(inner.metrics.rdma_declines.load(Ordering::Relaxed), 1);
+            assert_eq!(inner.metrics.rdma_fallbacks.load(Ordering::Relaxed), 1);
+            assert_eq!(inner.metrics.rdma_uncertain.load(Ordering::Relaxed), 0);
+            {
+                let ctrl = inner.control.lock().unwrap();
+                assert!(ctrl.report_buf.corrupt.is_empty());
+                assert!(ctrl.report_buf.absent.is_empty());
+            }
+            assert!(!inner
+                .presence
+                .read()
+                .unwrap()
+                .is_absent(&kid, mono_now_ms()));
+            let records = seen.lock().unwrap();
+            assert_eq!(records.len(), 2, "status {decline_status}");
+            assert!(records[0].headers.contains_key("x-rustfs-nixl-buffer"));
+            assert!(!records[1].headers.contains_key("x-rustfs-nixl-buffer"));
+        }
+    }
+
+    #[tokio::test]
+    async fn rdma_uncertain_timeout_and_500_defer_release_tokens() {
+        // Subcase 1: timeout after RDMA headers were sent.
+        {
+            let (url, _seen) = spawn_full_http_server(|_req| {
+                FullResp::new(200)
+                    .header("Content-Length", "0")
+                    .header("x-amz-rdma-reply", "200")
+                    .delay(Duration::from_millis(500))
+            })
+            .await;
+            let mut buf = Vec::new();
+            let (engine, inner) = setup_get_engine(cfg_with_rdma(80, 40), url, 1, &mut buf);
+            let k = offload_key(30);
+            let job = make_get_job(&inner, vec![k]);
+            let comp = get::run_get_job(inner.clone(), job).await;
+            assert_eq!(comp.failures, vec![FAIL_TRANSIENT]);
+            assert_eq!(comp.ok, vec![false]);
+            let token = comp.release_token;
+            assert_ne!(token, 0);
+            assert_eq!(inner.metrics.rdma_uncertain.load(Ordering::Relaxed), 1);
+            assert!(engine.released_tokens().is_empty());
+            assert_eq!(inner.stats_map().get("rdma_pending_releases"), Some(&1.0));
+            inner.await_rdma_releases();
+            assert_eq!(engine.released_tokens(), vec![token]);
+            assert_eq!(inner.stats_map().get("rdma_pending_releases"), Some(&0.0));
+        }
+        // Subcase 2: HTTP 500 without an RDMA reply is uncertain.
+        {
+            let (url, _seen) =
+                spawn_full_http_server(|_req| FullResp::new(500).header("Content-Length", "0"))
+                    .await;
+            let mut buf = Vec::new();
+            let (engine, inner) = setup_get_engine(cfg_with_rdma(20, 0), url, 1, &mut buf);
+            let k = offload_key(31);
+            let job = make_get_job(&inner, vec![k]);
+            let comp = get::run_get_job(inner.clone(), job).await;
+            assert_eq!(comp.failures, vec![FAIL_TRANSIENT]);
+            let token = comp.release_token;
+            assert_ne!(token, 0);
+            assert_eq!(inner.metrics.rdma_uncertain.load(Ordering::Relaxed), 1);
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            assert_eq!(engine.released_tokens(), vec![token]);
+        }
+        // Subcase 3: connection error after RDMA headers were attached.
+        {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            drop(listener);
+            let mut buf = Vec::new();
+            let (engine, inner) =
+                setup_get_engine(cfg_with_rdma(20, 0), format!("http://{addr}"), 1, &mut buf);
+            let k = offload_key(32);
+            let job = make_get_job(&inner, vec![k]);
+            let comp = get::run_get_job(inner.clone(), job).await;
+            assert_eq!(comp.failures, vec![FAIL_TRANSIENT]);
+            let token = comp.release_token;
+            assert_ne!(token, 0);
+            assert_eq!(inner.metrics.rdma_uncertain.load(Ordering::Relaxed), 1);
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            assert_eq!(engine.released_tokens(), vec![token]);
+        }
+    }
+
+    #[tokio::test]
+    async fn rdma_deferred_release_await_waits_and_tracks_multiple_tokens() {
+        let engine = make_engine_v(cfg_with_rdma(80, 40));
+        let inner = engine.inner.clone();
+        let t0 = Instant::now();
+        assert_eq!(inner.register_rdma_release(), 1);
+        assert_eq!(inner.register_rdma_release(), 2);
+        assert_eq!(inner.stats_map().get("rdma_pending_releases"), Some(&2.0));
+        assert!(inner.take_ready_rdma_releases().is_empty());
+        inner.await_rdma_releases();
+        assert!(t0.elapsed() >= Duration::from_millis(100));
+        assert_eq!(inner.take_ready_rdma_releases(), vec![1, 2]);
+        assert_eq!(inner.stats_map().get("rdma_pending_releases"), Some(&0.0));
+        // No pending tokens: await returns immediately.
+        let t1 = Instant::now();
+        inner.await_rdma_releases();
+        assert!(t1.elapsed() < Duration::from_millis(50));
+    }
+
+    #[tokio::test]
+    async fn http_path_failures_never_issue_release_tokens() {
+        let (url, _seen) = spawn_full_http_server(|_req| {
+            FullResp::new(404)
+                .header("Content-Length", "38")
+                .body(b"<Error><Code>NoSuchKey</Code></Error>".to_vec())
+        })
+        .await;
+        let engine = make_engine();
+        let inner = engine.inner.clone();
+        inner.ready.store(true, Ordering::SeqCst);
+        inner.control.lock().unwrap().s3 = Some(Arc::new(S3Store::new(
+            vec![url],
+            "kv-test-bucket",
+            "us-east-1",
+            s3_creds(),
+        )));
+        let mut buf = vec![0u8; 8];
+        let region = Arc::new(unsafe { SlotRegion::new(buf.as_mut_ptr(), 1, 8) });
+        *inner.slot_region.write().unwrap() = Some(region);
+        // No RDMA transport: plain HTTP path.
+        let job = make_get_job(&inner, vec![offload_key(33)]);
+        let comp = get::run_get_job(inner.clone(), job).await;
+        assert_eq!(comp.failures, vec![FAIL_NOT_FOUND]);
+        assert_eq!(comp.release_token, 0);
+        assert_eq!(inner.metrics.rdma_uncertain.load(Ordering::Relaxed), 0);
+        assert!(engine.released_tokens().is_empty());
+    }
+
+    #[tokio::test]
+    async fn rdma_header_failure_falls_back_to_plain_http() {
+        let body: Vec<u8> = (0..8).map(|i| 0x60u8 + i as u8).collect();
+        let engine = make_engine();
+        let inner = engine.inner.clone();
+        let k = offload_key(34);
+        let kid = key_id_string(&k).unwrap();
+        let ns_id = inner.current_ns_id();
+        let body_srv = body.clone();
+        let (url, seen) = spawn_full_http_server(move |_req| {
+            let xxh = kvs3_common::xxh3::xxh3_hex(&body_srv);
+            FullResp::new(200)
+                .header("Content-Length", "8")
+                .header("x-amz-meta-kv-ns", ns_id.clone())
+                .header("x-amz-meta-kv-key", kid.clone())
+                .header("x-amz-meta-kv-parent", "-")
+                .header("x-amz-meta-kv-xxh3", xxh)
+                .body(body_srv.clone())
+        })
+        .await;
+        inner.ready.store(true, Ordering::SeqCst);
+        inner.control.lock().unwrap().s3 = Some(Arc::new(S3Store::new(
+            vec![url],
+            "kv-test-bucket",
+            "us-east-1",
+            s3_creds(),
+        )));
+        let mut buf = vec![0u8; 8];
+        let region = Arc::new(unsafe { SlotRegion::new(buf.as_mut_ptr(), 1, 8) });
+        *inner.slot_region.write().unwrap() = Some(region);
+        inner.set_rdma_transport(Arc::new(crate::rdma::SimulatedRdmaTransport::failing()));
+        let job = make_get_job(&inner, vec![k]);
+        let comp = get::run_get_job(inner.clone(), job).await;
+        assert_eq!(comp.failures, vec![FAIL_OK]);
+        assert_eq!(comp.release_token, 0);
+        assert_eq!(&buf[..8], &body[..]);
+        assert_eq!(inner.metrics.rdma_fallbacks.load(Ordering::Relaxed), 1);
+        assert_eq!(inner.metrics.rdma_get_objects.load(Ordering::Relaxed), 0);
+        let records = seen.lock().unwrap();
+        assert_eq!(records.len(), 1);
+        assert!(!records[0].headers.contains_key("x-rustfs-nixl-buffer"));
+    }
+
+    #[tokio::test]
+    async fn rdma_get_zero_length_row_accepts_omitted_bytes_header() {
+        // expected_len 0: x-amz-rdma-bytes-transferred may be omitted.
+        let engine = make_engine_v({
+            let mut cfg = base_cfg();
+            cfg["row_bytes"] = json!(0);
+            cfg
+        });
+        let inner = engine.inner.clone();
+        let inner_for_ns = inner.clone();
+        // Force a zero-byte row region (row_bytes from Engine::new arg is 8,
+        // so this exercises the spec path directly through S3Store).
+        let _ = inner_for_ns;
+        let mut dst = Vec::new();
+        let ns_id = inner.current_ns_id();
+        let spec = GetSpec {
+            expected_len: 0,
+            ns_id: &ns_id,
+            key_id: "kid",
+            parent: "-",
+            mac_key: None,
+        };
+        let empty_xxh = kvs3_common::xxh3::xxh3_hex(&[]);
+        let ns_srv = ns_id.clone();
+        let xxh_srv = empty_xxh.clone();
+        let (_url, _seen) = spawn_full_http_server(move |_req| {
+            FullResp::new(200)
+                .header("Content-Length", "0")
+                .header("x-amz-rdma-reply", "200")
+                .header("x-amz-meta-kv-ns", ns_srv.clone())
+                .header("x-amz-meta-kv-key", "kid")
+                .header("x-amz-meta-kv-parent", "-")
+                .header("x-amz-meta-kv-xxh3", xxh_srv.clone())
+        })
+        .await;
+        let s3 = S3Store::new(vec![_url], "kv-test-bucket", "us-east-1", s3_creds());
+        let headers = kvs3_common::s3::RdmaHeaders {
+            agent: "sim".into(),
+            metadata: "c2ltLW1k".into(),
+            buffer: "dram:0:0x1000:0".into(),
+        };
+        let outcome = s3
+            .get_into_rdma("kv-test-bucket", "k", &spec, &mut dst, Some(&headers))
+            .await;
+        let resp = outcome.result.unwrap();
+        assert!(resp.rdma);
+        assert_eq!(resp.bytes_read, 0);
+        assert_eq!(resp.xxh3, empty_xxh);
     }
 }

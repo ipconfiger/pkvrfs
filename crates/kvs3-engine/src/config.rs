@@ -71,6 +71,30 @@ pub struct WritePolicyCfg {
     pub write_burst_bytes: u64,
 }
 
+/// RDMA GET transport configuration. Disabled by default so existing
+/// deployments keep using the plain HTTP path.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RdmaConfig {
+    pub enabled: bool,
+    pub agent_name: Option<String>,
+    pub transfer_timeout_ms: u64,
+    pub release_margin_ms: u64,
+    pub require: bool,
+}
+
+impl Default for RdmaConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            agent_name: None,
+            transfer_timeout_ms: 60_000,
+            release_margin_ms: 5_000,
+            require: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct EngineConfig {
@@ -93,6 +117,8 @@ pub struct EngineConfig {
     pub instance_id: String,
     pub row_bytes: usize,
     pub mla_single_copy: bool,
+    #[serde(default)]
+    pub rdma: RdmaConfig,
 }
 
 impl EngineConfig {
@@ -147,6 +173,19 @@ impl EngineConfig {
         }
         if cfg.endpoints.iter().any(|e| !e.starts_with("http://")) {
             return Err("endpoints must all use http:// (TLS is not supported)".into());
+        }
+        if cfg.rdma.transfer_timeout_ms == 0 {
+            return Err("rdma.transfer_timeout_ms must be >= 1".into());
+        }
+        if let Some(name) = &cfg.rdma.agent_name {
+            if name.is_empty()
+                || name.len() > 128
+                || !name.bytes().all(|b| (0x20..=0x7e).contains(&b))
+            {
+                return Err(
+                    "rdma.agent_name must be non-empty printable ASCII of at most 128 bytes".into(),
+                );
+            }
         }
         Ok(cfg)
     }
@@ -249,7 +288,41 @@ mod tests {
         assert_eq!(cfg.tp_size, 1);
         assert_eq!(cfg.region, "us-east-1");
         assert_eq!(cfg.startup_probe, "warn");
+        assert!(!cfg.rdma.enabled);
+        assert!(cfg.rdma.agent_name.is_none());
+        assert_eq!(cfg.rdma.transfer_timeout_ms, 60_000);
+        assert_eq!(cfg.rdma.release_margin_ms, 5_000);
+        assert!(!cfg.rdma.require);
         assert!(EngineConfig::parse("not json", 1).is_err());
+        // RDMA config parse, defaults and validation.
+        let cfg_rdma = EngineConfig::parse(
+            r#"{"endpoints":["http://127.0.0.1:9100"],"bucket":"b1","rdma":{"enabled":true,"agent_name":"agent-1","transfer_timeout_ms":123,"release_margin_ms":7,"require":true}}"#,
+            64,
+        )
+        .unwrap();
+        assert!(cfg_rdma.rdma.enabled);
+        assert_eq!(cfg_rdma.rdma.agent_name.as_deref(), Some("agent-1"));
+        assert_eq!(cfg_rdma.rdma.transfer_timeout_ms, 123);
+        assert_eq!(cfg_rdma.rdma.release_margin_ms, 7);
+        assert!(cfg_rdma.rdma.require);
+        for bad in [
+            r#"{"rdma":{"transfer_timeout_ms":0}}"#,
+            r#"{"rdma":{"agent_name":""}}"#,
+            r#"{"rdma":{"agent_name":"a b\u0001"}}"#,
+        ] {
+            let base: Value = serde_json::from_str(bad).unwrap();
+            let mut v = json!({"endpoints":["http://127.0.0.1:9100"],"bucket":"b1"});
+            for (k, val) in base.as_object().unwrap() {
+                v[k] = val.clone();
+            }
+            assert!(EngineConfig::parse(&v.to_string(), 64).is_err(), "{bad}");
+        }
+        let long_agent = "x".repeat(129);
+        let v_bad = json!({"endpoints":["http://127.0.0.1:9100"],"bucket":"b1","rdma":{"agent_name":long_agent}});
+        assert!(EngineConfig::parse(&v_bad.to_string(), 64).is_err());
+        let v_nonascii =
+            json!({"endpoints":["http://127.0.0.1:9100"],"bucket":"b1","rdma":{"agent_name":"中"}});
+        assert!(EngineConfig::parse(&v_nonascii.to_string(), 64).is_err());
         let cfg2 = EngineConfig::parse(r#"{"row_bytes":8,"tp_size":4,"region":"eu-west-1","startup_probe":"fail","io":{"threads":2}}"#, 4096).unwrap();
         assert_eq!(cfg2.row_bytes, 8);
         assert_eq!(cfg2.tp_size, 4);
