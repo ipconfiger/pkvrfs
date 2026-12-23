@@ -16,6 +16,7 @@ pub struct EngineMetrics {
     pub write_budget_denied: AtomicU64,
     pub write_budget_refunded_bytes: AtomicU64,
     pub write_budget_enforced: AtomicU64,
+    pub write_durability_temp: AtomicU64,
     pub report_access_dropped: AtomicU64,
     pub rdma_get_objects: AtomicU64,
     pub rdma_get_bytes: AtomicU64,
@@ -75,6 +76,12 @@ impl EngineMetrics {
     pub fn set_write_budget_enforced(&self, enforced: bool) {
         self.write_budget_enforced
             .store(if enforced { 1 } else { 0 }, Ordering::Relaxed);
+    }
+
+    /// Operator gauge: 1 when PUT durability class is "temp", 0 for durable.
+    pub fn set_write_durability_temp(&self, is_temp: bool) {
+        self.write_durability_temp
+            .store(if is_temp { 1 } else { 0 }, Ordering::Relaxed);
     }
 
     pub fn add_report_access_dropped(&self, n: u64) {
@@ -229,6 +236,10 @@ mod tests {
         assert_eq!(m.write_budget_enforced.load(Ordering::Relaxed), 1);
         m.set_write_budget_enforced(false);
         assert_eq!(m.write_budget_enforced.load(Ordering::Relaxed), 0);
+        m.set_write_durability_temp(true);
+        assert_eq!(m.write_durability_temp.load(Ordering::Relaxed), 1);
+        m.set_write_durability_temp(false);
+        assert_eq!(m.write_durability_temp.load(Ordering::Relaxed), 0);
         m.add_report_access_dropped(2);
         m.add_report_access_dropped(5);
         assert_eq!(m.report_access_dropped.load(Ordering::Relaxed), 7);

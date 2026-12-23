@@ -38,6 +38,11 @@ pub struct ObjMeta {
     pub class: String,
     #[serde(default)]
     pub xxh3: String,
+    /// Durability class: empty/"durable" is the default durable tier,
+    /// "temp" marks disposable temporary objects. Empty is omitted from JSON
+    /// so legacy peers/WAL stay wire-compatible.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub durability: String,
 }
 
 /// Active claim hint propagated in a delta so peer instances can return
@@ -262,10 +267,27 @@ mod tests {
             parent: "-".into(),
             class: "auto".into(),
             xxh3: "00".into(),
+            durability: String::new(),
         };
         let v = serde_json::to_value(&o).unwrap();
         assert_eq!(v["key"], json!("k"));
+        // Empty durability is omitted so old JSON shape is unchanged.
+        assert!(v.get("durability").is_none());
         assert_eq!(o.clone(), serde_json::from_value(v).unwrap());
+        // Legacy JSON without durability deserializes to empty/durable.
+        let legacy: ObjMeta = serde_json::from_str(
+            r#"{"key":"k","len":10,"pos":128,"parent":"-","class":"auto","xxh3":"00"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.durability, "");
+        // Temp durability round-trips and serializes explicitly.
+        let temp = ObjMeta {
+            durability: "temp".into(),
+            ..legacy.clone()
+        };
+        let tv = serde_json::to_value(&temp).unwrap();
+        assert_eq!(tv["durability"], json!("temp"));
+        assert_eq!(temp, serde_json::from_value(tv).unwrap());
         let d = Delta::default();
         assert_eq!(d.seq, 0);
         let s = Snapshot::default();

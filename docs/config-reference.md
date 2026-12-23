@@ -159,8 +159,10 @@ prefetch 相关 `stats_map` 指标（Python metrics 均定义为 gauge）：`pre
 | allow_unclaimed_writes | false | claim 不可用/超时是否允许本地判重后写入；默认 false（避免 lockless 并发写） |
 | enforce_write_budget | true | bool；true 时 PUT 准入按 static_rate_bytes_s/write_burst_bytes 写令牌桶扣减，余额不足按 R2-37 FAIL_SKIPPED；成功写入字节计入消耗，其余在作业结束/取消时退款；false 为回滚开关（仍受 write_enabled/breaker 约束） |
 | claim_mode | sync | sync 或 advisory；sync 保持原行为；advisory 下 claim 与上传并行（claim 不串行阻塞上传启动），claim 失败/超时且 allow_unclaimed_writes=false 时中止作业并按 R2-08 best-effort release 已授权键；内容寻址幂等使 claim 成为协调优化而非写前闸门 |
+| durability | durable | durable 或 temp；PUT 请求头/对象元数据携带 `kv-durability`，temp 对象写入 temp_bucket（若配置）并走短 TTL/短 grace；默认 durable 保持现状 |
+| temp_bucket | null | 可选独立 temp 桶（空串/空白归一为 null）；仅在 durability=temp 时用于 PUT；GET 在主桶 404 NoSuchKey 时回退该桶；未配置时 temp 对象仍写主桶（仅 TTL/grace 生效）。temp 桶的单副本/无 file-sync/短生命周期由运维在 RustFS bucket 策略配置，KVS3 只负责标记、路由、TTL/grace、GC/对账 |
 
-写预算与 Presence 相关 `stats_map` 指标（Python metrics 均定义为 gauge）：`write_budget_denied`、`write_budget_refunded_bytes`、`write_budget_enforced`、`presence_adds_len`、`presence_removes_len`、`dropped_publishes`、`dropped_publishes_stale_ns`、`dropped_publishes_queue_full`。
+写预算、Durability 与 Presence 相关 `stats_map` 指标（Python metrics 均定义为 gauge）：`write_budget_denied`、`write_budget_refunded_bytes`、`write_budget_enforced`、`write_durability_temp`（durability=temp 时为 1）、`presence_adds_len`、`presence_removes_len`、`dropped_publishes`、`dropped_publishes_stale_ns`、`dropped_publishes_queue_full`。
 
 ### 2.8 rdma（可选 NIXL RDMA；部署切换）
 | 字段 | 默认 | 约束/说明 |
@@ -274,7 +276,9 @@ CreateMultipartUpload(HTTP) → UploadPart(RDMA，空体，校验 `x-amz-rdma-re
           "max_pending_bytes": 8589934592,
           "allow_unclaimed_writes": false,
           "enforce_write_budget": true,
-          "claim_mode": "sync"
+          "claim_mode": "sync",
+          "durability": "durable",
+          "temp_bucket": null
         }
       }
     ]
@@ -295,6 +299,9 @@ io.threads=4；benchmark 期间另有 deadline_floor_ms=30000、deadline_cap_ms=
 | listen | 127.0.0.1:7070 | kvcat HTTP 监听；默认仅本机；跨主机需显式绑定内网可达地址（如 0.0.0.0:7070）并限制防火墙 |
 | s3_endpoint | 无（必填） | 数据桶与 meta 桶共用的 RustFS endpoint |
 | s3_bucket | 无（必填） | KV 数据桶（kv/ 前缀存放对象） |
+| temp_bucket | null | 可选独立 temp 桶（空串/空白归一为 null）；Temp durability 对象的 GC 删除、verify HEAD/GET、启动/周期 reconcile LIST 与发现均按对象 durability 选择该桶；未配置时与 s3_bucket 相同（仅 TTL/grace 生效）。RustFS 侧单副本/无 file-sync/短生命周期需运维配置 bucket 策略 |
+| temp_ttl_s | 300 | Temp durability 对象 TTL（秒，按 t_store 过期；0 禁用 TTL 过期）；每轮 GC 从 temp_index 有界取过期对象墓碑化并合并进同轮 delta |
+| temp_grace_s | 5 | Temp tombstone 的 purge grace（秒；0 立即）；durable 仍使用 grace_s |
 | kvcat_meta_bucket | 无（必填） | 持久化状态/快照桶 |
 | usage_source | statvfs | 容量使用率来源；Tier-1 为 mock；Tier-2 为 statvfs（按 volumes） |
 | write_meter_source | smart_log | 写量/DWPD 计量来源；Tier-1 为 mock；Tier-2 为 smart_log |
@@ -325,6 +332,8 @@ io.threads=4；benchmark 期间另有 deadline_floor_ms=30000、deadline_cap_ms=
 | gc_delete_concurrency | 4 | 每轮 GC 并发 DeleteObjects 批数（validate 1..=16；1=串行；S3 await 不持 namespaces 锁） |
 | gc_delete_batch_keys | 500 | 每个 DeleteObjects 请求的 key 数（validate 100..=1000）；与并发默认 4 配合默认 2000/tick 为 4 路并发 |
 | trash_grace_s / ns_reclaim_idle_s | 300 / 3600 | purge 后 trash 回收滞后的保守窗口（秒）与空闲命名空间回收阈值（秒） |
+
+Temp durability 说明：engine 在 PUT 时按 `write_policy.durability=temp` 路由到 `write_policy.temp_bucket`（若配置且不同于主桶），写 `kv-durability: temp` 头并在 publish ObjMeta 携带 `durability="temp"`；默认 durable 仍写主桶。GET 先查主桶，仅当返回 404 `NoSuchKey` 且配置了 temp_bucket（且不同于主桶）时再用同一 GetSpec/RDMA headers 查询 temp 桶；`NoSuchBucket`/`AccessDenied`/5xx/timeout 不回退。kvcat 对 Temp 对象按 `temp_ttl_s` 墓碑化、按 `temp_grace_s` 宽限后从对象所属桶（temp→temp_bucket，否则 s3_bucket）删除；verify 与 reconcile 同样按 durability 选桶（reconcile 同时 LIST 主桶与 temp 桶，temp 桶孤儿只入账不删除）。**运维需在 RustFS 为 temp_bucket 配置单副本（EC 1/x）、关闭 file-sync/同步复制并使用短生命周期策略**；KVS3 负责标记、路由、TTL/grace、GC 与对账/verify，不负责改变服务端存储策略。不配置 `temp_bucket` 时 temp 对象仍在主桶，仅 TTL/grace 与标记生效。回滚：`durability` 改回 `durable` 并将 `temp_bucket` 置空/null。
 | bucket_quota_bytes | null | 可选；用于容量/水位估算的桶配额（字节） |
 | region | us-east-1 | SigV4 region |
 | access_key | null | 可选；缺省读取环境变量 AWS_ACCESS_KEY_ID |

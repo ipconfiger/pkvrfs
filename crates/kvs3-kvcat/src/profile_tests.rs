@@ -11,7 +11,7 @@ use kvs3_common::s3::memory::MemoryStore;
 use crate::config::Config;
 use crate::gc::gc_tick;
 use crate::snapshot::persist_state;
-use crate::state::{Class, Frontier, KvcatState, NsState, Obj, ObjState};
+use crate::state::{Class, Durability, Frontier, KvcatState, NsState, Obj, ObjState};
 
 fn profile_n() -> usize {
     std::env::var("KVS3_PROFILE_N")
@@ -50,6 +50,7 @@ fn profile_state(n: usize, total_bytes: Option<u64>) -> KvcatState {
                     t_access: i as u64,
                     hits: 0,
                     state: ObjState::Present,
+                    durability: Durability::Durable,
                 },
             );
         }
@@ -188,6 +189,7 @@ async fn profile_persist_state_streaming() {
                     t_access: i as u64,
                     hits: 0,
                     state: ObjState::Present,
+                    durability: Durability::Durable,
                 },
             );
         }

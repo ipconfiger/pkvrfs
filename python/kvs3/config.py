@@ -40,6 +40,7 @@ _WRITE_KEYS = {
     "session_decode_blocks", "prefix_closed", "static_rate_bytes_s",
     "max_pending_bytes", "allow_unclaimed_writes",
     "enforce_write_budget", "claim_mode",
+    "durability", "temp_bucket",
 }
 _RDMA_KEYS = {
     "enabled", "put_enabled", "mode", "agent_name", "transfer_timeout_ms",
@@ -216,6 +217,8 @@ class WritePolicyConfig:
     allow_unclaimed_writes: bool = False
     enforce_write_budget: bool = True
     claim_mode: str = "sync"
+    durability: str = "durable"
+    temp_bucket: Optional[str] = None
 
 
 @dataclass
@@ -355,6 +358,8 @@ class TierConfig:
                 "allow_unclaimed_writes": self.write_policy.allow_unclaimed_writes,
                 "enforce_write_budget": self.write_policy.enforce_write_budget,
                 "claim_mode": self.write_policy.claim_mode,
+                "durability": self.write_policy.durability,
+                "temp_bucket": self.write_policy.temp_bucket,
             },
             "mac_key_file": self.mac_key_file,
             "rdma": {
@@ -548,6 +553,18 @@ class TierConfig:
         claim_mode = wp_raw.get("claim_mode", "sync")
         if not isinstance(claim_mode, str) or claim_mode not in ("sync", "advisory"):
             _fail("write_policy.claim_mode", "must be sync or advisory", claim_mode)
+        durability = wp_raw.get("durability", "durable")
+        if not isinstance(durability, str) or durability not in ("durable", "temp"):
+            _fail("write_policy.durability", "must be durable or temp", durability)
+        temp_bucket = wp_raw.get("temp_bucket", None)
+        if temp_bucket is not None:
+            if not isinstance(temp_bucket, str) or not temp_bucket.strip():
+                _fail(
+                    "write_policy.temp_bucket",
+                    "must be a non-empty string or null",
+                    temp_bucket,
+                )
+            temp_bucket = temp_bucket.strip()
         write_policy = WritePolicyConfig(
             admission=admission,
             min_store_prompt_tokens=_get_int(wp_raw, "min_store_prompt_tokens", 2048, 0, None, "write_policy"),
@@ -559,6 +576,8 @@ class TierConfig:
             allow_unclaimed_writes=_get_bool(wp_raw, "allow_unclaimed_writes", False, "write_policy"),
             enforce_write_budget=_get_bool(wp_raw, "enforce_write_budget", True, "write_policy"),
             claim_mode=claim_mode,
+            durability=durability,
+            temp_bucket=temp_bucket,
         )
 
         # rdma (optional; disabled by default so existing configs keep HTTP)

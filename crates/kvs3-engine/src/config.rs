@@ -62,6 +62,10 @@ fn default_claim_mode() -> String {
     "sync".to_string()
 }
 
+fn default_durability() -> String {
+    "durable".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WritePolicyCfg {
@@ -84,6 +88,13 @@ pub struct WritePolicyCfg {
     /// "advisory" (claim concurrently with upload, reconcile afterwards).
     #[serde(default = "default_claim_mode")]
     pub claim_mode: String,
+    /// Durability class for PUTs: "durable" (default) or "temp".
+    #[serde(default = "default_durability")]
+    pub durability: String,
+    /// Optional separate bucket for temp-durability objects. When unset, temp
+    /// objects are written to `bucket` and only kvcat TTL/grace differ.
+    #[serde(default)]
+    pub temp_bucket: Option<String>,
 }
 
 impl Default for WritePolicyCfg {
@@ -100,6 +111,8 @@ impl Default for WritePolicyCfg {
             write_burst_bytes: 0,
             enforce_write_budget: true,
             claim_mode: default_claim_mode(),
+            durability: default_durability(),
+            temp_bucket: None,
         }
     }
 }
@@ -288,6 +301,21 @@ impl EngineConfig {
                 ));
             }
         }
+        match cfg.write_policy.durability.as_str() {
+            "durable" | "temp" => {}
+            other => {
+                return Err(format!(
+                    "write_policy.durability must be \"durable\" or \"temp\" (got \"{other}\")"
+                ));
+            }
+        }
+        cfg.write_policy.temp_bucket = cfg
+            .write_policy
+            .temp_bucket
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         // max_pending_bytes == 0 means "unlimited" (Python and engine agree;
         // R2-15). Keep 0 unchanged.
         if cfg.row_bytes == 0 {
@@ -448,9 +476,13 @@ mod tests {
         assert_eq!(cfg.write_policy.max_pending_bytes, 0);
         assert!(cfg.write_policy.enforce_write_budget);
         assert_eq!(cfg.write_policy.claim_mode, "sync");
+        assert_eq!(cfg.write_policy.durability, "durable");
+        assert!(cfg.write_policy.temp_bucket.is_none());
         let def_wp = WritePolicyCfg::default();
         assert!(def_wp.enforce_write_budget);
         assert_eq!(def_wp.claim_mode, "sync");
+        assert_eq!(def_wp.durability, "durable");
+        assert!(def_wp.temp_bucket.is_none());
         assert_eq!(cfg.row_bytes, 4096);
         assert_eq!(cfg.tp_size, 1);
         assert_eq!(cfg.region, "us-east-1");
@@ -625,6 +657,32 @@ mod tests {
                 .expect_err("invalid claim_mode must fail")
                 .to_string();
             assert!(err.contains("claim_mode"), "{err}");
+        }
+        // Durability class validation and temp_bucket normalization.
+        let cfg_temp = EngineConfig::parse(
+            r#"{"endpoints":["http://127.0.0.1:9100"],"bucket":"b1","write_policy":{"durability":"temp","temp_bucket":"  temp-b  "}}"#,
+            64,
+        )
+        .unwrap();
+        assert_eq!(cfg_temp.write_policy.durability, "temp");
+        assert_eq!(cfg_temp.write_policy.temp_bucket.as_deref(), Some("temp-b"));
+        let cfg_blank_temp = EngineConfig::parse(
+            r#"{"endpoints":["http://127.0.0.1:9100"],"bucket":"b1","write_policy":{"temp_bucket":"   "}}"#,
+            64,
+        )
+        .unwrap();
+        assert_eq!(cfg_blank_temp.write_policy.durability, "durable");
+        assert!(cfg_blank_temp.write_policy.temp_bucket.is_none());
+        for bad_dur in ["", "DURABLE", "Durable", "ephemeral", "durable "] {
+            let v = json!({
+                "endpoints": ["http://127.0.0.1:9100"],
+                "bucket": "b1",
+                "write_policy": {"durability": bad_dur},
+            });
+            let err = EngineConfig::parse(&v.to_string(), 64)
+                .expect_err("invalid durability must fail")
+                .to_string();
+            assert!(err.contains("durability"), "{err}");
         }
     }
 

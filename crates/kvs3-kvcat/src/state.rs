@@ -85,6 +85,55 @@ pub enum ObjState {
     Tomb { at_ms: u64 },
 }
 
+/// Durability class for objects: `Durable` (default, legacy behavior) or
+/// `Temp` (disposable objects with short TTL/grace and optional temp bucket).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Durability {
+    Temp,
+    #[default]
+    Durable,
+}
+
+impl Durability {
+    /// Parse an ObjMeta durability string; empty or unknown defaults to durable.
+    pub fn parse(s: &str) -> Self {
+        if s.trim().eq_ignore_ascii_case("temp") {
+            Self::Temp
+        } else {
+            Self::Durable
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Temp => "temp",
+            Self::Durable => "durable",
+        }
+    }
+
+    /// Wire value for delta/publish ObjMeta: durable stays empty for legacy
+    /// wire compatibility; temp is explicit.
+    pub fn meta_string(self) -> String {
+        match self {
+            Self::Temp => "temp".to_string(),
+            Self::Durable => String::new(),
+        }
+    }
+
+    /// Physical S3 bucket for objects of this durability class.
+    pub fn bucket(self, cfg: &Config) -> &str {
+        match self {
+            Self::Temp => cfg
+                .temp_bucket
+                .as_deref()
+                .filter(|b| !b.is_empty())
+                .unwrap_or(&cfg.s3_bucket),
+            Self::Durable => &cfg.s3_bucket,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Obj {
     pub len: u32,
@@ -96,6 +145,9 @@ pub struct Obj {
     pub t_access: u64,
     pub hits: u32,
     pub state: ObjState,
+    /// Durability class; missing in legacy persisted state defaults durable.
+    #[serde(default)]
+    pub durability: Durability,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -164,6 +216,17 @@ pub struct NsState {
     pub leaf_index: BTreeSet<LeafKey>,
     #[serde(skip)]
     pub due_index: BTreeSet<(u64, String)>,
+    /// Present Temp objects indexed by t_store for TTL expiry without scanning
+    /// all objects.
+    #[serde(skip)]
+    pub temp_index: BTreeSet<(u64, String)>,
+    /// Durable timestamps split out of due_index so purge can apply the
+    /// durability-specific grace independently (perf: avoid scanning the
+    /// other class's future window).
+    #[serde(skip)]
+    pub durable_due_index: BTreeSet<(u64, String)>,
+    #[serde(skip)]
+    pub temp_due_index: BTreeSet<(u64, String)>,
     #[serde(skip)]
     pub present_count: u64,
     #[serde(skip)]
@@ -210,6 +273,9 @@ impl Default for NsState {
             present_keys: BTreeSet::new(),
             leaf_index: BTreeSet::new(),
             due_index: BTreeSet::new(),
+            temp_index: BTreeSet::new(),
+            durable_due_index: BTreeSet::new(),
+            temp_due_index: BTreeSet::new(),
             present_count: 0,
             tomb_count: 0,
             present_bytes: 0,
@@ -259,11 +325,48 @@ impl NsState {
         }
     }
 
+    pub(crate) fn due_insert_for(&mut self, key: &str, at_ms: u64, durability: Durability) {
+        let entry = (at_ms, key.to_string());
+        self.due_index.insert(entry.clone());
+        match durability {
+            Durability::Temp => {
+                self.temp_due_index.insert(entry);
+            }
+            Durability::Durable => {
+                self.durable_due_index.insert(entry);
+            }
+        }
+    }
+
+    pub(crate) fn due_remove_for(&mut self, key: &str, at_ms: u64, durability: Durability) -> bool {
+        let entry = (at_ms, key.to_string());
+        match durability {
+            Durability::Temp => {
+                self.temp_due_index.remove(&entry);
+            }
+            Durability::Durable => {
+                self.durable_due_index.remove(&entry);
+            }
+        }
+        self.due_index.remove(&entry)
+    }
+
+    fn temp_index_add(&mut self, key: &str, t_store: u64) {
+        self.temp_index.insert((t_store, key.to_string()));
+    }
+
+    fn temp_index_remove(&mut self, key: &str, t_store: u64) {
+        self.temp_index.remove(&(t_store, key.to_string()));
+    }
+
     /// Recompute every derived counter/index from `objs` (startup/load path).
     pub fn rebuild_indexes(&mut self) {
         self.present_keys.clear();
         self.leaf_index.clear();
         self.due_index.clear();
+        self.temp_index.clear();
+        self.durable_due_index.clear();
+        self.temp_due_index.clear();
         self.gc_retry.clear();
         self.gc_retry_due.clear();
         self.present_count = 0;
@@ -271,12 +374,17 @@ impl NsState {
         self.present_bytes = 0;
         self.tomb_bytes = 0;
         let mut cc: HashMap<String, u32> = HashMap::new();
+        let mut temp_adds: Vec<(String, u64)> = Vec::new();
+        let mut due_adds: Vec<(String, u64, Durability)> = Vec::new();
         for (k, o) in &self.objs {
             match o.state {
                 ObjState::Present => {
                     self.present_count += 1;
                     self.present_bytes = self.present_bytes.saturating_add(o.len as u64);
                     self.present_keys.insert(k.clone());
+                    if o.durability == Durability::Temp {
+                        temp_adds.push((k.clone(), o.t_store));
+                    }
                     if !o.parent.is_empty() && o.parent != "-" {
                         *cc.entry(o.parent.clone()).or_insert(0) += 1;
                     }
@@ -284,9 +392,15 @@ impl NsState {
                 ObjState::Tomb { at_ms } => {
                     self.tomb_count += 1;
                     self.tomb_bytes = self.tomb_bytes.saturating_add(o.len as u64);
-                    self.due_index.insert((at_ms, k.clone()));
+                    due_adds.push((k.clone(), at_ms, o.durability));
                 }
             }
+        }
+        for (k, t_store) in temp_adds {
+            self.temp_index_add(&k, t_store);
+        }
+        for (k, at_ms, dur) in due_adds {
+            self.due_insert_for(&k, at_ms, dur);
         }
         self.child_count = cc;
         for (k, o) in &self.objs {
@@ -345,6 +459,7 @@ impl NsState {
             parent: o.parent.clone(),
             class: o.class.as_str().to_string(),
             xxh3: o.xxh3.clone(),
+            durability: o.durability.meta_string(),
         }
     }
 
@@ -425,7 +540,8 @@ impl NsState {
     /// ObjState::Tomb.at_ms), or isolated after GC_RETRY_MAX_FAILURES.
     /// Returns true when the key has just been poisoned/isolated.
     pub fn gc_record_delete_failure(&mut self, key: &str, now_ms: u64) -> bool {
-        let Some(ObjState::Tomb { at_ms: old_at }) = self.objs.get(key).map(|o| o.state.clone())
+        let Some((ObjState::Tomb { at_ms: old_at }, dur)) =
+            self.objs.get(key).map(|o| (o.state.clone(), o.durability))
         else {
             self.gc_clear_retry(key);
             return false;
@@ -438,9 +554,9 @@ impl NsState {
             }
         }
         if failures >= GC_RETRY_MAX_FAILURES {
-            // Isolate: remove from both indexes but keep the tombstone and
+            // Isolate: remove from all indexes but keep the tombstone and
             // its failure count so republish/purge can recover it.
-            self.due_index.remove(&(old_at, key.to_string()));
+            self.due_remove_for(key, old_at, dur);
             self.gc_retry.insert(
                 key.to_string(),
                 GcRetryState {
@@ -451,13 +567,13 @@ impl NsState {
             return true;
         }
         let new_at = now_ms.saturating_add(gc_retry_delay_ms(failures));
-        self.due_index.remove(&(old_at, key.to_string()));
+        self.due_remove_for(key, old_at, dur);
         if let Some(o) = self.objs.get_mut(key) {
             if let ObjState::Tomb { at_ms } = &mut o.state {
                 *at_ms = new_at;
             }
         }
-        self.due_index.insert((new_at, key.to_string()));
+        self.due_insert_for(key, new_at, dur);
         self.gc_retry_due.insert((new_at, key.to_string()));
         self.gc_retry.insert(
             key.to_string(),
@@ -488,14 +604,17 @@ impl NsState {
     /// Apply a tombstone without emitting a delta; returns the object length.
     pub fn apply_tombstone(&mut self, key: &str, now_ms: u64) -> Option<u32> {
         self.gc_clear_retry(key);
-        let (parent, len) = {
+        let (parent, len, durability, t_store) = {
             let obj = self.objs.get(key)?;
             if !matches!(obj.state, ObjState::Present) {
                 return None;
             }
-            (obj.parent.clone(), obj.len)
+            (obj.parent.clone(), obj.len, obj.durability, obj.t_store)
         };
         self.remove_leaf_for(key);
+        if durability == Durability::Temp {
+            self.temp_index_remove(key, t_store);
+        }
         if let Some(obj) = self.objs.get_mut(key) {
             obj.state = ObjState::Tomb { at_ms: now_ms };
         }
@@ -504,7 +623,7 @@ impl NsState {
         self.tomb_count += 1;
         self.tomb_bytes = self.tomb_bytes.saturating_add(len as u64);
         self.present_keys.remove(key);
-        self.due_index.insert((now_ms, key.to_string()));
+        self.due_insert_for(key, now_ms, durability);
         self.parent_dec(&parent);
         self.touch(now_ms);
         Some(len)
@@ -542,12 +661,15 @@ impl NsState {
             ObjState::Present => {
                 self.remove_leaf_for_existing(key, &obj);
                 self.present_keys.remove(key);
+                if obj.durability == Durability::Temp {
+                    self.temp_index_remove(key, obj.t_store);
+                }
                 self.present_count = self.present_count.saturating_sub(1);
                 self.present_bytes = self.present_bytes.saturating_sub(obj.len as u64);
                 self.parent_dec(&obj.parent);
             }
             ObjState::Tomb { at_ms } => {
-                self.due_index.remove(&(at_ms, key.to_string()));
+                self.due_remove_for(key, at_ms, obj.durability);
                 self.tomb_count = self.tomb_count.saturating_sub(1);
                 self.tomb_bytes = self.tomb_bytes.saturating_sub(obj.len as u64);
             }
@@ -585,10 +707,11 @@ impl NsState {
                 t_access: now_ms,
                 hits: 0,
                 state: ObjState::Tomb { at_ms: now_ms },
+                durability: Durability::Durable,
             },
         );
         self.tomb_count += 1;
-        self.due_index.insert((now_ms, key.to_string()));
+        self.due_insert_for(key, now_ms, Durability::Durable);
         self.touch(now_ms);
         self.append_delta(vec![], vec![key.to_string()]);
         true
@@ -636,6 +759,7 @@ impl NsState {
         } else {
             meta.parent.clone()
         };
+        let durability = Durability::parse(&meta.durability);
         let new_obj = Obj {
             len: meta.len,
             pos: meta.pos,
@@ -646,15 +770,35 @@ impl NsState {
             t_access: now_ms,
             hits: 0,
             state: ObjState::Present,
+            durability,
         };
         match existing {
             Some(old) => {
                 if matches!(old.state, ObjState::Present) {
                     if old.xxh3 == new_obj.xxh3 && old.len == new_obj.len {
+                        // Same object re-published: if only the durability
+                        // class changed, update it without emitting a delta.
+                        if old.durability != new_obj.durability {
+                            if old.durability == Durability::Temp {
+                                self.temp_index_remove(key, old.t_store);
+                            }
+                            if new_obj.durability == Durability::Temp {
+                                self.temp_index_add(key, old.t_store);
+                            }
+                            if let Some(o) = self.objs.get_mut(key) {
+                                o.durability = new_obj.durability;
+                            }
+                        }
                         return false;
                     }
                     self.leaf_index
                         .remove(&(old.class.order(), old.t_access, key.to_string()));
+                    if old.durability == Durability::Temp {
+                        self.temp_index_remove(key, old.t_store);
+                    }
+                    if new_obj.durability == Durability::Temp {
+                        self.temp_index_add(key, new_obj.t_store);
+                    }
                     self.present_bytes = self
                         .present_bytes
                         .saturating_sub(old.len as u64)
@@ -673,9 +817,12 @@ impl NsState {
                 } else {
                     // Re-publishing over a tombstone (re-write after GC).
                     if let ObjState::Tomb { at_ms } = old.state {
-                        self.due_index.remove(&(at_ms, key.to_string()));
+                        self.due_remove_for(key, at_ms, old.durability);
                         self.tomb_count = self.tomb_count.saturating_sub(1);
                         self.tomb_bytes = self.tomb_bytes.saturating_sub(old.len as u64);
+                    }
+                    if new_obj.durability == Durability::Temp {
+                        self.temp_index_add(key, new_obj.t_store);
                     }
                     self.present_count += 1;
                     self.present_bytes = self.present_bytes.saturating_add(new_obj.len as u64);
@@ -691,6 +838,9 @@ impl NsState {
                 }
             }
             None => {
+                if new_obj.durability == Durability::Temp {
+                    self.temp_index_add(key, new_obj.t_store);
+                }
                 self.present_count += 1;
                 self.present_bytes = self.present_bytes.saturating_add(new_obj.len as u64);
                 self.present_keys.insert(key.to_string());
@@ -1629,9 +1779,10 @@ impl KvcatState {
             let st = map.get_mut(ns).unwrap();
             let seq_before = st.seq;
             let grace_ms = self.cfg.grace_s.saturating_mul(1000);
+            let temp_grace_ms = self.cfg.temp_grace_s.saturating_mul(1000);
             for key in &req.access {
                 let mut old_leaf: Option<LeafKey> = None;
-                let mut tomb_update: Option<(u64, u64)> = None;
+                let mut tomb_update: Option<(u64, u64, Durability)> = None;
                 let poisoned = st
                     .gc_retry
                     .get(key)
@@ -1646,9 +1797,14 @@ impl KvcatState {
                     if let ObjState::Tomb { at_ms } = o.state {
                         // An access during the grace period postpones deletion;
                         // poisoned keys stay isolated until they are re-published.
-                        if !poisoned && now_ms >= at_ms && now_ms - at_ms < grace_ms {
+                        let dur = o.durability;
+                        let eff_grace_ms = match dur {
+                            Durability::Temp => temp_grace_ms,
+                            Durability::Durable => grace_ms,
+                        };
+                        if !poisoned && now_ms >= at_ms && now_ms - at_ms < eff_grace_ms {
                             o.state = ObjState::Tomb { at_ms: now_ms };
-                            tomb_update = Some((at_ms, now_ms));
+                            tomb_update = Some((at_ms, now_ms, dur));
                         }
                     }
                 }
@@ -1660,9 +1816,9 @@ impl KvcatState {
                         }
                     }
                 }
-                if let Some((old_at, new_at)) = tomb_update {
-                    st.due_index.remove(&(old_at, key.clone()));
-                    st.due_index.insert((new_at, key.clone()));
+                if let Some((old_at, new_at, dur)) = tomb_update {
+                    st.due_remove_for(key, old_at, dur);
+                    st.due_insert_for(key, new_at, dur);
                     st.gc_sync_retry_at(key, old_at, new_at);
                 }
             }
@@ -2211,6 +2367,7 @@ mod tests {
             parent: parent.into(),
             class: "auto".into(),
             xxh3: "aa".into(),
+            durability: String::new(),
         }
     }
 
@@ -3170,6 +3327,7 @@ mod tests {
                         parent: "-".into(),
                         class: "auto".into(),
                         xxh3: "aa".into(),
+                        durability: String::new(),
                     }],
                     vec![],
                 );
@@ -3184,5 +3342,104 @@ mod tests {
         let last = s.delta("n", 7999).unwrap();
         assert_eq!(last.adds.len(), 1);
         assert_eq!(last.adds[0].key, "k07999");
+    }
+
+    #[test]
+    fn durability_temp_index_publish_update_tombstone_and_legacy_serde() {
+        let s = state();
+        s.ensure_ns("n");
+        let mut tm = meta("t", "-");
+        tm.durability = "temp".into();
+        s.claim("n", "i", 60, &["t".into()], 0);
+        let (p, sk) = s.publish("n", "i", &[tm.clone()], 100);
+        assert_eq!((p, sk), (1, 0));
+        {
+            let map = s.namespaces.read().unwrap();
+            let ns = map.get("n").unwrap();
+            assert_eq!(ns.objs["t"].durability, Durability::Temp);
+            assert!(ns.temp_index.contains(&(100, "t".to_string())));
+            let last = ns.log.back().unwrap();
+            assert_eq!(last.adds[0].durability, "temp");
+            assert!(matches!(ns.objs["t"].state, ObjState::Present));
+        }
+        // Re-publish same content with changed durability: no delta, no seq
+        // bump, index updated.
+        let seq_before = s.namespaces.read().unwrap()["n"].seq;
+        let (p2, sk2) = s.publish("n", "i", &[meta("t", "-")], 200);
+        assert_eq!((p2, sk2), (0, 1));
+        {
+            let map = s.namespaces.read().unwrap();
+            let ns = map.get("n").unwrap();
+            assert_eq!(ns.seq, seq_before);
+            assert_eq!(ns.objs["t"].durability, Durability::Durable);
+            assert!(ns.temp_index.is_empty());
+        }
+        // Switch back to temp and rebuild across tombstone/purge.
+        let (p3, _) = s.publish("n", "i", &[tm.clone()], 300);
+        assert_eq!(p3, 0);
+        {
+            let map = s.namespaces.read().unwrap();
+            let ns = map.get("n").unwrap();
+            assert_eq!(ns.objs["t"].durability, Durability::Temp);
+            assert!(ns.temp_index.contains(&(100, "t".to_string())));
+        }
+        {
+            let mut map = s.namespaces.write().unwrap();
+            let ns = map.get_mut("n").unwrap();
+            assert!(ns.tombstone("t", 400));
+            assert!(ns.temp_index.is_empty());
+            assert!(ns.due_index.contains(&(400, "t".to_string())));
+            assert!(ns.temp_due_index.contains(&(400, "t".to_string())));
+            assert!(!ns.durable_due_index.contains(&(400, "t".to_string())));
+            // Rebuild from objs restores all derived indexes for a tombstone.
+            ns.rebuild_indexes();
+            assert!(ns.due_index.contains(&(400, "t".to_string())));
+            assert!(ns.temp_due_index.contains(&(400, "t".to_string())));
+            assert!(ns.purge("t"));
+            assert!(ns.due_index.is_empty());
+            assert!(ns.temp_due_index.is_empty());
+            assert!(ns.temp_index.is_empty());
+        }
+        // Republish temp then rebuild_indexes restores present temp_index.
+        let mut tm2 = meta("u", "-");
+        tm2.durability = "temp".into();
+        {
+            let mut map = s.namespaces.write().unwrap();
+            let ns = map.get_mut("n").unwrap();
+            ns.insert_present("u", &tm2, 500, 555);
+            ns.rebuild_indexes();
+            assert!(ns.temp_index.contains(&(555, "u".to_string())));
+        }
+        // Legacy Obj JSON without durability defaults to Durable.
+        let legacy: Obj = serde_json::from_str(
+            r#"{"len":1,"pos":0,"parent":"-","class":"auto","xxh3":"aa","t_store":1,"t_access":1,"hits":0,"state":{"state":"present"}}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.durability, Durability::Durable);
+        assert_eq!(Durability::parse(""), Durability::Durable);
+        assert_eq!(Durability::parse("durable"), Durability::Durable);
+        assert_eq!(Durability::parse("temp"), Durability::Temp);
+        assert_eq!(Durability::Temp.as_str(), "temp");
+        assert_eq!(Durability::Durable.meta_string(), "");
+        assert_eq!(Durability::Temp.meta_string(), "temp");
+        assert_eq!(Durability::Temp.bucket(&s.cfg), "kv");
+    }
+
+    #[test]
+    fn durability_bucket_selection_temp_bucket() {
+        let cfg = Config {
+            s3_endpoint: "http://127.0.0.1:9100".into(),
+            s3_bucket: "kv".into(),
+            temp_bucket: Some("kv-temp".into()),
+            kvcat_meta_bucket: "meta".into(),
+            ..Default::default()
+        };
+        assert_eq!(Durability::Temp.bucket(&cfg), "kv-temp");
+        assert_eq!(Durability::Durable.bucket(&cfg), "kv");
+        let cfg_blank = Config {
+            temp_bucket: Some(String::new()),
+            ..cfg
+        };
+        assert_eq!(Durability::Temp.bucket(&cfg_blank), "kv");
     }
 }

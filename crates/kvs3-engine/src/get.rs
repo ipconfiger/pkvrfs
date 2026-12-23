@@ -77,8 +77,8 @@ struct CallFlags {
 }
 
 async fn call_get_into(
-    inner: &Arc<EngineInner>,
     s3: &Arc<kvs3_common::s3::http1::S3Store>,
+    bucket: &str,
     obj_key: &str,
     spec: &GetSpec<'_>,
     dst: &mut [u8],
@@ -87,7 +87,7 @@ async fn call_get_into(
 ) -> (Result<IntoResponse, StoreError>, CallFlags) {
     match tokio::time::timeout_at(
         fetch_deadline.into(),
-        s3.get_into_rdma(&inner.cfg.bucket, obj_key, spec, dst, rdma),
+        s3.get_into_rdma(bucket, obj_key, spec, dst, rdma),
     )
     .await
     {
@@ -238,7 +238,7 @@ pub(crate) async fn prefetch_one(
     };
     let mut buf = vec![0u8; row_bytes];
     let deadline = Instant::now() + Duration::from_millis(inner.cfg.io.get_timeout_ms.max(1));
-    let outcome = match tokio::time::timeout_at(
+    let mut outcome = match tokio::time::timeout_at(
         deadline.into(),
         s3.get_into_rdma(&inner.cfg.bucket, obj_key, &spec, &mut buf, None),
     )
@@ -250,6 +250,27 @@ pub(crate) async fn prefetch_one(
             return;
         }
     };
+    let prefetch_temp_miss = matches!(&outcome.result, Ok(r)
+        if r.status == 404
+            && s3_error_code(&r.error_body)
+                .map(|c| c.eq_ignore_ascii_case("NoSuchKey"))
+                .unwrap_or(false));
+    if prefetch_temp_miss {
+        if let Some(temp_bucket) = inner.get_temp_bucket().map(str::to_string) {
+            outcome = match tokio::time::timeout_at(
+                deadline.into(),
+                s3.get_into_rdma(&temp_bucket, obj_key, &spec, &mut buf, None),
+            )
+            .await
+            {
+                Ok(o) => o,
+                Err(_) => {
+                    prefetch_fail(&inner, &key, token, epoch);
+                    return;
+                }
+            };
+        }
+    }
     let ok = match &outcome.result {
         Ok(resp) => {
             !outcome.uncertain
@@ -499,9 +520,10 @@ async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize
     };
     let per_timeout = Instant::now() + Duration::from_millis(inner.cfg.io.get_timeout_ms);
     let fetch_deadline = job.deadline.min(per_timeout);
+    let main_bucket = inner.cfg.bucket.as_str();
     let (mut res, mut flags) = call_get_into(
-        inner,
         &s3,
+        main_bucket,
         obj_key,
         &spec,
         dst,
@@ -515,7 +537,7 @@ async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize
             inner.metrics.inc_rdma_fallback();
             inner.note_rdma_failure();
             let (r2, f2) =
-                call_get_into(inner, &s3, obj_key, &spec, dst, fetch_deadline, None).await;
+                call_get_into(&s3, main_bucket, obj_key, &spec, dst, fetch_deadline, None).await;
             res = r2;
             flags = f2;
         } else if r.rdma_fallback || flags.rdma_fallback {
@@ -538,11 +560,74 @@ async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize
             if refresh_s3_credentials(inner).is_ok() {
                 if let Ok(s3b) = get_s3(inner) {
                     let (r2, f2) =
-                        call_get_into(inner, &s3b, obj_key, &spec, dst, fetch_deadline, None).await;
+                        call_get_into(&s3b, main_bucket, obj_key, &spec, dst, fetch_deadline, None)
+                            .await;
                     res = r2;
                     flags = f2;
                 }
             }
+        }
+    }
+    // Durability class routing: a NoSuchKey on the main bucket may live in the
+    // configured temp bucket. Only a clear 404 NoSuchKey falls back; transient
+    // errors, NoSuchBucket/AccessDenied and non-404 statuses do not.
+    let temp_miss = matches!(res, Ok(ref r)
+        if r.status == 404
+            && s3_error_code(&r.error_body)
+                .map(|c| c.eq_ignore_ascii_case("NoSuchKey"))
+                .unwrap_or(false));
+    let mut temp_retried = false;
+    if temp_miss {
+        if let Some(temp_bucket) = inner.get_temp_bucket().map(str::to_string) {
+            temp_retried = true;
+            let (mut r2, mut f2) = call_get_into(
+                &s3,
+                &temp_bucket,
+                obj_key,
+                &spec,
+                dst,
+                fetch_deadline,
+                rdma_headers.as_ref(),
+            )
+            .await;
+            if let Ok(ref r) = r2 {
+                if r.rdma_declined {
+                    inner.metrics.inc_rdma_decline();
+                    inner.metrics.inc_rdma_fallback();
+                    inner.note_rdma_failure();
+                    let (r3, f3) =
+                        call_get_into(&s3, &temp_bucket, obj_key, &spec, dst, fetch_deadline, None)
+                            .await;
+                    r2 = r3;
+                    f2 = f3;
+                } else if r.rdma_fallback || f2.rdma_fallback {
+                    inner.metrics.inc_rdma_fallback();
+                    inner.note_rdma_failure();
+                }
+            } else if f2.rdma_fallback {
+                inner.metrics.inc_rdma_fallback();
+                inner.note_rdma_failure();
+            }
+            if let Ok(ref r) = r2 {
+                if (r.status == 401 || r.status == 403) && refresh_s3_credentials(inner).is_ok() {
+                    if let Ok(s3b) = get_s3(inner) {
+                        let (r3, f3) = call_get_into(
+                            &s3b,
+                            &temp_bucket,
+                            obj_key,
+                            &spec,
+                            dst,
+                            fetch_deadline,
+                            None,
+                        )
+                        .await;
+                        r2 = r3;
+                        f2 = f3;
+                    }
+                }
+            }
+            res = r2;
+            flags = f2;
         }
     }
     let elapsed = start.elapsed().as_secs_f64();
@@ -596,10 +681,12 @@ async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize
             {
                 inner.metrics.verify_fail("status");
                 inner.breaker.lock().unwrap().record_error(now_s, elapsed);
-                inner.record_config_error(&format!(
-                    "GET 404 {code} for bucket {}",
-                    inner.cfg.bucket
-                ));
+                let attempt_bucket = if temp_retried {
+                    inner.get_temp_bucket().unwrap_or(main_bucket)
+                } else {
+                    main_bucket
+                };
+                inner.record_config_error(&format!("GET 404 {code} for bucket {attempt_bucket}"));
                 if code.eq_ignore_ascii_case("AccessDenied") {
                     cooldown_key(inner, key, "403");
                 }

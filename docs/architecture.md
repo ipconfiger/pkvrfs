@@ -82,9 +82,25 @@ allocation; the 1 Hz report loop formats `kid` strings in batches. The report bu
 (16,384) and overflow/failed-report requeue drops are counted by `report_access_dropped` /
 `report_buf_access_len`.
 
+**Durability classes:** one-shot KV rows are write-amplified by RustFS EC/file-sync; a
+`temp` durability class lets disposable objects avoid that cost when operators configure a
+separate RustFS `temp_bucket` with single-replica/no-file-sync/short-lifecycle policy. Engine
+PUTs select the bucket from `write_policy.durability` / `temp_bucket`, send
+`kv-durability: temp|durable`, and publish `ObjMeta.durability` (empty/`durable` is the legacy
+default; old JSON/deltas remain compatible). GET checks the main bucket first and falls back
+to `temp_bucket` only on 404 `NoSuchKey` (same GetSpec/RDMA headers; NoSuchBucket/AccessDenied/
+5xx/timeout do not fall back), still enforcing all header/xxh3/MAC/parent/len checks. kvcat
+stores `Obj.durability` (persisted/WAL-replayed), indexes Present Temp objects by `t_store`
+(`temp_index`) for bounded per-tick TTL expiry (`temp_ttl_s`), purges Temp tombstones after
+`temp_grace_s` (durable keeps `grace_s`), groups DeleteObjects batches by physical bucket,
+selects the bucket in verify HEAD/GET, and reconciles both main and temp buckets (temp-bucket
+orphans are adopted, not deleted). `write_durability_temp` gauge exports whether PUTs use temp.
+Without `temp_bucket`, temp objects stay in the main bucket and only TTL/grace differ; rollback
+is `durability=durable` and `temp_bucket=null` (temp objects still expire via TTL).
+
 Data layout: one chunk = one row = one S3 object, key
 kv/<ns_id>/<h0h1>/<h2h3>/<hash>-g<group>.kv. Metadata is
-x-amz-meta-kv-* (fmt/ns/key/len/xxh3/pos/parent/writer/class, optional mac).
+x-amz-meta-kv-* (fmt/ns/key/len/xxh3/pos/parent/writer/class, durability, optional mac).
 Object size = tokens_per_chunk * KV bytes/token: measured Qwen1.5B test config uses
 64-token chunks * 28,672 B/token = 1,835,008 B; deployed large-model templates use ~16–20 MiB
 rows (for example 70B: 64 tokens * 327,680 B/token ≈ 20 MiB).

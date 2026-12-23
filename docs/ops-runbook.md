@@ -101,6 +101,20 @@ Four-level switches: request-level, instance-level (read_enabled/write_enabled o
   `fallback_cooldown_ms`, or disable with `adaptive_fallback=false`; for immediate rollback set
   `KVS3_TRANSPORT_MODE=http` and restart. The safety wait for uncertain GET/PUT outcomes still
   uses the full `transfer_timeout_ms + release_margin_ms` and is not shortened by fallback.
+- Temp durability / disposable KV: `write_policy.durability=temp` routes PUTs to
+  `write_policy.temp_bucket` when configured (otherwise main bucket), adds `kv-durability`
+  metadata and `write_durability_temp=1`; GET falls back to temp_bucket only on 404
+  `NoSuchKey` (never on NoSuchBucket/AccessDenied/5xx/timeout). kvcat expires Temp objects
+  after `temp_ttl_s` (default 300s, 0=off), purges Temp tombstones after `temp_grace_s`
+  (default 5s) from the object's physical bucket, and verify/reconcile use both buckets
+  (`reconcile` never deletes temp-bucket orphans). **Operational prerequisite:** create the
+  temp bucket in RustFS with single-replica/no-EC, no file-sync/replication and a short
+  lifecycle; KVS3 does not change server-side storage policy. If temp_bucket is misconfigured
+  or lacks that policy, disable immediately by setting `durability=durable` and `temp_bucket=null`
+  and redeploy (existing Temp objects still age out via TTL/GC; reconcile/verify continue to
+  select buckets by stored durability). Note: after a kvcat restart/WAL replay, an object's
+  `t_store` may be reset to load time by WAL replay semantics, so temp TTL may effectively start
+  at restart for WAL-replayed entries; monitor `kvs3_kvcat_gc_due_backlog`/`gc_purged_total`.
 - `KVS3_OFF_THREAD_POLLING` rollback: `KVS3_OFF_THREAD_POLLING=1|true|on` sets
   `RustFSKVTier.tolerates_off_thread_polling` for real vLLM measurement/off-thread polling
   (default off; other values off). If enabling it causes stalls/races, unset or set `0` in the

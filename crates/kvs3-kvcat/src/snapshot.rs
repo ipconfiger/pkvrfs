@@ -861,7 +861,7 @@ mod tests {
     use serde_json::json;
 
     use crate::config::Config;
-    use crate::state::ObjState;
+    use crate::state::{Durability, ObjState};
 
     fn cfg() -> Config {
         Config {
@@ -880,6 +880,7 @@ mod tests {
             parent: "-".into(),
             class: "auto".into(),
             xxh3: "ab".into(),
+            durability: String::new(),
         }
     }
 
@@ -1835,5 +1836,34 @@ mod tests {
         assert_eq!(ns.seq, 2);
         assert_eq!(ns.present_count(), 2);
         assert!(ns.objs.contains_key("k2"));
+    }
+
+    #[tokio::test]
+    async fn temp_durability_persists_and_survives_wal_replay() {
+        let store = Arc::new(MemoryStore::new());
+        let state = Arc::new(KvcatState::new(cfg(), Some(store.clone())));
+        let mut t1 = meta("k1");
+        t1.durability = "temp".into();
+        state.claim("ns1", "i", 60, &["k1".into()], 0);
+        state.publish("ns1", "i", &[t1], 100);
+        let errs = persist_all(&state, 200).await;
+        assert!(errs.is_empty(), "{errs:?}");
+        // WAL add carries the durability string and replays Temp after restart.
+        let mut t2 = meta("k2");
+        t2.xxh3 = "cd".into();
+        t2.durability = "temp".into();
+        state.publish("ns1", "i", &[t2], 300);
+        let errs = persist_incremental_all(&state, 400).await;
+        assert!(errs.is_empty(), "{errs:?}");
+        let loader = Arc::new(KvcatState::new(cfg(), Some(store.clone())));
+        assert_eq!(load_all_persisted_checked(&loader).await.unwrap(), 1);
+        {
+            let map = loader.namespaces.read().unwrap();
+            let ns = map.get("ns1").unwrap();
+            assert_eq!(ns.objs["k1"].durability, Durability::Temp);
+            assert_eq!(ns.objs["k2"].durability, Durability::Temp);
+            assert!(ns.temp_index.contains(&(100, "k1".to_string())));
+            assert!(ns.temp_index.iter().any(|(_, k)| k == "k2"));
+        }
     }
 }

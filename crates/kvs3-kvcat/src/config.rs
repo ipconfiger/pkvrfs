@@ -21,6 +21,24 @@ fn d_ew() -> f64 {
 fn d_grace() -> u64 {
     60
 }
+fn d_temp_ttl_s() -> u64 {
+    300
+}
+fn d_temp_grace_s() -> u64 {
+    5
+}
+
+fn deserialize_temp_bucket<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<String>::deserialize(deserializer)?;
+    Ok(raw
+        .as_deref()
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .map(str::to_string))
+}
 fn d_link() -> u64 {
     11_500_000_000
 }
@@ -103,6 +121,16 @@ pub struct Config {
     pub listen: String,
     pub s3_endpoint: String,
     pub s3_bucket: String,
+    /// Optional separate bucket for temp-durability objects. None/empty keeps
+    /// temp objects in s3_bucket (only TTL/grace behavior differs).
+    #[serde(default, deserialize_with = "deserialize_temp_bucket")]
+    pub temp_bucket: Option<String>,
+    /// Temp durability TTL in seconds (0 disables TTL expiry).
+    #[serde(default = "d_temp_ttl_s")]
+    pub temp_ttl_s: u64,
+    /// Purge grace in seconds for temp tombstones (0 purges immediately).
+    #[serde(default = "d_temp_grace_s")]
+    pub temp_grace_s: u64,
     pub kvcat_meta_bucket: String,
     pub usage_source: String,
     pub write_meter_source: String,
@@ -190,6 +218,9 @@ impl Default for Config {
             listen: d_listen(),
             s3_endpoint: String::new(),
             s3_bucket: String::new(),
+            temp_bucket: None,
+            temp_ttl_s: d_temp_ttl_s(),
+            temp_grace_s: d_temp_grace_s(),
             kvcat_meta_bucket: String::new(),
             usage_source: d_usage_source(),
             write_meter_source: d_write_meter_source(),
@@ -241,7 +272,15 @@ impl Default for Config {
 
 impl Config {
     pub fn from_toml_str(s: &str) -> Result<Self, String> {
-        toml::from_str(s).map_err(|e| e.to_string())
+        let mut cfg: Self = toml::from_str(s).map_err(|e| e.to_string())?;
+        // Empty/whitespace-only temp_bucket is treated as unset.
+        cfg.temp_bucket = cfg
+            .temp_bucket
+            .as_deref()
+            .map(str::trim)
+            .filter(|b| !b.is_empty())
+            .map(str::to_string);
+        Ok(cfg)
     }
 
     pub fn total_capacity_bytes(&self) -> u64 {
@@ -395,6 +434,9 @@ mod tests {
         let c = Config::default();
         assert_eq!(c.listen, "127.0.0.1:7070");
         assert_eq!(c.hw, 0.85);
+        assert!(c.temp_bucket.is_none());
+        assert_eq!(c.temp_ttl_s, 300);
+        assert_eq!(c.temp_grace_s, 5);
         assert_eq!(c.persist_interval_s, 30);
         assert_eq!(c.persist_full_interval_s, 300);
         assert_eq!(c.persist_interval_secs(), 30);
@@ -463,6 +505,9 @@ mod tests {
         assert_eq!(parsed.s3_max_idle_conns, 16);
         assert_eq!(parsed.persist_interval_s, 30);
         assert_eq!(parsed.persist_full_interval_s, 300);
+        assert!(parsed.temp_bucket.is_none());
+        assert_eq!(parsed.temp_ttl_s, 300);
+        assert_eq!(parsed.temp_grace_s, 5);
         let custom = Config::from_toml_str(
             "s3_endpoint=\"http://x\"\ns3_bucket=\"b\"\nkvcat_meta_bucket=\"m\"\ns3_timeout_ms=2500\ndelta_log_capacity=17\ns3_max_idle_conns=4\n",
         )
@@ -527,6 +572,18 @@ mod tests {
         assert!(gc.validate().is_ok());
         gc.gc_delete_batch_keys = 1000;
         assert!(gc.validate().is_ok());
+        let custom_temp = Config::from_toml_str(
+            "s3_endpoint=\"http://x\"\ns3_bucket=\"b\"\nkvcat_meta_bucket=\"m\"\ntemp_bucket=\" temp-b \"\ntemp_ttl_s=60\ntemp_grace_s=0\n",
+        )
+        .unwrap();
+        assert_eq!(custom_temp.temp_bucket.as_deref(), Some("temp-b"));
+        assert_eq!(custom_temp.temp_ttl_s, 60);
+        assert_eq!(custom_temp.temp_grace_s, 0);
+        let blank_temp = Config::from_toml_str(
+            "s3_endpoint=\"http://x\"\ns3_bucket=\"b\"\nkvcat_meta_bucket=\"m\"\ntemp_bucket=\"  \"\n",
+        )
+        .unwrap();
+        assert!(blank_temp.temp_bucket.is_none());
         let custom_gc = Config::from_toml_str(
             "s3_endpoint=\"http://x\"\ns3_bucket=\"b\"\nkvcat_meta_bucket=\"m\"\ngc_delete_concurrency=2\ngc_delete_batch_keys=1000\n",
         )

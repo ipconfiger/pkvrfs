@@ -820,6 +820,27 @@ impl EngineInner {
         mono_now_ms()
     }
 
+    /// Bucket selected for PUTs under the configured durability class.
+    pub(crate) fn put_bucket(&self) -> &str {
+        if self.cfg.write_policy.durability == "temp" {
+            if let Some(b) = self.cfg.write_policy.temp_bucket.as_deref() {
+                return b;
+            }
+        }
+        &self.cfg.bucket
+    }
+
+    /// Optional fallback bucket for GET misses on the main bucket. Only used
+    /// when configured and distinct from the main bucket.
+    pub(crate) fn get_temp_bucket(&self) -> Option<&str> {
+        let b = self.cfg.write_policy.temp_bucket.as_deref()?;
+        if b.is_empty() || b == self.cfg.bucket {
+            None
+        } else {
+            Some(b)
+        }
+    }
+
     pub(crate) fn current_ns_id(&self) -> String {
         // Always the namespace actually in use (also while fenced: the last
         // committed ns, never a placeholder) — R2-17.
@@ -1499,6 +1520,10 @@ impl EngineInner {
         map.insert(
             "write_budget_enforced".into(),
             self.metrics.write_budget_enforced.load(Ordering::Relaxed) as f64,
+        );
+        map.insert(
+            "write_durability_temp".into(),
+            self.metrics.write_durability_temp.load(Ordering::Relaxed) as f64,
         );
         map.insert("frontier_counts_len".into(), frontier_counts_len as f64);
         map.insert("pending_publishes_len".into(), pending_publishes_len as f64);
@@ -3511,6 +3536,7 @@ impl Engine {
         let fenced_cfg = cfg.namespace.weights_epoch.starts_with("fenced");
         let metrics = EngineMetrics::default();
         metrics.set_write_budget_enforced(cfg.write_policy.enforce_write_budget);
+        metrics.set_write_durability_temp(cfg.write_policy.durability == "temp");
         let inner = Arc::new(EngineInner {
             cfg: cfg.clone(),
             ns: RwLock::new(ns),
@@ -5687,6 +5713,7 @@ mod tests {
                 parent: "-".into(),
                 class: "auto".into(),
                 xxh3: "00".into(),
+                durability: String::new(),
             })
             .collect();
         inner.enqueue_publishes("ns-x", objs);
@@ -5836,6 +5863,7 @@ mod tests {
             parent: "-".into(),
             class: "auto".into(),
             xxh3: String::new(),
+            durability: String::new(),
         };
         let d = Delta {
             seq: 2,
@@ -8178,6 +8206,7 @@ mod tests {
             parent: "-".into(),
             class: "auto".into(),
             xxh3: "00".into(),
+            durability: String::new(),
         };
         let ns = inner.current_ns_id();
         inner.enqueue_publishes(&ns, vec![mk("k1", 8), mk("k1", 16)]);
@@ -8232,6 +8261,7 @@ mod tests {
             parent: "-".into(),
             class: "auto".into(),
             xxh3: "00".into(),
+            durability: String::new(),
         };
         let ns = "ns-b";
         let orig: Vec<(String, ObjMeta)> = (0..600)
@@ -8340,6 +8370,7 @@ mod tests {
             parent: "-".into(),
             class: "auto".into(),
             xxh3: "00".into(),
+            durability: String::new(),
         };
         inner.enqueue_publishes(&ns_now, vec![obj]);
         for _ in 0..5 {
@@ -8362,6 +8393,7 @@ mod tests {
             parent: "-".into(),
             class: "auto".into(),
             xxh3: "00".into(),
+            durability: String::new(),
         };
         let engine = make_engine();
         let inner = engine.inner.clone();
@@ -9300,5 +9332,310 @@ mod tests {
             .unwrap()
             .iter()
             .any(|r| r.method == "POST" && r.path.contains("uploads=")));
+    }
+
+    #[tokio::test]
+    async fn put_temp_durability_routes_http_to_temp_bucket_and_headers() {
+        let pattern = put_pattern();
+        let (s3_url, seen) = spawn_full_http_server(|req| {
+            if req.method == "PUT" {
+                FullResp::new(200)
+            } else {
+                FullResp::new(404).body(b"{}".to_vec())
+            }
+        })
+        .await;
+        let mut cfg = base_cfg();
+        cfg["write_policy"]["durability"] = json!("temp");
+        cfg["write_policy"]["temp_bucket"] = json!("kv-temp-bucket");
+        let mut buf = Vec::new();
+        let (_engine, inner) = setup_put_engine(cfg, s3_url, 1, &mut buf, None);
+        buf.copy_from_slice(&pattern);
+        attach_granted_kvcat(&inner, 1).await;
+        let keys = vec![offload_key(101)];
+        let kid = key_id_string(&keys[0]).unwrap();
+        let job = make_put_job(&inner, keys);
+        let comp = put::run_put_job(inner.clone(), job).await;
+        assert_eq!(comp.failures, vec![FAIL_OK]);
+        assert_eq!(comp.bytes, 8);
+        assert_eq!(
+            inner.metrics.write_durability_temp.load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(inner.stats_map().get("write_durability_temp"), Some(&1.0));
+        {
+            let ctrl = inner.control.lock().unwrap();
+            assert_eq!(ctrl.pending_publishes.len(), 1);
+            assert_eq!(ctrl.pending_publishes[0].1.key, kid);
+            assert_eq!(ctrl.pending_publishes[0].1.durability, "temp");
+        }
+        let recs = seen.lock().unwrap();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].method, "PUT");
+        assert!(recs[0].path.starts_with("/kv-temp-bucket/"));
+        assert!(recs[0].path.contains(&kid));
+        assert_eq!(
+            recs[0]
+                .headers
+                .get("x-amz-meta-kv-durability")
+                .map(String::as_str),
+            Some("temp")
+        );
+        assert_eq!(recs[0].body, pattern);
+    }
+
+    #[tokio::test]
+    async fn put_durable_default_stays_on_main_bucket_and_sends_header() {
+        let pattern = put_pattern();
+        let (s3_url, seen) = spawn_full_http_server(|req| {
+            if req.method == "PUT" {
+                FullResp::new(200)
+            } else {
+                FullResp::new(404).body(b"{}".to_vec())
+            }
+        })
+        .await;
+        let mut buf = Vec::new();
+        let (_engine, inner) = setup_put_engine(base_cfg(), s3_url, 1, &mut buf, None);
+        buf.copy_from_slice(&pattern);
+        attach_granted_kvcat(&inner, 1).await;
+        let job = make_put_job(&inner, vec![offload_key(102)]);
+        let comp = put::run_put_job(inner.clone(), job).await;
+        assert_eq!(comp.failures, vec![FAIL_OK]);
+        assert_eq!(
+            inner.metrics.write_durability_temp.load(Ordering::Relaxed),
+            0
+        );
+        assert_eq!(inner.stats_map().get("write_durability_temp"), Some(&0.0));
+        {
+            let ctrl = inner.control.lock().unwrap();
+            assert_eq!(ctrl.pending_publishes.len(), 1);
+            assert_eq!(ctrl.pending_publishes[0].1.durability, "durable");
+        }
+        let recs = seen.lock().unwrap();
+        assert_eq!(recs.len(), 1);
+        assert!(recs[0].path.starts_with("/kv-test-bucket/"));
+        assert_eq!(
+            recs[0]
+                .headers
+                .get("x-amz-meta-kv-durability")
+                .map(String::as_str),
+            Some("durable")
+        );
+    }
+
+    #[tokio::test]
+    async fn rdma_put_temp_durability_uses_temp_bucket_for_all_multipart_calls() {
+        let pattern = put_pattern();
+        let (url, seen, parts) = spawn_mpu_s3(200, MockPart::RdmaOk, MockComplete::Ok).await;
+        let mut cfg = cfg_with_rdma(1000, 100);
+        cfg["write_policy"]["durability"] = json!("temp");
+        cfg["write_policy"]["temp_bucket"] = json!("kv-temp-bucket");
+        let mut buf = Vec::new();
+        let (_engine, inner) = setup_put_engine(
+            cfg,
+            url,
+            1,
+            &mut buf,
+            Some(Arc::new(crate::rdma::SimulatedRdmaTransport::new())),
+        );
+        buf.copy_from_slice(&pattern);
+        attach_granted_kvcat(&inner, 1).await;
+        let keys = vec![offload_key(103)];
+        let kid = key_id_string(&keys[0]).unwrap();
+        let job = make_put_job(&inner, keys);
+        let comp = put::run_put_job(inner.clone(), job).await;
+        assert_eq!(comp.failures, vec![FAIL_OK]);
+        assert_eq!(inner.metrics.rdma_put_objects.load(Ordering::Relaxed), 1);
+        assert_eq!(parts.lock().unwrap().len(), 1);
+        {
+            let ctrl = inner.control.lock().unwrap();
+            assert_eq!(ctrl.pending_publishes.len(), 1);
+            assert_eq!(ctrl.pending_publishes[0].1.key, kid);
+            assert_eq!(ctrl.pending_publishes[0].1.durability, "temp");
+        }
+        let recs = seen.lock().unwrap();
+        assert_eq!(recs.len(), 3);
+        for rec in recs.iter() {
+            assert!(
+                rec.path.starts_with("/kv-temp-bucket/"),
+                "path {}",
+                rec.path
+            );
+        }
+        assert_eq!(
+            recs[0]
+                .headers
+                .get("x-amz-meta-kv-durability")
+                .map(String::as_str),
+            Some("temp")
+        );
+    }
+
+    #[tokio::test]
+    async fn get_main_404_falls_back_to_temp_bucket_and_verifies_headers() {
+        let body: Vec<u8> = (0..8).map(|i| 0x50u8 + i as u8).collect();
+        let engine = make_engine_v({
+            let mut cfg = base_cfg();
+            cfg["write_policy"]["temp_bucket"] = json!("kv-temp-bucket");
+            cfg
+        });
+        let inner = engine.inner.clone();
+        let k = offload_key(111);
+        let kid = key_id_string(&k).unwrap();
+        let ns_id = inner.current_ns_id();
+        let body_srv = body.clone();
+        let kid_srv = kid.clone();
+        let ns_srv = ns_id.clone();
+        let (url, seen) = spawn_full_http_server(move |req| {
+            if req.path.starts_with("/kv-test-bucket/") {
+                FullResp::new(404).body(b"<Error><Code>NoSuchKey</Code></Error>".to_vec())
+            } else if req.path.starts_with("/kv-temp-bucket/") {
+                let xxh = kvs3_common::xxh3::xxh3_hex(&body_srv);
+                FullResp::new(200)
+                    .header("x-amz-meta-kv-ns", ns_srv.clone())
+                    .header("x-amz-meta-kv-key", kid_srv.clone())
+                    .header("x-amz-meta-kv-parent", "-")
+                    .header("x-amz-meta-kv-xxh3", xxh)
+                    .body(body_srv.clone())
+            } else {
+                FullResp::new(500)
+            }
+        })
+        .await;
+        inner.ready.store(true, Ordering::SeqCst);
+        inner.control.lock().unwrap().s3 = Some(Arc::new(S3Store::new(
+            vec![url],
+            "kv-test-bucket",
+            "us-east-1",
+            s3_creds(),
+        )));
+        let mut buf = vec![0u8; 8];
+        let region = Arc::new(unsafe { SlotRegion::new(buf.as_mut_ptr(), 1, 8) });
+        *inner.slot_region.write().unwrap() = Some(region);
+        let job = make_get_job(&inner, vec![k]);
+        let comp = get::run_get_job(inner.clone(), job).await;
+        assert_eq!(comp.failures, vec![FAIL_OK]);
+        assert_eq!(comp.bytes, 8);
+        assert_eq!(&buf[..8], &body[..]);
+        let recs = seen.lock().unwrap();
+        assert_eq!(recs.len(), 2);
+        assert!(recs[0].path.starts_with("/kv-test-bucket/"));
+        assert!(recs[1].path.starts_with("/kv-temp-bucket/"));
+        assert_eq!(recs[0].method, "GET");
+        assert_eq!(recs[1].method, "GET");
+    }
+
+    #[tokio::test]
+    async fn get_temp_fallback_404_is_not_found_and_nosuchbucket_not_retried() {
+        // Both buckets return NoSuchKey -> FAIL_NOT_FOUND after two attempts.
+        let engine = make_engine_v({
+            let mut cfg = base_cfg();
+            cfg["write_policy"]["temp_bucket"] = json!("kv-temp-bucket");
+            cfg
+        });
+        let inner = engine.inner.clone();
+        let k = offload_key(112);
+        let (url, seen) = spawn_full_http_server(|_req| {
+            FullResp::new(404).body(b"<Error><Code>NoSuchKey</Code></Error>".to_vec())
+        })
+        .await;
+        inner.ready.store(true, Ordering::SeqCst);
+        inner.control.lock().unwrap().s3 = Some(Arc::new(S3Store::new(
+            vec![url],
+            "kv-test-bucket",
+            "us-east-1",
+            s3_creds(),
+        )));
+        let mut buf = vec![0u8; 8];
+        let region = Arc::new(unsafe { SlotRegion::new(buf.as_mut_ptr(), 1, 8) });
+        *inner.slot_region.write().unwrap() = Some(region);
+        let job = make_get_job(&inner, vec![k]);
+        let comp = get::run_get_job(inner.clone(), job).await;
+        assert_eq!(comp.failures, vec![FAIL_NOT_FOUND]);
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert_eq!(inner.control.lock().unwrap().report_buf.absent.len(), 1);
+
+        // NoSuchBucket on the main bucket is a config error and must not
+        // fall back to the temp bucket.
+        let engine2 = make_engine_v({
+            let mut cfg = base_cfg();
+            cfg["write_policy"]["temp_bucket"] = json!("kv-temp-bucket");
+            cfg
+        });
+        let inner2 = engine2.inner.clone();
+        let k2 = offload_key(113);
+        let (url2, seen2) = spawn_full_http_server(|_req| {
+            FullResp::new(404).body(b"<Error><Code>NoSuchBucket</Code></Error>".to_vec())
+        })
+        .await;
+        inner2.ready.store(true, Ordering::SeqCst);
+        inner2.control.lock().unwrap().s3 = Some(Arc::new(S3Store::new(
+            vec![url2],
+            "kv-test-bucket",
+            "us-east-1",
+            s3_creds(),
+        )));
+        let mut buf2 = vec![0u8; 8];
+        let region2 = Arc::new(unsafe { SlotRegion::new(buf2.as_mut_ptr(), 1, 8) });
+        *inner2.slot_region.write().unwrap() = Some(region2);
+        let job2 = make_get_job(&inner2, vec![k2]);
+        let comp2 = get::run_get_job(inner2.clone(), job2).await;
+        assert_eq!(comp2.failures, vec![FAIL_CONFIG]);
+        assert_eq!(seen2.lock().unwrap().len(), 1);
+        assert_eq!(inner2.metrics.config_error_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn get_temp_fallback_reuses_rdma_headers_and_declines_fall_back() {
+        let body: Vec<u8> = (0..8).map(|i| 0x30u8 + i as u8).collect();
+        let mut cfg = base_cfg();
+        cfg["write_policy"]["temp_bucket"] = json!("kv-temp-bucket");
+        cfg["rdma"] = json!({"mode": "get", "adaptive_fallback": false});
+        let engine = make_engine_v(cfg);
+        let inner = engine.inner.clone();
+        let k = offload_key(114);
+        let kid = key_id_string(&k).unwrap();
+        let ns_id = inner.current_ns_id();
+        let body_srv = body.clone();
+        let kid_srv = kid.clone();
+        let ns_srv = ns_id.clone();
+        let (url, seen) = spawn_full_http_server(move |req| {
+            if req.path.starts_with("/kv-test-bucket/") {
+                FullResp::new(404).body(b"<Error><Code>NoSuchKey</Code></Error>".to_vec())
+            } else {
+                let xxh = kvs3_common::xxh3::xxh3_hex(&body_srv);
+                FullResp::new(200)
+                    .header("x-amz-meta-kv-ns", ns_srv.clone())
+                    .header("x-amz-meta-kv-key", kid_srv.clone())
+                    .header("x-amz-meta-kv-parent", "-")
+                    .header("x-amz-meta-kv-xxh3", xxh)
+                    .body(body_srv.clone())
+            }
+        })
+        .await;
+        inner.ready.store(true, Ordering::SeqCst);
+        inner.control.lock().unwrap().s3 = Some(Arc::new(S3Store::new(
+            vec![url],
+            "kv-test-bucket",
+            "us-east-1",
+            s3_creds(),
+        )));
+        let mut buf = vec![0u8; 8];
+        let region = Arc::new(unsafe { SlotRegion::new(buf.as_mut_ptr(), 1, 8) });
+        *inner.slot_region.write().unwrap() = Some(region);
+        inner.set_rdma_transport(Arc::new(crate::rdma::SimulatedRdmaTransport::new()));
+        let job = make_get_job(&inner, vec![k]);
+        let comp = get::run_get_job(inner.clone(), job).await;
+        // The server serves ordinary HTTP (RDMA fallback), which the existing
+        // GET path accepts while counting the fallback.
+        assert_eq!(comp.failures, vec![FAIL_OK]);
+        assert_eq!(&buf[..8], &body[..]);
+        let recs = seen.lock().unwrap();
+        assert_eq!(recs.len(), 2);
+        for rec in recs.iter() {
+            assert!(rec.headers.contains_key("x-rustfs-nixl-buffer"));
+        }
+        assert_eq!(inner.metrics.rdma_fallbacks.load(Ordering::Relaxed), 1);
     }
 }

@@ -11,6 +11,7 @@ def test_new_engine_stats_metrics_are_gauges():
         "write_budget_denied",
         "write_budget_refunded_bytes",
         "write_budget_enforced",
+        "write_durability_temp",
         "presence_adds_len",
         "presence_removes_len",
         "dropped_publishes",

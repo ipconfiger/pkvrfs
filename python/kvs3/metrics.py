@@ -79,6 +79,7 @@ _METRIC_DEFS: tuple[MetricDef, ...] = (
     MetricDef("write_budget_denied", "gauge", (), "Writes skipped because write budget was insufficient"),
     MetricDef("write_budget_refunded_bytes", "gauge", (), "Write budget bytes refunded on job end or cancel"),
     MetricDef("write_budget_enforced", "gauge", (), "Write budget enforcement enabled flag"),
+    MetricDef("write_durability_temp", "gauge", (), "PUT durability class is temp flag"),
     MetricDef("presence_adds_len", "gauge", (), "Presence filter add delta entries"),
     MetricDef("presence_removes_len", "gauge", (), "Presence filter remove delta entries"),
     MetricDef("dropped_publishes", "gauge", (), "Publishes dropped due to staleness or full queue"),

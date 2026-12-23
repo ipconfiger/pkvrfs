@@ -137,6 +137,7 @@ async fn abort_best_effort(
 async fn try_rdma_put(
     inner: &Arc<EngineInner>,
     s3: &kvs3_common::s3::http1::S3Store,
+    bucket: &str,
     transport: &dyn crate::rdma::RdmaTransport,
     region: &crate::slots::SlotRegion,
     slot: i32,
@@ -145,7 +146,6 @@ async fn try_rdma_put(
     expected_len: usize,
     job_deadline: Instant,
 ) -> RdmaPutAction {
-    let bucket = &inner.cfg.bucket;
     let slot_addr = match region.slot_addr(slot) {
         Ok(a) => a,
         Err(_) => return RdmaPutAction::Fail(FAIL_LOCAL),
@@ -395,6 +395,8 @@ async fn upload_one(task: UploadTask) -> KeyResult {
     };
     let meta = &job.meta[idx];
     let xxh3 = xxh3_hex(body);
+    let bucket = inner.put_bucket().to_string();
+    let durability = inner.cfg.write_policy.durability.clone();
     let mut headers = BTreeMap::new();
     headers.insert("kv-fmt".to_string(), "1".to_string());
     headers.insert("kv-ns".to_string(), job.ns_id.clone());
@@ -405,6 +407,7 @@ async fn upload_one(task: UploadTask) -> KeyResult {
     headers.insert("kv-parent".to_string(), meta.parent.as_str().to_string());
     headers.insert("kv-writer".to_string(), inner.cfg.instance_id.clone());
     headers.insert("kv-class".to_string(), meta.class.as_str().to_string());
+    headers.insert("kv-durability".to_string(), durability.clone());
     if let Some(key) = mac_key.as_ref() {
         headers.insert(
             "kv-mac".to_string(),
@@ -472,6 +475,7 @@ async fn upload_one(task: UploadTask) -> KeyResult {
         let action = try_rdma_put(
             &inner,
             &current_s3,
+            &bucket,
             transport.as_ref(),
             &region,
             slot,
@@ -513,7 +517,7 @@ async fn upload_one(task: UploadTask) -> KeyResult {
                     .min(job_deadline.saturating_duration_since(now_i));
             let res = tokio::time::timeout_at(
                 call_deadline.into(),
-                current_s3.put(&inner.cfg.bucket, obj_key, body, &headers),
+                current_s3.put(&bucket, obj_key, body, &headers),
             )
             .await;
             last_elapsed = attempt_start.elapsed().as_secs_f64();
@@ -588,6 +592,7 @@ async fn upload_one(task: UploadTask) -> KeyResult {
                 parent: meta.parent.as_str().to_string(),
                 class: meta.class.as_str().to_string(),
                 xxh3,
+                durability,
             }),
         }
     } else {
@@ -596,10 +601,7 @@ async fn upload_one(task: UploadTask) -> KeyResult {
         } else if let Some(code) = forced_code {
             code
         } else if (400..500).contains(&last_status) && last_status != 408 && last_status != 429 {
-            inner.record_config_error(&format!(
-                "PUT status {last_status} for bucket {}",
-                inner.cfg.bucket
-            ));
+            inner.record_config_error(&format!("PUT status {last_status} for bucket {bucket}"));
             FAIL_CONFIG
         } else {
             FAIL_TRANSIENT

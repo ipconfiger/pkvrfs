@@ -549,6 +549,8 @@ def test_write_policy_budget_and_claim_mode(creds_file):
     cfg = TierConfig.parse(tier_cfg_dict(creds_file))
     assert cfg.write_policy.enforce_write_budget is True
     assert cfg.write_policy.claim_mode == "sync"
+    assert cfg.write_policy.durability == "durable"
+    assert cfg.write_policy.temp_bucket is None
     data = json.loads(cfg.to_json())
     assert data["write_policy"]["enforce_write_budget"] is True
     assert data["write_policy"]["claim_mode"] == "sync"
@@ -575,3 +577,43 @@ def test_write_policy_budget_and_claim_mode(creds_file):
         bad["write_policy"][key] = val
         with pytest.raises(ConfigError):
             TierConfig.parse(bad)
+
+
+def test_write_policy_durability_and_temp_bucket(creds_file):
+    cfg = TierConfig.parse(tier_cfg_dict(creds_file))
+    assert cfg.write_policy.durability == "durable"
+    assert cfg.write_policy.temp_bucket is None
+    data = json.loads(cfg.to_json())
+    assert data["write_policy"]["durability"] == "durable"
+    assert data["write_policy"]["temp_bucket"] is None
+    # Explicit temp durability and temp bucket round-trip.
+    cfg2 = TierConfig.parse(tier_cfg_dict(
+        creds_file,
+        write_policy={"durability": "temp", "temp_bucket": "  kv-temp  "},
+    ))
+    assert cfg2.write_policy.durability == "temp"
+    assert cfg2.write_policy.temp_bucket == "kv-temp"
+    data2 = json.loads(cfg2.to_json())
+    assert data2["write_policy"]["durability"] == "temp"
+    assert data2["write_policy"]["temp_bucket"] == "kv-temp"
+    # Explicit durable + null temp bucket also accepted.
+    cfg3 = TierConfig.parse(tier_cfg_dict(
+        creds_file,
+        write_policy={"durability": "durable", "temp_bucket": None},
+    ))
+    assert cfg3.write_policy.durability == "durable"
+    assert cfg3.write_policy.temp_bucket is None
+    # Invalid durability values (wrong type or not durable/temp).
+    for bad_dur in ("", "DURABLE", "temp ", "ephemeral", -1, 1, True, None):
+        bad = tier_cfg_dict(creds_file)
+        bad["write_policy"]["durability"] = bad_dur
+        with pytest.raises(ConfigError) as ei:
+            TierConfig.parse(bad)
+        assert "write_policy.durability" in str(ei.value)
+    # temp_bucket must be null or a non-empty string.
+    for bad_bucket in ("", "   ", 5, True, -1, []):
+        bad = tier_cfg_dict(creds_file)
+        bad["write_policy"]["temp_bucket"] = bad_bucket
+        with pytest.raises(ConfigError) as ei:
+            TierConfig.parse(bad)
+        assert "write_policy.temp_bucket" in str(ei.value)

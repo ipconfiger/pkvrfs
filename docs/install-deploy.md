@@ -180,9 +180,14 @@ grace_s = 60
 link_bytes_per_s = 11500000000
 persist_interval_s = 30        # 增量 WAL 间隔（秒）；写 kvcat-meta/<bucket>/<ns>/wal-latest.zst，RPO ~30s
 persist_full_interval_s = 300  # 全量 state+snapshot 间隔（秒）；写 state-latest.zst 并清 WAL；0 禁用周期全量（关闭仍全量）
+# 可选 temp durability 独立桶（一次性 KV；需在 RustFS 侧配置单副本/无 file-sync/短生命周期策略）
+# temp_bucket = "kv-temp-<model>"
+# temp_ttl_s = 300            # temp 对象 TTL（秒，0 禁用）
+# temp_grace_s = 5            # temp tombstone purge grace（秒，0 立即）
 ~~~
 
 kvcat 各字段、默认值及 systemd 环境文件见 docs/config-reference.md；kvcat.service 模板在 deploy/kvcat/kvcat.service。
+若启用 `temp` durability（`write_policy.durability="temp"`，可选 `write_policy.temp_bucket`）：在 RustFS 创建 temp 桶并显式配置单副本（无 EC）、关闭 file-sync/同步复制及短生命周期（bucket-init.sh / admin API 或 RustFS 配置）；IAM 账号需要该桶同样可 LIST/GET/PUT/Delete（沿用 `kv-*` 桶级策略时请把 temp 桶命名为 `kv-` 前缀）。kvcat.toml 设置相同 `temp_bucket`、`temp_ttl_s`、`temp_grace_s`。不配置 `temp_bucket` 时 temp 对象仍在主桶，仅 TTL/grace 生效；回滚为 `durability="durable"` + `temp_bucket=null`。
 
 ## 5. 部署拓扑 A：Tier-1 本地 mock 环境（开发/CI/功能验证）
 

@@ -49,6 +49,7 @@ fn parse_adopt_meta(ns: &str, object_key: &str, head: &GetObject) -> Option<ObjM
     let pos: u32 = hdr(head, "kv-pos")?.parse().ok()?;
     let parent = hdr(head, "kv-parent").unwrap_or("-").to_string();
     let class = hdr(head, "kv-class").unwrap_or("auto").to_string();
+    let durability = hdr(head, "kv-durability").unwrap_or("").to_string();
     Some(ObjMeta {
         key: expected_k,
         len,
@@ -56,6 +57,7 @@ fn parse_adopt_meta(ns: &str, object_key: &str, head: &GetObject) -> Option<ObjM
         parent,
         class,
         xxh3: xxh3.to_string(),
+        durability,
     })
 }
 
@@ -80,109 +82,135 @@ pub async fn reconcile_ns(
         .store
         .clone()
         .ok_or_else(|| "no object store".to_string())?;
-    let bucket = state.cfg.s3_bucket.clone();
+    let main_bucket = state.cfg.s3_bucket.clone();
     let prefix = format!("kv/{ns}/");
     let mut report = ReconcileReport::default();
-    let mut token: Option<String> = None;
     let mut invalid_keys: Vec<(String, String)> = Vec::new();
-    loop {
-        let res = state
-            .s3_timeout(store.list(&bucket, Some(&prefix), Some(1000), token.as_deref()))
-            .await
-            .map_err(|e| e.to_string())?;
-        if res.status != 200 {
-            return Err(format!("list status {}", res.status));
+    // Reconcile both the main bucket and (when configured and distinct) the
+    // temp bucket. Temp-bucket objects are only adopted into state; orphan
+    // isolation/deletion remains main-bucket only.
+    let mut buckets: Vec<(String, bool)> = vec![(main_bucket.clone(), false)];
+    if let Some(tb) = state.cfg.temp_bucket.as_deref() {
+        let tb = tb.trim();
+        if !tb.is_empty() && tb != main_bucket {
+            buckets.push((tb.to_string(), true));
         }
-        report.scanned += res.keys.len() as u64;
-        // Check all page entries for already-known keys under a single
-        // namespaces read lock instead of locking per entry.
-        let unknown: Vec<(String, String)> = {
-            let map = state.namespaces.read().unwrap();
-            let st = map.get(ns);
-            let mut unknown = Vec::new();
-            for entry in &res.keys {
-                let obj_key = &entry.key;
-                let k_id = key_id_from_object_key(obj_key).unwrap_or_else(|| obj_key.clone());
-                let already_known = st
-                    .and_then(|st| st.objs.get(&k_id))
-                    .map(|o| matches!(o.state, ObjState::Present | ObjState::Tomb { .. }))
-                    .unwrap_or(false);
-                if !already_known {
-                    unknown.push((k_id, obj_key.clone()));
-                }
+    }
+    for (bucket, is_temp_bucket) in buckets {
+        let mut token: Option<String> = None;
+        loop {
+            let res = state
+                .s3_timeout(store.list(&bucket, Some(&prefix), Some(1000), token.as_deref()))
+                .await
+                .map_err(|e| e.to_string())?;
+            if res.status != 200 {
+                return Err(format!("list status {}", res.status));
             }
-            unknown
-        };
-        if !unknown.is_empty() {
-            let ns_name = ns.to_string();
-            let results: Vec<(String, String, HeadOutcome)> = futures::stream::iter(unknown)
-                .map(|(k_id, obj_key)| {
-                    let store = store.clone();
-                    let bucket = bucket.clone();
-                    let ns_name = ns_name.clone();
-                    async move {
-                        let outcome = match state.s3_timeout(store.head(&bucket, &obj_key)).await {
-                            Err(e) => HeadOutcome::Error(e.to_string()),
-                            Ok(head) if head.status == 404 => HeadOutcome::Missing,
-                            Ok(head) if head.status != 200 => HeadOutcome::Transient,
-                            Ok(head) => match parse_adopt_meta(&ns_name, &obj_key, &head) {
-                                Some(meta) => HeadOutcome::Adopt(meta),
-                                None => HeadOutcome::Invalid,
-                            },
-                        };
-                        (k_id, obj_key, outcome)
+            report.scanned += res.keys.len() as u64;
+            // Check all page entries for already-known keys under a single
+            // namespaces read lock instead of locking per entry.
+            let unknown: Vec<(String, String)> = {
+                let map = state.namespaces.read().unwrap();
+                let st = map.get(ns);
+                let mut unknown = Vec::new();
+                for entry in &res.keys {
+                    let obj_key = &entry.key;
+                    let k_id = key_id_from_object_key(obj_key).unwrap_or_else(|| obj_key.clone());
+                    let already_known = st
+                        .and_then(|st| st.objs.get(&k_id))
+                        .map(|o| matches!(o.state, ObjState::Present | ObjState::Tomb { .. }))
+                        .unwrap_or(false);
+                    if !already_known {
+                        unknown.push((k_id, obj_key.clone()));
                     }
-                })
-                .buffer_unordered(HEAD_CONCURRENCY)
-                .collect()
-                .await;
-            let mut adopt_candidates: Vec<ObjMeta> = Vec::new();
-            let mut orphan_keys: Vec<String> = Vec::new();
-            for (k_id, obj_key, outcome) in results {
-                match outcome {
-                    HeadOutcome::Error(e) => return Err(e),
-                    HeadOutcome::Missing => invalid_keys.push((k_id, obj_key)),
-                    HeadOutcome::Transient => report.isolated += 1,
-                    HeadOutcome::Invalid => {
-                        orphan_keys.push(k_id.clone());
-                        invalid_keys.push((k_id, obj_key));
-                    }
-                    HeadOutcome::Adopt(meta) => adopt_candidates.push(meta),
                 }
-            }
-            if !adopt_candidates.is_empty() || !orphan_keys.is_empty() {
-                state.ensure_ns(ns);
-                let mut map = state.namespaces.write().unwrap();
-                if let Some(st) = map.get_mut(ns) {
-                    for meta in adopt_candidates {
-                        let active_claim = st
-                            .claims
-                            .get(&meta.key)
-                            .map(|c| c.exp_ms > now_ms)
-                            .unwrap_or(false);
-                        if active_claim {
-                            continue;
+                unknown
+            };
+            if !unknown.is_empty() {
+                let ns_name = ns.to_string();
+                let results: Vec<(String, String, HeadOutcome)> = futures::stream::iter(unknown)
+                    .map(|(k_id, obj_key)| {
+                        let store = store.clone();
+                        let bucket = bucket.clone();
+                        let ns_name = ns_name.clone();
+                        async move {
+                            let outcome =
+                                match state.s3_timeout(store.head(&bucket, &obj_key)).await {
+                                    Err(e) => HeadOutcome::Error(e.to_string()),
+                                    Ok(head) if head.status == 404 => HeadOutcome::Missing,
+                                    Ok(head) if head.status != 200 => HeadOutcome::Transient,
+                                    Ok(head) => match parse_adopt_meta(&ns_name, &obj_key, &head) {
+                                        Some(mut meta) => {
+                                            if is_temp_bucket {
+                                                meta.durability = "temp".into();
+                                            }
+                                            HeadOutcome::Adopt(meta)
+                                        }
+                                        None => HeadOutcome::Invalid,
+                                    },
+                                };
+                            (k_id, obj_key, outcome)
                         }
-                        if st.insert_present(&meta.key, &meta, now_ms, now_ms) {
-                            report.adopted += 1;
+                    })
+                    .buffer_unordered(HEAD_CONCURRENCY)
+                    .collect()
+                    .await;
+                let mut adopt_candidates: Vec<ObjMeta> = Vec::new();
+                let mut orphan_keys: Vec<String> = Vec::new();
+                for (k_id, obj_key, outcome) in results {
+                    match outcome {
+                        HeadOutcome::Error(e) => return Err(e),
+                        HeadOutcome::Missing => {
+                            if !is_temp_bucket {
+                                invalid_keys.push((k_id, obj_key));
+                            }
                         }
+                        HeadOutcome::Transient => report.isolated += 1,
+                        HeadOutcome::Invalid => {
+                            if is_temp_bucket {
+                                report.isolated += 1;
+                            } else {
+                                orphan_keys.push(k_id.clone());
+                                invalid_keys.push((k_id, obj_key));
+                            }
+                        }
+                        HeadOutcome::Adopt(meta) => adopt_candidates.push(meta),
                     }
-                    for k_id in orphan_keys {
-                        st.insert_orphan_tomb(&k_id, now_ms);
+                }
+                if !adopt_candidates.is_empty() || !orphan_keys.is_empty() {
+                    state.ensure_ns(ns);
+                    let mut map = state.namespaces.write().unwrap();
+                    if let Some(st) = map.get_mut(ns) {
+                        for meta in adopt_candidates {
+                            let active_claim = st
+                                .claims
+                                .get(&meta.key)
+                                .map(|c| c.exp_ms > now_ms)
+                                .unwrap_or(false);
+                            if active_claim {
+                                continue;
+                            }
+                            if st.insert_present(&meta.key, &meta, now_ms, now_ms) {
+                                report.adopted += 1;
+                            }
+                        }
+                        for k_id in orphan_keys {
+                            st.insert_orphan_tomb(&k_id, now_ms);
+                        }
                     }
                 }
             }
-        }
-        match res.next_token {
-            Some(t) => token = Some(t),
-            None => break,
+            match res.next_token {
+                Some(t) => token = Some(t),
+                None => break,
+            }
         }
     }
 
     for chunk in invalid_keys.chunks(1000) {
         let obj_keys: Vec<String> = chunk.iter().map(|(_, ok)| ok.clone()).collect();
         match state
-            .s3_timeout(store.delete_objects(&bucket, &obj_keys))
+            .s3_timeout(store.delete_objects(&main_bucket, &obj_keys))
             .await
         {
             Ok(r) if r.status == 200 => {
@@ -242,27 +270,36 @@ pub async fn discover_namespaces(state: &KvcatState) -> Vec<String> {
     let Some(store) = state.store.clone() else {
         return Vec::new();
     };
-    let bucket = state.cfg.s3_bucket.clone();
+    let main_bucket = state.cfg.s3_bucket.clone();
+    let mut buckets = vec![main_bucket.clone()];
+    if let Some(tb) = state.cfg.temp_bucket.as_deref() {
+        let tb = tb.trim();
+        if !tb.is_empty() && tb != main_bucket {
+            buckets.push(tb.to_string());
+        }
+    }
     let mut out: Vec<String> = Vec::new();
-    let mut token: Option<String> = None;
-    loop {
-        let res = match state
-            .s3_timeout(store.list(&bucket, Some("kv/"), Some(1000), token.as_deref()))
-            .await
-        {
-            Ok(r) if r.status == 200 => r,
-            _ => break,
-        };
-        for e in &res.keys {
-            if let Ok((ns, _, _)) = parse_object_key(&e.key) {
-                if !ns.is_empty() && !out.contains(&ns) {
-                    out.push(ns);
+    for bucket in buckets {
+        let mut token: Option<String> = None;
+        loop {
+            let res = match state
+                .s3_timeout(store.list(&bucket, Some("kv/"), Some(1000), token.as_deref()))
+                .await
+            {
+                Ok(r) if r.status == 200 => r,
+                _ => break,
+            };
+            for e in &res.keys {
+                if let Ok((ns, _, _)) = parse_object_key(&e.key) {
+                    if !ns.is_empty() && !out.contains(&ns) {
+                        out.push(ns);
+                    }
                 }
             }
-        }
-        match res.next_token {
-            Some(t) => token = Some(t),
-            None => break,
+            match res.next_token {
+                Some(t) => token = Some(t),
+                None => break,
+            }
         }
     }
     out.sort();
@@ -632,5 +669,110 @@ mod discovery_tests {
         assert_eq!(store.heads.load(std::sync::atomic::Ordering::SeqCst), 8);
         assert_eq!(state.namespaces.read().unwrap()["ns"].present_count(), 8);
         let _ = kids;
+    }
+}
+
+#[cfg(test)]
+mod durability_tests {
+    use super::*;
+    use kvs3_common::key::{key_id, object_key};
+    use kvs3_common::s3::memory::MemoryStore;
+    use std::sync::Arc;
+
+    use crate::config::Config;
+    use crate::state::Durability;
+
+    fn cfg() -> Config {
+        Config {
+            s3_endpoint: "http://127.0.0.1:9100".into(),
+            s3_bucket: "kv".into(),
+            temp_bucket: Some("kv-temp".into()),
+            kvcat_meta_bucket: "meta".into(),
+            ..Default::default()
+        }
+    }
+
+    fn valid_meta(ns: &str, k: &str, durab: Option<&str>) -> BTreeMap<String, String> {
+        let mut m = BTreeMap::new();
+        m.insert("kv-fmt".into(), "1".into());
+        m.insert("kv-ns".into(), ns.into());
+        m.insert("kv-key".into(), k.into());
+        m.insert("kv-len".into(), "4".into());
+        m.insert("kv-xxh3".into(), "abcd".into());
+        m.insert("kv-pos".into(), "128".into());
+        m.insert("kv-parent".into(), "-".into());
+        m.insert("kv-class".into(), "auto".into());
+        if let Some(d) = durab {
+            m.insert("kv-durability".into(), d.into());
+        }
+        m
+    }
+
+    #[tokio::test]
+    async fn reconcile_lists_main_and_temp_buckets_and_adopts_temp_objects() {
+        let store = Arc::new(MemoryStore::new());
+        let state = KvcatState::new(cfg(), Some(store.clone()));
+        let h1 = vec![31u8; 32];
+        let h2 = vec![32u8; 32];
+        let h3 = vec![33u8; 32];
+        let k1 = key_id(&h1, 0).unwrap();
+        let k2 = key_id(&h2, 0).unwrap();
+        let k3 = key_id(&h3, 0).unwrap();
+        let o1 = object_key("ns", &h1, 0).unwrap();
+        let o2 = object_key("ns", &h2, 0).unwrap();
+        let o3 = object_key("ns", &h3, 0).unwrap();
+        store.put_sync(
+            "kv",
+            &o1,
+            b"data".to_vec(),
+            valid_meta("ns", &k1, Some("durable")),
+        );
+        store.put_sync(
+            "kv-temp",
+            &o2,
+            b"data".to_vec(),
+            valid_meta("ns", &k2, Some("temp")),
+        );
+        // Invalid metadata in temp bucket: must not be deleted (main only).
+        store.put_sync(
+            "kv-temp",
+            &o3,
+            b"data".to_vec(),
+            valid_meta("other", &k3, Some("temp")),
+        );
+        let r = reconcile_ns(&state, "ns", 1000).await.unwrap();
+        assert_eq!(r.scanned, 3);
+        assert_eq!(r.adopted, 2);
+        assert_eq!(r.isolated, 1);
+        assert_eq!(r.deleted, 0);
+        assert!(store.get_sync("kv-temp", &o3).is_some());
+        {
+            let map = state.namespaces.read().unwrap();
+            let ns = map.get("ns").unwrap();
+            assert_eq!(ns.objs[&k1].durability, Durability::Durable);
+            assert_eq!(ns.objs[&k2].durability, Durability::Temp);
+            assert!(!ns.objs.contains_key(&k3));
+            assert!(ns.temp_index.contains(&(1000, k2.clone())));
+        }
+        let r2 = reconcile_ns(&state, "ns", 2000).await.unwrap();
+        assert_eq!(r2.scanned, 3);
+        assert_eq!(r2.adopted, 0);
+        assert_eq!(r2.deleted, 0);
+    }
+
+    #[tokio::test]
+    async fn discover_namespaces_includes_temp_bucket() {
+        let store = Arc::new(MemoryStore::new());
+        let state = KvcatState::new(cfg(), Some(store.clone()));
+        let h = vec![41u8; 32];
+        let k = key_id(&h, 0).unwrap();
+        let obj = object_key("temp-only-ns", &h, 0).unwrap();
+        store.put_sync(
+            "kv-temp",
+            &obj,
+            b"data".to_vec(),
+            valid_meta("temp-only-ns", &k, Some("temp")),
+        );
+        assert_eq!(discover_namespaces(&state).await, vec!["temp-only-ns"]);
     }
 }
