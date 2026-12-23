@@ -241,6 +241,16 @@ impl Budget {
         self.refill_write(now_ms);
         self.write_tokens > -self.write_overdraft
     }
+
+    /// Return reserved write tokens that were not consumed by a job. Refills
+    /// first so returned tokens never exceed the bucket capacity.
+    pub fn refund_write(&mut self, bytes: u64, now_ms: u64) {
+        if bytes == 0 {
+            return;
+        }
+        self.refill_write(now_ms);
+        self.write_tokens = (self.write_tokens + bytes as f64).min(self.write_capacity);
+    }
 }
 
 #[cfg(test)]
@@ -381,6 +391,28 @@ mod tests {
         // A positive server grant is used verbatim.
         b.on_heartbeat_ok_with_link(900.0, 10_000.0, 2, 100.0, true, 2000);
         assert_eq!(b.b_share(), 900.0);
+    }
+
+    #[test]
+    fn refund_write_refills_caps_and_never_leaks() {
+        let mut b = Budget::new(&cfg(), 0);
+        // Capacity/overdraft is 4000, tokens start at capacity.
+        assert!(b.try_take_write(3000, 0));
+        assert!((b.available_write(0) - 1000.0).abs() < 1e-6);
+        // Refund without elapsed time restores the exact amount.
+        b.refund_write(2000, 0);
+        assert!((b.available_write(0) - 3000.0).abs() < 1e-6);
+        // Refund never exceeds capacity.
+        b.refund_write(10_000, 0);
+        assert!((b.available_write(0) - 4000.0).abs() < 1e-6);
+        // Refill happens before the refund is clamped to capacity.
+        assert!(b.try_take_write(2000, 0));
+        b.refund_write(3000, 1000);
+        // After 1s at 1000 B/s: 0 - ... tokens = (2000 + 1000 + 3000).min(4000)=4000.
+        assert!((b.available_write(1000) - 4000.0).abs() < 1e-6);
+        // Zero refund is a no-op.
+        b.refund_write(0, 5000);
+        assert!((b.write_tokens - 4000.0).abs() < 1e-6);
     }
 
     #[test]

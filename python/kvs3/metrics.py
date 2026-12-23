@@ -72,6 +72,14 @@ def build_metric_definitions() -> list[MetricDef]:
         MetricDef("rdma_put_uncertain", "gauge", (), "Uncertain RDMA PUT outcomes"),
         MetricDef("report_buf_access_len", "gauge", (), "Buffered access reports awaiting next report"),
         MetricDef("report_access_dropped", "gauge", (), "Access reports dropped due to buffer overflow"),
+        MetricDef("write_budget_denied", "gauge", (), "Writes skipped because write budget was insufficient"),
+        MetricDef("write_budget_refunded_bytes", "gauge", (), "Write budget bytes refunded on job end or cancel"),
+        MetricDef("write_budget_enforced", "gauge", (), "Write budget enforcement enabled flag"),
+        MetricDef("presence_adds_len", "gauge", (), "Presence filter add delta entries"),
+        MetricDef("presence_removes_len", "gauge", (), "Presence filter remove delta entries"),
+        MetricDef("dropped_publishes", "gauge", (), "Publishes dropped due to staleness or full queue"),
+        MetricDef("dropped_publishes_stale_ns", "gauge", (), "Publishes dropped because namespace became stale"),
+        MetricDef("dropped_publishes_queue_full", "gauge", (), "Publishes dropped because publish queue was full"),
     ]
 
 

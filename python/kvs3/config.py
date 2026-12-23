@@ -39,6 +39,7 @@ _WRITE_KEYS = {
     "admission", "min_store_prompt_tokens", "frontier_window_tokens",
     "session_decode_blocks", "prefix_closed", "static_rate_bytes_s",
     "max_pending_bytes", "allow_unclaimed_writes",
+    "enforce_write_budget", "claim_mode",
 }
 _RDMA_KEYS = {
     "enabled", "put_enabled", "mode", "agent_name", "transfer_timeout_ms",
@@ -211,6 +212,8 @@ class WritePolicyConfig:
     static_rate_bytes_s: int = 125000000
     max_pending_bytes: int = 8589934592
     allow_unclaimed_writes: bool = False
+    enforce_write_budget: bool = True
+    claim_mode: str = "sync"
 
 
 @dataclass
@@ -344,6 +347,8 @@ class TierConfig:
                 "static_rate_bytes_s": self.write_policy.static_rate_bytes_s,
                 "max_pending_bytes": self.write_policy.max_pending_bytes,
                 "allow_unclaimed_writes": self.write_policy.allow_unclaimed_writes,
+                "enforce_write_budget": self.write_policy.enforce_write_budget,
+                "claim_mode": self.write_policy.claim_mode,
             },
             "mac_key_file": self.mac_key_file,
             "rdma": {
@@ -527,6 +532,9 @@ class TierConfig:
         admission = wp_raw.get("admission", "second_hit")
         if admission not in ("second_hit", "always"):
             _fail("write_policy.admission", "must be second_hit or always", admission)
+        claim_mode = wp_raw.get("claim_mode", "sync")
+        if not isinstance(claim_mode, str) or claim_mode not in ("sync", "advisory"):
+            _fail("write_policy.claim_mode", "must be sync or advisory", claim_mode)
         write_policy = WritePolicyConfig(
             admission=admission,
             min_store_prompt_tokens=_get_int(wp_raw, "min_store_prompt_tokens", 2048, 0, None, "write_policy"),
@@ -536,6 +544,8 @@ class TierConfig:
             static_rate_bytes_s=_get_int(wp_raw, "static_rate_bytes_s", 125000000, 1, None, "write_policy"),
             max_pending_bytes=_get_int(wp_raw, "max_pending_bytes", 8589934592, 0, None, "write_policy"),
             allow_unclaimed_writes=_get_bool(wp_raw, "allow_unclaimed_writes", False, "write_policy"),
+            enforce_write_budget=_get_bool(wp_raw, "enforce_write_budget", True, "write_policy"),
+            claim_mode=claim_mode,
         )
 
         # rdma (optional; disabled by default so existing configs keep HTTP)

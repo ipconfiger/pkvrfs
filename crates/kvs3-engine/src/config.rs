@@ -54,7 +54,15 @@ impl Default for BreakerCfg {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+fn default_true() -> bool {
+    true
+}
+
+fn default_claim_mode() -> String {
+    "sync".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WritePolicyCfg {
     pub admission: String,
@@ -69,6 +77,31 @@ pub struct WritePolicyCfg {
     /// Write burst bucket capacity / allowed overdraft. 0 selects
     /// max(static_rate * 4, 4 GiB).
     pub write_burst_bytes: u64,
+    /// Enforce the token-bucket write budget on PUT jobs (default true).
+    #[serde(default = "default_true")]
+    pub enforce_write_budget: bool,
+    /// PUT claim strategy: "sync" (default, claim before upload) or
+    /// "advisory" (claim concurrently with upload, reconcile afterwards).
+    #[serde(default = "default_claim_mode")]
+    pub claim_mode: String,
+}
+
+impl Default for WritePolicyCfg {
+    fn default() -> Self {
+        Self {
+            admission: String::new(),
+            min_store_prompt_tokens: 0,
+            frontier_window_tokens: 0,
+            session_decode_blocks: false,
+            prefix_closed: false,
+            static_rate_bytes_s: 0,
+            max_pending_bytes: 0,
+            allow_unclaimed_writes: false,
+            write_burst_bytes: 0,
+            enforce_write_budget: true,
+            claim_mode: default_claim_mode(),
+        }
+    }
 }
 
 /// Effective transport mode for GET/PUT RDMA use. `mode` in the config (or
@@ -234,6 +267,14 @@ impl EngineConfig {
         if cfg.write_policy.static_rate_bytes_s == 0 {
             cfg.write_policy.static_rate_bytes_s = 125_000_000;
         }
+        match cfg.write_policy.claim_mode.as_str() {
+            "sync" | "advisory" => {}
+            other => {
+                return Err(format!(
+                    "write_policy.claim_mode must be \"sync\" or \"advisory\" (got \"{other}\")"
+                ));
+            }
+        }
         // max_pending_bytes == 0 means "unlimited" (Python and engine agree;
         // R2-15). Keep 0 unchanged.
         if cfg.row_bytes == 0 {
@@ -392,6 +433,11 @@ mod tests {
         assert_eq!(cfg.io.fleet_size, 1);
         assert_eq!(cfg.write_policy.static_rate_bytes_s, 125_000_000);
         assert_eq!(cfg.write_policy.max_pending_bytes, 0);
+        assert!(cfg.write_policy.enforce_write_budget);
+        assert_eq!(cfg.write_policy.claim_mode, "sync");
+        let def_wp = WritePolicyCfg::default();
+        assert!(def_wp.enforce_write_budget);
+        assert_eq!(def_wp.claim_mode, "sync");
         assert_eq!(cfg.row_bytes, 4096);
         assert_eq!(cfg.tp_size, 1);
         assert_eq!(cfg.region, "us-east-1");
@@ -518,6 +564,32 @@ mod tests {
         assert_eq!(cfg2.region, "eu-west-1");
         assert_eq!(cfg2.startup_probe, "fail");
         assert_eq!(BreakerCfg::default().open_s, 30.0);
+        // Write budget/claim mode parsing: explicit values and validation.
+        let cfg_wp = EngineConfig::parse(
+            r#"{"endpoints":["http://127.0.0.1:9100"],"bucket":"b1","write_policy":{"enforce_write_budget":false,"claim_mode":"advisory"}}"#,
+            64,
+        )
+        .unwrap();
+        assert!(!cfg_wp.write_policy.enforce_write_budget);
+        assert_eq!(cfg_wp.write_policy.claim_mode, "advisory");
+        let cfg_wp_sync = EngineConfig::parse(
+            r#"{"endpoints":["http://127.0.0.1:9100"],"bucket":"b1","write_policy":{"enforce_write_budget":true,"claim_mode":"sync"}}"#,
+            64,
+        )
+        .unwrap();
+        assert!(cfg_wp_sync.write_policy.enforce_write_budget);
+        assert_eq!(cfg_wp_sync.write_policy.claim_mode, "sync");
+        for bad_mode in ["bogus", "", "SYNC", "advisory "] {
+            let v = json!({
+                "endpoints": ["http://127.0.0.1:9100"],
+                "bucket": "b1",
+                "write_policy": {"claim_mode": bad_mode},
+            });
+            let err = EngineConfig::parse(&v.to_string(), 64)
+                .expect_err("invalid claim_mode must fail")
+                .to_string();
+            assert!(err.contains("claim_mode"), "{err}");
+        }
     }
 
     #[test]

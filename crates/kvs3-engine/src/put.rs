@@ -27,6 +27,44 @@ impl Drop for WriteBytesGuard {
     }
 }
 
+/// Job-level write token reservation guard. On drop, tokens reserved for keys
+/// that were not successfully written are refunded exactly once (Drop-safe for
+/// early returns, cancellations and panics). When budget enforcement is off no
+/// guard is created at all.
+struct WriteBudgetGuard {
+    inner: Arc<EngineInner>,
+    reserved: u64,
+    consumed: u64,
+}
+
+impl WriteBudgetGuard {
+    fn new(inner: Arc<EngineInner>, reserved: u64) -> Self {
+        Self {
+            inner,
+            reserved,
+            consumed: 0,
+        }
+    }
+
+    fn settle(&mut self, consumed_bytes: u64) {
+        self.consumed = consumed_bytes.min(self.reserved);
+    }
+}
+
+impl Drop for WriteBudgetGuard {
+    fn drop(&mut self) {
+        let refund = self.reserved.saturating_sub(self.consumed);
+        if refund == 0 {
+            return;
+        }
+        {
+            let mut b = self.inner.budget.lock().unwrap();
+            b.refund_write(refund, mono_now_ms());
+        }
+        self.inner.metrics.add_write_budget_refunded(refund);
+    }
+}
+
 fn remove_pending(inner: &Arc<EngineInner>, keys: &[Vec<u8>]) {
     let mut p = inner.presence.write().unwrap();
     for key in keys {
@@ -569,6 +607,103 @@ async fn upload_one(task: UploadTask) -> KeyResult {
     }
 }
 
+struct UploadPhase {
+    /// True when the S3 upload loop actually ran (slot region and S3 available).
+    ran: bool,
+    publish_slots: Vec<Option<ObjMeta>>,
+    success_indices: Vec<usize>,
+}
+
+/// Execute the S3 uploads for the selected key indices. Shared by sync and
+/// advisory claim modes; updates outcomes/ok for every attempted/failed key.
+async fn perform_uploads(
+    inner: &Arc<EngineInner>,
+    job: &Arc<PutJob>,
+    kids: &[Option<String>],
+    upload_indices: &[usize],
+    outcomes: &mut [u8],
+    ok: &mut [bool],
+) -> UploadPhase {
+    let n = outcomes.len();
+    let mut phase = UploadPhase {
+        ran: false,
+        publish_slots: vec![None; n],
+        success_indices: Vec::new(),
+    };
+    if upload_indices.is_empty() {
+        return phase;
+    }
+    let region = inner.slot_region.read().unwrap().clone();
+    let Some(region) = region else {
+        for &i in upload_indices {
+            outcomes[i] = FAIL_LOCAL;
+        }
+        return phase;
+    };
+    let s3 = match get_s3(inner) {
+        Ok(s) => s,
+        Err(e) => {
+            for &i in upload_indices {
+                inner.record_config_error(&format!("PUT s3 unavailable: {e}"));
+                outcomes[i] = FAIL_CONFIG;
+            }
+            return phase;
+        }
+    };
+    phase.ran = true;
+    // Hoist invariants out of the per-key loop: MAC key derivation and slot
+    // region are shared for the whole job.
+    let mac_key = inner
+        .control
+        .lock()
+        .unwrap()
+        .mac_key
+        .as_deref()
+        .map(kv_mac_key_from_secret);
+    let window = upload_indices
+        .len()
+        .min(inner.cfg.io.max_inflight_puts.max(2));
+    let mut futs: FuturesUnordered<_> = FuturesUnordered::new();
+    let mut next = 0usize;
+    let total = upload_indices.len();
+    let make_task = |idx: usize| UploadTask {
+        inner: inner.clone(),
+        job: job.clone(),
+        region: region.clone(),
+        s3: s3.clone(),
+        mac_key,
+        key_id_final: if job.meta[idx].key.is_empty() {
+            kids[idx].clone().unwrap_or_default()
+        } else {
+            job.meta[idx].key.as_str().to_string()
+        },
+        idx,
+        slot: job.slots.get(idx).copied().unwrap_or(-1),
+    };
+    while next < total && futs.len() < window {
+        let idx = upload_indices[next];
+        next += 1;
+        futs.push(upload_one(make_task(idx)));
+    }
+    while let Some(res) = futs.next().await {
+        let idx = res.idx;
+        outcomes[idx] = res.code;
+        ok[idx] = res.success;
+        if res.success {
+            if let Some(p) = res.publish {
+                phase.publish_slots[idx] = Some(p);
+            }
+            phase.success_indices.push(idx);
+        }
+        if next < total && futs.len() < window {
+            let idx = upload_indices[next];
+            next += 1;
+            futs.push(upload_one(make_task(idx)));
+        }
+    }
+    phase
+}
+
 pub(crate) async fn run_put_job(inner: Arc<EngineInner>, job: PutJob) -> CompletionData {
     let job = Arc::new(job);
     let n = job.keys.len();
@@ -632,6 +767,215 @@ pub(crate) async fn run_put_job(inner: Arc<EngineInner>, job: PutJob) -> Complet
             release_token: 0,
         };
 
+        return comp;
+    }
+
+    // W1: enforce the writer token budget before claiming or uploading when
+    // enabled. A denied job skips (FAIL_SKIPPED; invalid keys stay FAIL_LOCAL)
+    // without touching the write breaker. The guard refunds every reserved
+    // token not consumed by successfully written objects on any exit path.
+    let mut budget_guard: Option<WriteBudgetGuard> = None;
+    if inner.cfg.write_policy.enforce_write_budget {
+        if !inner.try_take_write_bytes(job_bytes) {
+            let mut out = vec![FAIL_SKIPPED; n];
+            for (i, kid) in kids.iter().enumerate() {
+                if kid.is_none() {
+                    out[i] = FAIL_LOCAL;
+                }
+            }
+            inner.metrics.inc_write_budget_denied();
+            remove_pending(&inner, &job.keys);
+            drop(write_guard.take());
+            let comp = CompletionData {
+                job_id: job.job_id,
+                ok: vec![false; n],
+                failures: out,
+                bytes: 0,
+                seconds: start.elapsed().as_secs_f64(),
+                finished_at: mono_finished_at(),
+                release_token: 0,
+            };
+            return comp;
+        }
+        budget_guard = Some(WriteBudgetGuard::new(inner.clone(), job_bytes));
+    }
+
+    // W3: advisory claim mode starts the claim RPC (if kvcat is available)
+    // concurrently with the upload path and reconciles afterwards.
+    if inner.cfg.write_policy.claim_mode == "advisory" {
+        let claim_task = get_kvcat(&inner).ok().map(|kvcat| {
+            let ns = ns_id.clone();
+            let owner = inner.cfg.instance_id.clone();
+            let keys = key_ids.clone();
+            let deadline = job_deadline;
+            tokio::spawn(async move {
+                let claim_wait = deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(1000));
+                if claim_wait.is_zero() {
+                    return None;
+                }
+                match tokio::time::timeout(claim_wait, kvcat.claim(&ns, &owner, claim_ttl_s, &keys))
+                    .await
+                {
+                    Ok(Ok(res)) if res.len() == keys.len() => Some(res),
+                    _ => None,
+                }
+            })
+        });
+
+        // Candidate selection uses local presence dedup (allow_unclaimed
+        // semantics) so uploads can start without waiting for the claim RPC.
+        let mut upload_indices: Vec<usize> = Vec::new();
+        for i in 0..n {
+            if kids[i].is_none() {
+                outcomes[i] = FAIL_LOCAL;
+                continue;
+            }
+            let present = inner
+                .presence
+                .read()
+                .unwrap()
+                .maybe_present_raw(&job.keys[i], mono_now_ms());
+            if present {
+                outcomes[i] = FAIL_OK;
+                ok[i] = true;
+                continue;
+            }
+            upload_indices.push(i);
+        }
+        let phase =
+            perform_uploads(&inner, &job, &kids, &upload_indices, &mut outcomes, &mut ok).await;
+        let claimed_res: Option<Vec<ClaimStatus>> = match claim_task {
+            Some(handle) => handle.await.ok().flatten(),
+            None => None,
+        };
+        let mut uploaded_success = vec![false; n];
+        for &i in &phase.success_indices {
+            uploaded_success[i] = true;
+        }
+        let mut final_publish: Vec<ObjMeta> = Vec::new();
+        let mut final_success_indices: Vec<usize> = Vec::new();
+        let release_keys: Vec<String>;
+        match claimed_res {
+            None => {
+                if inner.cfg.write_policy.allow_unclaimed_writes {
+                    // No claim: keep local-dedup upload and publish results.
+                    for &i in &phase.success_indices {
+                        final_success_indices.push(i);
+                        if let Some(p) = phase.publish_slots[i].clone() {
+                            final_publish.push(p);
+                        }
+                    }
+                    release_keys = Vec::new();
+                } else {
+                    // Claim unavailable/failed: abort the job. Discard uploaded
+                    // results (no publish/own_writes/bytes) and release every
+                    // valid key id as a best-effort R2-08 safeguard.
+                    for i in 0..n {
+                        if kids[i].is_none() {
+                            outcomes[i] = FAIL_LOCAL;
+                        } else {
+                            outcomes[i] = FAIL_SKIPPED;
+                        }
+                        ok[i] = false;
+                    }
+                    final_publish.clear();
+                    final_success_indices.clear();
+                    release_keys = key_ids.clone();
+                }
+            }
+            Some(res) => {
+                let mut claimed_by_idx: Vec<Option<ClaimStatus>> = vec![None; n];
+                for (pos, &i) in valid_indices.iter().enumerate() {
+                    claimed_by_idx[i] = Some(res[pos]);
+                }
+                let mut releases: Vec<String> = Vec::new();
+                for i in 0..n {
+                    if kids[i].is_none() {
+                        outcomes[i] = FAIL_LOCAL;
+                        ok[i] = false;
+                        continue;
+                    }
+                    let meta = &job.meta[i];
+                    let key_id_final = if meta.key.is_empty() {
+                        kids[i].clone().unwrap_or_default()
+                    } else {
+                        meta.key.as_str().to_string()
+                    };
+                    match claimed_by_idx[i] {
+                        Some(ClaimStatus::Granted) => {
+                            if uploaded_success[i] {
+                                outcomes[i] = FAIL_OK;
+                                ok[i] = true;
+                                final_success_indices.push(i);
+                                if let Some(p) = phase.publish_slots[i].clone() {
+                                    final_publish.push(p);
+                                }
+                            } else {
+                                // Granted but not successfully written (local
+                                // skip or upload failure): release the claim.
+                                releases.push(key_id_final);
+                            }
+                        }
+                        Some(ClaimStatus::Exists) => {
+                            outcomes[i] = FAIL_OK;
+                            ok[i] = true;
+                        }
+                        Some(ClaimStatus::Busy)
+                        | Some(ClaimStatus::Tombstoned)
+                        | Some(ClaimStatus::Unknown)
+                        | None => {
+                            outcomes[i] = FAIL_SKIPPED;
+                            ok[i] = false;
+                        }
+                    }
+                }
+                release_keys = releases;
+            }
+        }
+        let written_count = final_success_indices.len() as u64;
+        let bytes = written_count * inner.row_bytes as u64;
+        {
+            let mut p = inner.presence.write().unwrap();
+            for idx in &final_success_indices {
+                p.add_own_write_raw(&job.keys[*idx]);
+            }
+            for key in &job.keys {
+                p.remove_pending_write_raw(key);
+            }
+        }
+        let comp = CompletionData {
+            job_id: job.job_id,
+            ok,
+            failures: outcomes,
+            bytes,
+            seconds: start.elapsed().as_secs_f64(),
+            finished_at: mono_finished_at(),
+            release_token: 0,
+        };
+        drop(write_guard.take());
+        if let Some(g) = budget_guard.as_mut() {
+            g.settle(bytes);
+        }
+        if !final_publish.is_empty() {
+            let ns_now = inner.current_ns_id();
+            if ns_now != ns_id {
+                eprintln!(
+                    "kvs3-engine: dropping {} publish(es) from stale epoch ns",
+                    final_publish.len()
+                );
+                inner
+                    .metrics
+                    .dropped_publish_stale_ns(final_publish.len() as u64);
+            } else {
+                inner.enqueue_publishes(&ns_id, final_publish);
+            }
+        }
+        if !release_keys.is_empty() {
+            inner.enqueue_releases(&ns_id, release_keys);
+            inner.notify_publish.notify_one();
+        }
         return comp;
     }
 
@@ -747,143 +1091,62 @@ pub(crate) async fn run_put_job(inner: Arc<EngineInner>, job: PutJob) -> Complet
         upload_indices.push(i);
     }
 
-    if !upload_indices.is_empty() {
-        let region = inner.slot_region.read().unwrap().clone();
-        if region.is_none() {
-            for &i in &upload_indices {
-                outcomes[i] = FAIL_LOCAL;
-            }
-            upload_indices.clear();
+    let phase = perform_uploads(&inner, &job, &kids, &upload_indices, &mut outcomes, &mut ok).await;
+    if phase.ran {
+        let mut publish_slots = phase.publish_slots;
+        let success_indices = phase.success_indices;
+        for idx in &success_indices {
+            release_ids[*idx] = None;
         }
-        let s3 = if upload_indices.is_empty() {
-            None
-        } else {
-            match get_s3(&inner) {
-                Ok(s) => Some(s),
-                Err(e) => {
-                    for &i in &upload_indices {
-                        inner.record_config_error(&format!("PUT s3 unavailable: {e}"));
-                        outcomes[i] = FAIL_CONFIG;
-                    }
-                    None
-                }
+        let published: Vec<ObjMeta> = publish_slots.drain(..).flatten().collect();
+        // Batch one presence write lock for own-write insertion and
+        // pending-write cleanup before completing the job.
+        {
+            let mut p = inner.presence.write().unwrap();
+            for idx in &success_indices {
+                p.add_own_write_raw(&job.keys[*idx]);
             }
+            for key in &job.keys {
+                p.remove_pending_write_raw(key);
+            }
+        }
+        let written_count = success_indices.len() as u64;
+        let bytes = written_count * inner.row_bytes as u64;
+        let release_keys: Vec<String> = release_ids.into_iter().flatten().collect();
+        let comp = CompletionData {
+            job_id: job.job_id,
+            ok,
+            failures: outcomes,
+            bytes,
+            seconds: start.elapsed().as_secs_f64(),
+            finished_at: mono_finished_at(),
+            release_token: 0,
         };
-        if let Some(s3) = s3 {
-            if let Some(region) = region {
-                if !upload_indices.is_empty() {
-                    // Hoist invariants out of the per-key loop: MAC key derivation
-                    // and slot region are shared for the whole job.
-                    let mac_key = inner
-                        .control
-                        .lock()
-                        .unwrap()
-                        .mac_key
-                        .as_deref()
-                        .map(kv_mac_key_from_secret);
-                    let window = upload_indices
-                        .len()
-                        .min(inner.cfg.io.max_inflight_puts.max(2));
-                    let mut futs: FuturesUnordered<_> = FuturesUnordered::new();
-                    let mut next = 0usize;
-                    let total = upload_indices.len();
-                    while next < total && futs.len() < window {
-                        let idx = upload_indices[next];
-                        next += 1;
-                        let task = UploadTask {
-                            inner: inner.clone(),
-                            job: job.clone(),
-                            region: region.clone(),
-                            s3: s3.clone(),
-                            mac_key,
-                            key_id_final: if job.meta[idx].key.is_empty() {
-                                kids[idx].clone().unwrap_or_default()
-                            } else {
-                                job.meta[idx].key.as_str().to_string()
-                            },
-                            idx,
-                            slot: job.slots.get(idx).copied().unwrap_or(-1),
-                        };
-                        futs.push(upload_one(task));
-                    }
-                    let mut publish_slots: Vec<Option<ObjMeta>> = vec![None; n];
-                    let mut success_indices: Vec<usize> = Vec::new();
-                    while let Some(res) = futs.next().await {
-                        let idx = res.idx;
-                        outcomes[idx] = res.code;
-                        ok[idx] = res.success;
-                        if res.success {
-                            if let Some(p) = res.publish {
-                                publish_slots[idx] = Some(p);
-                            }
-                            success_indices.push(idx);
-                            release_ids[idx] = None;
-                        }
-                        if next < total && futs.len() < window {
-                            let idx = upload_indices[next];
-                            next += 1;
-                            let task = UploadTask {
-                                inner: inner.clone(),
-                                job: job.clone(),
-                                region: region.clone(),
-                                s3: s3.clone(),
-                                mac_key,
-                                key_id_final: if job.meta[idx].key.is_empty() {
-                                    kids[idx].clone().unwrap_or_default()
-                                } else {
-                                    job.meta[idx].key.as_str().to_string()
-                                },
-                                idx,
-                                slot: job.slots.get(idx).copied().unwrap_or(-1),
-                            };
-                            futs.push(upload_one(task));
-                        }
-                    }
-                    let published: Vec<ObjMeta> = publish_slots.into_iter().flatten().collect();
-                    // Batch one presence write lock for own-write insertion and
-                    // pending-write cleanup before completing the job.
-                    {
-                        let mut p = inner.presence.write().unwrap();
-                        for idx in &success_indices {
-                            p.add_own_write_raw(&job.keys[*idx]);
-                        }
-                        for key in &job.keys {
-                            p.remove_pending_write_raw(key);
-                        }
-                    }
-                    let written_count = success_indices.len() as u64;
-                    let release_keys: Vec<String> = release_ids.into_iter().flatten().collect();
-                    let comp = CompletionData {
-                        job_id: job.job_id,
-                        ok,
-                        failures: outcomes,
-                        bytes: written_count * inner.row_bytes as u64,
-                        seconds: start.elapsed().as_secs_f64(),
-                        finished_at: mono_finished_at(),
-                        release_token: 0,
-                    };
-                    drop(write_guard.take());
-                    // EF-12: completion is reported first; publish/release are async
-                    // and retried via bounded pending queues.
-                    if !published.is_empty() {
-                        let ns_now = inner.current_ns_id();
-                        if ns_now != ns_id {
-                            eprintln!(
-                                "kvs3-engine: dropping {} publish(es) from stale epoch ns",
-                                published.len()
-                            );
-                        } else {
-                            inner.enqueue_publishes(&ns_id, published);
-                        }
-                    }
-                    if !release_keys.is_empty() {
-                        inner.enqueue_releases(&ns_id, release_keys);
-                        inner.notify_publish.notify_one();
-                    }
-                    return comp;
-                }
+        drop(write_guard.take());
+        if let Some(g) = budget_guard.as_mut() {
+            g.settle(bytes);
+        }
+        // EF-12: completion is reported first; publish/release are async
+        // and retried via bounded pending queues.
+        if !published.is_empty() {
+            let ns_now = inner.current_ns_id();
+            if ns_now != ns_id {
+                eprintln!(
+                    "kvs3-engine: dropping {} publish(es) from stale epoch ns",
+                    published.len()
+                );
+                inner
+                    .metrics
+                    .dropped_publish_stale_ns(published.len() as u64);
+            } else {
+                inner.enqueue_publishes(&ns_id, published);
             }
         }
+        if !release_keys.is_empty() {
+            inner.enqueue_releases(&ns_id, release_keys);
+            inner.notify_publish.notify_one();
+        }
+        return comp;
     }
 
     remove_pending(&inner, &job.keys);

@@ -11,6 +11,11 @@ pub struct EngineMetrics {
     pub absent_ops: AtomicU64,
     pub config_errors: AtomicU64,
     pub dropped_publishes: AtomicU64,
+    pub dropped_publishes_stale_ns: AtomicU64,
+    pub dropped_publishes_queue_full: AtomicU64,
+    pub write_budget_denied: AtomicU64,
+    pub write_budget_refunded_bytes: AtomicU64,
+    pub write_budget_enforced: AtomicU64,
     pub report_access_dropped: AtomicU64,
     pub rdma_get_objects: AtomicU64,
     pub rdma_get_bytes: AtomicU64,
@@ -38,6 +43,34 @@ impl EngineMetrics {
 
     pub fn dropped_publish(&self, n: u64) {
         self.dropped_publishes.fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// Dropped because the entry belonged to a stale namespace/generation.
+    pub fn dropped_publish_stale_ns(&self, n: u64) {
+        self.dropped_publishes.fetch_add(n, Ordering::Relaxed);
+        self.dropped_publishes_stale_ns
+            .fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// Dropped because the bounded publish queue was full.
+    pub fn dropped_publish_queue_full(&self, n: u64) {
+        self.dropped_publishes.fetch_add(n, Ordering::Relaxed);
+        self.dropped_publishes_queue_full
+            .fetch_add(n, Ordering::Relaxed);
+    }
+
+    pub fn inc_write_budget_denied(&self) {
+        self.write_budget_denied.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn add_write_budget_refunded(&self, n: u64) {
+        self.write_budget_refunded_bytes
+            .fetch_add(n, Ordering::Relaxed);
+    }
+
+    pub fn set_write_budget_enforced(&self, enforced: bool) {
+        self.write_budget_enforced
+            .store(if enforced { 1 } else { 0 }, Ordering::Relaxed);
     }
 
     pub fn add_report_access_dropped(&self, n: u64) {
@@ -157,6 +190,20 @@ mod tests {
         assert_eq!(m.config_error_count(), 2);
         m.dropped_publish(3);
         assert_eq!(m.dropped_publishes.load(Ordering::Relaxed), 3);
+        m.dropped_publish_stale_ns(2);
+        m.dropped_publish_queue_full(4);
+        assert_eq!(m.dropped_publishes.load(Ordering::Relaxed), 3 + 2 + 4);
+        assert_eq!(m.dropped_publishes_stale_ns.load(Ordering::Relaxed), 2);
+        assert_eq!(m.dropped_publishes_queue_full.load(Ordering::Relaxed), 4);
+        m.inc_write_budget_denied();
+        m.inc_write_budget_denied();
+        m.add_write_budget_refunded(24);
+        m.set_write_budget_enforced(true);
+        assert_eq!(m.write_budget_denied.load(Ordering::Relaxed), 2);
+        assert_eq!(m.write_budget_refunded_bytes.load(Ordering::Relaxed), 24);
+        assert_eq!(m.write_budget_enforced.load(Ordering::Relaxed), 1);
+        m.set_write_budget_enforced(false);
+        assert_eq!(m.write_budget_enforced.load(Ordering::Relaxed), 0);
         m.add_report_access_dropped(2);
         m.add_report_access_dropped(5);
         assert_eq!(m.report_access_dropped.load(Ordering::Relaxed), 7);

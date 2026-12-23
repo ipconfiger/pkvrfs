@@ -488,3 +488,34 @@ def test_rdma_config_validation(creds_file):
         d["rdma"] = {key: bad}
         with pytest.raises(ConfigError):
             TierConfig.parse(d)
+
+def test_write_policy_budget_and_claim_mode(creds_file):
+    cfg = TierConfig.parse(tier_cfg_dict(creds_file))
+    assert cfg.write_policy.enforce_write_budget is True
+    assert cfg.write_policy.claim_mode == "sync"
+    data = json.loads(cfg.to_json())
+    assert data["write_policy"]["enforce_write_budget"] is True
+    assert data["write_policy"]["claim_mode"] == "sync"
+    # Defaults also apply when write_policy is omitted entirely.
+    d = tier_cfg_dict(creds_file)
+    d.pop("write_policy")
+    omitted = TierConfig.parse(d)
+    assert omitted.write_policy.enforce_write_budget is True
+    assert omitted.write_policy.claim_mode == "sync"
+    # Explicit settings round-trip through to_json.
+    cfg2 = TierConfig.parse(tier_cfg_dict(
+        creds_file,
+        write_policy={"enforce_write_budget": False, "claim_mode": "advisory"},
+    ))
+    assert cfg2.write_policy.enforce_write_budget is False
+    assert cfg2.write_policy.claim_mode == "advisory"
+    data2 = json.loads(cfg2.to_json())
+    assert data2["write_policy"]["enforce_write_budget"] is False
+    assert data2["write_policy"]["claim_mode"] == "advisory"
+    # Invalid types / unknown enum values are rejected.
+    for key, val in [("claim_mode", 1), ("claim_mode", "loose"),
+                     ("enforce_write_budget", 1), ("enforce_write_budget", "true")]:
+        bad = tier_cfg_dict(creds_file)
+        bad["write_policy"][key] = val
+        with pytest.raises(ConfigError):
+            TierConfig.parse(bad)

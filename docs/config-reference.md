@@ -150,10 +150,14 @@
 | frontier_window_tokens | 32768 | >= 0 |
 | session_decode_blocks | false | bool；仅 session 类请求允许 decode 块 |
 | prefix_closed | true | bool；前缀链闭包（父块缺失则停止后续写入） |
-| static_rate_bytes_s | 125000000 | >= 1；写令牌桶静态速率 |
+| static_rate_bytes_s | 125000000 | >= 1；写令牌桶静态速率；默认 125000000，enforce_write_budget=true 时实际生效（此前未接入） |
 | max_pending_bytes | 8589934592 | >= 0；全局在途写字节上限（约 8 GiB）；0 表示不限制（Python 与引擎语义一致） |
 | write_burst_bytes | 0（自动） | >= 0；写令牌桶容量/允许透支上限，0 选择 max(static_rate*4, 4GiB) |
 | allow_unclaimed_writes | false | claim 不可用/超时是否允许本地判重后写入；默认 false（避免 lockless 并发写） |
+| enforce_write_budget | true | bool；true 时 PUT 准入按 static_rate_bytes_s/write_burst_bytes 写令牌桶扣减，余额不足按 R2-37 FAIL_SKIPPED；成功写入字节计入消耗，其余在作业结束/取消时退款；false 为回滚开关（仍受 write_enabled/breaker 约束） |
+| claim_mode | sync | sync 或 advisory；sync 保持原行为；advisory 下 claim 与上传并行（claim 不串行阻塞上传启动），claim 失败/超时且 allow_unclaimed_writes=false 时中止作业并按 R2-08 best-effort release 已授权键；内容寻址幂等使 claim 成为协调优化而非写前闸门 |
+
+写预算与 Presence 相关 `stats_map` 指标（Python metrics 均定义为 gauge）：`write_budget_denied`、`write_budget_refunded_bytes`、`write_budget_enforced`、`presence_adds_len`、`presence_removes_len`、`dropped_publishes`、`dropped_publishes_stale_ns`、`dropped_publishes_queue_full`。
 
 ### 2.8 rdma（可选 NIXL RDMA；部署切换）
 | 字段 | 默认 | 约束/说明 |
@@ -261,7 +265,9 @@ CreateMultipartUpload(HTTP) → UploadPart(RDMA，空体，校验 `x-amz-rdma-re
           "prefix_closed": true,
           "static_rate_bytes_s": 125000000,
           "max_pending_bytes": 8589934592,
-          "allow_unclaimed_writes": false
+          "allow_unclaimed_writes": false,
+          "enforce_write_budget": true,
+          "claim_mode": "sync"
         }
       }
     ]

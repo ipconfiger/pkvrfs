@@ -152,6 +152,117 @@ pub(crate) const REPORT_BUF_CAP: usize = 4096;
 pub(crate) const REPORT_ACCESS_CAP: usize = 16_384;
 pub(crate) const KEY_COOLDOWN_DEFAULT_MS: u64 = 60_000;
 
+/// Presence delta compaction: refetch/reapply a snapshot once enough deltas
+/// accumulate (max(4096, filter_keys/4)) or periodically when deltas exist.
+pub(crate) const PRESENCE_COMPACT_MIN_DELTA: usize = 4096;
+pub(crate) const PRESENCE_COMPACT_MAX_AGE_S: u64 = 600;
+/// Publish batching and exponential retry backoff constants.
+pub(crate) const PUBLISH_BATCH_MAX_OBJS: usize = 500;
+pub(crate) const PUBLISH_BATCH_MAX_BYTES: usize = 1024 * 1024;
+pub(crate) const PUBLISH_BACKOFF_INITIAL_MS: u64 = 500;
+pub(crate) const PUBLISH_BACKOFF_MAX_MS: u64 = 30_000;
+
+pub(crate) fn should_compact_presence(delta_len: usize, filter_keys: u64, age: Duration) -> bool {
+    if delta_len == 0 {
+        return false;
+    }
+    let threshold = PRESENCE_COMPACT_MIN_DELTA.max((filter_keys / 4) as usize);
+    delta_len >= threshold || age >= Duration::from_secs(PRESENCE_COMPACT_MAX_AGE_S)
+}
+
+/// Exponential publish retry backoff: 500ms, 1s, 2s ... capped at 30s.
+pub(crate) fn next_publish_backoff_ms(current_ms: u64) -> u64 {
+    if current_ms == 0 {
+        PUBLISH_BACKOFF_INITIAL_MS
+    } else {
+        current_ms.saturating_mul(2).min(PUBLISH_BACKOFF_MAX_MS)
+    }
+}
+
+/// Approximate serialized JSON size of one ObjMeta for publish batch limits.
+pub(crate) fn estimate_obj_meta_bytes(o: &ObjMeta) -> usize {
+    o.key.len() + o.parent.len() + o.class.len() + o.xxh3.len() + 64
+}
+
+/// Merge incoming publishes into a bounded queue keyed by (ns, key).
+/// When incoming_is_newer is true the incoming ObjMeta replaces an existing
+/// entry (later queue order wins); otherwise an existing entry wins (used when
+/// requeueing an older failed batch while newer publishes arrived). Returns
+/// the number dropped because the distinct-key capacity was reached.
+pub(crate) fn merge_publish_into(
+    queue: &mut Vec<(String, ObjMeta)>,
+    incoming: Vec<(String, ObjMeta)>,
+    incoming_is_newer: bool,
+) -> u64 {
+    let mut dropped = 0u64;
+    for (ns, o) in incoming {
+        let existing = queue
+            .iter()
+            .position(|(qns, qo)| *qns == ns && qo.key == o.key);
+        if let Some(pos) = existing {
+            if incoming_is_newer {
+                queue[pos].1 = o;
+            }
+        } else if queue.len() < PENDING_PUBLISHES_CAP {
+            queue.push((ns, o));
+        } else {
+            dropped += 1;
+        }
+    }
+    dropped
+}
+
+/// Collapse duplicate (ns, key) entries keeping the later ObjMeta (queue order
+/// is newest), without changing distinct-key capacity or dropping entries.
+pub(crate) fn dedupe_publish_queue(queue: Vec<(String, ObjMeta)>) -> Vec<(String, ObjMeta)> {
+    let mut out: Vec<(String, ObjMeta)> = Vec::with_capacity(queue.len());
+    for (ns, o) in queue {
+        if let Some(pos) = out
+            .iter()
+            .position(|(qns, qo)| *qns == ns && qo.key == o.key)
+        {
+            out[pos].1 = o;
+        } else {
+            out.push((ns, o));
+        }
+    }
+    out
+}
+
+/// Select one bounded publish batch for ns_id: at most
+/// PUBLISH_BATCH_MAX_OBJS entries and ~PUBLISH_BATCH_MAX_BYTES estimated
+/// serialized bytes, always taking at least one matching entry. Remaining
+/// entries keep their original order. Returns (matched, keep, stale_dropped).
+pub(crate) fn select_publish_batch(
+    orig: Vec<(String, ObjMeta)>,
+    ns_id: &str,
+) -> (Vec<ObjMeta>, Vec<(String, ObjMeta)>, u64) {
+    let mut matched: Vec<ObjMeta> = Vec::new();
+    let mut matched_bytes = 0usize;
+    let mut keep: Vec<(String, ObjMeta)> = Vec::with_capacity(orig.len());
+    let mut stale = 0u64;
+    let mut batch_full = false;
+    for (ns, o) in orig {
+        if ns != ns_id {
+            stale += 1;
+            continue;
+        }
+        let est = estimate_obj_meta_bytes(&o);
+        let can_take = !batch_full
+            && (matched.is_empty()
+                || (matched.len() < PUBLISH_BATCH_MAX_OBJS
+                    && matched_bytes.saturating_add(est) <= PUBLISH_BATCH_MAX_BYTES));
+        if can_take {
+            matched_bytes = matched_bytes.saturating_add(est);
+            matched.push(o);
+        } else {
+            batch_full = true;
+            keep.push((ns, o));
+        }
+    }
+    (matched, keep, stale)
+}
+
 /// Format an offload key id on the stack and pass the borrowed &str to `f`.
 /// Zero heap allocations on the valid-key path.
 pub(crate) fn with_key_id<R>(key: &[u8], f: impl FnOnce(&str) -> R) -> Option<R> {
@@ -731,19 +842,14 @@ impl EngineInner {
     }
 
     pub(crate) fn enqueue_publishes(&self, ns_id: &str, objs: Vec<ObjMeta>) {
-        let mut dropped = 0u64;
-        {
+        let incoming: Vec<(String, ObjMeta)> =
+            objs.into_iter().map(|o| (ns_id.to_string(), o)).collect();
+        let dropped = {
             let mut ctrl = self.control.lock().unwrap();
-            for o in objs {
-                if ctrl.pending_publishes.len() < PENDING_PUBLISHES_CAP {
-                    ctrl.pending_publishes.push((ns_id.to_string(), o));
-                } else {
-                    dropped += 1;
-                }
-            }
-        }
+            merge_publish_into(&mut ctrl.pending_publishes, incoming, true)
+        };
         if dropped > 0 {
-            self.metrics.dropped_publish(dropped);
+            self.metrics.dropped_publish_queue_full(dropped);
             eprintln!("kvs3-engine: pending_publishes full, dropped {dropped} publish(es)");
         }
         self.notify_publish.notify_one();
@@ -821,6 +927,13 @@ impl EngineInner {
         let now_ms = mono_now_ms();
         let mut b = self.budget.lock().unwrap();
         b.write_ready(now_ms)
+    }
+
+    pub(crate) fn try_take_write_bytes(&self, bytes: u64) -> bool {
+        self.budget
+            .lock()
+            .unwrap()
+            .try_take_write(bytes, mono_now_ms())
     }
 
     pub(crate) fn stats_map(&self) -> BTreeMap<String, f64> {
@@ -997,6 +1110,32 @@ impl EngineInner {
             "dropped_publishes".into(),
             self.metrics.dropped_publishes.load(Ordering::Relaxed) as f64,
         );
+        map.insert(
+            "dropped_publishes_stale_ns".into(),
+            self.metrics
+                .dropped_publishes_stale_ns
+                .load(Ordering::Relaxed) as f64,
+        );
+        map.insert(
+            "dropped_publishes_queue_full".into(),
+            self.metrics
+                .dropped_publishes_queue_full
+                .load(Ordering::Relaxed) as f64,
+        );
+        map.insert(
+            "write_budget_denied".into(),
+            self.metrics.write_budget_denied.load(Ordering::Relaxed) as f64,
+        );
+        map.insert(
+            "write_budget_refunded_bytes".into(),
+            self.metrics
+                .write_budget_refunded_bytes
+                .load(Ordering::Relaxed) as f64,
+        );
+        map.insert(
+            "write_budget_enforced".into(),
+            self.metrics.write_budget_enforced.load(Ordering::Relaxed) as f64,
+        );
         map.insert("frontier_counts_len".into(), frontier_counts_len as f64);
         map.insert("pending_publishes_len".into(), pending_publishes_len as f64);
         map.insert("pending_releases_len".into(), pending_releases_len as f64);
@@ -1010,6 +1149,8 @@ impl EngineInner {
         map.insert("report_buf_frontier_len".into(), report_sizes.3 as f64);
         map.insert("adds_keys".into(), adds);
         map.insert("removes_keys".into(), removes);
+        map.insert("presence_adds_len".into(), adds);
+        map.insert("presence_removes_len".into(), removes);
         map.insert("own_writes_keys".into(), own_writes);
         map.insert("key_cooldown".into(), cooldown);
         map.insert(
@@ -1816,9 +1957,67 @@ pub(crate) fn fail_queued_reads(inner: &Arc<EngineInner>, failure: u8) -> usize 
     count
 }
 
+/// Periodically re-fetch and re-apply a catalog snapshot so delta-produced
+/// adds/removes entries are folded into the snapshot filter and dropped,
+/// keeping Presence memory bounded. Failures only log; read_ready is untouched
+/// and control.seq never regresses.
+async fn maybe_compact_presence(
+    inner: &Arc<EngineInner>,
+    kvcat: &Arc<KvcatClient>,
+    s3: &Arc<S3Store>,
+    ns_id: &str,
+    generation: &str,
+    last_compact: &mut Instant,
+) -> bool {
+    if inner.current_ns_id() != ns_id || inner.current_generation() != generation {
+        return false;
+    }
+    let (delta_len, filter_keys) = {
+        let p = inner.presence.read().unwrap();
+        (p.add_count() + p.remove_count(), p.filter_keys())
+    };
+    if !should_compact_presence(delta_len, filter_keys, last_compact.elapsed()) {
+        return false;
+    }
+    match fetch_snapshot(inner, kvcat, s3, ns_id, true).await {
+        Ok(snap) => {
+            if inner.current_ns_id() != ns_id || inner.current_generation() != generation {
+                eprintln!(
+                    "kvs3-engine: discarding stale presence-compaction snapshot for old ns {ns_id}"
+                );
+                return false;
+            }
+            let old_seq = inner.control.lock().unwrap().seq;
+            if snap.seq < old_seq {
+                eprintln!(
+                    "kvs3-engine: presence-compaction snapshot seq {} behind control seq {}; keeping current state",
+                    snap.seq, old_seq
+                );
+                return false;
+            }
+            match inner.apply_decoded_snapshot(snap) {
+                Ok(()) => {
+                    inner.control.lock().unwrap().catalog_down_start = None;
+                    *last_compact = Instant::now();
+                    true
+                }
+                Err(e) => {
+                    eprintln!("kvs3-engine: presence-compaction snapshot apply failed: {e}");
+                    false
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("kvs3-engine: presence-compaction snapshot fetch failed: {e}");
+            false
+        }
+    }
+}
+
 async fn delta_loop(inner: Arc<EngineInner>) {
     let mut interval = tokio::time::interval(Duration::from_millis(DELTA_POLL_MS));
     interval.tick().await;
+    let mut last_presence_compact = Instant::now();
     loop {
         interval.tick().await;
         if inner.closed.load(Ordering::Relaxed) {
@@ -1869,6 +2068,7 @@ async fn delta_loop(inner: Arc<EngineInner>) {
                             continue;
                         }
                         inner.control.lock().unwrap().catalog_down_start = None;
+                        last_presence_compact = Instant::now();
                         eprintln!("kvs3-engine: catalog delta behind, snapshot reloaded");
                     }
                     Err(e) => {
@@ -1892,6 +2092,15 @@ async fn delta_loop(inner: Arc<EngineInner>) {
                 }
             }
         }
+        let _ = maybe_compact_presence(
+            &inner,
+            &kvcat,
+            &s3,
+            &ns_id,
+            &generation,
+            &mut last_presence_compact,
+        )
+        .await;
     }
 }
 
@@ -2184,34 +2393,24 @@ async fn report_loop(inner: Arc<EngineInner>) {
 /// Background async publish/release flush (EF-12 + C-8). Completion never
 /// waits for kvcat publish/release RTTs; failed batches stay in bounded
 /// pending queues and are retried with backoff by this loop.
-async fn flush_pending_publishes(inner: &Arc<EngineInner>) {
+/// Flush one bounded publish batch and one release batch. Returns false when
+/// a publish/release RPC failed and the entries were requeued for retry.
+async fn flush_pending_publishes(inner: &Arc<EngineInner>) -> bool {
     let _guard = inner.publish_mu.lock().await;
     let ns_id = inner.current_ns_id();
     let generation = inner.current_generation();
-    let mut dropped = 0u64;
-    let objs: Vec<ObjMeta> = {
+    let (objs, stale_dropped) = {
         let mut ctrl = inner.control.lock().unwrap();
-        let orig = std::mem::take(&mut ctrl.pending_publishes);
-        let mut keep = Vec::with_capacity(orig.len());
-        let mut matched = Vec::new();
-        for (ns, o) in orig {
-            if ns == ns_id {
-                if matched.len() < 500 {
-                    matched.push(o);
-                } else {
-                    keep.push((ns, o));
-                }
-            } else {
-                dropped += 1;
-            }
-        }
+        let orig = dedupe_publish_queue(std::mem::take(&mut ctrl.pending_publishes));
+        let (matched, keep, stale) = select_publish_batch(orig, &ns_id);
         ctrl.pending_publishes = keep;
-        matched
+        (matched, stale)
     };
-    if dropped > 0 {
-        inner.metrics.dropped_publish(dropped);
-        eprintln!("kvs3-engine: dropped {dropped} stale-ns publish(es)");
+    if stale_dropped > 0 {
+        inner.metrics.dropped_publish_stale_ns(stale_dropped);
+        eprintln!("kvs3-engine: dropped {stale_dropped} stale-ns publish(es)");
     }
+    let mut all_ok = true;
     if !objs.is_empty() {
         let mut ok = false;
         if let Ok(kvcat) = get_kvcat(inner) {
@@ -2224,35 +2423,40 @@ async fn flush_pending_publishes(inner: &Arc<EngineInner>) {
             .unwrap_or(false);
         }
         if !ok {
-            let mut dropped2 = 0u64;
+            all_ok = false;
             let same_ns =
                 inner.current_ns_id() == ns_id && inner.current_generation() == generation;
             if same_ns {
                 let mut ctrl = inner.control.lock().unwrap();
-                for o in objs {
-                    if ctrl.pending_publishes.len() < PENDING_PUBLISHES_CAP {
-                        ctrl.pending_publishes.push((ns_id.clone(), o));
-                    } else {
-                        dropped2 += 1;
-                    }
+                // The failed batch is older than anything enqueued while the
+                // RPC was in flight, so existing queue entries win collisions.
+                // Retries are unlimited (no attempt cap/drop).
+                let requeue: Vec<(String, ObjMeta)> =
+                    objs.into_iter().map(|o| (ns_id.clone(), o)).collect();
+                let dropped2 = merge_publish_into(&mut ctrl.pending_publishes, requeue, false);
+                drop(ctrl);
+                if dropped2 > 0 {
+                    inner.metrics.dropped_publish_queue_full(dropped2);
+                    eprintln!("kvs3-engine: dropped {dropped2} publish(es) (full queue)");
                 }
             } else {
-                dropped2 = objs.len() as u64;
-            }
-            if dropped2 > 0 {
-                inner.metrics.dropped_publish(dropped2);
-                eprintln!("kvs3-engine: dropped {dropped2} publish(es) (full queue or stale ns)");
+                let dropped2 = objs.len() as u64;
+                if dropped2 > 0 {
+                    inner.metrics.dropped_publish_stale_ns(dropped2);
+                    eprintln!("kvs3-engine: dropped {dropped2} publish(es) (stale ns)");
+                }
             }
         } else if inner.current_ns_id() != ns_id {
             eprintln!("kvs3-engine: publish completed for previous ns {ns_id}");
         }
     }
     // Releases: best-effort async; TTL expiry on kvcat is the safety net.
-    let keys: Vec<String> = {
+    let (keys, stale_releases) = {
         let mut ctrl = inner.control.lock().unwrap();
         let orig = std::mem::take(&mut ctrl.pending_releases);
         let mut keep = Vec::with_capacity(orig.len());
         let mut matched = Vec::new();
+        let mut stale = 0u64;
         for (ns, k) in orig {
             if ns == ns_id {
                 if matched.len() < 500 {
@@ -2261,14 +2465,14 @@ async fn flush_pending_publishes(inner: &Arc<EngineInner>) {
                     keep.push((ns, k));
                 }
             } else {
-                dropped += 1;
+                stale += 1;
             }
         }
         ctrl.pending_releases = keep;
-        matched
+        (matched, stale)
     };
-    if dropped > 0 {
-        eprintln!("kvs3-engine: dropped {dropped} stale-ns release(s)");
+    if stale_releases > 0 {
+        eprintln!("kvs3-engine: dropped {stale_releases} stale-ns release(s)");
     }
     if !keys.is_empty() {
         let mut ok = false;
@@ -2282,6 +2486,7 @@ async fn flush_pending_publishes(inner: &Arc<EngineInner>) {
             .unwrap_or(false);
         }
         if !ok {
+            all_ok = false;
             let same_ns =
                 inner.current_ns_id() == ns_id && inner.current_generation() == generation;
             if same_ns {
@@ -2294,11 +2499,14 @@ async fn flush_pending_publishes(inner: &Arc<EngineInner>) {
             }
         }
     }
+    all_ok
 }
 
 async fn publish_loop(inner: Arc<EngineInner>) {
     let mut interval = tokio::time::interval(Duration::from_millis(200));
     interval.tick().await;
+    let mut backoff_ms: u64 = 0;
+    let mut retry_at: Option<Instant> = None;
     loop {
         tokio::select! {
             _ = interval.tick() => {}
@@ -2311,8 +2519,34 @@ async fn publish_loop(inner: Arc<EngineInner>) {
             let ctrl = inner.control.lock().unwrap();
             !ctrl.pending_publishes.is_empty() || !ctrl.pending_releases.is_empty()
         };
-        if has_pending {
-            flush_pending_publishes(&inner).await;
+        if !has_pending {
+            backoff_ms = 0;
+            retry_at = None;
+            continue;
+        }
+        if let Some(at) = retry_at {
+            if Instant::now() < at {
+                // 200ms fallback ticks and notify_publish must not bypass the
+                // exponential backoff.
+                continue;
+            }
+        }
+        let ok = flush_pending_publishes(&inner).await;
+        let still_pending = {
+            let ctrl = inner.control.lock().unwrap();
+            !ctrl.pending_publishes.is_empty() || !ctrl.pending_releases.is_empty()
+        };
+        if !still_pending {
+            backoff_ms = 0;
+            retry_at = None;
+        } else if ok {
+            // Progress: reset backoff and immediately drain remaining batches.
+            backoff_ms = 0;
+            retry_at = None;
+            inner.notify_publish.notify_one();
+        } else {
+            backoff_ms = next_publish_backoff_ms(backoff_ms);
+            retry_at = Some(Instant::now() + Duration::from_millis(backoff_ms));
         }
     }
 }
@@ -2366,7 +2600,11 @@ async fn timer_loop(inner: Arc<EngineInner>) {
         }
         inner.budget.lock().unwrap().sample_tick(now_ms);
         inner.notify_budget.notify_waiters();
-        inner.presence.write().unwrap().prune_expired(now_ms);
+        {
+            let mut p = inner.presence.write().unwrap();
+            p.prune_delta();
+            p.prune_expired(now_ms);
+        }
         let now_s = now_ms as f64 / 1000.0;
         let (need_read, need_write) = {
             let mut br = inner.breaker.lock().unwrap();
@@ -2826,6 +3064,8 @@ impl Engine {
         let mac_key = load_mac_key(&cfg).map_err(pyo3::exceptions::PyValueError::new_err)?;
         let mac_key_derived = mac_key.as_deref().map(kv_mac_key_from_secret);
         let fenced_cfg = cfg.namespace.weights_epoch.starts_with("fenced");
+        let metrics = EngineMetrics::default();
+        metrics.set_write_budget_enforced(cfg.write_policy.enforce_write_budget);
         let inner = Arc::new(EngineInner {
             cfg: cfg.clone(),
             ns: RwLock::new(ns),
@@ -2856,7 +3096,7 @@ impl Engine {
                 mac_key_derived,
                 ..Default::default()
             }),
-            metrics: EngineMetrics::default(),
+            metrics,
             closed: AtomicBool::new(false),
             started: AtomicBool::new(false),
             loops_started: AtomicBool::new(false),
@@ -3126,11 +3366,7 @@ impl Engine {
     }
 
     fn try_take_write_bytes(&self, bytes: u64) -> bool {
-        self.inner
-            .budget
-            .lock()
-            .unwrap()
-            .try_take_write(bytes, mono_now_ms())
+        self.inner.try_take_write_bytes(bytes)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4222,6 +4458,13 @@ mod tests {
             "numa_bind_failures",
             "read_demand_bytes_per_s",
             "queued_read_bytes",
+            "write_budget_denied",
+            "write_budget_refunded_bytes",
+            "write_budget_enforced",
+            "presence_adds_len",
+            "presence_removes_len",
+            "dropped_publishes_stale_ns",
+            "dropped_publishes_queue_full",
         ] {
             assert!(stats.contains_key(key), "missing stats key {key}");
         }
@@ -6606,5 +6849,943 @@ mod tests {
         assert!(resp.rdma);
         assert_eq!(resp.bytes_read, 0);
         assert_eq!(resp.xxh3, empty_xxh);
+    }
+
+    fn put_test_engine(
+        cfg: Value,
+        kv_url: Option<&str>,
+        s3_url: &str,
+        rows: usize,
+    ) -> (Engine, Arc<EngineInner>, Vec<u8>) {
+        let engine = make_engine_v(cfg);
+        let inner = engine.inner.clone();
+        inner.ready.store(true, Ordering::SeqCst);
+        {
+            let mut c = inner.control.lock().unwrap();
+            if let Some(url) = kv_url {
+                c.kvcat = Some(Arc::new(KvcatClient::new(url, None)));
+            }
+            c.s3 = Some(Arc::new(S3Store::new(
+                vec![s3_url.to_string()],
+                "kv-test-bucket",
+                "us-east-1",
+                s3_creds(),
+            )));
+        }
+        let rows = rows.max(1);
+        let mut buf = vec![0u8; rows * 8];
+        let region = Arc::new(unsafe { SlotRegion::new(buf.as_mut_ptr(), rows, 8) });
+        *inner.slot_region.write().unwrap() = Some(region);
+        (engine, inner, buf)
+    }
+
+    #[tokio::test]
+    async fn write_budget_denied_skips_job_without_breaker_and_counts() {
+        let (kv_url, kv_seen) = spawn_http_server(|req| {
+            if req.path.ends_with("/claim") {
+                (200, br#"{"results":["granted"]}"#.to_vec())
+            } else {
+                (404, b"{}".to_vec())
+            }
+        })
+        .await;
+        let (s3_url, _s3_seen) = spawn_http_server(|req| {
+            if req.method == "PUT" {
+                (200, Vec::new())
+            } else {
+                (404, b"{}".to_vec())
+            }
+        })
+        .await;
+        let mut cfg = base_cfg();
+        cfg["write_policy"]["static_rate_bytes_s"] = json!(1);
+        cfg["write_policy"]["write_burst_bytes"] = json!(8);
+        let (_engine, inner, _buf) = put_test_engine(cfg, Some(&kv_url), &s3_url, 2);
+        // First 8-byte job consumes the whole initial bucket (8 -> 0).
+        let comp =
+            put::run_put_job(inner.clone(), make_put_job(&inner, vec![offload_key(1)])).await;
+        assert_eq!(comp.failures, vec![FAIL_OK]);
+        assert_eq!(comp.bytes, 8);
+        assert_eq!(inner.metrics.write_budget_denied.load(Ordering::Relaxed), 0);
+        // A 2-key (16 B) job cannot fit within overdraft: valid keys skip and
+        // the invalid key remains FAIL_LOCAL.
+        let keys = vec![offload_key(2), b"bad".to_vec()];
+        let comp2 = put::run_put_job(inner.clone(), make_put_job(&inner, keys)).await;
+        assert_eq!(comp2.failures, vec![FAIL_SKIPPED, FAIL_LOCAL]);
+        assert_eq!(comp2.ok, vec![false, false]);
+        assert_eq!(comp2.bytes, 0);
+        assert_eq!(comp2.release_token, 0);
+        assert_eq!(inner.metrics.write_budget_denied.load(Ordering::Relaxed), 1);
+        let stats = inner.stats_map();
+        assert_eq!(stats.get("write_budget_denied"), Some(&1.0));
+        assert_eq!(stats.get("write_budget_enforced"), Some(&1.0));
+        // Budget denial is not a storage-layer error.
+        let now_s = mono_now_ms() as f64 / 1000.0;
+        assert_eq!(
+            inner.write_breaker.lock().unwrap().window_counts(now_s).1,
+            0
+        );
+        let claims = kv_seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.path.ends_with("/claim"))
+            .count();
+        assert_eq!(claims, 1);
+        assert_eq!(inner.control.lock().unwrap().pending_publishes.len(), 1);
+        assert_eq!(inner.budget.lock().unwrap().inflight_write_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn write_budget_refunds_unwritten_bytes_on_partial_failure_and_cancel() {
+        let keys = vec![offload_key(1), offload_key(2), offload_key(3)];
+        let kids: Vec<String> = keys.iter().map(|k| key_id_string(k).unwrap()).collect();
+        let (kv_url, _kv_seen) = spawn_http_server(|req| {
+            if req.path.ends_with("/claim") {
+                (
+                    200,
+                    br#"{"results":["granted","granted","granted"]}"#.to_vec(),
+                )
+            } else {
+                (404, b"{}".to_vec())
+            }
+        })
+        .await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let kids_srv = kids.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let kids = kids_srv.clone();
+                tokio::spawn(async move {
+                    let bytes = read_http_request(&mut s).await;
+                    let text = String::from_utf8_lossy(&bytes);
+                    let first = text.lines().next().unwrap_or("");
+                    let path = first.split(' ').nth(1).unwrap_or("");
+                    if path.contains(&kids[0]) {
+                        let _ = s
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    } else if path.contains(&kids[1]) {
+                        let _ = s
+                            .write_all(
+                                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                            )
+                            .await;
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        let _ = s
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    }
+                });
+            }
+        });
+        let mut cfg = base_cfg();
+        cfg["write_policy"]["static_rate_bytes_s"] = json!(1);
+        cfg["write_policy"]["write_burst_bytes"] = json!(10_000);
+        let (_engine, inner, _buf) =
+            put_test_engine(cfg.clone(), Some(&kv_url), &format!("http://{addr}"), 3);
+        let mut job = make_put_job(&inner, keys);
+        job.deadline = Instant::now() + Duration::from_millis(200);
+        let comp =
+            tokio::time::timeout(Duration::from_secs(3), put::run_put_job(inner.clone(), job))
+                .await
+                .unwrap();
+        assert_eq!(comp.failures, vec![FAIL_OK, FAIL_CONFIG, FAIL_CANCELLED]);
+        assert_eq!(comp.bytes, 8);
+        // 24 B reserved, 8 B consumed -> 16 B refunded.
+        assert_eq!(
+            inner
+                .metrics
+                .write_budget_refunded_bytes
+                .load(Ordering::Relaxed),
+            16
+        );
+        let tokens = inner.budget.lock().unwrap().available_write(mono_now_ms());
+        assert!((tokens - (10_000.0 - 8.0)).abs() < 5.0, "tokens={tokens}");
+
+        // Full cancellation refunds the entire reservation.
+        let (kv_url2, _kv_seen2) = spawn_http_server(|req| {
+            if req.path.ends_with("/claim") {
+                (200, br#"{"results":["granted","granted"]}"#.to_vec())
+            } else {
+                (404, b"{}".to_vec())
+            }
+        })
+        .await;
+        let hang = spawn_hanging_server().await;
+        let (_engine2, inner2, _buf2) = put_test_engine(cfg, Some(&kv_url2), &hang, 2);
+        let mut job2 = make_put_job(&inner2, vec![offload_key(31), offload_key(32)]);
+        job2.deadline = Instant::now() + Duration::from_millis(100);
+        let comp2 = tokio::time::timeout(
+            Duration::from_secs(3),
+            put::run_put_job(inner2.clone(), job2),
+        )
+        .await
+        .unwrap();
+        assert!(comp2.failures.iter().all(|f| *f == FAIL_CANCELLED));
+        assert_eq!(comp2.bytes, 0);
+        assert_eq!(
+            inner2
+                .metrics
+                .write_budget_refunded_bytes
+                .load(Ordering::Relaxed),
+            16
+        );
+        let tokens2 = inner2.budget.lock().unwrap().available_write(mono_now_ms());
+        assert!((tokens2 - 10_000.0).abs() < 5.0, "tokens2={tokens2}");
+    }
+
+    #[tokio::test]
+    async fn write_budget_refunded_on_claim_failure_and_next_job_succeeds() {
+        let (s3_url, _s3_seen) = spawn_http_server(|req| {
+            if req.method == "PUT" {
+                (200, Vec::new())
+            } else {
+                (404, b"{}".to_vec())
+            }
+        })
+        .await;
+        let mut cfg = base_cfg();
+        cfg["write_policy"]["static_rate_bytes_s"] = json!(1);
+        cfg["write_policy"]["write_burst_bytes"] = json!(8);
+        let (_engine, inner, _buf) = put_test_engine(cfg, Some("http://127.0.0.1:1"), &s3_url, 1);
+        let comp =
+            put::run_put_job(inner.clone(), make_put_job(&inner, vec![offload_key(1)])).await;
+        assert_eq!(comp.failures, vec![FAIL_SKIPPED]);
+        assert_eq!(comp.bytes, 0);
+        assert_eq!(inner.control.lock().unwrap().pending_releases.len(), 1);
+        assert_eq!(
+            inner
+                .metrics
+                .write_budget_refunded_bytes
+                .load(Ordering::Relaxed),
+            8
+        );
+        let tokens = inner.budget.lock().unwrap().available_write(mono_now_ms());
+        assert!(tokens > 7.9 && tokens <= 8.0, "tokens={tokens}");
+
+        // The refunded budget allows a later valid job to take its tokens.
+        let (kv_url, _kv_seen) = spawn_http_server(|req| {
+            if req.path.ends_with("/claim") {
+                (200, br#"{"results":["granted"]}"#.to_vec())
+            } else {
+                (404, b"{}".to_vec())
+            }
+        })
+        .await;
+        inner.control.lock().unwrap().kvcat = Some(Arc::new(KvcatClient::new(&kv_url, None)));
+        let comp2 =
+            put::run_put_job(inner.clone(), make_put_job(&inner, vec![offload_key(2)])).await;
+        assert_eq!(comp2.failures, vec![FAIL_OK]);
+        assert_eq!(comp2.bytes, 8);
+        assert_eq!(
+            inner
+                .metrics
+                .write_budget_refunded_bytes
+                .load(Ordering::Relaxed),
+            8
+        );
+    }
+
+    #[tokio::test]
+    async fn write_budget_disabled_bypasses_low_budget() {
+        let (kv_url, kv_seen) = spawn_http_server(|req| {
+            if req.path.ends_with("/claim") {
+                (200, br#"{"results":["granted"]}"#.to_vec())
+            } else {
+                (404, b"{}".to_vec())
+            }
+        })
+        .await;
+        let (s3_url, _s3_seen) = spawn_http_server(|req| {
+            if req.method == "PUT" {
+                (200, Vec::new())
+            } else {
+                (404, b"{}".to_vec())
+            }
+        })
+        .await;
+        let mut cfg = base_cfg();
+        cfg["write_policy"]["static_rate_bytes_s"] = json!(1);
+        cfg["write_policy"]["write_burst_bytes"] = json!(8);
+        cfg["write_policy"]["enforce_write_budget"] = json!(false);
+        let (_engine, inner, _buf) = put_test_engine(cfg, Some(&kv_url), &s3_url, 1);
+        for i in 0..4u8 {
+            let comp = put::run_put_job(
+                inner.clone(),
+                make_put_job(&inner, vec![offload_key(10 + i)]),
+            )
+            .await;
+            assert_eq!(comp.failures, vec![FAIL_OK]);
+            assert_eq!(comp.bytes, 8);
+        }
+        assert_eq!(inner.metrics.write_budget_denied.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            inner
+                .metrics
+                .write_budget_refunded_bytes
+                .load(Ordering::Relaxed),
+            0
+        );
+        assert_eq!(inner.stats_map().get("write_budget_enforced"), Some(&0.0));
+        let claims = kv_seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.path.ends_with("/claim"))
+            .count();
+        assert_eq!(claims, 4);
+    }
+
+    #[test]
+    fn presence_compaction_threshold_helper() {
+        assert!(!should_compact_presence(0, 0, Duration::from_secs(3600)));
+        assert!(!should_compact_presence(4095, 0, Duration::from_secs(1)));
+        assert!(should_compact_presence(4096, 0, Duration::from_secs(1)));
+        // max(4096, filter_keys/4): filter 400 -> threshold 4096 still.
+        assert!(!should_compact_presence(4095, 400, Duration::from_secs(1)));
+        // filter_keys/4 above 4096 raises the threshold.
+        assert!(!should_compact_presence(
+            20_000,
+            80_004,
+            Duration::from_secs(1)
+        ));
+        assert!(should_compact_presence(
+            20_001,
+            80_004,
+            Duration::from_secs(1)
+        ));
+        assert!(!should_compact_presence(1, 0, Duration::from_secs(599)));
+        assert!(should_compact_presence(1, 0, Duration::from_secs(600)));
+    }
+
+    #[tokio::test]
+    async fn presence_compaction_applies_snapshot_and_prunes_deltas() {
+        let ns_id = "ns-placeholder".to_string();
+        let k1 = offload_key(21);
+        let kid1 = key_id_string(&k1).unwrap();
+        let filter = Fuse16::build(&[kid1.as_bytes().to_vec()]).unwrap();
+        let snap = Snapshot {
+            ns: ns_id.clone(),
+            seq: 20,
+            keys: 1,
+            filter: Some(filter.to_snapshot()),
+            built_at_ms: 0,
+        };
+        let bin = encode_snapshot_binary(&snap).unwrap();
+        let bin_srv = bin.clone();
+        let (kv_url, _seen) = spawn_http_server(move |req| {
+            if req.method == "GET" && req.path.ends_with("/snapshot") {
+                (200, bin_srv.clone())
+            } else {
+                (404, b"{}".to_vec())
+            }
+        })
+        .await;
+        let engine = make_engine();
+        let inner = engine.inner.clone();
+        inner.ready.store(true, Ordering::SeqCst);
+        inner.control.lock().unwrap().seq = 10;
+        {
+            let mut p = inner.presence.write().unwrap();
+            p.apply_snapshot(
+                10,
+                Some(Fuse16::build(&[kid1.as_bytes().to_vec()]).unwrap()),
+                1,
+            );
+            for i in 0..5000u32 {
+                p.apply_add(&format!("extra-{i}"), 11);
+            }
+        }
+        assert!(!engine.maybe_present(&offload_key(22)));
+        let kvcat = Arc::new(KvcatClient::new(&kv_url, None));
+        let s3 = Arc::new(S3Store::new(
+            vec!["http://127.0.0.1:9".into()],
+            "kvcat-meta",
+            "us-east-1",
+            s3_creds(),
+        ));
+        let mut last = Instant::now();
+        let compacted = maybe_compact_presence(&inner, &kvcat, &s3, &ns_id, "", &mut last).await;
+        assert!(compacted);
+        assert_eq!(inner.control.lock().unwrap().seq, 20);
+        assert_eq!(inner.presence.read().unwrap().add_count(), 0);
+        assert!(engine.maybe_present(&k1));
+        assert!(!engine.maybe_present(&offload_key(22)));
+        assert!(last.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn presence_compaction_failure_keeps_state_and_ready() {
+        let (kv_bad, _seen) = spawn_http_server(|_| (500, b"{}".to_vec())).await;
+        let engine = make_engine();
+        let inner = engine.inner.clone();
+        inner.ready.store(true, Ordering::SeqCst);
+        inner.control.lock().unwrap().seq = 5;
+        {
+            let mut p = inner.presence.write().unwrap();
+            p.apply_snapshot(5, Some(Fuse16::build(&[b"a".to_vec()]).unwrap()), 1);
+            for i in 0..4500u32 {
+                p.apply_add(&format!("f-{i}"), 6);
+            }
+        }
+        let kvcat = Arc::new(KvcatClient::new(&kv_bad, None));
+        let s3 = Arc::new(S3Store::new(
+            vec!["http://127.0.0.1:9".into()],
+            "kvcat-meta",
+            "us-east-1",
+            s3_creds(),
+        ));
+        let mut last = Instant::now() - Duration::from_secs(700);
+        let compacted =
+            maybe_compact_presence(&inner, &kvcat, &s3, "ns-placeholder", "", &mut last).await;
+        assert!(!compacted);
+        assert!(last.elapsed() >= Duration::from_secs(600));
+        assert_eq!(inner.control.lock().unwrap().seq, 5);
+        assert_eq!(inner.presence.read().unwrap().add_count(), 4500);
+        assert!(inner.ready.load(Ordering::Relaxed));
+
+        // A snapshot behind control.seq must not regress state.
+        let ns_id = "ns-placeholder";
+        let old_filter = Fuse16::build(&[b"old".to_vec()]).unwrap();
+        let old_snap = Snapshot {
+            ns: ns_id.to_string(),
+            seq: 4,
+            keys: 1,
+            filter: Some(old_filter.to_snapshot()),
+            built_at_ms: 0,
+        };
+        let old_bin = encode_snapshot_binary(&old_snap).unwrap();
+        let (kv_old, _seen2) = spawn_http_server(move |req| {
+            if req.path.ends_with("/snapshot") {
+                (200, old_bin.clone())
+            } else {
+                (404, b"{}".to_vec())
+            }
+        })
+        .await;
+        let kvcat2 = Arc::new(KvcatClient::new(&kv_old, None));
+        let mut last2 = Instant::now();
+        let compacted2 = maybe_compact_presence(&inner, &kvcat2, &s3, ns_id, "", &mut last2).await;
+        assert!(!compacted2);
+        assert_eq!(inner.control.lock().unwrap().seq, 5);
+        assert_eq!(inner.presence.read().unwrap().add_count(), 4500);
+    }
+
+    #[tokio::test]
+    async fn advisory_claim_runs_concurrently_with_upload_and_publishes() {
+        let claim_time = Arc::new(Mutex::new(None));
+        let claim_time_srv = claim_time.clone();
+        let (kv_url, _kv_seen) = spawn_full_http_server(move |req| {
+            if req.path.ends_with("/claim") {
+                *claim_time_srv.lock().unwrap() = Some(Instant::now());
+                FullResp::new(200)
+                    .body(br#"{"results":["granted"]}"#.to_vec())
+                    .delay(Duration::from_millis(150))
+            } else {
+                FullResp::new(404).body(b"{}".to_vec())
+            }
+        })
+        .await;
+        let s3_time = Arc::new(Mutex::new(None));
+        let s3_time_srv = s3_time.clone();
+        let (s3_url, _s3_seen) = spawn_full_http_server(move |req| {
+            if req.method == "PUT" {
+                *s3_time_srv.lock().unwrap() = Some(Instant::now());
+                FullResp::new(200)
+            } else {
+                FullResp::new(404).body(b"{}".to_vec())
+            }
+        })
+        .await;
+        let mut cfg = base_cfg();
+        cfg["write_policy"]["claim_mode"] = json!("advisory");
+        let (_engine, inner, _buf) = put_test_engine(cfg, Some(&kv_url), &s3_url, 1);
+        let comp = tokio::time::timeout(
+            Duration::from_secs(2),
+            put::run_put_job(inner.clone(), make_put_job(&inner, vec![offload_key(41)])),
+        )
+        .await
+        .unwrap();
+        assert_eq!(comp.failures, vec![FAIL_OK]);
+        assert_eq!(comp.bytes, 8);
+        assert_eq!(inner.control.lock().unwrap().pending_publishes.len(), 1);
+        assert!(inner.control.lock().unwrap().pending_releases.is_empty());
+        assert_eq!(inner.presence.read().unwrap().own_write_count(), 1);
+        let ct = claim_time.lock().unwrap().unwrap();
+        let st = s3_time.lock().unwrap().unwrap();
+        assert!(
+            st < ct + Duration::from_millis(120),
+            "upload waited for claim: claim={ct:?}, s3={st:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn advisory_claim_failure_aborts_uploads_and_releases() {
+        let (kv_url, kv_seen) = spawn_http_server(|req| {
+            if req.path.ends_with("/claim/release") {
+                (200, br#"{"released":2}"#.to_vec())
+            } else if req.path.ends_with("/claim") {
+                (500, b"{}".to_vec())
+            } else {
+                (404, b"{}".to_vec())
+            }
+        })
+        .await;
+        let (s3_url, s3_seen) = spawn_http_server(|req| {
+            if req.method == "PUT" {
+                (200, Vec::new())
+            } else {
+                (404, b"{}".to_vec())
+            }
+        })
+        .await;
+        let mut cfg = base_cfg();
+        cfg["write_policy"]["claim_mode"] = json!("advisory");
+        cfg["write_policy"]["static_rate_bytes_s"] = json!(1);
+        cfg["write_policy"]["write_burst_bytes"] = json!(10_000);
+        let (_engine, inner, _buf) = put_test_engine(cfg.clone(), Some(&kv_url), &s3_url, 2);
+        let keys = vec![offload_key(51), offload_key(52)];
+        let kids: Vec<String> = keys.iter().map(|k| key_id_string(k).unwrap()).collect();
+        let comp = tokio::time::timeout(
+            Duration::from_secs(2),
+            put::run_put_job(inner.clone(), make_put_job(&inner, keys)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(comp.failures, vec![FAIL_SKIPPED, FAIL_SKIPPED]);
+        assert_eq!(comp.ok, vec![false, false]);
+        assert_eq!(comp.bytes, 0);
+        assert!(inner.control.lock().unwrap().pending_publishes.is_empty());
+        assert_eq!(inner.control.lock().unwrap().pending_releases.len(), 2);
+        assert_eq!(inner.presence.read().unwrap().own_write_count(), 0);
+        assert_eq!(
+            inner
+                .metrics
+                .write_budget_refunded_bytes
+                .load(Ordering::Relaxed),
+            16
+        );
+        // Uploads were attempted before claim reconciliation, then discarded.
+        assert_eq!(
+            s3_seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.method == "PUT")
+                .count(),
+            2
+        );
+        assert!(flush_pending_publishes(&inner).await);
+        assert!(inner.control.lock().unwrap().pending_releases.is_empty());
+        {
+            let seen = kv_seen.lock().unwrap();
+            let rel: Vec<&ReqRecord> = seen
+                .iter()
+                .filter(|r| r.path.ends_with("/claim/release"))
+                .collect();
+            assert_eq!(rel.len(), 1);
+            let body: Value = serde_json::from_slice(&rel[0].body).unwrap();
+            let released: Vec<String> = body["keys"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap().to_string())
+                .collect();
+            assert_eq!(released, kids);
+        }
+
+        // Timeout path: hanging claim times out at job deadline -> abort.
+        let hang = spawn_hanging_server().await;
+        let (s3_url2, _s3_seen2) = spawn_http_server(|req| {
+            if req.method == "PUT" {
+                (200, Vec::new())
+            } else {
+                (404, b"{}".to_vec())
+            }
+        })
+        .await;
+        let (_engine2, inner2, _buf2) = put_test_engine(cfg, Some(&hang), &s3_url2, 1);
+        let mut job = make_put_job(&inner2, vec![offload_key(53)]);
+        job.deadline = Instant::now() + Duration::from_millis(180);
+        let t0 = Instant::now();
+        let comp2 = tokio::time::timeout(
+            Duration::from_secs(2),
+            put::run_put_job(inner2.clone(), job),
+        )
+        .await
+        .unwrap();
+        assert!(t0.elapsed() < Duration::from_millis(900));
+        assert_eq!(comp2.failures, vec![FAIL_SKIPPED]);
+        assert_eq!(comp2.bytes, 0);
+        assert!(inner2.control.lock().unwrap().pending_publishes.is_empty());
+        assert_eq!(inner2.control.lock().unwrap().pending_releases.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn advisory_claim_status_mapping_and_local_skip_release() {
+        let (kv_url, _kv_seen) = spawn_http_server(|req| {
+            if req.path.ends_with("/claim") {
+                (
+                    200,
+                    br#"{"results":["granted","exists","busy","granted"]}"#.to_vec(),
+                )
+            } else {
+                (404, b"{}".to_vec())
+            }
+        })
+        .await;
+        let (s3_url, s3_seen) = spawn_http_server(|req| {
+            if req.method == "PUT" {
+                (200, Vec::new())
+            } else {
+                (404, b"{}".to_vec())
+            }
+        })
+        .await;
+        let mut cfg = base_cfg();
+        cfg["write_policy"]["claim_mode"] = json!("advisory");
+        let (_engine, inner, _buf) = put_test_engine(cfg, Some(&kv_url), &s3_url, 4);
+        let keys = vec![
+            offload_key(61),
+            offload_key(62),
+            offload_key(63),
+            offload_key(64),
+        ];
+        let kids: Vec<String> = keys.iter().map(|k| key_id_string(k).unwrap()).collect();
+        // k1 is locally present, so it is skipped (not uploaded) yet the claim
+        // returns Granted, which must be released.
+        inner.presence.write().unwrap().apply_add_raw(&keys[0], 1);
+        let comp = tokio::time::timeout(
+            Duration::from_secs(2),
+            put::run_put_job(inner.clone(), make_put_job(&inner, keys)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(comp.failures, vec![FAIL_OK, FAIL_OK, FAIL_SKIPPED, FAIL_OK]);
+        assert_eq!(comp.ok, vec![true, true, false, true]);
+        assert_eq!(comp.bytes, 8);
+        assert_eq!(
+            s3_seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.method == "PUT")
+                .count(),
+            3
+        );
+        {
+            let ctrl = inner.control.lock().unwrap();
+            assert_eq!(ctrl.pending_publishes.len(), 1);
+            assert_eq!(ctrl.pending_publishes[0].1.key, kids[3]);
+            assert_eq!(ctrl.pending_releases.len(), 1);
+            assert_eq!(ctrl.pending_releases[0].1, kids[0]);
+        }
+        assert_eq!(inner.presence.read().unwrap().own_write_count(), 1);
+        // 32 B reserved, 8 B consumed -> 24 B refunded.
+        assert_eq!(
+            inner
+                .metrics
+                .write_budget_refunded_bytes
+                .load(Ordering::Relaxed),
+            24
+        );
+    }
+
+    #[tokio::test]
+    async fn advisory_claim_failure_with_allow_unclaimed_publishes_uploads() {
+        let (kv_url, _kv_seen) = spawn_http_server(|req| {
+            if req.path.ends_with("/claim") {
+                (500, b"{}".to_vec())
+            } else {
+                (404, b"{}".to_vec())
+            }
+        })
+        .await;
+        let (s3_url, _s3_seen) = spawn_http_server(|req| {
+            if req.method == "PUT" {
+                (200, Vec::new())
+            } else {
+                (404, b"{}".to_vec())
+            }
+        })
+        .await;
+        let mut cfg = base_cfg();
+        cfg["write_policy"]["claim_mode"] = json!("advisory");
+        cfg["write_policy"]["allow_unclaimed_writes"] = json!(true);
+        let (_engine, inner, _buf) = put_test_engine(cfg, Some(&kv_url), &s3_url, 2);
+        let keys = vec![offload_key(71), offload_key(72)];
+        let comp = tokio::time::timeout(
+            Duration::from_secs(2),
+            put::run_put_job(inner.clone(), make_put_job(&inner, keys)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(comp.failures, vec![FAIL_OK, FAIL_OK]);
+        assert_eq!(comp.ok, vec![true, true]);
+        assert_eq!(comp.bytes, 16);
+        assert_eq!(inner.control.lock().unwrap().pending_publishes.len(), 2);
+        assert!(inner.control.lock().unwrap().pending_releases.is_empty());
+        assert_eq!(inner.presence.read().unwrap().own_write_count(), 2);
+    }
+
+    #[test]
+    fn publish_queue_merge_keeps_latest_duplicate_and_capacity_semantics() {
+        let engine = make_engine();
+        let inner = engine.inner.clone();
+        let mk = |key: &str, len: u32| ObjMeta {
+            key: key.into(),
+            len,
+            pos: 0,
+            parent: "-".into(),
+            class: "auto".into(),
+            xxh3: "00".into(),
+        };
+        let ns = inner.current_ns_id();
+        inner.enqueue_publishes(&ns, vec![mk("k1", 8), mk("k1", 16)]);
+        {
+            let c = inner.control.lock().unwrap();
+            assert_eq!(c.pending_publishes.len(), 1);
+            assert_eq!(c.pending_publishes[0].1.len, 16);
+        }
+        inner.enqueue_publishes(&ns, vec![mk("k1", 24), mk("k2", 8)]);
+        {
+            let c = inner.control.lock().unwrap();
+            assert_eq!(c.pending_publishes.len(), 2);
+            let k1 = c
+                .pending_publishes
+                .iter()
+                .find(|(_, o)| o.key == "k1")
+                .unwrap();
+            assert_eq!(k1.1.len, 24);
+        }
+        // Same key under a different ns is a distinct entry.
+        inner.enqueue_publishes("other-ns", vec![mk("k1", 32)]);
+        assert_eq!(inner.control.lock().unwrap().pending_publishes.len(), 3);
+        // Flush-side dedupe keeps the later queue entry per (ns, key).
+        let deduped = dedupe_publish_queue(vec![
+            (ns.clone(), mk("a", 1)),
+            ("other-ns".into(), mk("a", 2)),
+            (ns.clone(), mk("a", 3)),
+        ]);
+        assert_eq!(deduped.len(), 2);
+        assert_eq!(deduped[0].1.len, 3);
+        assert_eq!(deduped[1].1.len, 2);
+        // Older requeue keeps the newer existing entry; newer incoming wins.
+        let mut q = vec![(ns.clone(), mk("x", 99))];
+        assert_eq!(
+            merge_publish_into(&mut q, vec![(ns.clone(), mk("x", 1))], false),
+            0
+        );
+        assert_eq!(q[0].1.len, 99);
+        assert_eq!(
+            merge_publish_into(&mut q, vec![(ns.clone(), mk("x", 5))], true),
+            0
+        );
+        assert_eq!(q[0].1.len, 5);
+    }
+
+    #[tokio::test]
+    async fn publish_batch_limits_count_bytes_and_keeps_order() {
+        let mk = |key: String| ObjMeta {
+            key,
+            len: 8,
+            pos: 0,
+            parent: "-".into(),
+            class: "auto".into(),
+            xxh3: "00".into(),
+        };
+        let ns = "ns-b";
+        let orig: Vec<(String, ObjMeta)> = (0..600)
+            .map(|i| (ns.to_string(), mk(format!("k{i}"))))
+            .collect();
+        let (matched, keep, stale) = select_publish_batch(orig, ns);
+        assert_eq!(matched.len(), 500);
+        assert_eq!(matched[0].key, "k0");
+        assert_eq!(matched[499].key, "k499");
+        assert_eq!(keep.len(), 100);
+        assert_eq!(keep[0].1.key, "k500");
+        assert_eq!(keep[99].1.key, "k599");
+        assert_eq!(stale, 0);
+        // ~1MiB byte cap: ~300071 B entries -> 3 fit, 4th stays in order.
+        let big: Vec<(String, ObjMeta)> = (0..4u32)
+            .map(|i| {
+                let mut k = i.to_string();
+                k.push_str(&"q".repeat(300_000 - k.len()));
+                (ns.to_string(), mk(k))
+            })
+            .collect();
+        let (matched_b, keep_b, _) = select_publish_batch(big, ns);
+        assert_eq!(matched_b.len(), 3);
+        assert_eq!(keep_b.len(), 1);
+        // At least one entry is always selected even if it exceeds the cap.
+        let huge = vec![
+            (ns.to_string(), mk("z".repeat(1_200_000))),
+            (ns.to_string(), mk("small".to_string())),
+        ];
+        let (matched_h, keep_h, _) = select_publish_batch(huge, ns);
+        assert_eq!(matched_h.len(), 1);
+        assert_eq!(keep_h.len(), 1);
+        assert_eq!(keep_h[0].1.key, "small");
+        // Stale-ns entries dropped and reported separately.
+        let mixed = vec![
+            ("old".to_string(), mk("old1".to_string())),
+            (ns.to_string(), mk("cur".to_string())),
+            ("old".to_string(), mk("old2".to_string())),
+        ];
+        let (matched_m, keep_m, stale_m) = select_publish_batch(mixed, ns);
+        assert_eq!(matched_m.len(), 1);
+        assert!(keep_m.is_empty());
+        assert_eq!(stale_m, 2);
+
+        // Integration: flush sends 500 then the remaining 100.
+        let (kv_url, kv_seen) = spawn_http_server(|req| {
+            if req.path.ends_with("/publish") {
+                (200, br#"{"published":500,"skipped":0}"#.to_vec())
+            } else {
+                (404, b"{}".to_vec())
+            }
+        })
+        .await;
+        let engine = make_engine();
+        let inner = engine.inner.clone();
+        inner.control.lock().unwrap().kvcat = Some(Arc::new(KvcatClient::new(&kv_url, None)));
+        let ns_now = inner.current_ns_id();
+        let objs: Vec<ObjMeta> = (0..600).map(|i| mk(format!("j{i}"))).collect();
+        inner.enqueue_publishes(&ns_now, objs);
+        assert!(flush_pending_publishes(&inner).await);
+        assert_eq!(inner.control.lock().unwrap().pending_publishes.len(), 100);
+        assert!(flush_pending_publishes(&inner).await);
+        assert!(inner.control.lock().unwrap().pending_publishes.is_empty());
+        let seen = kv_seen.lock().unwrap();
+        let pubs: Vec<&ReqRecord> = seen
+            .iter()
+            .filter(|r| r.path.ends_with("/publish"))
+            .collect();
+        assert_eq!(pubs.len(), 2);
+        let req1: PublishRequest = serde_json::from_slice(&pubs[0].body).unwrap();
+        let req2: PublishRequest = serde_json::from_slice(&pubs[1].body).unwrap();
+        assert_eq!(req1.objs.len(), 500);
+        assert_eq!(req2.objs.len(), 100);
+    }
+
+    #[tokio::test]
+    async fn publish_failure_retries_unlimited_and_recovers_with_backoff_helper() {
+        assert_eq!(next_publish_backoff_ms(0), 500);
+        assert_eq!(next_publish_backoff_ms(500), 1000);
+        assert_eq!(next_publish_backoff_ms(1000), 2000);
+        assert_eq!(next_publish_backoff_ms(16_000), 30_000);
+        assert_eq!(next_publish_backoff_ms(30_000), 30_000);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_srv = calls.clone();
+        let (kv_url, _seen) = spawn_http_server(move |req| {
+            if req.path.ends_with("/publish") {
+                let n = calls_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                if n <= 5 {
+                    (500, b"{}".to_vec())
+                } else {
+                    (200, br#"{"published":1,"skipped":0}"#.to_vec())
+                }
+            } else {
+                (404, b"{}".to_vec())
+            }
+        })
+        .await;
+        let engine = make_engine();
+        let inner = engine.inner.clone();
+        inner.control.lock().unwrap().kvcat = Some(Arc::new(KvcatClient::new(&kv_url, None)));
+        let ns_now = inner.current_ns_id();
+        let obj = ObjMeta {
+            key: "retry-k".into(),
+            len: 8,
+            pos: 0,
+            parent: "-".into(),
+            class: "auto".into(),
+            xxh3: "00".into(),
+        };
+        inner.enqueue_publishes(&ns_now, vec![obj]);
+        for _ in 0..5 {
+            assert!(!flush_pending_publishes(&inner).await);
+            assert_eq!(inner.control.lock().unwrap().pending_publishes.len(), 1);
+            assert_eq!(inner.metrics.dropped_publishes.load(Ordering::Relaxed), 0);
+        }
+        assert!(flush_pending_publishes(&inner).await);
+        assert!(inner.control.lock().unwrap().pending_publishes.is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 6);
+        assert_eq!(inner.metrics.dropped_publishes.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn publish_drops_classified_stale_ns_and_queue_full() {
+        let mk = |key: String| ObjMeta {
+            key,
+            len: 8,
+            pos: 0,
+            parent: "-".into(),
+            class: "auto".into(),
+            xxh3: "00".into(),
+        };
+        let engine = make_engine();
+        let inner = engine.inner.clone();
+        let ns_now = inner.current_ns_id();
+        let objs: Vec<ObjMeta> = (0..(PENDING_PUBLISHES_CAP + 3))
+            .map(|i| mk(format!("f{i}")))
+            .collect();
+        inner.enqueue_publishes(&ns_now, objs);
+        assert_eq!(
+            inner.control.lock().unwrap().pending_publishes.len(),
+            PENDING_PUBLISHES_CAP
+        );
+        assert_eq!(inner.metrics.dropped_publishes.load(Ordering::Relaxed), 3);
+        assert_eq!(
+            inner
+                .metrics
+                .dropped_publishes_queue_full
+                .load(Ordering::Relaxed),
+            3
+        );
+        assert_eq!(
+            inner
+                .metrics
+                .dropped_publishes_stale_ns
+                .load(Ordering::Relaxed),
+            0
+        );
+        // Replacing an existing key at capacity does not drop.
+        inner.enqueue_publishes(&ns_now, vec![mk("f0".to_string())]);
+        assert_eq!(inner.metrics.dropped_publishes.load(Ordering::Relaxed), 3);
+
+        let engine2 = make_engine();
+        let inner2 = engine2.inner.clone();
+        inner2.enqueue_publishes("stale-ns", vec![mk("s1".to_string()), mk("s2".to_string())]);
+        assert!(flush_pending_publishes(&inner2).await);
+        assert!(inner2.control.lock().unwrap().pending_publishes.is_empty());
+        assert_eq!(inner2.metrics.dropped_publishes.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            inner2
+                .metrics
+                .dropped_publishes_stale_ns
+                .load(Ordering::Relaxed),
+            2
+        );
+        assert_eq!(
+            inner2
+                .metrics
+                .dropped_publishes_queue_full
+                .load(Ordering::Relaxed),
+            0
+        );
+        let stats = inner2.stats_map();
+        assert_eq!(stats.get("dropped_publishes_stale_ns"), Some(&2.0));
+        assert_eq!(stats.get("dropped_publishes_queue_full"), Some(&0.0));
     }
 }

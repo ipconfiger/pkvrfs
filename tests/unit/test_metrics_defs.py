@@ -1,0 +1,27 @@
+"""Metric definition checks for newly added engine stats keys."""
+from kvs3.metrics import build_metric_definitions
+
+
+def test_new_engine_stats_metrics_are_gauges():
+    defs = build_metric_definitions()
+    names = [d.name for d in defs]
+    assert len(names) == len(set(names))
+    by_name = {d.name: d for d in defs}
+    new = [
+        "write_budget_denied",
+        "write_budget_refunded_bytes",
+        "write_budget_enforced",
+        "presence_adds_len",
+        "presence_removes_len",
+        "dropped_publishes",
+        "dropped_publishes_stale_ns",
+        "dropped_publishes_queue_full",
+    ]
+    for name in new:
+        assert name in by_name
+        assert by_name[name].type == "gauge"
+        assert by_name[name].labels == ()
+    # Counters register under their base name in prometheus_client; ensure no
+    # new gauge collides with a counter base name.
+    counter_bases = {d.name[:-len("_total")] for d in defs if d.type == "counter" and d.name.endswith("_total")}
+    assert not (set(new) & counter_bases)

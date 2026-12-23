@@ -303,6 +303,19 @@ impl Presence {
         self.cooldown.retain(|_, c| c.until_ms > now_ms);
     }
 
+    /// Drop delta adds/removes already covered by the current snapshot.
+    /// Skipped when no snapshot filter is present (snapshot_seq may still be
+    /// non-zero after a failed/filterless decode); pruning against a missing
+    /// filter would drop entries that maybe_present still relies on.
+    pub fn prune_delta(&mut self) {
+        if self.snapshot.is_none() {
+            return;
+        }
+        let seq = self.snapshot_seq;
+        self.adds.retain(|_, s| *s > seq);
+        self.removes.retain(|_, s| *s > seq);
+    }
+
     /// Record a bounded local cooldown for a key that failed deterministically
     /// (FAIL_LOCAL / parent mismatch etc.). A key in cooldown fast-fails without
     /// issuing another S3 request until it expires or a success clears it.
@@ -558,6 +571,59 @@ mod tests {
         p.apply_snapshot(21, None, 0);
         assert!(p.maybe_present("k6", 0));
         assert_eq!(p.own_write_count(), 1);
+    }
+
+    #[test]
+    fn prune_delta_requires_snapshot_and_keeps_newer_and_visibility() {
+        // Snapshot present: entries at/below snapshot_seq are dropped, newer
+        // entries are kept, and maybe_present visibility is unchanged.
+        let mut p = Presence::new();
+        p.apply_snapshot(10, Some(filter(&["k1", "k2"])), 2);
+        p.apply_add("k3", 11); // newer than snapshot -> keep
+        p.apply_add("k2", 10); // covered by snapshot -> prune
+        p.apply_remove("k1", 12); // newer tombstone -> keep
+        p.apply_remove("k4", 9); // covered by snapshot (absent from filter) -> prune
+        assert_eq!(p.add_count(), 2);
+        assert_eq!(p.remove_count(), 2);
+        let before = [
+            p.maybe_present("k1", 0),
+            p.maybe_present("k2", 0),
+            p.maybe_present("k3", 0),
+            p.maybe_present("k4", 0),
+        ];
+        p.prune_delta();
+        assert_eq!(p.add_count(), 1);
+        assert_eq!(p.remove_count(), 1);
+        let after = [
+            p.maybe_present("k1", 0),
+            p.maybe_present("k2", 0),
+            p.maybe_present("k3", 0),
+            p.maybe_present("k4", 0),
+        ];
+        assert_eq!(before, after);
+        assert!(!after[0]); // remove tombstone kept
+        assert!(after[1]); // snapshot filter
+        assert!(after[2]); // add kept
+        assert!(!after[3]); // absent from snapshot
+
+        // Snapshot None with snapshot_seq > 0 must be a no-op so entries needed
+        // by maybe_present are not destroyed.
+        let mut q = Presence::new();
+        q.apply_snapshot(5, None, 0);
+        q.apply_add("k1", 3); // seq <= snapshot_seq, but no filter exists
+        q.apply_remove("k2", 4);
+        assert!(q.maybe_present("k1", 0));
+        q.prune_delta();
+        assert_eq!(q.add_count(), 1);
+        assert_eq!(q.remove_count(), 1);
+        assert!(q.maybe_present("k1", 0));
+
+        // Empty snapshot delta is a no-op too.
+        let mut r = Presence::new();
+        r.apply_snapshot(1, None, 0);
+        r.prune_delta();
+        assert_eq!(r.add_count(), 0);
+        assert_eq!(r.remove_count(), 0);
     }
 
     #[test]

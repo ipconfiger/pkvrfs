@@ -7,7 +7,8 @@ vLLM keeps GPU↔CPU DMA, the CPU primary tier and promotion/cascade orchestrati
 1. **RustFSKVTier** (Python) — synchronous lookup over a local presence filter, read/write
    admission, job bookkeeping and mapping to vLLM JobResult. Constructor is pure (zero I/O);
    background initialization connects to kvcat/RustFS with exponential backoff.
-2. **kvs3 engine** (Rust, in EngineCore) — HTTP/SigV4 data path, per-request K=8 prefetch,
+2. **kvs3 engine** (Rust, in EngineCore) — HTTP/SigV4 data path, bounded
+   `max_inflight_reads` window (default 32),
    SRPT + aging across requests, deadline partial-success with cancellation ordering,
    slot-bounds safety, breaker, write token bucket, kvcat delta/heartbeat/report loops.
    Write-side L3/L4 closure/dedup uses pending-write visibility so concurrent async PUT jobs
@@ -38,7 +39,9 @@ CompleteMultipartUpload(HTTP), with Abort+HTTP PutObject fallback on decline/ign
 bounded wait for the source-buffer read window before fallback on uncertain UploadPart. If the
 NIXL library or UCX plugin is unavailable the engine logs a warning and stays on HTTP (unless
 `rdma.require=true` with mode != http). The local presence filter stores compact inline raw
-offload keys instead of heap Strings.
+offload keys instead of heap Strings. At runtime the presence filter stays bounded: when the
+delta set (adds/removes) grows it is compacted by fetching a fresh snapshot (a `None`
+snapshot does not prune local entries).
 
 Data layout: one chunk = one row = one S3 object, key
 kv/<ns_id>/<h0h1>/<h2h3>/<hash>-g<group>.kv. Metadata is
