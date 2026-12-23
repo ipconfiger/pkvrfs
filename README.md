@@ -45,15 +45,20 @@ vLLM is mocked by tests/mock_vllm (v0.35.0 shape) for unit/contract/CI tests; bo
 real vLLM 0.35.0 e2e (Qwen1.5B on RTX 4090) and real RustFS deployment (tested 1.0.7,
 baseline 1.1.0) paths are documented in docs/install-deploy.md.
 
-**Transport scope:** PUT and all kvcat control traffic always use HTTP/1.1 over TCP.
-GET has an optional RustFS NIXL RDMA path (`rdma.enabled`, default off): the engine dynamically
-loads `libnixl_capi.so`, registers the slot region with NIXL/UCX, sends the RustFS
-`x-rustfs-nixl-*` headers on signed S3 GETs and receives the object directly into the vLLM
-slot (`x-amz-rdma-reply`/`x-amz-rdma-bytes-transferred`), with post-transfer xxh3/MAC checks,
-automatic fallback to HTTP when RDMA is declined or unavailable, and `deferred_release` for
-uncertain transfers. It requires a RustFS server built with `--features nixl` and
-`RUSTFS_NIXL_ENABLE=true` plus RDMA-capable NICs/NIXL 1.6 (see docs/install-deploy.md,
-docs/architecture.md, docs/protocol.md).
+**Transport scope / deployment switch:** all kvcat control traffic always uses HTTP/1.1 over
+TCP. Data path defaults to HTTP/1.1 and can be switched per deployment with `rdma.mode`
+(`http` / `get` / `rdma`) or the `KVS3_TRANSPORT_MODE=http|get|rdma` environment override:
+- `http`: pure HTTP GET/PUT (default).
+- `get`: optional RustFS NIXL RDMA GET; PUT stays HTTP.
+- `rdma`: RDMA GET plus safe multipart RDMA PUT (CreateMultipartUpload HTTP → UploadPart RDMA
+  from the registered slot → verify reply/bytes/ETag → Complete HTTP; decline/ignore falls back to
+  HTTP PutObject; direct RDMA PutObject is never used because a declined empty-body PUT could write
+  a 0-byte poison object).
+The engine dynamically loads `libnixl_capi.so`, registers the slot region with NIXL/UCX and sends
+signed `x-rustfs-nixl-agent/metadata/buffer` headers. RDMA GET checks the slot's xxh3/MAC after
+the transfer, falls back to HTTP on decline, and uses `release_token`/`deferred_release` for
+uncertain transfers. Requires RustFS built with `--features nixl` + `RUSTFS_NIXL_ENABLE=true` and
+RDMA NICs/NIXL 1.6 (see docs/install-deploy.md, docs/architecture.md, docs/protocol.md).
 
 ## Quick start: Tier-1 local mock environment
 

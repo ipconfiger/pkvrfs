@@ -78,7 +78,11 @@
           "max_pending_bytes": 8589934592
         },
         "catalog_token_file": "/etc/kvs3/kvcat.token",
-        "catalog_meta_bucket": "kvcat-meta"
+        "catalog_meta_bucket": "kvcat-meta",
+        "rdma": {
+          "mode": "http",
+          "put_enabled": true
+        }
       }
     ]
   }

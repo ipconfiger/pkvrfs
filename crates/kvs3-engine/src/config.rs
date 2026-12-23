@@ -71,26 +71,109 @@ pub struct WritePolicyCfg {
     pub write_burst_bytes: u64,
 }
 
-/// RDMA GET transport configuration. Disabled by default so existing
-/// deployments keep using the plain HTTP path.
+/// Effective transport mode for GET/PUT RDMA use. `mode` in the config (or
+/// `KVS3_TRANSPORT_MODE`) resolves to one of these values; legacy
+/// `enabled`/`put_enabled` flags are mapped on parse when `mode` is absent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TransportMode {
+    /// Plain HTTP for both GET and PUT; NIXL is never initialized.
+    #[default]
+    Http,
+    /// RDMA GET only; PUT uses plain HTTP.
+    Get,
+    /// RDMA GET and safe multipart RDMA PUT (with HTTP fallback).
+    Rdma,
+}
+
+impl TransportMode {
+    fn parse_common(s: &str, switch_aliases: bool) -> Result<Self, String> {
+        let v = s.trim().to_ascii_lowercase();
+        if v == "http" || (switch_aliases && v == "off") {
+            Ok(Self::Http)
+        } else if v == "get" {
+            Ok(Self::Get)
+        } else if v == "rdma" || v == "all" || (switch_aliases && v == "on") {
+            Ok(Self::Rdma)
+        } else if switch_aliases {
+            Err(format!(
+                "invalid value '{s}': expected http, get or rdma (aliases off/on/all)"
+            ))
+        } else {
+            Err(format!(
+                "invalid value '{s}': expected http, get or rdma (alias all)"
+            ))
+        }
+    }
+
+    pub fn parse_config(s: &str) -> Result<Self, String> {
+        Self::parse_common(s, false)
+    }
+
+    pub fn parse_env(s: &str) -> Result<Self, String> {
+        Self::parse_common(s, true)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Http => "http",
+            Self::Get => "get",
+            Self::Rdma => "rdma",
+        }
+    }
+
+    /// Operator gauge encoding used by stats_map / Python metrics:
+    /// 0=http, 1=get, 2=rdma.
+    pub fn code(self) -> u64 {
+        match self {
+            Self::Http => 0,
+            Self::Get => 1,
+            Self::Rdma => 2,
+        }
+    }
+}
+
+fn deserialize_strict_mode<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    // Present `mode` must be a string; null/number/bool are rejected instead
+    // of silently treated as unset.
+    String::deserialize(deserializer).map(Some)
+}
+
+/// RDMA transport configuration. Disabled by default so existing deployments
+/// keep using the plain HTTP path.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RdmaConfig {
+    /// Explicit transport mode: "http" | "get" | "rdma" (alias "all",
+    /// case-insensitive). Resolution overrides enabled/put_enabled when set.
+    #[serde(default, deserialize_with = "deserialize_strict_mode")]
+    pub mode: Option<String>,
+    /// Legacy switch retained for compatibility.
     pub enabled: bool,
+    /// Legacy switch: safe multipart RDMA PUT when enabled=true (default true).
+    pub put_enabled: bool,
     pub agent_name: Option<String>,
     pub transfer_timeout_ms: u64,
     pub release_margin_ms: u64,
     pub require: bool,
+    /// Resolved effective mode filled by `EngineConfig::parse`.
+    #[serde(skip)]
+    pub resolved_mode: TransportMode,
 }
 
 impl Default for RdmaConfig {
     fn default() -> Self {
         Self {
+            mode: None,
             enabled: false,
+            put_enabled: true,
             agent_name: None,
             transfer_timeout_ms: 60_000,
             release_margin_ms: 5_000,
             require: false,
+            resolved_mode: TransportMode::Http,
         }
     }
 }
@@ -187,6 +270,31 @@ impl EngineConfig {
                 );
             }
         }
+        // Resolve the effective transport mode: explicit mode wins over the
+        // legacy enabled/put_enabled flags, then KVS3_TRANSPORT_MODE overrides
+        // both. Invalid values fail parse/startup rather than silently falling
+        // back to HTTP.
+        let mut mode = match cfg.rdma.mode.as_deref() {
+            Some(m) => TransportMode::parse_config(m).map_err(|e| format!("rdma.mode: {e}"))?,
+            None => {
+                if !cfg.rdma.enabled {
+                    TransportMode::Http
+                } else if cfg.rdma.put_enabled {
+                    TransportMode::Rdma
+                } else {
+                    TransportMode::Get
+                }
+            }
+        };
+        if let Some(raw) = std::env::var_os("KVS3_TRANSPORT_MODE") {
+            let raw = raw
+                .into_string()
+                .map_err(|_| "KVS3_TRANSPORT_MODE must be valid UTF-8".to_string())?;
+            mode =
+                TransportMode::parse_env(&raw).map_err(|e| format!("KVS3_TRANSPORT_MODE: {e}"))?;
+        }
+        cfg.rdma.resolved_mode = mode;
+        cfg.rdma.mode = Some(mode.as_str().to_string());
         Ok(cfg)
     }
 }
@@ -289,6 +397,9 @@ mod tests {
         assert_eq!(cfg.region, "us-east-1");
         assert_eq!(cfg.startup_probe, "warn");
         assert!(!cfg.rdma.enabled);
+        assert!(cfg.rdma.put_enabled);
+        assert_eq!(cfg.rdma.resolved_mode, TransportMode::Http);
+        assert_eq!(cfg.rdma.mode.as_deref(), Some("http"));
         assert!(cfg.rdma.agent_name.is_none());
         assert_eq!(cfg.rdma.transfer_timeout_ms, 60_000);
         assert_eq!(cfg.rdma.release_margin_ms, 5_000);
@@ -323,6 +434,83 @@ mod tests {
         let v_nonascii =
             json!({"endpoints":["http://127.0.0.1:9100"],"bucket":"b1","rdma":{"agent_name":"中"}});
         assert!(EngineConfig::parse(&v_nonascii.to_string(), 64).is_err());
+        // Legacy enabled/put_enabled mapping and explicit mode precedence.
+        let mode_cfg = |rdma: Value| -> TransportMode {
+            let v = json!({
+                "endpoints": ["http://127.0.0.1:9100"],
+                "bucket": "b1",
+                "rdma": rdma,
+            });
+            EngineConfig::parse(&v.to_string(), 64)
+                .unwrap()
+                .rdma
+                .resolved_mode
+        };
+        assert_eq!(mode_cfg(json!({})), TransportMode::Http);
+        assert_eq!(mode_cfg(json!({"enabled": false})), TransportMode::Http);
+        assert_eq!(
+            mode_cfg(json!({"enabled": false, "put_enabled": true})),
+            TransportMode::Http
+        );
+        assert_eq!(mode_cfg(json!({"enabled": true})), TransportMode::Rdma);
+        assert_eq!(
+            mode_cfg(json!({"enabled": true, "put_enabled": true})),
+            TransportMode::Rdma
+        );
+        assert_eq!(
+            mode_cfg(json!({"enabled": true, "put_enabled": false})),
+            TransportMode::Get
+        );
+        assert_eq!(
+            mode_cfg(json!({"mode": "http", "enabled": true, "put_enabled": true})),
+            TransportMode::Http
+        );
+        assert_eq!(
+            mode_cfg(json!({"mode": "get", "enabled": true, "put_enabled": true})),
+            TransportMode::Get
+        );
+        assert_eq!(
+            mode_cfg(json!({"mode": "rdma", "enabled": false, "put_enabled": false})),
+            TransportMode::Rdma
+        );
+        assert_eq!(mode_cfg(json!({"mode": "ALL"})), TransportMode::Rdma);
+        let all_cfg = EngineConfig::parse(
+            r#"{"endpoints":["http://127.0.0.1:9100"],"bucket":"b1","rdma":{"mode":"all"}}"#,
+            64,
+        )
+        .unwrap();
+        assert_eq!(all_cfg.rdma.mode.as_deref(), Some("rdma"));
+        for bad in [
+            json!("bogus"),
+            json!(""),
+            json!("on"),
+            json!(5),
+            json!(null),
+        ] {
+            let v = json!({
+                "endpoints": ["http://127.0.0.1:9100"],
+                "bucket": "b1",
+                "rdma": {"mode": bad},
+            });
+            assert!(EngineConfig::parse(&v.to_string(), 64).is_err(), "{bad}");
+        }
+        assert_eq!(
+            TransportMode::parse_config("GET").unwrap(),
+            TransportMode::Get
+        );
+        assert_eq!(
+            TransportMode::parse_env("off").unwrap(),
+            TransportMode::Http
+        );
+        assert_eq!(TransportMode::parse_env("on").unwrap(), TransportMode::Rdma);
+        assert!(TransportMode::parse_config("on").is_err());
+        assert_eq!(TransportMode::Rdma.as_str(), "rdma");
+        assert_eq!(TransportMode::Http.code(), 0);
+        assert_eq!(TransportMode::Get.code(), 1);
+        assert_eq!(TransportMode::Rdma.code(), 2);
+        let none_mode = RdmaConfig::default();
+        assert_eq!(none_mode.resolved_mode, TransportMode::Http);
+        assert_eq!(none_mode.mode, None);
         let cfg2 = EngineConfig::parse(r#"{"row_bytes":8,"tp_size":4,"region":"eu-west-1","startup_probe":"fail","io":{"threads":2}}"#, 4096).unwrap();
         assert_eq!(cfg2.row_bytes, 8);
         assert_eq!(cfg2.tp_size, 4);
@@ -358,5 +546,77 @@ mod tests {
             kvs3_common::ns::ns_id_from_fields(&json!("not-object"))
         );
         assert_eq!(ns3.none_hash_fp(), None);
+    }
+
+    // Environment override tests run in a child test process so setting the
+    // process-wide variable cannot race with other EngineConfig::parse tests.
+    const ENV_HELPER: &str = "transport_mode_env_child_helper";
+    const ENV_BAD_HELPER: &str = "transport_mode_env_child_invalid_helper";
+
+    #[test]
+    #[ignore]
+    fn transport_mode_env_child_helper() {
+        let Ok(raw) = std::env::var("KVS3_TRANSPORT_MODE") else {
+            // Helper invoked directly (e.g. --ignored): parent sets the env.
+            return;
+        };
+        let cfg = EngineConfig::parse(
+            r#"{"endpoints":["http://127.0.0.1:9100"],"bucket":"b1","rdma":{"enabled":false}}"#,
+            64,
+        )
+        .expect("parse with env override");
+        let expected = match raw.to_ascii_lowercase().as_str() {
+            "get" => TransportMode::Get,
+            "rdma" | "all" | "on" => TransportMode::Rdma,
+            "http" | "off" => TransportMode::Http,
+            other => panic!("unexpected mode {other}"),
+        };
+        assert_eq!(cfg.rdma.resolved_mode, expected);
+        assert_eq!(cfg.rdma.mode.as_deref(), Some(expected.as_str()));
+    }
+
+    #[test]
+    #[ignore]
+    fn transport_mode_env_child_invalid_helper() {
+        if std::env::var("KVS3_TEST_EXPECT_ERR").is_err() {
+            return;
+        }
+        let res = EngineConfig::parse(
+            r#"{"endpoints":["http://127.0.0.1:9100"],"bucket":"b1","rdma":{"mode":"http"}}"#,
+            64,
+        );
+        let err = res.expect_err("invalid env mode must fail").to_string();
+        assert!(err.contains("KVS3_TRANSPORT_MODE"), "{err}");
+    }
+
+    fn run_env_child(helper: &str, mode: &str, expect_err: bool) {
+        let exe = std::env::current_exe().unwrap();
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg(helper)
+            .arg("--ignored")
+            .arg("--nocapture")
+            .env("KVS3_TRANSPORT_MODE", mode);
+        if expect_err {
+            cmd.env("KVS3_TEST_EXPECT_ERR", "1");
+        } else {
+            cmd.env_remove("KVS3_TEST_EXPECT_ERR");
+        }
+        let output = cmd.output().expect("spawn child test");
+        assert!(
+            output.status.success(),
+            "child {helper} mode={mode} failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn transport_mode_env_override_and_invalid_values() {
+        for mode in ["get", "rdma", "all", "on", "off", "http"] {
+            run_env_child(ENV_HELPER, mode, false);
+        }
+        for bad in ["bogus", "", "enable"] {
+            run_env_child(ENV_BAD_HELPER, bad, true);
+        }
     }
 }

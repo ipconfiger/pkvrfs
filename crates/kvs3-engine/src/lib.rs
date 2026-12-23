@@ -562,6 +562,29 @@ impl EngineInner {
         self.metrics.set_rdma_enabled(true);
     }
 
+    /// Whether the resolved transport mode permits RDMA GET (get/rdma).
+    pub(crate) fn rdma_get_enabled(&self) -> bool {
+        matches!(
+            self.cfg.rdma.resolved_mode,
+            crate::config::TransportMode::Get | crate::config::TransportMode::Rdma
+        )
+    }
+
+    /// Whether the resolved transport mode permits safe multipart RDMA PUT
+    /// (rdma only; mode=get keeps PUT on HTTP).
+    pub(crate) fn rdma_put_enabled(&self) -> bool {
+        self.cfg.rdma.resolved_mode == crate::config::TransportMode::Rdma
+    }
+
+    /// Return the RDMA transport only when the effective mode enables RDMA GET.
+    pub(crate) fn get_rdma_transport(&self) -> Option<Arc<dyn rdma::RdmaTransport>> {
+        if self.rdma_get_enabled() {
+            self.rdma.read().unwrap().clone()
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn clear_rdma_transport(&self) {
         *self.rdma.write().unwrap() = None;
         self.metrics.set_rdma_enabled(false);
@@ -917,6 +940,30 @@ impl EngineInner {
         map.insert(
             "rdma_enabled".into(),
             self.metrics.rdma_enabled.load(Ordering::Relaxed) as f64,
+        );
+        map.insert(
+            "rdma_mode".into(),
+            self.cfg.rdma.resolved_mode.code() as f64,
+        );
+        map.insert(
+            "rdma_put_objects".into(),
+            self.metrics.rdma_put_objects.load(Ordering::Relaxed) as f64,
+        );
+        map.insert(
+            "rdma_put_bytes".into(),
+            self.metrics.rdma_put_bytes.load(Ordering::Relaxed) as f64,
+        );
+        map.insert(
+            "rdma_put_fallbacks".into(),
+            self.metrics.rdma_put_fallbacks.load(Ordering::Relaxed) as f64,
+        );
+        map.insert(
+            "rdma_put_declines".into(),
+            self.metrics.rdma_put_declines.load(Ordering::Relaxed) as f64,
+        );
+        map.insert(
+            "rdma_put_uncertain".into(),
+            self.metrics.rdma_put_uncertain.load(Ordering::Relaxed) as f64,
         );
         map.insert(
             "fenced".into(),
@@ -2872,7 +2919,7 @@ impl Engine {
             let region =
                 Arc::new(unsafe { SlotRegion::new(region_addr as *mut u8, rows, inner.row_bytes) });
             let region_bytes = rows.saturating_mul(inner.row_bytes);
-            if inner.cfg.rdma.enabled {
+            if inner.cfg.rdma.resolved_mode != crate::config::TransportMode::Http {
                 match rdma::create_transport(&inner.cfg, region_addr, region_bytes) {
                     Some(t) => inner.set_rdma_transport(t),
                     None => {
@@ -5452,10 +5499,629 @@ mod tests {
         (engine, inner)
     }
 
+    #[derive(Clone, Copy)]
+    enum MockPart {
+        RdmaOk,
+        NoReply,
+        Reply501,
+        Mismatch,
+        NoEtag,
+        Status(u16),
+        Delay(Duration),
+    }
+
+    #[derive(Clone, Copy)]
+    enum MockComplete {
+        Ok,
+        Status(u16),
+        Delay(Duration),
+    }
+
+    async fn spawn_mpu_s3(
+        create_status: u16,
+        part: MockPart,
+        complete: MockComplete,
+    ) -> (String, Arc<Mutex<Vec<FullReq>>>, Arc<Mutex<Vec<Vec<u8>>>>) {
+        let parts = Arc::new(Mutex::new(Vec::new()));
+        let parts2 = parts.clone();
+        let (url, seen) = spawn_full_http_server(move |req| {
+            let query = req
+                .path
+                .split_once('?')
+                .map(|(_, q)| q)
+                .unwrap_or("");
+            if req.method == "POST" && query == "uploads=" {
+                if create_status != 200 {
+                    return FullResp::new(create_status);
+                }
+                return FullResp::new(200).body(
+                    b"<InitiateMultipartUploadResult><UploadId>up-1</UploadId></InitiateMultipartUploadResult>"
+                        .to_vec(),
+                );
+            }
+            if req.method == "PUT" && query.contains("partNumber=1") {
+                let buf_h = match req.headers.get("x-rustfs-nixl-buffer") {
+                    Some(h) => h.clone(),
+                    None => return FullResp::new(200),
+                };
+                let (addr, len) = parse_rdma_buffer(&buf_h);
+                let data =
+                    unsafe { std::slice::from_raw_parts(addr as *const u8, len).to_vec() };
+                parts2.lock().unwrap().push(data);
+                return match part {
+                    MockPart::RdmaOk => FullResp::new(200)
+                        .header("etag", "\"etag-1\"")
+                        .header("x-amz-rdma-reply", "200")
+                        .header("x-amz-rdma-bytes-transferred", len.to_string()),
+                    MockPart::NoReply => FullResp::new(200)
+                        .header("etag", "\"etag-1\"")
+                        .header("x-amz-rdma-bytes-transferred", len.to_string()),
+                    MockPart::Reply501 => FullResp::new(200)
+                        .header("etag", "\"etag-1\"")
+                        .header("x-amz-rdma-reply", "501")
+                        .header("x-amz-rdma-bytes-transferred", len.to_string()),
+                    MockPart::Mismatch => FullResp::new(200)
+                        .header("etag", "\"etag-1\"")
+                        .header("x-amz-rdma-reply", "200")
+                        .header("x-amz-rdma-bytes-transferred", (len - 1).to_string()),
+                    MockPart::NoEtag => FullResp::new(200)
+                        .header("x-amz-rdma-reply", "200")
+                        .header("x-amz-rdma-bytes-transferred", len.to_string()),
+                    MockPart::Status(s) => FullResp::new(s),
+                    MockPart::Delay(d) => FullResp::new(200)
+                        .header("etag", "\"etag-1\"")
+                        .header("x-amz-rdma-reply", "200")
+                        .header("x-amz-rdma-bytes-transferred", len.to_string())
+                        .delay(d),
+                };
+            }
+            if req.method == "POST" && query.starts_with("uploadId=") {
+                return match complete {
+                    MockComplete::Ok => {
+                        FullResp::new(200).body(b"<CompleteMultipartUploadResult/>".to_vec())
+                    }
+                    MockComplete::Status(s) => FullResp::new(s),
+                    MockComplete::Delay(d) => FullResp::new(200).delay(d),
+                };
+            }
+            if req.method == "DELETE" && query.starts_with("uploadId=") {
+                return FullResp::new(200);
+            }
+            if req.method == "PUT" && query.is_empty() {
+                return FullResp::new(200);
+            }
+            FullResp::new(404)
+        })
+        .await;
+        (url, seen, parts)
+    }
+
+    fn setup_put_engine(
+        cfg: Value,
+        endpoint: String,
+        rows: usize,
+        buf: &mut Vec<u8>,
+        transport: Option<Arc<dyn crate::rdma::RdmaTransport>>,
+    ) -> (Engine, Arc<EngineInner>) {
+        let engine = make_engine_v(cfg);
+        let inner = engine.inner.clone();
+        inner.ready.store(true, Ordering::SeqCst);
+        inner.control.lock().unwrap().s3 = Some(Arc::new(S3Store::new(
+            vec![endpoint],
+            "kv-test-bucket",
+            "us-east-1",
+            s3_creds(),
+        )));
+        *buf = vec![0u8; rows * 8];
+        let region = Arc::new(unsafe { SlotRegion::new(buf.as_mut_ptr(), rows, 8) });
+        *inner.slot_region.write().unwrap() = Some(region);
+        if let Some(t) = transport {
+            inner.set_rdma_transport(t);
+        }
+        (engine, inner)
+    }
+
+    async fn attach_granted_kvcat(inner: &Arc<EngineInner>, n_grants: usize) {
+        let results = vec!["\"granted\""; n_grants].join(",");
+        let body = format!("{{\"results\":[{results}]}}").into_bytes();
+        let (kv_url, _seen) = spawn_http_server(move |req| {
+            if req.path.contains("/claim") {
+                (200, body.clone())
+            } else {
+                (404, b"{}".to_vec())
+            }
+        })
+        .await;
+        inner.control.lock().unwrap().kvcat = Some(Arc::new(KvcatClient::new(&kv_url, None)));
+    }
+
+    fn put_pattern() -> Vec<u8> {
+        (0..8).map(|i| 0xA0u8 + i as u8).collect()
+    }
+
+    #[tokio::test]
+    async fn rdma_put_multipart_happy_path_stages_part_and_publishes() {
+        let pattern = put_pattern();
+        let (url, seen, parts) = spawn_mpu_s3(200, MockPart::RdmaOk, MockComplete::Ok).await;
+        let mut buf = Vec::new();
+        let (_engine, inner) = setup_put_engine(
+            cfg_with_rdma(1000, 100),
+            url,
+            1,
+            &mut buf,
+            Some(Arc::new(crate::rdma::SimulatedRdmaTransport::new())),
+        );
+        buf.copy_from_slice(&pattern);
+        attach_granted_kvcat(&inner, 1).await;
+        let keys = vec![offload_key(1)];
+        let kid = key_id_string(&keys[0]).unwrap();
+        let job = make_put_job(&inner, keys);
+        let comp = put::run_put_job(inner.clone(), job).await;
+        assert_eq!(comp.failures, vec![FAIL_OK]);
+        assert_eq!(comp.ok, vec![true]);
+        assert_eq!(comp.bytes, 8);
+        assert_eq!(comp.release_token, 0);
+        assert_eq!(parts.lock().unwrap().len(), 1);
+        assert_eq!(parts.lock().unwrap()[0], pattern);
+        assert_eq!(inner.metrics.rdma_put_objects.load(Ordering::Relaxed), 1);
+        assert_eq!(inner.metrics.rdma_put_bytes.load(Ordering::Relaxed), 8);
+        assert_eq!(inner.metrics.rdma_put_fallbacks.load(Ordering::Relaxed), 0);
+        assert_eq!(inner.metrics.rdma_put_declines.load(Ordering::Relaxed), 0);
+        assert_eq!(inner.metrics.rdma_put_uncertain.load(Ordering::Relaxed), 0);
+        assert_eq!(inner.metrics.bytes_put.load(Ordering::Relaxed), 8);
+        let stats = inner.stats_map();
+        assert_eq!(stats.get("rdma_put_objects"), Some(&1.0));
+        assert_eq!(stats.get("rdma_put_bytes"), Some(&8.0));
+        assert_eq!(stats.get("rdma_mode"), Some(&2.0));
+        {
+            let ctrl = inner.control.lock().unwrap();
+            assert_eq!(ctrl.pending_publishes.len(), 1);
+            assert_eq!(ctrl.pending_publishes[0].1.key, kid);
+            assert!(ctrl.pending_releases.is_empty());
+        }
+        let ns_id = inner.current_ns_id();
+        let recs = seen.lock().unwrap();
+        assert_eq!(recs.len(), 3);
+        // CreateMultipartUpload: signed metadata and empty body.
+        assert_eq!(recs[0].method, "POST");
+        assert!(recs[0].path.starts_with("/kv-test-bucket/"));
+        assert!(recs[0].path.contains("?uploads="));
+        assert!(recs[0].body.is_empty());
+        assert_eq!(
+            recs[0].headers.get("x-amz-meta-kv-ns").map(String::as_str),
+            Some(ns_id.as_str())
+        );
+        // UploadPart via RDMA: empty body, three signed NIXL headers.
+        assert_eq!(recs[1].method, "PUT");
+        assert!(recs[1].path.contains("partNumber=1"));
+        assert!(recs[1].path.contains("uploadId=up-1"));
+        assert!(recs[1].body.is_empty());
+        assert_eq!(
+            recs[1].headers.get("content-length").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            recs[1]
+                .headers
+                .get("x-rustfs-nixl-agent")
+                .map(String::as_str),
+            Some("sim")
+        );
+        assert_eq!(
+            recs[1]
+                .headers
+                .get("x-rustfs-nixl-metadata")
+                .map(String::as_str),
+            Some("c2ltLW1k")
+        );
+        assert!(recs[1]
+            .headers
+            .get("x-rustfs-nixl-buffer")
+            .unwrap()
+            .starts_with("dram:0:0x"));
+        let (p1, q1) = recs[1].path.split_once('?').unwrap();
+        let verified = kvs3_common::s3::sigv4::verify_request(
+            "PUT",
+            p1,
+            q1,
+            &recs[1].headers,
+            &recs[1].body,
+            &s3_creds(),
+            "us-east-1",
+            kvs3_common::s3::sigv4::epoch_now(),
+            300,
+        );
+        assert!(verified.is_ok(), "upload part signature: {verified:?}");
+        let parsed = verified.unwrap();
+        for h in [
+            "x-rustfs-nixl-agent",
+            "x-rustfs-nixl-metadata",
+            "x-rustfs-nixl-buffer",
+        ] {
+            assert!(parsed.signed_headers.iter().any(|s| s == h), "{h}");
+        }
+        // CompleteMultipartUpload with ETag XML.
+        assert_eq!(recs[2].method, "POST");
+        assert!(recs[2].path.contains("uploadId=up-1"));
+        assert!(recs[2].headers.get("content-type").map(String::as_str) == Some("application/xml"));
+        let xml = String::from_utf8_lossy(&recs[2].body).to_string();
+        assert!(xml.contains("<PartNumber>1</PartNumber>"));
+        assert!(xml.contains("etag-1"));
+        assert!(!recs.iter().any(|r| r.method == "DELETE"));
+    }
+
+    #[tokio::test]
+    async fn rdma_put_declined_aborts_and_falls_back_to_http() {
+        for part in [
+            MockPart::NoReply,
+            MockPart::Reply501,
+            MockPart::Mismatch,
+            MockPart::NoEtag,
+        ] {
+            let pattern = put_pattern();
+            let (url, seen, _parts) = spawn_mpu_s3(200, part, MockComplete::Ok).await;
+            let mut buf = Vec::new();
+            let (_engine, inner) = setup_put_engine(
+                cfg_with_rdma(1000, 100),
+                url,
+                1,
+                &mut buf,
+                Some(Arc::new(crate::rdma::SimulatedRdmaTransport::new())),
+            );
+            buf.copy_from_slice(&pattern);
+            attach_granted_kvcat(&inner, 1).await;
+            let keys = vec![offload_key(2)];
+            let kid = key_id_string(&keys[0]).unwrap();
+            let job = make_put_job(&inner, keys);
+            let comp = put::run_put_job(inner.clone(), job).await;
+            assert_eq!(comp.failures, vec![FAIL_OK]);
+            assert_eq!(comp.ok, vec![true]);
+            assert_eq!(comp.bytes, 8);
+            assert_eq!(comp.release_token, 0);
+            assert_eq!(inner.metrics.rdma_put_objects.load(Ordering::Relaxed), 0);
+            assert_eq!(inner.metrics.rdma_put_declines.load(Ordering::Relaxed), 1);
+            assert_eq!(inner.metrics.rdma_put_fallbacks.load(Ordering::Relaxed), 1);
+            assert_eq!(inner.metrics.rdma_put_uncertain.load(Ordering::Relaxed), 0);
+            assert_eq!(inner.metrics.bytes_put.load(Ordering::Relaxed), 8);
+            {
+                let ctrl = inner.control.lock().unwrap();
+                assert_eq!(ctrl.pending_publishes.len(), 1);
+                assert_eq!(ctrl.pending_publishes[0].1.key, kid);
+            }
+            let recs = seen.lock().unwrap();
+            assert_eq!(recs.len(), 4);
+            assert_eq!(recs[0].method, "POST");
+            assert_eq!(recs[1].method, "PUT");
+            assert!(recs[1].path.contains("partNumber=1"));
+            assert!(recs[1].body.is_empty());
+            assert_eq!(recs[2].method, "DELETE");
+            assert!(recs[2].path.contains("uploadId=up-1"));
+            assert_eq!(recs[3].method, "PUT");
+            assert!(!recs[3].path.contains('?'));
+            assert_eq!(recs[3].body, pattern);
+            assert!(!recs[3].headers.contains_key("x-rustfs-nixl-buffer"));
+            assert!(!recs
+                .iter()
+                .any(|r| r.method == "POST" && r.path.contains("uploadId=")));
+        }
+    }
+
+    #[tokio::test]
+    async fn rdma_put_complete_uncertain_does_not_fallback() {
+        for (complete, put_timeout) in [
+            (MockComplete::Status(500), 1000u64),
+            (MockComplete::Delay(Duration::from_millis(300)), 40u64),
+        ] {
+            let pattern = put_pattern();
+            let (url, seen, _parts) = spawn_mpu_s3(200, MockPart::RdmaOk, complete).await;
+            let mut cfg = cfg_with_rdma(50, 10);
+            cfg["io"]["put_timeout_ms"] = json!(put_timeout);
+            let mut buf = Vec::new();
+            let (_engine, inner) = setup_put_engine(
+                cfg,
+                url,
+                1,
+                &mut buf,
+                Some(Arc::new(crate::rdma::SimulatedRdmaTransport::new())),
+            );
+            buf.copy_from_slice(&pattern);
+            attach_granted_kvcat(&inner, 1).await;
+            let keys = vec![offload_key(3)];
+            let job = make_put_job(&inner, keys);
+            let comp = put::run_put_job(inner.clone(), job).await;
+            assert_eq!(comp.failures, vec![FAIL_TRANSIENT]);
+            assert_eq!(comp.ok, vec![false]);
+            assert_eq!(comp.bytes, 0);
+            assert_eq!(comp.release_token, 0);
+            assert_eq!(inner.metrics.rdma_put_objects.load(Ordering::Relaxed), 0);
+            assert_eq!(inner.metrics.rdma_put_fallbacks.load(Ordering::Relaxed), 0);
+            assert_eq!(inner.metrics.rdma_put_uncertain.load(Ordering::Relaxed), 1);
+            assert!(inner.control.lock().unwrap().pending_publishes.is_empty());
+            let recs = seen.lock().unwrap();
+            assert!(recs
+                .iter()
+                .any(|r| r.method == "DELETE" && r.path.contains("uploadId=up-1")));
+            assert!(!recs
+                .iter()
+                .any(|r| r.method == "PUT" && !r.path.contains('?')));
+        }
+    }
+
+    #[tokio::test]
+    async fn rdma_put_complete_4xx_aborts_and_falls_back_to_http() {
+        let pattern = put_pattern();
+        let (url, seen, _parts) =
+            spawn_mpu_s3(200, MockPart::RdmaOk, MockComplete::Status(404)).await;
+        let mut buf = Vec::new();
+        let (_engine, inner) = setup_put_engine(
+            cfg_with_rdma(1000, 100),
+            url,
+            1,
+            &mut buf,
+            Some(Arc::new(crate::rdma::SimulatedRdmaTransport::new())),
+        );
+        buf.copy_from_slice(&pattern);
+        attach_granted_kvcat(&inner, 1).await;
+        let keys = vec![offload_key(4)];
+        let job = make_put_job(&inner, keys);
+        let comp = put::run_put_job(inner.clone(), job).await;
+        assert_eq!(comp.failures, vec![FAIL_OK]);
+        assert_eq!(comp.bytes, 8);
+        assert_eq!(inner.metrics.rdma_put_objects.load(Ordering::Relaxed), 0);
+        assert_eq!(inner.metrics.rdma_put_fallbacks.load(Ordering::Relaxed), 1);
+        assert_eq!(inner.metrics.rdma_put_uncertain.load(Ordering::Relaxed), 0);
+        let recs = seen.lock().unwrap();
+        let delete_pos = recs.iter().position(|r| r.method == "DELETE").unwrap();
+        let fallback_pos = recs
+            .iter()
+            .position(|r| r.method == "PUT" && !r.path.contains('?'))
+            .unwrap();
+        assert!(delete_pos < fallback_pos);
+        assert_eq!(recs[fallback_pos].body, pattern);
+    }
+
+    #[tokio::test]
+    async fn rdma_put_uncertain_waits_then_aborts_and_falls_back() {
+        for (part, put_timeout) in [
+            (MockPart::Status(500), 1000u64),
+            (MockPart::Delay(Duration::from_millis(300)), 40u64),
+        ] {
+            let pattern = put_pattern();
+            let (url, seen, _parts) = spawn_mpu_s3(200, part, MockComplete::Ok).await;
+            let mut cfg = cfg_with_rdma(50, 10);
+            cfg["io"]["put_timeout_ms"] = json!(put_timeout);
+            let mut buf = Vec::new();
+            let (_engine, inner) = setup_put_engine(
+                cfg,
+                url,
+                1,
+                &mut buf,
+                Some(Arc::new(crate::rdma::SimulatedRdmaTransport::new())),
+            );
+            buf.copy_from_slice(&pattern);
+            attach_granted_kvcat(&inner, 1).await;
+            let keys = vec![offload_key(5)];
+            let job = make_put_job(&inner, keys);
+            let t0 = Instant::now();
+            let comp = put::run_put_job(inner.clone(), job).await;
+            let elapsed = t0.elapsed();
+            assert!(
+                elapsed >= Duration::from_millis(60),
+                "uncertain wait not honored: {elapsed:?}"
+            );
+            assert_eq!(comp.failures, vec![FAIL_OK]);
+            assert_eq!(comp.ok, vec![true]);
+            assert_eq!(comp.bytes, 8);
+            assert_eq!(inner.metrics.rdma_put_objects.load(Ordering::Relaxed), 0);
+            assert_eq!(inner.metrics.rdma_put_uncertain.load(Ordering::Relaxed), 1);
+            assert_eq!(inner.metrics.rdma_put_fallbacks.load(Ordering::Relaxed), 1);
+            assert_eq!(inner.metrics.rdma_put_declines.load(Ordering::Relaxed), 0);
+            let recs = seen.lock().unwrap();
+            let delete_pos = recs.iter().position(|r| r.method == "DELETE").unwrap();
+            let fallback_pos = recs
+                .iter()
+                .position(|r| r.method == "PUT" && !r.path.contains('?'))
+                .unwrap();
+            assert!(delete_pos < fallback_pos);
+            assert_eq!(recs[fallback_pos].body, pattern);
+        }
+    }
+
+    #[tokio::test]
+    async fn rdma_put_create_failure_falls_back_without_upload_part() {
+        let pattern = put_pattern();
+        let (url, seen, _parts) = spawn_mpu_s3(404, MockPart::RdmaOk, MockComplete::Ok).await;
+        let mut buf = Vec::new();
+        let (_engine, inner) = setup_put_engine(
+            cfg_with_rdma(1000, 100),
+            url,
+            1,
+            &mut buf,
+            Some(Arc::new(crate::rdma::SimulatedRdmaTransport::new())),
+        );
+        buf.copy_from_slice(&pattern);
+        attach_granted_kvcat(&inner, 1).await;
+        let keys = vec![offload_key(6)];
+        let job = make_put_job(&inner, keys);
+        let comp = put::run_put_job(inner.clone(), job).await;
+        assert_eq!(comp.failures, vec![FAIL_OK]);
+        assert_eq!(comp.bytes, 8);
+        assert_eq!(inner.metrics.rdma_put_objects.load(Ordering::Relaxed), 0);
+        assert_eq!(inner.metrics.rdma_put_fallbacks.load(Ordering::Relaxed), 1);
+        assert_eq!(inner.metrics.rdma_put_declines.load(Ordering::Relaxed), 0);
+        let recs = seen.lock().unwrap();
+        assert_eq!(recs.len(), 2);
+        assert_eq!(recs[0].method, "POST");
+        assert!(recs[0].path.contains("uploads="));
+        assert_eq!(recs[1].method, "PUT");
+        assert!(!recs[1].path.contains('?'));
+        assert_eq!(recs[1].body, pattern);
+        assert!(!recs.iter().any(|r| r.path.contains("partNumber=")));
+        assert!(!recs.iter().any(|r| r.method == "DELETE"));
+    }
+
+    #[tokio::test]
+    async fn rdma_put_header_failure_falls_back_to_http() {
+        let pattern = put_pattern();
+        let (url, seen, _parts) = spawn_mpu_s3(200, MockPart::RdmaOk, MockComplete::Ok).await;
+        let mut buf = Vec::new();
+        let (_engine, inner) = setup_put_engine(
+            cfg_with_rdma(1000, 100),
+            url,
+            1,
+            &mut buf,
+            Some(Arc::new(crate::rdma::SimulatedRdmaTransport::failing())),
+        );
+        buf.copy_from_slice(&pattern);
+        attach_granted_kvcat(&inner, 1).await;
+        let keys = vec![offload_key(7)];
+        let job = make_put_job(&inner, keys);
+        let comp = put::run_put_job(inner.clone(), job).await;
+        assert_eq!(comp.failures, vec![FAIL_OK]);
+        assert_eq!(inner.metrics.rdma_put_objects.load(Ordering::Relaxed), 0);
+        assert_eq!(inner.metrics.rdma_put_fallbacks.load(Ordering::Relaxed), 1);
+        let recs = seen.lock().unwrap();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].method, "PUT");
+        assert_eq!(recs[0].body, pattern);
+        assert!(!recs[0].headers.contains_key("x-rustfs-nixl-buffer"));
+    }
+
+    #[tokio::test]
+    async fn transport_mode_http_and_get_put_use_http_only() {
+        let cases: Vec<(Value, u64, bool)> = vec![
+            (json!({"mode": "http"}), 0, false),
+            (json!({"mode": "http", "enabled": true}), 0, false),
+            (json!({"mode": "get"}), 1, true),
+            (json!({"enabled": true, "put_enabled": false}), 1, true),
+            (json!({"enabled": false}), 0, false),
+        ];
+        for (rdma, mode_code, get_transport) in cases {
+            let pattern = put_pattern();
+            let (url, seen, _parts) = spawn_mpu_s3(200, MockPart::RdmaOk, MockComplete::Ok).await;
+            let mut cfg = base_cfg();
+            cfg["rdma"] = rdma.clone();
+            let mut buf = Vec::new();
+            let (_engine, inner) = setup_put_engine(
+                cfg,
+                url,
+                1,
+                &mut buf,
+                Some(Arc::new(crate::rdma::SimulatedRdmaTransport::new())),
+            );
+            buf.copy_from_slice(&pattern);
+            attach_granted_kvcat(&inner, 1).await;
+            assert!(!inner.rdma_put_enabled(), "rdma={rdma}");
+            assert_eq!(
+                inner.get_rdma_transport().is_some(),
+                get_transport,
+                "rdma={rdma}"
+            );
+            assert_eq!(
+                inner.stats_map().get("rdma_mode"),
+                Some(&(mode_code as f64))
+            );
+            if mode_code == 0 {
+                assert!(crate::rdma::create_transport(&inner.cfg, 0x1000, 64).is_none());
+            }
+            let keys = vec![offload_key(8)];
+            let job = make_put_job(&inner, keys);
+            let comp = put::run_put_job(inner.clone(), job).await;
+            assert_eq!(comp.failures, vec![FAIL_OK]);
+            assert_eq!(comp.bytes, 8);
+            assert_eq!(inner.metrics.rdma_put_objects.load(Ordering::Relaxed), 0);
+            assert_eq!(inner.metrics.rdma_put_fallbacks.load(Ordering::Relaxed), 0);
+            let recs = seen.lock().unwrap();
+            assert_eq!(recs.len(), 1, "rdma={rdma}");
+            assert_eq!(recs[0].method, "PUT");
+            assert!(!recs[0].path.contains('?'));
+            assert_eq!(recs[0].body, pattern);
+            assert!(!recs[0].headers.contains_key("x-rustfs-nixl-buffer"));
+        }
+    }
+
+    #[tokio::test]
+    async fn transport_mode_http_and_get_gate_rdma_get_headers() {
+        for (rdma, rdma_headers_expected) in [
+            (json!({"mode": "http", "enabled": true}), false),
+            (json!({"mode": "get"}), true),
+        ] {
+            let body: Vec<u8> = (0..8).map(|i| 0x70u8 + i as u8).collect();
+            let mut cfg = base_cfg();
+            cfg["rdma"] = rdma.clone();
+            let engine = make_engine_v(cfg);
+            let inner = engine.inner.clone();
+            let k = offload_key(35);
+            let kid = key_id_string(&k).unwrap();
+            let ns_id = inner.current_ns_id();
+            let body_srv = body.clone();
+            let ns_srv = ns_id.clone();
+            let kid_srv = kid.clone();
+            let (url, seen) = spawn_full_http_server(move |req| {
+                if req.headers.contains_key("x-rustfs-nixl-buffer") {
+                    let buf_h = req.headers.get("x-rustfs-nixl-buffer").unwrap();
+                    let (addr, len) = parse_rdma_buffer(buf_h);
+                    assert_eq!(len, body_srv.len());
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(body_srv.as_ptr(), addr as *mut u8, len);
+                    }
+                    let xxh = kvs3_common::xxh3::xxh3_hex(&body_srv);
+                    FullResp::new(200)
+                        .header("Content-Length", "0")
+                        .header("x-amz-rdma-reply", "200")
+                        .header("x-amz-rdma-bytes-transferred", body_srv.len().to_string())
+                        .header("x-amz-meta-kv-ns", ns_srv.clone())
+                        .header("x-amz-meta-kv-key", kid_srv.clone())
+                        .header("x-amz-meta-kv-parent", "-")
+                        .header("x-amz-meta-kv-xxh3", xxh)
+                } else {
+                    let xxh = kvs3_common::xxh3::xxh3_hex(&body_srv);
+                    FullResp::new(200)
+                        .header("Content-Length", body_srv.len().to_string())
+                        .header("x-amz-meta-kv-ns", ns_srv.clone())
+                        .header("x-amz-meta-kv-key", kid_srv.clone())
+                        .header("x-amz-meta-kv-parent", "-")
+                        .header("x-amz-meta-kv-xxh3", xxh)
+                        .body(body_srv.clone())
+                }
+            })
+            .await;
+            inner.ready.store(true, Ordering::SeqCst);
+            inner.control.lock().unwrap().s3 = Some(Arc::new(S3Store::new(
+                vec![url],
+                "kv-test-bucket",
+                "us-east-1",
+                s3_creds(),
+            )));
+            let mut buf = vec![0u8; 8];
+            let region = Arc::new(unsafe { SlotRegion::new(buf.as_mut_ptr(), 1, 8) });
+            *inner.slot_region.write().unwrap() = Some(region);
+            inner.set_rdma_transport(Arc::new(crate::rdma::SimulatedRdmaTransport::new()));
+            let job = make_get_job(&inner, vec![k]);
+            let comp = get::run_get_job(inner.clone(), job).await;
+            assert_eq!(comp.failures, vec![FAIL_OK], "rdma={rdma}");
+            assert_eq!(comp.release_token, 0);
+            assert_eq!(&buf[..8], &body[..]);
+            let recs = seen.lock().unwrap();
+            assert_eq!(recs.len(), 1);
+            assert_eq!(
+                recs[0].headers.contains_key("x-rustfs-nixl-buffer"),
+                rdma_headers_expected,
+                "rdma={rdma}"
+            );
+            let expected_rdma_get = if rdma_headers_expected { 1 } else { 0 };
+            assert_eq!(
+                inner.metrics.rdma_get_objects.load(Ordering::Relaxed),
+                expected_rdma_get
+            );
+            assert_eq!(inner.metrics.rdma_fallbacks.load(Ordering::Relaxed), 0);
+        }
+    }
+
     #[tokio::test]
     async fn rdma_get_happy_path_writes_slot_and_signs_headers() {
         let body: Vec<u8> = (0..8).map(|i| 0xA0u8 + i as u8).collect();
-        let engine = make_engine();
+        let engine = make_engine_v(cfg_with_rdma(1000, 100));
         let inner = engine.inner.clone();
         let k = offload_key(21);
         let kid = key_id_string(&k).unwrap();
@@ -5565,7 +6231,7 @@ mod tests {
     async fn rdma_get_validation_failures_are_corrupt_without_release_token() {
         let body: Vec<u8> = (0..8).map(|i| 0x30u8 + i as u8).collect();
         for case in 0..2 {
-            let engine = make_engine();
+            let engine = make_engine_v(cfg_with_rdma(1000, 100));
             let inner = engine.inner.clone();
             let k = offload_key(22 + case as u8);
             let kid = key_id_string(&k).unwrap();
@@ -5631,7 +6297,7 @@ mod tests {
     #[tokio::test]
     async fn rdma_ignored_headers_fall_back_to_http_body() {
         let body: Vec<u8> = (0..8).map(|i| 0x40u8 + i as u8).collect();
-        let engine = make_engine();
+        let engine = make_engine_v(cfg_with_rdma(1000, 100));
         let inner = engine.inner.clone();
         let k = offload_key(24);
         let kid = key_id_string(&k).unwrap();
@@ -5676,7 +6342,7 @@ mod tests {
     async fn rdma_decline_retries_plain_http_and_succeeds() {
         let body: Vec<u8> = (0..8).map(|i| 0x50u8 + i as u8).collect();
         for decline_status in [501u16, 200u16] {
-            let engine = make_engine();
+            let engine = make_engine_v(cfg_with_rdma(1000, 100));
             let inner = engine.inner.clone();
             let k = offload_key(25);
             let kid = key_id_string(&k).unwrap();
@@ -5852,7 +6518,7 @@ mod tests {
     #[tokio::test]
     async fn rdma_header_failure_falls_back_to_plain_http() {
         let body: Vec<u8> = (0..8).map(|i| 0x60u8 + i as u8).collect();
-        let engine = make_engine();
+        let engine = make_engine_v(cfg_with_rdma(1000, 100));
         let inner = engine.inner.clone();
         let k = offload_key(34);
         let kid = key_id_string(&k).unwrap();

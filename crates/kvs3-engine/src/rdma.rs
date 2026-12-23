@@ -548,7 +548,7 @@ pub fn create_transport(
     region_addr: usize,
     region_len: usize,
 ) -> Option<Arc<dyn RdmaTransport>> {
-    if !cfg.rdma.enabled {
+    if cfg.rdma.resolved_mode == crate::config::TransportMode::Http {
         return None;
     }
     let name = match &cfg.rdma.agent_name {
@@ -617,7 +617,23 @@ mod tests {
         )
         .unwrap();
         assert!(create_transport(&cfg, 0x1000, 64).is_none());
-        cfg.rdma.enabled = true;
+        // mode=http never initializes NIXL even if legacy enabled=true.
+        let http_cfg = crate::config::EngineConfig::parse(
+            r#"{"endpoints":["http://127.0.0.1:1"],"bucket":"kv-tier1","instance_id":"inst-x","rdma":{"mode":"http","enabled":true,"require":true}}"#,
+            64,
+        )
+        .unwrap();
+        assert_eq!(
+            http_cfg.rdma.resolved_mode,
+            crate::config::TransportMode::Http
+        );
+        assert!(create_transport(&http_cfg, 0x1000, 64).is_none());
+        cfg = crate::config::EngineConfig::parse(
+            r#"{"endpoints":["http://127.0.0.1:1"],"bucket":"kv-tier1","instance_id":"inst-x","rdma":{"enabled":true}}"#,
+            64,
+        )
+        .unwrap();
+        assert_eq!(cfg.rdma.resolved_mode, crate::config::TransportMode::Rdma);
         // On hosts without libnixl_capi.so initialization fails and falls back
         // to HTTP; when the library is present we only verify no panic/abort.
         if NixlRdmaTransport::new("kvs3-test", 0x1000, 64).is_err() {

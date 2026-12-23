@@ -5,6 +5,13 @@ The items below are operational failure modes and switches.
 
 - RB-1 RustFS down or hung: breaker probe uses ListObjectsV2 on the bucket (prefix kv/, max-keys=1, 200=reachable); 5xx/timeout re-opens, 403 means IAM is missing unconditional s3:ListBucket on the bucket. Confirm breaker opened (MISS + writes skipped); use instance
   flags or local /run/kvs3/disable if needed; repair RustFS; watch the next ListObjectsV2 half-open probe close the breaker.
+- Transport switch (HTTP/RDMA): set `rdma.mode = "http" | "get" | "rdma"` in the tier config or
+  override per deployment with `KVS3_TRANSPORT_MODE=http|get|rdma` (aliases off/on/all); the env
+  var wins and invalid values fail startup. `http` forces all data traffic over HTTP; `get`
+  uses RDMA GET only; `rdma` enables RDMA GET + safe multipart RDMA PUT (automatic HTTP fallback
+  on any decline/ignore/mismatch). To roll back a suspected RDMA/UCX/NIC issue immediately, set
+  `KVS3_TRANSPORT_MODE=http` and restart; inspect `vllm:kv_offload_rustfs_rdma_*` metrics
+  (`rdma_mode`, `rdma_get_*`, `rdma_put_*`, fallbacks/declines/uncertain/pending_releases).
 - RB-2 Link saturation: lower read_policy.gamma or raise min_load_tokens;
   inspect kvcat shares/Jain index; plan NIC expansion. Note read_demand is now reported as
   io.link_bytes_per_s (not EMA-limited b_share) to avoid grant collapse.

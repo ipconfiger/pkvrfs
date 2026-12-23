@@ -41,8 +41,8 @@ _WRITE_KEYS = {
     "max_pending_bytes", "allow_unclaimed_writes",
 }
 _RDMA_KEYS = {
-    "enabled", "agent_name", "transfer_timeout_ms", "release_margin_ms",
-    "require",
+    "enabled", "put_enabled", "mode", "agent_name", "transfer_timeout_ms",
+    "release_margin_ms", "require",
 }
 
 
@@ -216,10 +216,27 @@ class WritePolicyConfig:
 @dataclass
 class RdmaConfig:
     enabled: bool = False
+    put_enabled: bool = True
+    mode: str = "http"
     agent_name: Optional[str] = None
     transfer_timeout_ms: int = 60000
     release_margin_ms: int = 5000
     require: bool = False
+
+
+def _parse_transport_mode(
+    value: Any, *, source: str, allow_switch_aliases: bool = False
+) -> str:
+    if not isinstance(value, str):
+        _fail(source, "must be a string", value)
+    v = value.strip().lower()
+    if v == "http" or (allow_switch_aliases and v == "off"):
+        return "http"
+    if v == "get":
+        return "get"
+    if v in ("rdma", "all") or (allow_switch_aliases and v == "on"):
+        return "rdma"
+    _fail(source, "must be http, get or rdma", value)
 
 
 def _printable_ascii(name: str) -> bool:
@@ -331,6 +348,8 @@ class TierConfig:
             "mac_key_file": self.mac_key_file,
             "rdma": {
                 "enabled": self.rdma.enabled,
+                "put_enabled": self.rdma.put_enabled,
+                "mode": self.rdma.mode,
                 "agent_name": self.rdma.agent_name,
                 "transfer_timeout_ms": self.rdma.transfer_timeout_ms,
                 "release_margin_ms": self.rdma.release_margin_ms,
@@ -522,6 +541,24 @@ class TierConfig:
         # rdma (optional; disabled by default so existing configs keep HTTP)
         rdma_raw = _check_unknown(cfg.get("rdma", {}), _RDMA_KEYS, "rdma")
         rdma_enabled = _get_bool(rdma_raw, "enabled", False, "rdma")
+        rdma_put_enabled = _get_bool(rdma_raw, "put_enabled", True, "rdma")
+        rdma_mode = None
+        if "mode" in rdma_raw:
+            rdma_mode = _parse_transport_mode(rdma_raw["mode"], source="rdma.mode")
+        if rdma_mode is None:
+            if not rdma_enabled:
+                rdma_mode = "http"
+            elif rdma_put_enabled:
+                rdma_mode = "rdma"
+            else:
+                rdma_mode = "get"
+        env_mode = os.environ.get("KVS3_TRANSPORT_MODE")
+        if env_mode is not None:
+            rdma_mode = _parse_transport_mode(
+                env_mode,
+                source="KVS3_TRANSPORT_MODE",
+                allow_switch_aliases=True,
+            )
         rdma_agent_name = rdma_raw.get("agent_name", None)
         if rdma_agent_name is not None:
             if (not isinstance(rdma_agent_name, str) or not rdma_agent_name
@@ -534,6 +571,8 @@ class TierConfig:
                 )
         rdma = RdmaConfig(
             enabled=rdma_enabled,
+            put_enabled=rdma_put_enabled,
+            mode=rdma_mode,
             agent_name=rdma_agent_name,
             transfer_timeout_ms=_get_int(
                 rdma_raw, "transfer_timeout_ms", 60000, 1, None, "rdma"),

@@ -108,6 +108,32 @@ pub struct PutObjectResult {
     pub etag: Option<String>,
 }
 
+/// Result of initiating an S3 Multipart Upload.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CreateMultipartResult {
+    pub status: u16,
+    pub upload_id: Option<String>,
+}
+
+/// Classification of a RustFS NIXL RDMA UploadPart attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UploadPartRdmaResult {
+    /// Server confirmed the native RDMA transfer completed and accepted the
+    /// part: `x-amz-rdma-reply: 200`, matching byte count and an ETag.
+    RdmaPartOk { etag: String },
+    /// Server responded without completing an RDMA transfer (missing or
+    /// non-200 RDMA reply, byte-count mismatch, missing ETag, or an HTTP 4xx).
+    /// The response was fully received, so the source buffer is no longer
+    /// being read and it is safe to abort the upload and fall back to HTTP.
+    Declined { status: u16 },
+    /// The outcome is uncertain (HTTP timeout, connection error/reset, HTTP
+    /// 5xx, incomplete response, or local timeout). The server/NIC may still
+    /// be reading the source buffer: the caller must wait for
+    /// `transfer_timeout_ms + release_margin_ms` before reusing/releasing the
+    /// slot or falling back.
+    Uncertain { reason: String },
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DeleteError {
     pub key: String,

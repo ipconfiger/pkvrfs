@@ -305,12 +305,19 @@ nohup /opt/deepseek/venv/bin/vllm serve /opt/deepseek/models/DeepSeek-R1-Distill
 - 真实 vLLM 0.35.0 适配（已在当前代码包含）：2D primary view 行数、tokens_per_chunk = tokens_per_hash * blocks_per_chunk、OffloadingConfig 字段、OffloadingMetricMetadata/OffloadingConnectorStats、config_info_keys classmethod、job.chunk_ids numpy 转 int、backpressure detector 属性读取；kv_load_failure_policy=recompute 必须保留。
 - 如果需要放行更大的 prompt/慢链路，才调大 read_policy.deadline_floor_ms/ttft_budget_s/breaker.p99_s；生产按实际 T0.7 标定值，不要沿用 benchmark 覆盖值。
 
-### 6.4.1 可选 RDMA GET（RustFS NIXL，默认关闭）
+### 6.4.1 可选 RDMA（RustFS NIXL；部署切换）
 
-- 服务端：RustFS 以 `--features nixl` 构建并设置 `RUSTFS_NIXL_ENABLE=true`（NIXL 1.5.x 服务端 + UCX 插件，需无损网络/PFC 与 `LimitMEMLOCK=infinity`；见 RustFS 官方 `nixl-s3-over-rdma` 文档）。PUT 仍走 HTTP，永远不要为 PUT 发 RDMA 头（RustFS 已知风险：被拒的空体 PUT 会写成 0 字节对象）。
-- 客户端：安装 NIXL 1.6 C API（`libnixl_capi.so` + `libplugin_UCX.so`）并确保位于动态链接器搜索路径（`LD_LIBRARY_PATH`）；tier 配置 `rdma: {"enabled": true, "agent_name": null, "transfer_timeout_ms": 60000, "release_margin_ms": 5000, "require": false}`。引擎启动时注册整个 slot region；GET 发送 `x-rustfs-nixl-agent/metadata/buffer`，RustFS 直接写入槽位并返回 `x-amz-rdma-reply`/`x-amz-rdma-bytes-transferred`。
-- 无库/无 UCX/服务端拒绝时自动回退 HTTP（`require=true` 时启动失败）；不确定 RDMA 失败会通过 `release_token`/`deferred_release` 延迟释放槽位（直到 `transfer_timeout_ms + release_margin_ms`）。指标见 `vllm:kv_offload_rustfs_rdma_*`（`rdma_enabled/rdma_get_objects/rdma_get_bytes/rdma_fallbacks/rdma_declines/rdma_uncertain/rdma_pending_releases`）。
-- 校验：RDMA 成功不要求 HTTP `Content-Length == row_bytes`（服务端回复 Content-Length=0），改为校验 `x-amz-rdma-bytes-transferred == row_bytes` 与响应返回的 `x-amz-meta-kv-*`，并在响应后对槽位重算 xxh3/MAC。
+- **开关**：tier 配置 `rdma.mode: "http" | "get" | "rdma"`（默认 `http`；`rdma` 支持别名 `all`）；或部署环境变量 `KVS3_TRANSPORT_MODE=http|get|rdma`（别名 `off/on/all`，覆盖配置文件，非法值启动报错）。
+  - `http`：全部 GET/PUT 走 HTTP；
+  - `get`：仅 GET 用 RDMA，PUT 走 HTTP；
+  - `rdma`：GET + 安全 multipart RDMA PUT（自动 HTTP 回退）。
+  回滚：设置 `KVS3_TRANSPORT_MODE=http` 重启即可，无需改 JSON。
+- 服务端：RustFS 以 `--features nixl` 构建并设置 `RUSTFS_NIXL_ENABLE=true`（NIXL 1.5.x 服务端 + UCX 插件，需无损网络/PFC 与 `LimitMEMLOCK=infinity`；见 RustFS 官方 `nixl-s3-over-rdma` 文档）。
+- 客户端：安装 NIXL 1.6 C API（`libnixl_capi.so` + `libplugin_UCX.so`）并确保位于动态链接器搜索路径（`LD_LIBRARY_PATH`）；tier 配置 `rdma: {"mode": "rdma", "agent_name": null, "transfer_timeout_ms": 60000, "release_margin_ms": 5000, "require": false}`（旧字段 `enabled`/`put_enabled` 仍兼容）。引擎启动时注册整个 slot region。
+- GET：发送 `x-rustfs-nixl-agent/metadata/buffer`，RustFS 直接写槽位并返回 `x-amz-rdma-reply`/`x-amz-rdma-bytes-transferred`；无 reply 走普通 HTTP body，501/decline 重试 plain HTTP；不确定失败通过 `release_token`/`deferred_release` 延迟释放槽位（`transfer_timeout_ms + release_margin_ms`）。
+- PUT（mode=rdma）：**绝不直接 PutObject RDMA**（服务端拒绝时空体会覆盖为 0 字节对象）。流程：CreateMultipartUpload(HTTP) → UploadPart(RDMA 三头、空体、从槽位 NIXL READ) → 校验 `x-amz-rdma-reply:200` + `x-amz-rdma-bytes-transferred == row_bytes` + ETag → CompleteMultipartUpload(HTTP)；拒绝/忽略/字节不符/4xx 则 Abort + 普通 HTTP PutObject 回退；UploadPart 不确定超时需在任务内等待 `transfer_timeout_ms + release_margin_ms` 关闭源缓冲读取窗口后再 abort/回退，PUT 不带 release_token。Complete 5xx/超时按失败处理不重复写。
+- 无库/无 UCX/拒绝时自动回退 HTTP（`require=true` 且 mode!=http 时启动失败；mode=http 不初始化 NIXL）；指标见 `vllm:kv_offload_rustfs_rdma_*`（`rdma_mode/rdma_enabled/rdma_get_objects/rdma_get_bytes/rdma_put_objects/rdma_put_bytes/rdma_put_fallbacks/rdma_put_declines/rdma_put_uncertain/rdma_fallbacks/rdma_declines/rdma_uncertain/rdma_pending_releases`）。
+- 校验：RDMA GET 成功不要求 HTTP `Content-Length == row_bytes`（服务端回复 Content-Length=0），改为校验 `x-amz-rdma-bytes-transferred == row_bytes` 与响应返回的 `x-amz-meta-kv-*`，并在响应后对槽位重算 xxh3/MAC。
 
 ### 6.5 两主机 + 真实 RustFS 的映射占位示例
 

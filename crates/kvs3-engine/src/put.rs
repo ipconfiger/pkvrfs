@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use futures::stream::{FuturesUnordered, StreamExt};
 use kvs3_common::key::{object_key_from_offload, object_key_from_offload_into};
 use kvs3_common::proto::ObjMeta;
-use kvs3_common::s3::ObjectStore;
+use kvs3_common::s3::{CreateMultipartResult, ObjectStore, RdmaHeaders, UploadPartRdmaResult};
 use kvs3_common::xxh3::{kv_mac_hex_with_key, kv_mac_key_from_secret, xxh3_hex};
 
 use crate::kvcat_client::ClaimStatus;
@@ -50,6 +50,235 @@ struct UploadTask {
     key_id_final: String,
     idx: usize,
     slot: i32,
+}
+
+enum RdmaPutAction {
+    /// Object created and verified through multipart staging.
+    Success,
+    /// Safe to write the object with a plain HTTP PUT.
+    Fallback,
+    /// Definitive failure; do not issue an HTTP PUT (avoids duplicate writes).
+    Fail(u8),
+    /// Job cancelled/draining/closed/deadline expired during RDMA staging.
+    Cancelled,
+}
+
+fn rdma_put_cancelled(inner: &EngineInner, job_deadline: Instant) -> bool {
+    inner.closed.load(std::sync::atomic::Ordering::Relaxed)
+        || inner.draining.load(std::sync::atomic::Ordering::Relaxed)
+        || Instant::now() >= job_deadline
+}
+
+fn put_call_deadline(inner: &EngineInner, job_deadline: Instant) -> Instant {
+    let now = Instant::now();
+    now + Duration::from_millis(inner.cfg.io.put_timeout_ms)
+        .min(job_deadline.saturating_duration_since(now))
+}
+
+async fn abort_best_effort(
+    s3: &kvs3_common::s3::http1::S3Store,
+    bucket: &str,
+    obj_key: &str,
+    upload_id: &str,
+) {
+    let _ = tokio::time::timeout(
+        Duration::from_millis(1000),
+        s3.abort_multipart(bucket, obj_key, upload_id),
+    )
+    .await;
+}
+
+/// Safe RustFS NIXL RDMA PUT staging:
+///   CreateMultipartUpload -> RDMA UploadPart (part 1) -> CompleteMultipartUpload.
+///
+/// The object key is only created by CompleteMultipartUpload, so a declined
+/// or uncertain UploadPart can always be aborted and retried as a normal HTTP
+/// PUT without risk of a 0-byte poison object. A direct PutObject RDMA is
+/// never issued.
+#[allow(clippy::too_many_arguments)]
+async fn try_rdma_put(
+    inner: &Arc<EngineInner>,
+    s3: &kvs3_common::s3::http1::S3Store,
+    transport: &dyn crate::rdma::RdmaTransport,
+    region: &crate::slots::SlotRegion,
+    slot: i32,
+    obj_key: &str,
+    headers: &BTreeMap<String, String>,
+    expected_len: usize,
+    job_deadline: Instant,
+) -> RdmaPutAction {
+    let bucket = &inner.cfg.bucket;
+    let slot_addr = match region.slot_addr(slot) {
+        Ok(a) => a,
+        Err(_) => return RdmaPutAction::Fail(FAIL_LOCAL),
+    };
+    let rdma_headers = match transport.request_headers(slot_addr, expected_len) {
+        Ok(h) => RdmaHeaders {
+            agent: h.agent,
+            metadata: h.metadata,
+            buffer: h.buffer,
+        },
+        Err(e) => {
+            eprintln!("kvs3-engine: RDMA PUT headers unavailable ({e}); using HTTP PUT");
+            inner.metrics.inc_rdma_put_fallback();
+            return RdmaPutAction::Fallback;
+        }
+    };
+    if rdma_put_cancelled(inner, job_deadline) {
+        return RdmaPutAction::Cancelled;
+    }
+    let create_res = tokio::time::timeout_at(
+        put_call_deadline(inner, job_deadline).into(),
+        s3.create_multipart(bucket, obj_key, headers),
+    )
+    .await;
+    let upload_id = match create_res {
+        Ok(Ok(CreateMultipartResult {
+            status: 200,
+            upload_id: Some(id),
+        })) => id,
+        Ok(Ok(CreateMultipartResult { status, .. })) => {
+            eprintln!(
+                "kvs3-engine: RDMA CreateMultipartUpload status {status} for bucket {bucket}; falling back to HTTP PUT"
+            );
+            if rdma_put_cancelled(inner, job_deadline) {
+                return RdmaPutAction::Cancelled;
+            }
+            inner.metrics.inc_rdma_put_fallback();
+            return RdmaPutAction::Fallback;
+        }
+        Ok(Err(e)) => {
+            eprintln!(
+                "kvs3-engine: RDMA CreateMultipartUpload error ({e}) for bucket {bucket}; falling back to HTTP PUT"
+            );
+            if rdma_put_cancelled(inner, job_deadline) {
+                return RdmaPutAction::Cancelled;
+            }
+            inner.metrics.inc_rdma_put_fallback();
+            return RdmaPutAction::Fallback;
+        }
+        Err(_) => {
+            eprintln!(
+                "kvs3-engine: RDMA CreateMultipartUpload timeout for bucket {bucket}; falling back to HTTP PUT"
+            );
+            if rdma_put_cancelled(inner, job_deadline) {
+                return RdmaPutAction::Cancelled;
+            }
+            inner.metrics.inc_rdma_put_fallback();
+            return RdmaPutAction::Fallback;
+        }
+    };
+    if rdma_put_cancelled(inner, job_deadline) {
+        abort_best_effort(s3, bucket, obj_key, &upload_id).await;
+        return RdmaPutAction::Cancelled;
+    }
+    // UploadPart: single attempt, empty HTTP body, three NIXL headers signed.
+    let part_res = match tokio::time::timeout_at(
+        put_call_deadline(inner, job_deadline).into(),
+        s3.upload_part_rdma(bucket, obj_key, &upload_id, 1, &rdma_headers, expected_len),
+    )
+    .await
+    {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => UploadPartRdmaResult::Uncertain {
+            reason: e.to_string(),
+        },
+        Err(_) => UploadPartRdmaResult::Uncertain {
+            reason: "upload part timeout".into(),
+        },
+    };
+    let etag = match part_res {
+        UploadPartRdmaResult::RdmaPartOk { etag } => etag,
+        UploadPartRdmaResult::Declined { status } => {
+            eprintln!(
+                "kvs3-engine: RDMA UploadPart declined (status {status}) for bucket {bucket}; aborting multipart and falling back to HTTP PUT"
+            );
+            inner.metrics.inc_rdma_put_decline();
+            inner.metrics.inc_rdma_put_fallback();
+            abort_best_effort(s3, bucket, obj_key, &upload_id).await;
+            return RdmaPutAction::Fallback;
+        }
+        UploadPartRdmaResult::Uncertain { reason } => {
+            inner.metrics.inc_rdma_put_uncertain();
+            let wait_ms = inner
+                .cfg
+                .rdma
+                .transfer_timeout_ms
+                .saturating_add(inner.cfg.rdma.release_margin_ms);
+            eprintln!(
+                "kvs3-engine: RDMA UploadPart uncertain ({reason}) for bucket {bucket}; waiting {wait_ms}ms for source buffer window before abort/fallback"
+            );
+            // The server/NIC may still be reading the slot buffer. Wait the
+            // full bounded transfer+margin window while this task keeps the
+            // slot and region alive, even if the job was already cancelled.
+            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+            abort_best_effort(s3, bucket, obj_key, &upload_id).await;
+            if rdma_put_cancelled(inner, job_deadline) {
+                return RdmaPutAction::Cancelled;
+            }
+            inner.metrics.inc_rdma_put_fallback();
+            return RdmaPutAction::Fallback;
+        }
+    };
+    if rdma_put_cancelled(inner, job_deadline) {
+        abort_best_effort(s3, bucket, obj_key, &upload_id).await;
+        return RdmaPutAction::Cancelled;
+    }
+    let parts = [(1u32, etag)];
+    let complete_res = match tokio::time::timeout_at(
+        put_call_deadline(inner, job_deadline).into(),
+        s3.complete_multipart(bucket, obj_key, &upload_id, &parts),
+    )
+    .await
+    {
+        Ok(Ok(status)) => Ok(status),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err("complete timeout".into()),
+    };
+    match complete_res {
+        Ok(200) => RdmaPutAction::Success,
+        Ok(status) if (400..500).contains(&status) && status != 408 && status != 429 => {
+            // CompleteMultipartUpload rejected the completion: the object key
+            // is confirmed not created, so an HTTP PUT fallback is safe.
+            eprintln!(
+                "kvs3-engine: RDMA CompleteMultipartUpload status {status} for bucket {bucket}; aborting and falling back to HTTP PUT"
+            );
+            abort_best_effort(s3, bucket, obj_key, &upload_id).await;
+            if rdma_put_cancelled(inner, job_deadline) {
+                return RdmaPutAction::Cancelled;
+            }
+            inner.metrics.inc_rdma_put_fallback();
+            RdmaPutAction::Fallback
+        }
+        Ok(status) => {
+            // 5xx/408/429 or unexpected status: the server may have created
+            // the object; do not issue a second PUT. Abort best-effort and fail.
+            eprintln!(
+                "kvs3-engine: RDMA CompleteMultipartUpload uncertain status {status} for bucket {bucket}; not falling back"
+            );
+            abort_best_effort(s3, bucket, obj_key, &upload_id).await;
+            inner.metrics.inc_rdma_put_uncertain();
+            if rdma_put_cancelled(inner, job_deadline) {
+                RdmaPutAction::Cancelled
+            } else {
+                RdmaPutAction::Fail(FAIL_TRANSIENT)
+            }
+        }
+        Err(reason) => {
+            // Timeout/IO/incomplete response: the completion outcome is
+            // ambiguous, so never fall back to a duplicate HTTP PUT.
+            eprintln!(
+                "kvs3-engine: RDMA CompleteMultipartUpload uncertain error ({reason}) for bucket {bucket}; not falling back"
+            );
+            abort_best_effort(s3, bucket, obj_key, &upload_id).await;
+            inner.metrics.inc_rdma_put_uncertain();
+            if rdma_put_cancelled(inner, job_deadline) {
+                RdmaPutAction::Cancelled
+            } else {
+                RdmaPutAction::Fail(FAIL_TRANSIENT)
+            }
+        }
+    }
 }
 
 async fn upload_one(task: UploadTask) -> KeyResult {
@@ -178,70 +407,115 @@ async fn upload_one(task: UploadTask) -> KeyResult {
     let mut last_elapsed = 0.0f64;
     let mut refreshed = false;
     let mut current_s3 = s3;
-    loop {
-        attempt += 1;
-        let now_i = Instant::now();
-        if now_i >= job_deadline {
-            cancelled = true;
-            break;
-        }
+    let mut forced_code: Option<u8> = None;
+    let mut skip_http = false;
+    // Safe multipart RDMA PUT only when the resolved mode is rdma and a NIXL
+    // transport is active. Declined/failed attempts safely fall back to the
+    // plain HTTP PUT loop below (the object key is never created by RDMA
+    // except on CompleteMultipartUpload 200).
+    let rdma_transport = if inner.rdma_put_enabled() {
+        inner.rdma.read().unwrap().clone()
+    } else {
+        None
+    };
+    if let Some(transport) = rdma_transport {
         let attempt_start = Instant::now();
-        let call_deadline = now_i
-            + Duration::from_millis(inner.cfg.io.put_timeout_ms)
-                .min(job_deadline.saturating_duration_since(now_i));
-        let res = tokio::time::timeout_at(
-            call_deadline.into(),
-            current_s3.put(&inner.cfg.bucket, obj_key, body, &headers),
+        let action = try_rdma_put(
+            &inner,
+            &current_s3,
+            transport.as_ref(),
+            &region,
+            slot,
+            obj_key,
+            &headers,
+            body.len(),
+            job_deadline,
         )
         .await;
         last_elapsed = attempt_start.elapsed().as_secs_f64();
-        match res {
-            Ok(Ok(r)) if r.status == 200 => {
+        match action {
+            RdmaPutAction::Success => {
                 success = true;
+                skip_http = true;
+                inner.metrics.add_rdma_put(body.len() as u64);
+            }
+            RdmaPutAction::Fallback => {}
+            RdmaPutAction::Fail(code) => {
+                forced_code = Some(code);
+                skip_http = true;
+            }
+            RdmaPutAction::Cancelled => {
+                cancelled = true;
+                skip_http = true;
+            }
+        }
+    }
+    if !skip_http {
+        loop {
+            attempt += 1;
+            let now_i = Instant::now();
+            if now_i >= job_deadline {
+                cancelled = true;
                 break;
             }
-            Ok(Ok(r)) if (r.status == 401 || r.status == 403) && !refreshed && attempt < 3 => {
-                // C-2 residual: reload creds once and retry safe request.
-                refreshed = true;
-                eprintln!(
-                    "kvs3-engine: PUT status {}; reloading credentials and retrying once",
-                    r.status
-                );
-                if refresh_s3_credentials(&inner).is_ok() {
-                    if let Ok(s3b) = get_s3(&inner) {
-                        current_s3 = s3b;
+            let attempt_start = Instant::now();
+            let call_deadline = now_i
+                + Duration::from_millis(inner.cfg.io.put_timeout_ms)
+                    .min(job_deadline.saturating_duration_since(now_i));
+            let res = tokio::time::timeout_at(
+                call_deadline.into(),
+                current_s3.put(&inner.cfg.bucket, obj_key, body, &headers),
+            )
+            .await;
+            last_elapsed = attempt_start.elapsed().as_secs_f64();
+            match res {
+                Ok(Ok(r)) if r.status == 200 => {
+                    success = true;
+                    break;
+                }
+                Ok(Ok(r)) if (r.status == 401 || r.status == 403) && !refreshed && attempt < 3 => {
+                    // C-2 residual: reload creds once and retry safe request.
+                    refreshed = true;
+                    eprintln!(
+                        "kvs3-engine: PUT status {}; reloading credentials and retrying once",
+                        r.status
+                    );
+                    if refresh_s3_credentials(&inner).is_ok() {
+                        if let Ok(s3b) = get_s3(&inner) {
+                            current_s3 = s3b;
+                            continue;
+                        }
+                    }
+                    last_status = r.status;
+                    break;
+                }
+                Ok(Ok(r)) => {
+                    last_status = r.status;
+                    if r.status == 503 && attempt <= 2 && Instant::now() < job_deadline {
+                        let backoff = if attempt == 1 { 100 } else { 300 };
+                        tokio::time::sleep(Duration::from_millis(backoff)).await;
                         continue;
                     }
+                    break;
                 }
-                last_status = r.status;
-                break;
-            }
-            Ok(Ok(r)) => {
-                last_status = r.status;
-                if r.status == 503 && attempt <= 2 && Instant::now() < job_deadline {
-                    let backoff = if attempt == 1 { 100 } else { 300 };
-                    tokio::time::sleep(Duration::from_millis(backoff)).await;
-                    continue;
+                Err(_) => {
+                    if Instant::now() >= job_deadline {
+                        cancelled = true;
+                    }
+                    last_status = 0;
+                    break;
                 }
-                break;
-            }
-            Err(_) => {
-                if Instant::now() >= job_deadline {
-                    cancelled = true;
+                Ok(Err(kvs3_common::s3::StoreError::Timeout(_))) => {
+                    if Instant::now() >= job_deadline {
+                        cancelled = true;
+                    }
+                    last_status = 0;
+                    break;
                 }
-                last_status = 0;
-                break;
-            }
-            Ok(Err(kvs3_common::s3::StoreError::Timeout(_))) => {
-                if Instant::now() >= job_deadline {
-                    cancelled = true;
+                Ok(Err(_)) => {
+                    last_status = 0;
+                    break;
                 }
-                last_status = 0;
-                break;
-            }
-            Ok(Err(_)) => {
-                last_status = 0;
-                break;
             }
         }
     }
@@ -270,6 +544,8 @@ async fn upload_one(task: UploadTask) -> KeyResult {
     } else {
         let code = if cancelled {
             FAIL_CANCELLED
+        } else if let Some(code) = forced_code {
+            code
         } else if (400..500).contains(&last_status) && last_status != 408 && last_status != 429 {
             inner.record_config_error(&format!(
                 "PUT status {last_status} for bucket {}",

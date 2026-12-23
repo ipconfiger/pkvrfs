@@ -259,7 +259,7 @@ async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize
         Ok(a) => a,
         Err(_) => return (FAIL_LOCAL, false),
     };
-    let rdma_transport = inner.rdma.read().unwrap().clone();
+    let rdma_transport = inner.get_rdma_transport();
     let rdma_headers = match rdma_transport.as_ref() {
         Some(t) => match t.request_headers(slot_addr, inner.row_bytes) {
             Ok(h) => Some(RdmaHeaders {

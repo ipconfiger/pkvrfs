@@ -64,6 +64,12 @@ def build_metric_definitions() -> list[MetricDef]:
         MetricDef("rdma_uncertain", "gauge", (), "Uncertain RDMA GET outcomes (deferred release)"),
         MetricDef("rdma_pending_releases", "gauge", (), "Pending RDMA deferred release tokens"),
         MetricDef("rdma_enabled", "gauge", (), "RDMA transport enabled flag"),
+        MetricDef("rdma_mode", "gauge", (), "Effective RDMA mode 0=http 1=get 2=rdma"),
+        MetricDef("rdma_put_objects", "gauge", (), "PUT objects staged via RDMA multipart upload"),
+        MetricDef("rdma_put_bytes", "gauge", (), "PUT bytes staged via RDMA multipart upload"),
+        MetricDef("rdma_put_fallbacks", "gauge", (), "RDMA PUT attempts that fell back to HTTP PUT"),
+        MetricDef("rdma_put_declines", "gauge", (), "RDMA PUT parts declined by server"),
+        MetricDef("rdma_put_uncertain", "gauge", (), "Uncertain RDMA PUT outcomes"),
         MetricDef("report_buf_access_len", "gauge", (), "Buffered access reports awaiting next report"),
         MetricDef("report_access_dropped", "gauge", (), "Access reports dropped due to buffer overflow"),
     ]

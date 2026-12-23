@@ -66,7 +66,7 @@
           "t_fixed_s": 0.05,
           "h2d_bytes_per_s_per_gpu": 25000000000,
           "prefill_cost": {
-            "a_s_per_tok": 0.0000505,
+            "a_s_per_tok": 5.05e-05,
             "b_s_per_tok2": 4.73e-10
           }
         },
@@ -78,6 +78,10 @@
           "prefix_closed": true,
           "static_rate_bytes_s": 125000000,
           "max_pending_bytes": 8589934592
+        },
+        "rdma": {
+          "mode": "http",
+          "put_enabled": true
         }
       }
     ]

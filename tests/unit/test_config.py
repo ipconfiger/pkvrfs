@@ -324,6 +324,8 @@ def test_catalog_token_file_and_meta_bucket_validation(creds_file, tmp_path, mon
 def test_rdma_config_defaults_to_json_and_overrides(creds_file):
     cfg = TierConfig.parse(tier_cfg_dict(creds_file))
     assert cfg.rdma.enabled is False
+    assert cfg.rdma.put_enabled is True
+    assert cfg.rdma.mode == "http"
     assert cfg.rdma.agent_name is None
     assert cfg.rdma.transfer_timeout_ms == 60000
     assert cfg.rdma.release_margin_ms == 5000
@@ -331,6 +333,8 @@ def test_rdma_config_defaults_to_json_and_overrides(creds_file):
     data = json.loads(cfg.to_json())
     assert data["rdma"] == {
         "enabled": False,
+        "put_enabled": True,
+        "mode": "http",
         "agent_name": None,
         "transfer_timeout_ms": 60000,
         "release_margin_ms": 5000,
@@ -338,6 +342,8 @@ def test_rdma_config_defaults_to_json_and_overrides(creds_file):
     }
     d = tier_cfg_dict(creds_file, rdma={
         "enabled": True,
+        "put_enabled": True,
+        "mode": "ALL",
         "agent_name": "agent-1",
         "transfer_timeout_ms": 123,
         "release_margin_ms": 7,
@@ -345,22 +351,37 @@ def test_rdma_config_defaults_to_json_and_overrides(creds_file):
     })
     cfg2 = TierConfig.parse(d)
     assert cfg2.rdma.enabled is True
+    assert cfg2.rdma.put_enabled is True
+    assert cfg2.rdma.mode == "rdma"
     assert cfg2.rdma.agent_name == "agent-1"
     assert cfg2.rdma.transfer_timeout_ms == 123
     assert cfg2.rdma.release_margin_ms == 7
     assert cfg2.rdma.require is True
     assert json.loads(cfg2.to_json())["rdma"] == {
         "enabled": True,
+        "put_enabled": True,
+        "mode": "rdma",
         "agent_name": "agent-1",
         "transfer_timeout_ms": 123,
         "release_margin_ms": 7,
         "require": True,
     }
+    # Explicit put_enabled false serializes and resolves legacy mode=get.
+    d_put_off = tier_cfg_dict(creds_file, rdma={
+        "enabled": True,
+        "put_enabled": False,
+    })
+    cfg_put_off = TierConfig.parse(d_put_off)
+    assert cfg_put_off.rdma.put_enabled is False
+    assert cfg_put_off.rdma.mode == "get"
+    assert json.loads(cfg_put_off.to_json())["rdma"]["put_enabled"] is False
     # Only enabled given: nested keys keep defaults.
     d3 = tier_cfg_dict(creds_file)
     d3["rdma"] = {"enabled": True}
     cfg3 = TierConfig.parse(d3)
     assert cfg3.rdma.enabled is True
+    assert cfg3.rdma.put_enabled is True
+    assert cfg3.rdma.mode == "rdma"
     assert cfg3.rdma.agent_name is None
     assert cfg3.rdma.transfer_timeout_ms == 60000
     assert cfg3.rdma.release_margin_ms == 5000
@@ -373,6 +394,61 @@ def test_rdma_config_defaults_to_json_and_overrides(creds_file):
     assert cfg4.rdma.agent_name == "a" * 128
     assert cfg4.rdma.transfer_timeout_ms == 1
     assert cfg4.rdma.release_margin_ms == 0
+    assert cfg4.rdma.mode == "http"
+    assert cfg4.rdma.put_enabled is True
+
+
+def test_transport_mode_resolution_and_env_override(creds_file, monkeypatch):
+    monkeypatch.delenv("KVS3_TRANSPORT_MODE", raising=False)
+
+    def parse_mode(rdma):
+        d = tier_cfg_dict(creds_file, rdma=rdma)
+        return TierConfig.parse(d).rdma.mode
+
+    # Legacy enabled/put_enabled mapping when mode is absent.
+    assert parse_mode({}) == "http"
+    assert parse_mode({"enabled": False}) == "http"
+    assert parse_mode({"enabled": False, "put_enabled": True}) == "http"
+    assert parse_mode({"enabled": True}) == "rdma"
+    assert parse_mode({"enabled": True, "put_enabled": True}) == "rdma"
+    assert parse_mode({"enabled": True, "put_enabled": False}) == "get"
+    # Explicit mode wins over conflicting legacy flags, case-insensitive and
+    # accepting the "rdma" alias "all".
+    assert parse_mode({"mode": "http", "enabled": True, "put_enabled": True}) == "http"
+    assert parse_mode({"mode": "get", "enabled": True, "put_enabled": True}) == "get"
+    assert parse_mode({"mode": "rdma", "enabled": False, "put_enabled": False}) == "rdma"
+    assert parse_mode({"mode": "ALL"}) == "rdma"
+    assert parse_mode({"mode": " RdMa "}) == "rdma"
+    # Environment override replaces config mode.
+    for env_val, expected in [
+        ("http", "http"),
+        ("off", "http"),
+        ("get", "get"),
+        ("rdma", "rdma"),
+        ("on", "rdma"),
+        ("all", "rdma"),
+        (" RDMA ", "rdma"),
+    ]:
+        monkeypatch.setenv("KVS3_TRANSPORT_MODE", env_val)
+        d = tier_cfg_dict(creds_file, rdma={"mode": "http", "enabled": True})
+        cfg = TierConfig.parse(d)
+        assert cfg.rdma.mode == expected, env_val
+        assert json.loads(cfg.to_json())["rdma"]["mode"] == expected
+    # Invalid config mode values fail explicitly.
+    for bad in ["bogus", "", "off", "on", 5, None, True]:
+        monkeypatch.delenv("KVS3_TRANSPORT_MODE", raising=False)
+        d = tier_cfg_dict(creds_file, rdma={"mode": bad})
+        with pytest.raises(ConfigError) as ei:
+            TierConfig.parse(d)
+        assert "rdma.mode" in str(ei.value)
+    # Invalid environment values fail explicitly even with valid config mode.
+    for bad in ["bogus", "", "enable"]:
+        monkeypatch.setenv("KVS3_TRANSPORT_MODE", bad)
+        d = tier_cfg_dict(creds_file, rdma={"mode": "http"})
+        with pytest.raises(ConfigError) as ei:
+            TierConfig.parse(d)
+        assert "KVS3_TRANSPORT_MODE" in str(ei.value)
+    monkeypatch.delenv("KVS3_TRANSPORT_MODE", raising=False)
 
 
 def test_rdma_config_validation(creds_file):
@@ -403,6 +479,10 @@ def test_rdma_config_validation(creds_file):
         ("release_margin_ms", "x"),
         ("require", 1),
         ("require", "no"),
+        ("put_enabled", 1),
+        ("put_enabled", "no"),
+        ("mode", 5),
+        ("mode", "bogus"),
     ]:
         d = tier_cfg_dict(creds_file)
         d["rdma"] = {key: bad}

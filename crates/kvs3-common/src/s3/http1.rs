@@ -1489,6 +1489,184 @@ impl S3Store {
             rdma_fallback: false,
         })
     }
+
+    /// Initiate an S3 Multipart Upload: POST `/{bucket}/{key}?uploads=`
+    /// with the same `x-amz-meta-*` metadata headers as a plain PUT and an
+    /// empty body. Returns the parsed `<UploadId>` on HTTP 200.
+    pub async fn create_multipart(
+        &self,
+        bucket: &str,
+        key: &str,
+        meta: &BTreeMap<String, String>,
+    ) -> Result<super::CreateMultipartResult, StoreError> {
+        let raw_path = format!("/{bucket}/{key}");
+        let mut extra = BTreeMap::new();
+        for (k, v) in meta {
+            let name = if k.starts_with("x-amz-meta-") {
+                k.to_ascii_lowercase()
+            } else {
+                format!("x-amz-meta-{}", k.to_ascii_lowercase())
+            };
+            extra.insert(name, v.clone());
+        }
+        // Empty body still carries Content-Length: 0 (no chunked framing).
+        let resp = self
+            .send_raw("POST", &raw_path, "uploads=", extra, Some(&[]), true)
+            .await?;
+        let upload_id = if resp.status == 200 {
+            parse_upload_id(&resp.body)
+        } else {
+            None
+        };
+        Ok(super::CreateMultipartResult {
+            status: resp.status,
+            upload_id,
+        })
+    }
+
+    /// Stage one multipart part via RustFS NIXL RDMA: empty-body
+    /// `PUT /{bucket}/{key}?partNumber=N&uploadId=...` with the three NIXL
+    /// headers covered by SigV4.
+    ///
+    /// A single endpoint attempt is made without fail-over because an
+    /// uncertain native transfer must not be raced by a second endpoint.
+    pub async fn upload_part_rdma(
+        &self,
+        bucket: &str,
+        key: &str,
+        upload_id: &str,
+        part_number: u32,
+        rdma_headers: &RdmaHeaders,
+        expected_len: usize,
+    ) -> Result<super::UploadPartRdmaResult, StoreError> {
+        if self.endpoints.is_empty() {
+            return Err(StoreError::Http("no endpoint".into()));
+        }
+        let raw_path = format!("/{bucket}/{key}");
+        let encoded = sigv4::canonical_uri(&raw_path);
+        let query = build_query(&[
+            ("partNumber", part_number.to_string()),
+            ("uploadId", upload_id.to_string()),
+        ]);
+        let endpoint = self.endpoint().to_string();
+        let authority = endpoint.strip_prefix("http://").unwrap_or(&endpoint);
+        let mut extra = BTreeMap::new();
+        extra.insert(
+            "x-rustfs-nixl-agent".to_string(),
+            rdma_headers.agent.clone(),
+        );
+        extra.insert(
+            "x-rustfs-nixl-metadata".to_string(),
+            rdma_headers.metadata.clone(),
+        );
+        extra.insert(
+            "x-rustfs-nixl-buffer".to_string(),
+            rdma_headers.buffer.clone(),
+        );
+        let headers = self.signed_headers("PUT", &raw_path, &query, &endpoint, extra);
+        let fut = self.client.request_parts_inner(
+            "PUT",
+            authority,
+            &encoded,
+            &query,
+            &headers,
+            Some(&[]),
+            true,
+        );
+        let resp = match await_http(self.request_timeout, fut).await {
+            Ok(r) => r,
+            Err(e) => {
+                return Ok(super::UploadPartRdmaResult::Uncertain {
+                    reason: e.to_string(),
+                })
+            }
+        };
+        if resp.status != 200 {
+            if resp.status >= 500 {
+                return Ok(super::UploadPartRdmaResult::Uncertain {
+                    reason: format!("HTTP status {}", resp.status),
+                });
+            }
+            return Ok(super::UploadPartRdmaResult::Declined {
+                status: resp.status,
+            });
+        }
+        let reply = resp
+            .headers
+            .get("x-amz-rdma-reply")
+            .and_then(|v| v.trim().parse::<u16>().ok());
+        if reply != Some(200) {
+            return Ok(super::UploadPartRdmaResult::Declined { status: 200 });
+        }
+        if !resp.body.is_empty() {
+            return Ok(super::UploadPartRdmaResult::Declined { status: 200 });
+        }
+        let bytes = resp
+            .headers
+            .get("x-amz-rdma-bytes-transferred")
+            .and_then(|v| v.trim().parse::<usize>().ok());
+        let bytes_ok = if expected_len == 0 {
+            matches!(bytes, None | Some(0))
+        } else {
+            bytes == Some(expected_len)
+        };
+        if !bytes_ok {
+            return Ok(super::UploadPartRdmaResult::Declined { status: 200 });
+        }
+        let etag = resp
+            .headers
+            .get("etag")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        match etag {
+            Some(etag) => Ok(super::UploadPartRdmaResult::RdmaPartOk { etag }),
+            None => Ok(super::UploadPartRdmaResult::Declined { status: 200 }),
+        }
+    }
+
+    /// Complete a multipart upload with the given (part number, ETag) pairs.
+    /// POST `/{bucket}/{key}?uploadId=...` with an XML body and
+    /// `Content-Type: application/xml`. Returns the HTTP status.
+    pub async fn complete_multipart(
+        &self,
+        bucket: &str,
+        key: &str,
+        upload_id: &str,
+        parts: &[(u32, String)],
+    ) -> Result<u16, StoreError> {
+        let query = build_query(&[("uploadId", upload_id.to_string())]);
+        let mut xml = String::from("<CompleteMultipartUpload>");
+        for (num, etag) in parts {
+            xml.push_str("<Part><PartNumber>");
+            xml.push_str(&num.to_string());
+            xml.push_str("</PartNumber><ETag>");
+            xml.push_str(&xml_escape(etag));
+            xml.push_str("</ETag></Part>");
+        }
+        xml.push_str("</CompleteMultipartUpload>");
+        let body = xml.into_bytes();
+        let mut extra = BTreeMap::new();
+        extra.insert("content-type".to_string(), "application/xml".to_string());
+        let resp = self
+            .call("POST", bucket, key, &query, extra, Some(&body))
+            .await?;
+        Ok(resp.status)
+    }
+
+    /// Best-effort abort of an in-progress multipart upload: DELETE
+    /// `/{bucket}/{key}?uploadId=...`. Returns the HTTP status.
+    pub async fn abort_multipart(
+        &self,
+        bucket: &str,
+        key: &str,
+        upload_id: &str,
+    ) -> Result<u16, StoreError> {
+        let query = build_query(&[("uploadId", upload_id.to_string())]);
+        let resp = self
+            .call("DELETE", bucket, key, &query, BTreeMap::new(), Some(&[]))
+            .await?;
+        Ok(resp.status)
+    }
 }
 
 #[async_trait]
@@ -1663,9 +1841,55 @@ fn xml_escape(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
+/// Extract the text of the first `<UploadId>` element from an S3
+/// InitiateMultipartUploadResult document. Returns None on malformed XML or
+/// an empty/missing element.
+fn parse_upload_id(body: &[u8]) -> Option<String> {
+    use quick_xml::events::Event;
+    use quick_xml::Reader;
+    let mut reader = Reader::from_reader(body);
+    let mut buf = Vec::new();
+    let mut in_upload_id = false;
+    let mut text = String::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let full = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                let name = full.rsplit(':').next().unwrap_or(&full);
+                in_upload_id = name == "UploadId";
+            }
+            Ok(Event::Text(e)) if in_upload_id => {
+                let t = e
+                    .unescape()
+                    .map(|c| c.into_owned())
+                    .unwrap_or_else(|_| String::from_utf8_lossy(e.as_ref()).to_string());
+                text.push_str(&t);
+            }
+            Ok(Event::End(e)) => {
+                let full = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                let name = full.rsplit(':').next().unwrap_or(&full);
+                if name == "UploadId" {
+                    let trimmed = text.trim();
+                    return if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    };
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::s3::UploadPartRdmaResult;
     use std::sync::atomic::AtomicUsize;
     use tokio::net::TcpListener;
 
@@ -2614,5 +2838,454 @@ mod tests {
         );
         let guard = store.sign_key_cache.lock().unwrap();
         assert_eq!(guard.as_ref().map(|(d, _)| d.as_str()), Some("20261224"));
+    }
+
+    async fn spawn_capture_server(responses: Vec<Vec<u8>>) -> (String, Arc<Mutex<Vec<Vec<u8>>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        tokio::spawn(async move {
+            let mut idx = 0usize;
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                loop {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let mut need: Option<usize> = None;
+                    loop {
+                        let n = match stream.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                        if need.is_none() {
+                            if let Some(pos) = find_header_end(&buf) {
+                                let head = String::from_utf8_lossy(&buf[..pos]);
+                                let cl = head
+                                    .lines()
+                                    .find_map(|l| {
+                                        let lower = l.to_ascii_lowercase();
+                                        lower
+                                            .split_once(':')
+                                            .filter(|(k, _)| k.trim() == "content-length")
+                                            .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                                    })
+                                    .unwrap_or(0);
+                                need = Some(pos + 4 + cl);
+                            }
+                        }
+                        if let Some(total) = need {
+                            if buf.len() >= total {
+                                break;
+                            }
+                        }
+                    }
+                    if buf.is_empty() || need.is_none() {
+                        break;
+                    }
+                    seen2.lock().await.push(buf);
+                    if idx >= responses.len() {
+                        break;
+                    }
+                    let resp = responses[idx].clone();
+                    idx += 1;
+                    if stream.write_all(&resp).await.is_err() {
+                        break;
+                    }
+                    let text = String::from_utf8_lossy(&resp).to_ascii_lowercase();
+                    if text.contains("connection: close") {
+                        break;
+                    }
+                }
+            }
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    fn split_request(raw: &[u8]) -> (String, String, String, BTreeMap<String, String>, Vec<u8>) {
+        let head_end = find_header_end(raw).map(|p| p + 4).unwrap_or(raw.len());
+        let text = String::from_utf8_lossy(&raw[..head_end]);
+        let mut lines = text.lines();
+        let first = lines.next().unwrap_or("");
+        let mut parts = first.split(' ');
+        let method = parts.next().unwrap_or("").to_string();
+        let target = parts.next().unwrap_or("");
+        let (path, query) = match target.split_once('?') {
+            Some((p, q)) => (p.to_string(), q.to_string()),
+            None => (target.to_string(), String::new()),
+        };
+        let mut headers = BTreeMap::new();
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            }
+        }
+        let body = raw[head_end.min(raw.len())..].to_vec();
+        (method, path, query, headers, body)
+    }
+
+    fn creds() -> Credentials {
+        Credentials {
+            access_key_id: "AK".into(),
+            secret_access_key: "SK".into(),
+            session_token: None,
+        }
+    }
+
+    fn multipart_store(url: String) -> S3Store {
+        S3Store::new(vec![url], "b", "us-east-1", creds())
+    }
+
+    #[tokio::test]
+    async fn multipart_create_signs_query_meta_and_parses_upload_id() {
+        let xml = b"<InitiateMultipartUploadResult><UploadId> up-1 </UploadId></InitiateMultipartUploadResult>";
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+            xml.len(),
+            String::from_utf8_lossy(xml)
+        )
+        .into_bytes();
+        let (url, seen) = spawn_capture_server(vec![resp]).await;
+        let store = multipart_store(url);
+        let mut meta = BTreeMap::new();
+        meta.insert("kv-ns".to_string(), "ns".to_string());
+        meta.insert("x-amz-meta-kv-key".to_string(), "k".to_string());
+        let r = store.create_multipart("b", "kv/a", &meta).await.unwrap();
+        assert_eq!(r.status, 200);
+        assert_eq!(r.upload_id.as_deref(), Some("up-1"));
+        let raw = seen.lock().await[0].clone();
+        let (method, path, query, headers, body) = split_request(&raw);
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/b/kv/a");
+        assert_eq!(query, "uploads=");
+        assert!(body.is_empty());
+        assert_eq!(headers.get("content-length").map(String::as_str), Some("0"));
+        assert_eq!(
+            headers.get("x-amz-meta-kv-ns").map(String::as_str),
+            Some("ns")
+        );
+        assert_eq!(
+            headers.get("x-amz-meta-kv-key").map(String::as_str),
+            Some("k")
+        );
+        let parsed = sigv4::verify_request(
+            &method,
+            &path,
+            &query,
+            &headers,
+            &body,
+            &creds(),
+            "us-east-1",
+            sigv4::epoch_now(),
+            300,
+        )
+        .expect("create signature");
+        assert!(parsed
+            .signed_headers
+            .iter()
+            .any(|h| h == "x-amz-meta-kv-ns"));
+
+        // Non-200 -> status preserved, no upload id; malformed XML -> None.
+        let resp = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec();
+        let (url, _seen) = spawn_capture_server(vec![resp]).await;
+        let r = multipart_store(url)
+            .create_multipart("b", "kv/a", &BTreeMap::new())
+            .await
+            .unwrap();
+        assert_eq!(r.status, 404);
+        assert!(r.upload_id.is_none());
+        let body = b"<not-xml";
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            String::from_utf8_lossy(body)
+        )
+        .into_bytes();
+        let (url, _seen) = spawn_capture_server(vec![resp]).await;
+        let r = multipart_store(url)
+            .create_multipart("b", "kv/a", &BTreeMap::new())
+            .await
+            .unwrap();
+        assert_eq!(r.status, 200);
+        assert!(r.upload_id.is_none());
+        assert_eq!(parse_upload_id(b"<a><UploadId></UploadId></a>"), None);
+        assert_eq!(
+            parse_upload_id(b"<a><UploadId>u&amp;1</UploadId></a>").as_deref(),
+            Some("u&1")
+        );
+    }
+
+    fn rdma_part_resp(extra: &str, body: &str) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n{extra}\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
+
+    #[tokio::test]
+    async fn upload_part_rdma_success_signs_query_and_rdma_headers() {
+        let resp = rdma_part_resp(
+            "ETag: \"etag-1\"\r\nx-amz-rdma-reply: 200\r\nx-amz-rdma-bytes-transferred: 64",
+            "",
+        );
+        let (url, seen) = spawn_capture_server(vec![resp]).await;
+        let store = multipart_store(url);
+        let rdma = RdmaHeaders {
+            agent: "sim".into(),
+            metadata: "bWQ=".into(),
+            buffer: "dram:0:0x1000:64".into(),
+        };
+        let r = store
+            .upload_part_rdma("b", "kv/a", "up/1", 1, &rdma, 64)
+            .await
+            .unwrap();
+        assert_eq!(
+            r,
+            UploadPartRdmaResult::RdmaPartOk {
+                etag: "\"etag-1\"".into()
+            }
+        );
+        let raw = seen.lock().await[0].clone();
+        let (method, path, query, headers, body) = split_request(&raw);
+        assert_eq!(method, "PUT");
+        assert_eq!(path, "/b/kv/a");
+        // Canonical query order and URI encoding of uploadId.
+        assert_eq!(query, "partNumber=1&uploadId=up%2F1");
+        assert!(body.is_empty());
+        assert_eq!(headers.get("content-length").map(String::as_str), Some("0"));
+        assert_eq!(
+            headers.get("x-rustfs-nixl-agent").map(String::as_str),
+            Some("sim")
+        );
+        assert_eq!(
+            headers.get("x-rustfs-nixl-metadata").map(String::as_str),
+            Some("bWQ=")
+        );
+        assert_eq!(
+            headers.get("x-rustfs-nixl-buffer").map(String::as_str),
+            Some("dram:0:0x1000:64")
+        );
+        let parsed = sigv4::verify_request(
+            &method,
+            &path,
+            &query,
+            &headers,
+            &body,
+            &creds(),
+            "us-east-1",
+            sigv4::epoch_now(),
+            300,
+        )
+        .expect("upload part signature");
+        for h in [
+            "x-rustfs-nixl-agent",
+            "x-rustfs-nixl-metadata",
+            "x-rustfs-nixl-buffer",
+        ] {
+            assert!(parsed.signed_headers.iter().any(|s| s == h), "{h}");
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_part_rdma_declines_and_uncertain_classification() {
+        let rdma = RdmaHeaders {
+            agent: "sim".into(),
+            metadata: "bWQ=".into(),
+            buffer: "dram:0:0x1000:64".into(),
+        };
+        // Declined: missing reply header, reply 501, bytes mismatch, missing
+        // ETag, non-empty body, HTTP 4xx.
+        let declined: Vec<(Vec<u8>, u16)> = vec![
+            (
+                rdma_part_resp("ETag: \"e\"\r\nx-amz-rdma-bytes-transferred: 64", ""),
+                200,
+            ),
+            (
+                rdma_part_resp(
+                    "ETag: \"e\"\r\nx-amz-rdma-reply: 501\r\nx-amz-rdma-bytes-transferred: 64",
+                    "",
+                ),
+                200,
+            ),
+            (
+                rdma_part_resp(
+                    "ETag: \"e\"\r\nx-amz-rdma-reply: 200\r\nx-amz-rdma-bytes-transferred: 63",
+                    "",
+                ),
+                200,
+            ),
+            (
+                rdma_part_resp(
+                    "x-amz-rdma-reply: 200\r\nx-amz-rdma-bytes-transferred: 64",
+                    "",
+                ),
+                200,
+            ),
+            (
+                rdma_part_resp(
+                    "ETag: \"e\"\r\nx-amz-rdma-reply: 200\r\nx-amz-rdma-bytes-transferred: 64",
+                    "x",
+                ),
+                200,
+            ),
+            (
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n".to_vec(),
+                400,
+            ),
+        ];
+        for (resp, status) in declined {
+            let (url, _seen) = spawn_capture_server(vec![resp]).await;
+            let r = multipart_store(url)
+                .upload_part_rdma("b", "kv/a", "u", 1, &rdma, 64)
+                .await
+                .unwrap();
+            assert_eq!(r, UploadPartRdmaResult::Declined { status });
+        }
+        // Zero expected length accepts an omitted or zero bytes header.
+        let resp = rdma_part_resp("ETag: \"e\"\r\nx-amz-rdma-reply: 200", "");
+        let (url, _seen) = spawn_capture_server(vec![resp]).await;
+        let r = multipart_store(url)
+            .upload_part_rdma("b", "kv/a", "u", 1, &rdma, 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            r,
+            UploadPartRdmaResult::RdmaPartOk {
+                etag: "\"e\"".into()
+            }
+        );
+        // Uncertain: HTTP 5xx.
+        let resp = b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n".to_vec();
+        let (url, _seen) = spawn_capture_server(vec![resp]).await;
+        let r = multipart_store(url)
+            .upload_part_rdma("b", "kv/a", "u", 1, &rdma, 64)
+            .await
+            .unwrap();
+        assert!(matches!(r, UploadPartRdmaResult::Uncertain { .. }));
+        // Uncertain: missing Content-Length / incomplete response.
+        let resp = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
+        let (url, _seen) = spawn_capture_server(vec![resp]).await;
+        let r = multipart_store(url)
+            .upload_part_rdma("b", "kv/a", "u", 1, &rdma, 64)
+            .await
+            .unwrap();
+        assert!(matches!(r, UploadPartRdmaResult::Uncertain { .. }));
+        // Uncertain: connection refused.
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        drop(l);
+        let r = multipart_store(format!("http://{addr}"))
+            .upload_part_rdma("b", "kv/a", "u", 1, &rdma, 64)
+            .await
+            .unwrap();
+        assert!(matches!(r, UploadPartRdmaResult::Uncertain { .. }));
+        // Uncertain: total request timeout.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        });
+        let store = S3Store::with_http_config(
+            vec![format!("http://{addr}")],
+            "b",
+            "us-east-1",
+            creds(),
+            HttpConfig {
+                total_timeout: Some(Duration::from_millis(40)),
+                ..HttpConfig::default()
+            },
+        );
+        let r = store
+            .upload_part_rdma("b", "kv/a", "u", 1, &rdma, 64)
+            .await
+            .unwrap();
+        assert!(matches!(r, UploadPartRdmaResult::Uncertain { .. }));
+        // No endpoint is a hard error.
+        let empty = S3Store::new(Vec::<String>::new(), "b", "us-east-1", creds());
+        assert!(matches!(
+            empty.upload_part_rdma("b", "k", "u", 1, &rdma, 1).await,
+            Err(StoreError::Http(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn multipart_complete_and_abort_preserve_xml_and_query() {
+        let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec();
+        let (url, seen) = spawn_capture_server(vec![resp]).await;
+        let store = multipart_store(url);
+        let parts = vec![(1u32, "\"e&<1>\"".to_string())];
+        let status = store
+            .complete_multipart("b", "kv/a", "up/1", &parts)
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        let raw = seen.lock().await[0].clone();
+        let (method, path, query, headers, body) = split_request(&raw);
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/b/kv/a");
+        assert_eq!(query, "uploadId=up%2F1");
+        assert_eq!(
+            headers.get("content-type").map(String::as_str),
+            Some("application/xml")
+        );
+        let xml = String::from_utf8(body).unwrap();
+        assert_eq!(
+            xml,
+            "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>\"e&amp;&lt;1&gt;\"</ETag></Part></CompleteMultipartUpload>"
+        );
+        let parsed = sigv4::verify_request(
+            "POST",
+            &path,
+            &query,
+            &headers,
+            xml.as_bytes(),
+            &creds(),
+            "us-east-1",
+            sigv4::epoch_now(),
+            300,
+        )
+        .expect("complete signature");
+        assert!(parsed.signed_headers.iter().any(|h| h == "content-type"));
+
+        // Non-200 complete status is returned to the caller.
+        let resp = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec();
+        let (url, _seen) = spawn_capture_server(vec![resp]).await;
+        assert_eq!(
+            multipart_store(url)
+                .complete_multipart("b", "k", "u", &parts)
+                .await
+                .unwrap(),
+            404
+        );
+
+        // Abort sends DELETE with uploadId and returns the status.
+        let resp = b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n".to_vec();
+        let (url, seen) = spawn_capture_server(vec![resp]).await;
+        let status = multipart_store(url)
+            .abort_multipart("b", "kv/a", "up/1")
+            .await
+            .unwrap();
+        assert_eq!(status, 204);
+        let raw = seen.lock().await[0].clone();
+        let (method, path, query, _headers, _body) = split_request(&raw);
+        assert_eq!(method, "DELETE");
+        assert_eq!(path, "/b/kv/a");
+        assert_eq!(query, "uploadId=up%2F1");
+        // Abort errors propagate for best-effort callers to ignore.
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        drop(l);
+        assert!(multipart_store(format!("http://{addr}"))
+            .abort_multipart("b", "k", "u")
+            .await
+            .is_err());
     }
 }

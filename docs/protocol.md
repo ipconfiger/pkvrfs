@@ -1,8 +1,9 @@
 # Protocol
 
-Transport: all control-plane (kvcat) protocols and all PUT data-plane requests run over
-HTTP/1.1 on TCP. GET defaults to HTTP/1.1 streaming directly into the vLLM slot after header
-validation (single kernel socket→user copy, streaming xxh3, no user-space body buffer).
+Transport: all control-plane (kvcat) protocols run over HTTP/1.1 on TCP. The S3 data path is
+switchable via `rdma.mode` / `KVS3_TRANSPORT_MODE` (`http` default / `get` / `rdma`). HTTP GET
+streams directly into the vLLM slot after header validation (single kernel socket→user copy,
+streaming xxh3, no user-space body buffer).
 
 Optional RDMA GET (RustFS NIXL wire protocol, default off via `rdma.enabled`): client adds
 signed headers `x-rustfs-nixl-agent`, `x-rustfs-nixl-metadata` (base64 of NIXL local metadata)
@@ -15,7 +16,20 @@ is omitted the server streamed a normal HTTP body and the client validates it as
 server declines (`x-amz-rdma-reply: 501` or S3 error) the engine retries once over plain HTTP.
 Uncertain RDMA outcomes (timeout/connection/5xx after headers were sent) fail the key and return
 a `release_token`, delivered through `deferred_release` only after the transfer timeout + margin
-(`released_tokens()`) and awaited by `await_releases()` on drain/shutdown. PUT never uses RDMA.
+(`released_tokens()`) and awaited by `await_releases()` on drain/shutdown.
+
+Safe RDMA PUT (`rdma.mode=rdma`): direct RDMA PutObject is never used (a declined/empty-body
+PutObject would become a 0-byte object). Instead each object is staged with
+`CreateMultipartUpload` over HTTP (carrying `x-amz-meta-kv-*`), then one empty-body
+`UploadPart?partNumber=1&uploadId=...` carrying the signed `x-rustfs-nixl-*` headers
+(source = slot region, object size = buffer length) and NIXL READ from the slot, verifying
+`x-amz-rdma-reply: 200`, `x-amz-rdma-bytes-transferred == row_bytes` and an ETag, then
+`CompleteMultipartUpload` over HTTP. Missing reply/501/bytes mismatch/missing ETag/4xx →
+best-effort AbortMultipartUpload + normal HTTP PutObject fallback (object key never sees a 0-byte
+write). Uncertain UploadPart (timeout/IO/5xx) waits `transfer_timeout_ms + release_margin_ms`
+inside the job (slot kept alive) before abort/fallback or cancellation; Complete 5xx/timeout is
+treated as uncertain and not retried (returns FAIL_TRANSIENT) to avoid duplicate writes. PUT
+never carries `release_token`.
 
 kvcat HTTP/1.1 JSON routes (all also implemented by the test fake). Unless noted,
 routes require `Authorization: Bearer <data token>` (admin routes use the admin token);

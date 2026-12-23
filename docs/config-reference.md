@@ -155,19 +155,29 @@
 | write_burst_bytes | 0（自动） | >= 0；写令牌桶容量/允许透支上限，0 选择 max(static_rate*4, 4GiB) |
 | allow_unclaimed_writes | false | claim 不可用/超时是否允许本地判重后写入；默认 false（避免 lockless 并发写） |
 
-### 2.8 rdma（可选 GET-only NIXL RDMA）
+### 2.8 rdma（可选 NIXL RDMA；部署切换）
 | 字段 | 默认 | 约束/说明 |
 |---|---|---|
-| enabled | false | true 时 Engine.start 动态加载 libnixl_capi.so 并注册槽位区域（NIXL agent + UCX backend）；PUT/控制面始终 HTTP |
+| mode | http | 部署切换开关：`"http"` 全部 HTTP；`"get"` 仅 GET RDMA、PUT HTTP；`"rdma"`（别名 `"all"`）GET+安全 multipart RDMA PUT（均带回退）；大小写不敏感，未知值报错 |
+| enabled | false | 兼容字段；未显式设置 mode 时：enabled=false→http，enabled=true→rdma（put_enabled=true）或 get（put_enabled=false） |
+| put_enabled | true | 兼容字段；mode=rdma 时生效，控制是否尝试安全 RDMA PUT（仅 Multipart UploadPart 暂存，失败/拒绝回退 HTTP PutObject） |
 | agent_name | null | NIXL agent 名；缺省 `kvs3-<instance_id>`；非空可打印 ASCII、≤128 字节 |
-| transfer_timeout_ms | 60000 | 不确定 RDMA GET 的 deferred_release 等待基准（对应 RustFS `RUSTFS_NIXL_TRANSFER_TIMEOUT_SECS`，默认 60s）；≥1 |
-| release_margin_ms | 5000 | deferred_release 额外余量；≥0 |
-| require | false | false 时 NIXL 库/UCX 不可用会告警并回退 HTTP；true 时 Engine.start 返回错误 |
+| transfer_timeout_ms | 60000 | 不确定 RDMA 的等待基准（对应 RustFS `RUSTFS_NIXL_TRANSFER_TIMEOUT_SECS`，默认 60s）；≥1；GET 用于 deferred_release，PUT uncertain 在任务内等待该窗口+余量关闭源缓冲读取后才 abort/回退 |
+| release_margin_ms | 5000 | 额外安全余量；≥0 |
+| require | false | false 时 NIXL 库/UCX 不可用会告警并回退 HTTP；true 时 Engine.start 返回错误（mode=http 时忽略） |
+
+环境变量覆盖：`KVS3_TRANSPORT_MODE=http|get|rdma`（或别名 `off/on/all`）优先于配置文件，便于部署时只改环境变量切换（Rust/Python 解析均支持；非法值报错）。解析优先级：环境变量 > 显式
+`rdma.mode` > `enabled/put_enabled`。`stats_map` 导出 `rdma_mode`（0=http,1=get,2=rdma）与 rdma_* 指标。
 
 服务端要求：RustFS 以 `--features nixl` 构建并设置 `RUSTFS_NIXL_ENABLE=true`（见 RustFS 官方
 nixl-s3-over-rdma 文档）；客户端需有 NIXL 1.6 C API（`libnixl_capi.so` + UCX 插件，置于
 `LD_LIBRARY_PATH`）、RDMA 网卡与无损网络配置，并提高 memlock 限制（`LimitMEMLOCK=infinity`）。
-RDMA 被拒绝/忽略时自动回退 HTTP；不确定失败通过 `release_token`/`deferred_release` 延迟槽位释放。
+PUT 绝不直接 RDMA PutObject（服务端拒绝时空体会写 0 字节毒对象）；启用 RDMA PUT 时走
+CreateMultipartUpload(HTTP) → UploadPart(RDMA，空体，校验 `x-amz-rdma-reply:200` 与
+`x-amz-rdma-bytes-transferred == row_bytes` 及 ETag) → CompleteMultipartUpload(HTTP)；任何拒绝/
+忽略/字节不符/4xx 则 Abort + 普通 HTTP PutObject 回退（对象键不会变 0 字节）；Complete 5xx/超时
+不回退避免重复写，返回 FAIL_TRANSIENT。RDMA GET 被拒绝/忽略自动回退 HTTP；不确定 GET 通过
+`release_token`/`deferred_release` 延迟槽位释放。
 
 ## 3. 完整最小配置示例（请替换尖括号占位）
 

@@ -19,6 +19,11 @@ pub struct EngineMetrics {
     pub rdma_uncertain: AtomicU64,
     pub rdma_pending_releases: AtomicU64,
     pub rdma_enabled: AtomicU64,
+    pub rdma_put_objects: AtomicU64,
+    pub rdma_put_bytes: AtomicU64,
+    pub rdma_put_fallbacks: AtomicU64,
+    pub rdma_put_declines: AtomicU64,
+    pub rdma_put_uncertain: AtomicU64,
     pub verify_fail: Mutex<HashMap<String, u64>>,
 }
 
@@ -103,6 +108,25 @@ impl EngineMetrics {
         self.rdma_enabled
             .store(if enabled { 1 } else { 0 }, Ordering::Relaxed);
     }
+
+    /// Record one successful safe multipart RDMA PUT object (staged via
+    /// multipart UploadPart + Complete).
+    pub fn add_rdma_put(&self, n: u64) {
+        self.rdma_put_objects.fetch_add(1, Ordering::Relaxed);
+        self.rdma_put_bytes.fetch_add(n, Ordering::Relaxed);
+    }
+
+    pub fn inc_rdma_put_fallback(&self) {
+        self.rdma_put_fallbacks.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_rdma_put_decline(&self) {
+        self.rdma_put_declines.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_rdma_put_uncertain(&self) {
+        self.rdma_put_uncertain.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 #[cfg(test)]
@@ -152,5 +176,14 @@ mod tests {
         assert_eq!(m.rdma_enabled.load(Ordering::Relaxed), 1);
         m.set_rdma_enabled(false);
         assert_eq!(m.rdma_enabled.load(Ordering::Relaxed), 0);
+        m.add_rdma_put(17);
+        m.inc_rdma_put_fallback();
+        m.inc_rdma_put_decline();
+        m.inc_rdma_put_uncertain();
+        assert_eq!(m.rdma_put_objects.load(Ordering::Relaxed), 1);
+        assert_eq!(m.rdma_put_bytes.load(Ordering::Relaxed), 17);
+        assert_eq!(m.rdma_put_fallbacks.load(Ordering::Relaxed), 1);
+        assert_eq!(m.rdma_put_declines.load(Ordering::Relaxed), 1);
+        assert_eq!(m.rdma_put_uncertain.load(Ordering::Relaxed), 1);
     }
 }
