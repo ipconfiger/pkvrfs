@@ -18,6 +18,12 @@ def _record(metrics: Any, level: str, decision: str) -> None:
         metrics.inc("store_admission_total", {"level": level, "decision": decision})
 
 
+def _record_many(metrics: Any, counts: dict) -> None:
+    if metrics is not None:
+        for (level, decision), value in counts.items():
+            metrics.inc("store_admission_total", {"level": level, "decision": decision}, value)
+
+
 def _p99(values: list[float]) -> float:
     if not values:
         return 0.0
@@ -61,7 +67,8 @@ class ReadPolicy:
             return st.admitted
         ordered, pos_map, _prev, index_map = st.prefix_info(ctx, self.cfg)
         idx = index_map.get(key, 0)
-        n = int(packed.contiguous_present(self.engine, list(ordered), idx))
+        blob, offsets = st.prefix_packed(ctx, self.cfg)
+        n = int(packed.contiguous_present_blob(self.engine, blob, offsets, idx))
         tpc = self.cfg.tokens_per_chunk
         L = n * tpc
         if L < self.cfg.read_policy.min_load_tokens:
@@ -139,7 +146,7 @@ class WritePolicy:
         if st.frontier_key is None:
             st.frontier_key = key
             packed.note_frontier(self.engine, [key], st.req_id)
-        st.frontier_admitted = self.engine.frontier_count(st.frontier_key) >= 2
+            st.frontier_admitted = self.engine.frontier_count(key) >= 2
 
     def _empty(self, level: str) -> Plan:
         _record(self.metrics, level, "drop")
@@ -165,6 +172,10 @@ class WritePolicy:
 
         ctx = job.req_context
         ordered, pos_map, prev_map, _index = st.prefix_info(ctx, cfg)
+        frontier_pos = None
+        if st.cls == "auto" and st.frontier_key is not None:
+            frontier_pos = ctx.get_offload_key_position(st.frontier_key)
+            st.frontier_admitted = self.engine.frontier_count(st.frontier_key) >= 2
 
         items: list[tuple[int, bytes, int]] = []
         for idx, key in enumerate(job.keys):
@@ -173,7 +184,10 @@ class WritePolicy:
                 pos = ctx.get_offload_key_position(key) or 0
             chunk_id = int(job.chunk_ids[idx])
             items.append((pos, key, chunk_id))
-        items.sort(key=lambda t: (t[0], t[2]))
+        for i in range(1, len(items)):
+            if (items[i][0], items[i][2]) < (items[i - 1][0], items[i - 1][2]):
+                items.sort(key=lambda t: (t[0], t[2]))
+                break
 
         query: list[bytes] = []
         seen: set[bytes] = set()
@@ -191,15 +205,16 @@ class WritePolicy:
         reserved: set[bytes] = set()
         out = Plan()
         meta_items: list[dict] = []
+        counts: dict[tuple[str, str], int] = {}
 
         for pos, key, chunk_id in items:
             # L1 native max_offload_tokens truncation.
             if st.max_offload_tokens is not None and pos > st.max_offload_tokens:
-                _record(self.metrics, "L1", "drop")
+                counts[("L1", "drop")] = counts.get(("L1", "drop"), 0) + 1
                 break
             # L2: class and frontier rules.
-            if not self._l2_allowed(st, ctx, key, pos, ordered, prev_map, tpc):
-                _record(self.metrics, "L2", "drop")
+            if not self._l2_allowed(st, pos, frontier_pos, tpc):
+                counts[("L2", "drop")] = counts.get(("L2", "drop"), 0) + 1
                 continue
             # L3: prefix closure. Missing parent rejects only this job; the
             # request chain is never permanently closed across jobs.
@@ -207,10 +222,11 @@ class WritePolicy:
             if parent_key is not None:
                 prev_present = present.get(parent_key, False) or parent_key in reserved
                 if not prev_present:
+                    _record_many(self.metrics, counts)
                     return self._empty("L3")
             # L4: local dedup pre-check.
             if present.get(key, False):
-                _record(self.metrics, "L4", "drop")
+                counts[("L4", "drop")] = counts.get(("L4", "drop"), 0) + 1
                 continue
             aid = parent_key
             meta = {
@@ -223,12 +239,13 @@ class WritePolicy:
             out.chunk_ids.append(chunk_id)
             meta_items.append(meta)
             reserved.add(key)
-            _record(self.metrics, "L5", "admit")
+            counts[("L5", "admit")] = counts.get(("L5", "admit"), 0) + 1
+        _record_many(self.metrics, counts)
         out.meta = json.dumps(meta_items)
         return out
 
-    def _l2_allowed(self, st: ReqState, ctx: Any, key: bytes, pos: int, prefix: tuple,
-                    prev_map: dict[bytes, Optional[bytes]], tpc: int) -> bool:
+    def _l2_allowed(self, st: ReqState, pos: int, frontier_pos: Optional[int],
+                    tpc: int) -> bool:
         class_name = st.cls
         if class_name in ("never", "prefetch"):
             return False
@@ -242,10 +259,8 @@ class WritePolicy:
                 return True
             if st.frontier_key is None:
                 return False
-            pf = ctx.get_offload_key_position(st.frontier_key)
-            if pf is None:
-                pf = pos
+            pf = frontier_pos if frontier_pos is not None else pos
             if not (pf <= pos < pf + self.cfg.write_policy.frontier_window_tokens):
                 return False
-            return self.engine.frontier_count(st.frontier_key) >= 2
+            return st.frontier_admitted
         return False

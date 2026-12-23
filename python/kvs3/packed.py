@@ -43,11 +43,16 @@ def is_absent(engine: Any, keys: list[bytes]) -> list[bool]:
     return _flags(engine, keys, "is_absent_packed", "is_absent")
 
 
-def contiguous_present(engine: Any, keys: list[bytes], start: int) -> int:
+def contiguous_present_blob(engine: Any, blob: bytes, offsets: list[int], start: int) -> int:
     if _has_packed(engine, "contiguous_present_packed"):
-        blob, offsets = encode_keys(keys)
         return int(engine.contiguous_present_packed(blob, offsets, int(start)))
-    return int(engine.contiguous_present(list(keys), int(start)))
+    keys = [blob[offsets[i]:offsets[i + 1]] for i in range(len(offsets) - 1)]
+    return int(engine.contiguous_present(keys, int(start)))
+
+
+def contiguous_present(engine: Any, keys: list[bytes], start: int) -> int:
+    blob, offsets = encode_keys(keys)
+    return contiguous_present_blob(engine, blob, offsets, start)
 
 
 def mark_absent(engine: Any, keys: list[bytes]) -> None:

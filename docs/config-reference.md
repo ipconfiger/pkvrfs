@@ -275,7 +275,14 @@ io.threads=4；benchmark 期间另有 deadline_floor_ms=30000、deadline_cap_ms=
 | s3_timeout_ms | 10000 | kvcat S3 调用（删除/校验/持久化）超时 |
 | verify_enabled | true | absent/corrupt 报告先经 HEAD/GET 复核再墓碑 |
 | verify_max_queue / verify_max_attempts | 4096 / 5 | 复核队列上限与重试次数 |
+| verify_concurrency / verify_interval_ms / verify_timeout_ms | 4 / 1000 / 5000 | 独立复核后台的并发、轮询间隔与单次复核超时 |
 | delta_log_capacity | 8000 | 增量日志条数上限 |
+| s3_max_idle_conns / s3_keepalive / s3_max_conn_age_s | 16 / true / 55 | kvcat S3 连接池空闲上限、TCP keepalive 与连接最大空闲年龄（秒） |
+| snapshot_build_interval_ms | 500 | 后台二进制快照构建的节流/防抖间隔（毫秒）；单飞行构建，缓存命中返回共享 Bytes 零拷贝 |
+| gc_max_tombstones_per_tick | 2000 | 每轮 GC 最多新墓碑数（同轮合并为单条 delta） |
+| gc_max_purges_per_tick | 2000 | 每轮 GC 最多物理清除的到期墓碑数（S3 删除在锁外分批） |
+| trash_grace_s / ns_reclaim_idle_s | 300 / 3600 | purge 后 trash 回收滞后的保守窗口（秒）与空闲命名空间回收阈值（秒） |
+| bucket_quota_bytes | null | 可选；用于容量/水位估算的桶配额（字节） |
 | region | us-east-1 | SigV4 region |
 | access_key | null | 可选；缺省读取环境变量 AWS_ACCESS_KEY_ID |
 | secret_key | null | 可选；缺省读取环境变量 AWS_SECRET_ACCESS_KEY |

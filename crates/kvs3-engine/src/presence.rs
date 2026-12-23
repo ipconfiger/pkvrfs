@@ -128,6 +128,12 @@ impl Presence {
             .map(|c| c.reason.as_str())
     }
 
+    /// Read-lock friendly existence check used before taking the presence
+    /// write lock to clear a cooldown on the GET success path.
+    pub fn has_cooldown(&self, key: &str) -> bool {
+        self.cooldown.contains_key(key)
+    }
+
     pub fn clear_cooldown(&mut self, key: &str) {
         self.cooldown.remove(key);
     }

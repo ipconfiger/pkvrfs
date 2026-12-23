@@ -16,7 +16,7 @@ use super::{
     DeleteResult, GetObject, GetSpec, IntoResponse, ListEntry, ListResult, ObjectStore,
     PutObjectResult, StoreError,
 };
-use crate::xxh3::kv_mac_hex;
+use crate::xxh3::{kv_mac_hex_with_key, kv_mac_key_from_secret};
 use xxhash_rust::xxh3::Xxh3;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -88,6 +88,12 @@ impl Default for HttpConfig {
         }
     }
 }
+
+/// Maximum response body accepted by the buffered client (raw GET/HEAD/list/
+/// kvcat calls). Protecting against a bogus Content-Length avoids allocating
+/// up to 1 GiB on a corrupted or hostile response. Snapshots and normal API
+/// responses are far below this limit.
+pub const MAX_RESPONSE_BODY: usize = 64 * 1024 * 1024;
 
 struct PooledConn {
     stream: TcpStream,
@@ -214,46 +220,24 @@ impl HttpClient {
         body: Option<&[u8]>,
     ) -> Result<RawResponse, HttpError> {
         let (authority, path, query) = parse_url(url)?;
-        let target = if query.is_empty() {
-            path
-        } else {
-            format!("{path}?{query}")
-        };
-        let mut head = String::new();
-        head.push_str(&format!("{method} {target} HTTP/1.1\r\n"));
-        let mut has_host = false;
-        let mut has_length = false;
-        let mut has_connection = false;
-        for (k, v) in headers {
-            let lower = k.to_ascii_lowercase();
-            if lower == "host" {
-                has_host = true;
-            }
-            if lower == "content-length" {
-                has_length = true;
-            }
-            if lower == "connection" {
-                has_connection = true;
-            }
-            head.push_str(&format!("{k}: {v}\r\n"));
-        }
-        if !has_host {
-            head.push_str(&format!("Host: {authority}\r\n"));
-        }
-        if !has_length {
-            if let Some(b) = body {
-                head.push_str(&format!("Content-Length: {}\r\n", b.len()));
-            }
-        }
-        if !has_connection {
-            head.push_str("Connection: keep-alive\r\n");
-        }
-        head.push_str("\r\n");
+        self.request_parts(method, &authority, &path, &query, headers, body)
+            .await
+    }
 
+    async fn request_parts(
+        &self,
+        method: &str,
+        authority: &str,
+        path: &str,
+        query: &str,
+        headers: &BTreeMap<String, String>,
+        body: Option<&[u8]>,
+    ) -> Result<RawResponse, HttpError> {
+        let head = build_head(method, path, query, authority, headers, body);
         let mut last_err: Option<HttpError> = None;
         let mut force_fresh = false;
         for attempt in 0..2 {
-            let (mut stream, from_pool) = self.acquire(&authority, force_fresh).await?;
+            let (mut stream, from_pool) = self.acquire(authority, force_fresh).await?;
 
             let write_result = async {
                 self.write_request(&mut stream, &head, body).await?;
@@ -270,7 +254,7 @@ impl HttpClient {
                         .unwrap_or(false)
                         || resp.headers.contains_key("transfer-encoding");
                     if !close {
-                        self.return_pooled(&authority, stream).await;
+                        self.return_pooled(authority, stream).await;
                     }
                     return Ok(resp);
                 }
@@ -302,46 +286,29 @@ impl HttpClient {
         dst: &mut [u8],
     ) -> Result<IntoResponse, HttpError> {
         let (authority, path, query) = parse_url(url)?;
-        let target = if query.is_empty() {
-            path
-        } else {
-            format!("{path}?{query}")
-        };
-        let mut head = String::new();
-        head.push_str(&format!("{method} {target} HTTP/1.1\r\n"));
-        let mut has_host = false;
-        let mut has_length = false;
-        let mut has_connection = false;
-        for (k, v) in headers {
-            let lower = k.to_ascii_lowercase();
-            if lower == "host" {
-                has_host = true;
-            }
-            if lower == "content-length" {
-                has_length = true;
-            }
-            if lower == "connection" {
-                has_connection = true;
-            }
-            head.push_str(&format!("{k}: {v}\r\n"));
-        }
-        if !has_host {
-            head.push_str(&format!("Host: {authority}\r\n"));
-        }
-        if !has_length {
-            if let Some(b) = body {
-                head.push_str(&format!("Content-Length: {}\r\n", b.len()));
-            }
-        }
-        if !has_connection {
-            head.push_str("Connection: keep-alive\r\n");
-        }
-        head.push_str("\r\n");
+        self.request_into_parts(method, &authority, &path, &query, headers, body, spec, dst)
+            .await
+    }
 
+    /// Zero-parse variant of `request_into`: callers that already know the
+    /// authority and canonical path/query skip URL formatting and parsing.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn request_into_parts(
+        &self,
+        method: &str,
+        authority: &str,
+        path: &str,
+        query: &str,
+        headers: &BTreeMap<String, String>,
+        body: Option<&[u8]>,
+        spec: &GetSpec,
+        dst: &mut [u8],
+    ) -> Result<IntoResponse, HttpError> {
+        let head = build_head(method, path, query, authority, headers, body);
         let mut last_err: Option<HttpError> = None;
         let mut force_fresh = false;
         for attempt in 0..2 {
-            let (mut stream, from_pool) = self.acquire(&authority, force_fresh).await?;
+            let (mut stream, from_pool) = self.acquire(authority, force_fresh).await?;
             let attempt_res: Result<(IntoResponse, bool), HttpError> = async {
                 self.write_request(&mut stream, &head, body).await?;
                 let head_read = read_head(&mut stream, self.config.read_timeout).await?;
@@ -356,7 +323,7 @@ impl HttpClient {
                         .map(|v| v.to_ascii_lowercase().contains("close"))
                         .unwrap_or(false);
                     if can_pool && !close {
-                        self.return_pooled(&authority, stream).await;
+                        self.return_pooled(authority, stream).await;
                     }
                     return Ok(resp);
                 }
@@ -372,6 +339,62 @@ impl HttpClient {
         }
         Err(last_err.unwrap_or_else(|| HttpError::Io("request failed".into())))
     }
+}
+
+fn build_head(
+    method: &str,
+    path: &str,
+    query: &str,
+    authority: &str,
+    headers: &BTreeMap<String, String>,
+    body: Option<&[u8]>,
+) -> String {
+    let mut cap = method.len() + path.len() + query.len() + authority.len() + 64;
+    for (k, v) in headers {
+        cap += k.len() + v.len() + 4;
+    }
+    let mut head = String::with_capacity(cap);
+    head.push_str(method);
+    head.push(' ');
+    head.push_str(path);
+    if !query.is_empty() {
+        head.push('?');
+        head.push_str(query);
+    }
+    head.push_str(" HTTP/1.1\r\n");
+    let mut has_host = false;
+    let mut has_length = false;
+    let mut has_connection = false;
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("host") {
+            has_host = true;
+        } else if k.eq_ignore_ascii_case("content-length") {
+            has_length = true;
+        } else if k.eq_ignore_ascii_case("connection") {
+            has_connection = true;
+        }
+        head.push_str(k);
+        head.push_str(": ");
+        head.push_str(v);
+        head.push_str("\r\n");
+    }
+    if !has_host {
+        head.push_str("Host: ");
+        head.push_str(authority);
+        head.push_str("\r\n");
+    }
+    if !has_length {
+        if let Some(b) = body {
+            head.push_str("Content-Length: ");
+            head.push_str(&b.len().to_string());
+            head.push_str("\r\n");
+        }
+    }
+    if !has_connection {
+        head.push_str("Connection: keep-alive\r\n");
+    }
+    head.push_str("\r\n");
+    head
 }
 
 fn retryable_stale_error(e: &HttpError) -> bool {
@@ -445,7 +468,11 @@ async fn read_timeout(
 struct HeadRead {
     status: u16,
     headers: BTreeMap<String, String>,
-    prefix: Vec<u8>,
+    /// The single header/prefix read buffer; bytes after `body_start` are the
+    /// beginning of the response body (copied directly into dst by
+    /// `perform_into`, avoiding an extra prefix Vec allocation).
+    buf: Vec<u8>,
+    body_start: usize,
 }
 
 async fn read_head(stream: &mut TcpStream, timeout: Duration) -> Result<HeadRead, HttpError> {
@@ -482,13 +509,23 @@ async fn read_head(stream: &mut TcpStream, timeout: Duration) -> Result<HeadRead
         let value = String::from_utf8_lossy(h.value).trim().to_string();
         headers.insert(name, value);
     }
-    let body_start = header_end + 4;
-    let prefix = buf[body_start.min(buf.len())..].to_vec();
+    let body_start = (header_end + 4).min(buf.len());
     Ok(HeadRead {
         status,
         headers,
-        prefix,
+        buf,
+        body_start,
     })
+}
+
+fn format_u64_hex16(v: u64) -> [u8; 16] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; 16];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let shift = (15 - i) * 4;
+        *slot = HEX[((v >> shift) & 0xf) as usize];
+    }
+    out
 }
 
 async fn perform_into(
@@ -498,46 +535,51 @@ async fn perform_into(
     dst: &mut [u8],
     timeout: Duration,
 ) -> Result<(IntoResponse, bool), HttpError> {
-    if let Some(te) = head.headers.get("transfer-encoding") {
+    let HeadRead {
+        status,
+        headers,
+        buf,
+        body_start,
+    } = head;
+    if let Some(te) = headers.get("transfer-encoding") {
         if te.to_ascii_lowercase().contains("chunked") {
             return Err(HttpError::Chunked);
         }
     }
-    if head.status != 200 {
+    if status != 200 {
         let mut error_body = Vec::new();
-        let take = head.prefix.len().min(64 * 1024);
-        error_body.extend_from_slice(&head.prefix[..take]);
+        let prefix = &buf[body_start..];
+        let take = prefix.len().min(64 * 1024);
+        error_body.extend_from_slice(&prefix[..take]);
         if error_body.len() < 64 * 1024 {
-            if let Some(cl) = head
-                .headers
+            if let Some(cl) = headers
                 .get("content-length")
                 .and_then(|v| v.parse::<usize>().ok())
             {
                 let want = cl.min(64 * 1024);
                 let mut remaining = want.saturating_sub(error_body.len());
-                let mut buf = [0u8; 8192];
+                let mut tmp = [0u8; 8192];
                 while remaining > 0 {
-                    let limit = remaining.min(buf.len());
-                    let n = read_timeout(stream, &mut buf[..limit], timeout).await?;
+                    let limit = remaining.min(tmp.len());
+                    let n = read_timeout(stream, &mut tmp[..limit], timeout).await?;
                     if n == 0 {
                         break;
                     }
-                    error_body.extend_from_slice(&buf[..n]);
+                    error_body.extend_from_slice(&tmp[..n]);
                     remaining -= n;
                 }
             }
         }
         let resp = IntoResponse {
-            status: head.status,
-            headers: head.headers,
+            status,
+            headers,
             error_body,
             bytes_read: 0,
             xxh3: String::new(),
         };
         return Ok((resp, false));
     }
-    let content_length = head
-        .headers
+    let content_length = headers
         .get("content-length")
         .and_then(|v| v.parse::<usize>().ok())
         .ok_or(HttpError::MissingContentLength)?;
@@ -547,7 +589,7 @@ async fn perform_into(
             got: content_length,
         });
     }
-    let h = &head.headers;
+    let h = &headers;
     if h.get("x-amz-meta-kv-ns").map(|s| s.as_str()) != Some(spec.ns_id.as_str()) {
         return Err(HttpError::VerifyHeader("ns".into()));
     }
@@ -565,7 +607,8 @@ async fn perform_into(
         return Err(HttpError::VerifyHeader("xxh3".into()));
     }
     if let Some(mac_key) = spec.mac_key.as_deref() {
-        let expected_mac = kv_mac_hex(mac_key, &spec.ns_id, &spec.key_id, header_xxh3);
+        let derived = kv_mac_key_from_secret(mac_key);
+        let expected_mac = kv_mac_hex_with_key(&derived, &spec.ns_id, &spec.key_id, header_xxh3);
         if h.get("x-amz-meta-kv-mac").map(|s| s.as_str()) != Some(expected_mac.as_str()) {
             return Err(HttpError::VerifyHeader("mac".into()));
         }
@@ -574,15 +617,16 @@ async fn perform_into(
             return Err(HttpError::VerifyHeader("mac".into()));
         }
     }
-    if head.prefix.len() > content_length || dst.len() < content_length {
+    let prefix = &buf[body_start..];
+    if prefix.len() > content_length || dst.len() < content_length {
         return Err(HttpError::LengthMismatch {
             expected: content_length,
-            got: head.prefix.len(),
+            got: prefix.len(),
         });
     }
     let mut hasher = Xxh3::new();
-    let prefix_len = head.prefix.len();
-    dst[..prefix_len].copy_from_slice(&head.prefix);
+    let prefix_len = prefix.len();
+    dst[..prefix_len].copy_from_slice(prefix);
     hasher.update(&dst[..prefix_len]);
     let mut filled = prefix_len;
     while filled < content_length {
@@ -597,18 +641,14 @@ async fn perform_into(
         hasher.update(&dst[filled..filled + n]);
         filled += n;
     }
-    let xxh3 = format!("{:016x}", hasher.digest());
-    let digest_ok = head
-        .headers
-        .get("x-amz-meta-kv-xxh3")
-        .map(|s| s.eq_ignore_ascii_case(&xxh3))
-        .unwrap_or(false);
-    if !digest_ok {
+    let digest_buf = format_u64_hex16(hasher.digest());
+    if !header_xxh3.as_bytes().eq_ignore_ascii_case(&digest_buf) {
         return Err(HttpError::VerifyHeader("xxh3".into()));
     }
+    let xxh3 = String::from_utf8(digest_buf.to_vec()).unwrap_or_default();
     let resp = IntoResponse {
-        status: head.status,
-        headers: head.headers,
+        status,
+        headers,
         error_body: Vec::new(),
         bytes_read: filled,
         xxh3,
@@ -696,26 +736,25 @@ async fn read_response(
     let Some(expected) = content_length else {
         return Err(HttpError::MissingContentLength);
     };
+    if expected > MAX_RESPONSE_BODY {
+        return Err(HttpError::TooLarge(expected));
+    }
     let body_start = header_end + 4;
     let have = buf.len().saturating_sub(body_start);
-    body = Vec::with_capacity(expected.min(1 << 30));
+    body = Vec::with_capacity(expected);
     if have >= expected {
         body.extend_from_slice(&buf[body_start..body_start + expected]);
     } else {
         body.extend_from_slice(&buf[body_start..]);
-        let mut remaining = expected - body.len();
-        let mut chunk = vec![0u8; 65536];
-        while remaining > 0 {
-            let limit = remaining.min(chunk.len());
-            let n = read_timeout(stream, &mut chunk[..limit], timeout).await?;
+        let filled = body.len();
+        body.resize(expected, 0);
+        let mut got = filled;
+        while got < expected {
+            let n = read_timeout(stream, &mut body[got..], timeout).await?;
             if n == 0 {
-                return Err(HttpError::ShortBody {
-                    expected,
-                    got: body.len(),
-                });
+                return Err(HttpError::ShortBody { expected, got });
             }
-            body.extend_from_slice(&chunk[..n]);
-            remaining -= n;
+            got += n;
         }
     }
     Ok(RawResponse {
@@ -837,6 +876,9 @@ pub struct S3Store {
     creds: Credentials,
     rr: AtomicUsize,
     request_timeout: Option<Duration>,
+    /// Cached SigV4 signing key for the current amz date (credentials are
+    /// immutable per S3Store instance; credential reload builds a new store).
+    sign_key_cache: std::sync::Mutex<Option<(String, [u8; 32])>>,
 }
 
 impl S3Store {
@@ -865,7 +907,21 @@ impl S3Store {
             creds,
             rr: AtomicUsize::new(0),
             request_timeout,
+            sign_key_cache: std::sync::Mutex::new(None),
         }
+    }
+
+    fn cached_sign_key(&self, date: &str, service: &str) -> [u8; 32] {
+        let mut cache = self.sign_key_cache.lock().unwrap();
+        if let Some((cached_date, key)) = cache.as_ref() {
+            if cached_date == date {
+                return *key;
+            }
+        }
+        let key =
+            sigv4::signing_key_array(&self.creds.secret_access_key, date, &self.region, service);
+        *cache = Some((date.to_string(), key));
+        key
     }
 
     pub fn http_config(&self) -> &HttpConfig {
@@ -920,7 +976,8 @@ impl S3Store {
             headers.insert(k, v);
         }
         let amz = sigv4::amz_date_now();
-        sigv4::sign_request(
+        let key = self.cached_sign_key(&amz[..8], "s3");
+        sigv4::sign_request_with_key(
             method,
             raw_path,
             query,
@@ -930,6 +987,7 @@ impl S3Store {
             &self.region,
             "s3",
             &amz,
+            &key,
         );
         headers
     }
@@ -1002,10 +1060,10 @@ impl S3Store {
         for _ in 0..attempts {
             let endpoint = self.endpoint();
             let headers = self.signed_headers("GET", &raw_path, "", &endpoint, BTreeMap::new());
-            let url = format!("{endpoint}{encoded}");
+            let authority = endpoint.strip_prefix("http://").unwrap_or(&endpoint);
             let fut = self
                 .client
-                .request_into("GET", &url, &headers, None, spec, dst);
+                .request_into_parts("GET", authority, &encoded, "", &headers, None, spec, dst);
             let res = match self.request_timeout {
                 Some(t) => match tokio::time::timeout(t, fut).await {
                     Ok(r) => r.map_err(http_err_to_store),
@@ -1837,5 +1895,134 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, HttpError::LengthMismatch { .. }));
         assert_eq!(mismatches.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn response_body_limit_chunked_read_and_parts_request() {
+        // Oversized Content-Length is rejected before allocation.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let too_big = MAX_RESPONSE_BODY + 1;
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {too_big}\r\n\r\n");
+                let _ = stream.write_all(resp.as_bytes()).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        let client = HttpClient::default();
+        let err = client
+            .request("GET", &format!("http://{addr}/big"), &BTreeMap::new(), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err, HttpError::TooLarge(too_big));
+        assert!(matches!(http_err_to_store(err), StoreError::TooLarge(_)));
+
+        // Large body read directly into the final Vec slice (no 64 KiB temp).
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body_len = 200 * 1024;
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {body_len}\r\n\r\n");
+                let _ = stream.write_all(head.as_bytes()).await;
+                // Write in several chunks to force multiple reads.
+                for chunk in 0..4 {
+                    let data = vec![chunk as u8; body_len / 4];
+                    let _ = stream.write_all(&data).await;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        let resp = client
+            .request(
+                "GET",
+                &format!("http://{addr}/large"),
+                &BTreeMap::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body.len(), body_len);
+        assert_eq!(resp.body[0], 0);
+        assert_eq!(resp.body[body_len - 1], 3);
+
+        // Zero-parse request_into_parts with lowercase headers.
+        let h = b"xyz".to_vec();
+        let xxh = format!("{:016x}", xxhash_rust::xxh3::xxh3_64(&h));
+        let xxh_srv = xxh.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let authority = format!("{addr}");
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                assert!(req.starts_with("GET /bucket/key?x=1 HTTP/1.1\r\n"), "{req}");
+                assert!(req.contains("Host: 127.0.0.1:"), "{req}");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nx-amz-meta-kv-ns: ns\r\nx-amz-meta-kv-key: k\r\nx-amz-meta-kv-parent: -\r\nx-amz-meta-kv-xxh3: {xxh_srv}\r\n\r\nxyz"
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        });
+        let spec = GetSpec {
+            expected_len: 3,
+            ns_id: "ns".into(),
+            key_id: "k".into(),
+            parent: "-".into(),
+            mac_key: None,
+        };
+        let mut dst = [0u8; 3];
+        let r = client
+            .request_into_parts(
+                "GET",
+                &authority,
+                "/bucket/key",
+                "x=1",
+                &BTreeMap::new(),
+                None,
+                &spec,
+                &mut dst,
+            )
+            .await
+            .unwrap();
+        assert_eq!(&dst, b"xyz");
+        assert_eq!(r.xxh3, xxh);
+    }
+
+    #[test]
+    fn signing_key_cache_reuses_current_date_and_rebuilds_on_rollover() {
+        let store = S3Store::new(
+            vec!["http://127.0.0.1:1".into()],
+            "b",
+            "us-east-1",
+            Credentials {
+                access_key_id: "ak".into(),
+                secret_access_key: "sk".into(),
+                session_token: None,
+            },
+        );
+        let k1 = store.cached_sign_key("20261223", "s3");
+        let expected = sigv4::signing_key_array("sk", "20261223", "us-east-1", "s3");
+        assert_eq!(k1, expected);
+        // Same date returns the cached key; a different date derives a new one.
+        let k2 = store.cached_sign_key("20261223", "s3");
+        assert_eq!(k1, k2);
+        let k3 = store.cached_sign_key("20261224", "s3");
+        assert_ne!(k1, k3);
+        assert_eq!(
+            k3,
+            sigv4::signing_key_array("sk", "20261224", "us-east-1", "s3")
+        );
+        let guard = store.sign_key_cache.lock().unwrap();
+        assert_eq!(guard.as_ref().map(|(d, _)| d.as_str()), Some("20261224"));
     }
 }

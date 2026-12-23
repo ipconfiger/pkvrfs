@@ -1,10 +1,13 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
+use kvs3_common::ns::Descriptor;
+use kvs3_common::proto::{Delta, Snapshot};
 use kvs3_common::s3::{GetObject, ListResult, ObjectStore, StoreError};
+use serde::Serialize;
 
-use crate::state::{real_now_ms, KvcatState, NsState};
+use crate::state::{real_now_ms, Claim, Frontier, KvcatState, NsState, Obj};
 
 pub fn snap_key(bucket: &str, ns: &str) -> String {
     format!("kvcat-meta/{bucket}/{ns}/snap-latest")
@@ -52,6 +55,46 @@ async fn timed_list(
     }
 }
 
+/// Persisted view of NsState: only the fields that round-trip through
+/// load_state, omitting the large #[serde(skip)] derived indexes
+/// (present_keys / leaf_index / due_index) and avoiding a full NsState clone.
+#[derive(Serialize)]
+struct PersistedNsState {
+    objs: HashMap<String, Obj>,
+    child_count: HashMap<String, u32>,
+    claims: HashMap<String, Claim>,
+    frontier: HashMap<String, Frontier>,
+    log: VecDeque<Delta>,
+    descriptor: Option<Descriptor>,
+    snapshot: Option<Snapshot>,
+    seq: u64,
+    last_snapshot_adds: u64,
+    read_enabled: bool,
+    write_enabled: bool,
+    last_active_ms: u64,
+}
+
+impl PersistedNsState {
+    fn from_ns(st: &NsState) -> Self {
+        Self {
+            objs: st.objs.clone(),
+            child_count: st.child_count.clone(),
+            claims: st.claims.clone(),
+            frontier: st.frontier.clone(),
+            log: st.log.clone(),
+            descriptor: st.descriptor.clone(),
+            // Lazily generated snapshots are not duplicated into state JSON;
+            // load_state can rebuild the filter from present keys when needed.
+            snapshot: st.snapshot.clone(),
+            seq: st.seq,
+            last_snapshot_adds: st.last_snapshot_adds,
+            read_enabled: st.read_enabled,
+            write_enabled: st.write_enabled,
+            last_active_ms: st.last_active_ms,
+        }
+    }
+}
+
 pub async fn persist_snapshot(state: &KvcatState, ns: &str, now_ms: u64) -> Result<(), String> {
     if state.ns_persist_failed(ns) {
         return Err(format!(
@@ -59,7 +102,18 @@ pub async fn persist_snapshot(state: &KvcatState, ns: &str, now_ms: u64) -> Resu
         ));
     }
     let store = state.store.clone().ok_or("no object store")?;
-    let body = state.snapshot_binary(ns, now_ms).await?;
+    state.ensure_ns(ns);
+    let seq = {
+        let map = state.namespaces.read().unwrap();
+        map.get(ns).map(|st| st.seq).unwrap_or(0)
+    };
+    if state.persisted_snapshot_seq(ns) == Some(seq) {
+        return Ok(());
+    }
+    let (body, built_seq) = state.snapshot_binary_with_seq(ns, now_ms).await?;
+    if state.persisted_snapshot_seq(ns) == Some(built_seq) {
+        return Ok(());
+    }
     let resp = state
         .s3_timeout(store.put(
             &state.cfg.kvcat_meta_bucket,
@@ -72,6 +126,7 @@ pub async fn persist_snapshot(state: &KvcatState, ns: &str, now_ms: u64) -> Resu
     if resp.status != 200 {
         return Err(format!("snapshot put status {}", resp.status));
     }
+    state.mark_snapshot_persisted(ns, built_seq);
     Ok(())
 }
 
@@ -82,17 +137,19 @@ pub async fn persist_state(state: &KvcatState, ns: &str) -> Result<(), String> {
         ));
     }
     let store = state.store.clone().ok_or("no object store")?;
-    let mut ns_state = {
+    let (seq, view) = {
         let map = state.namespaces.read().unwrap();
-        map.get(ns)
-            .cloned()
-            .ok_or_else(|| format!("unknown ns {ns}"))?
+        let st = map.get(ns).ok_or_else(|| format!("unknown ns {ns}"))?;
+        if state.persisted_state_seq(ns) == Some(st.seq) {
+            return Ok(());
+        }
+        (st.seq, PersistedNsState::from_ns(st))
     };
-    if let Some(cache) = state.snapshot_cache_hit(ns) {
-        ns_state.snapshot = Some((*cache.snapshot).clone());
-    }
-    let raw = serde_json::to_vec(&ns_state).map_err(|e| e.to_string())?;
-    let compressed = zstd::stream::encode_all(raw.as_slice(), 3).map_err(|e| e.to_string())?;
+    // Stream JSON directly into the zstd encoder to avoid a large
+    // uncompressed serde_json Vec intermediate buffer.
+    let mut enc = zstd::stream::Encoder::new(Vec::new(), 3).map_err(|e| e.to_string())?;
+    serde_json::to_writer(&mut enc, &view).map_err(|e| e.to_string())?;
+    let compressed = enc.finish().map_err(|e| e.to_string())?;
     let resp = state
         .s3_timeout(store.put(
             &state.cfg.kvcat_meta_bucket,
@@ -105,6 +162,7 @@ pub async fn persist_state(state: &KvcatState, ns: &str) -> Result<(), String> {
     if resp.status != 200 {
         return Err(format!("state put status {}", resp.status));
     }
+    state.mark_state_persisted(ns, seq);
     Ok(())
 }
 
@@ -380,6 +438,7 @@ pub async fn load_all_persisted_checked(state: &Arc<KvcatState>) -> Result<usize
         if ns_state.last_active_ms == 0 {
             ns_state.last_active_ms = real_now_ms();
         }
+        let loaded_seq = ns_state.seq;
         {
             let mut map = state.namespaces.write().unwrap();
             map.insert(ns.clone(), ns_state);
@@ -388,6 +447,9 @@ pub async fn load_all_persisted_checked(state: &Arc<KvcatState>) -> Result<usize
                 .namespaces
                 .store(map.len() as u64, std::sync::atomic::Ordering::Relaxed);
         }
+        // Both files were persisted at this seq: avoid rewriting them until a
+        // delta advances the namespace.
+        state.mark_loaded_persisted(&ns, loaded_seq);
         state.clear_ns_failed(&ns);
         loaded += 1;
     }
@@ -449,8 +511,19 @@ mod tests {
             let map = state2.namespaces.read().unwrap();
             let ns = map.get("ns1").unwrap();
             assert!(ns.objs.contains_key("k1"));
-            assert!(ns.filter.is_some());
-            assert!(ns.filter.as_ref().unwrap().contains(b"k1"));
+            assert_eq!(ns.present_count(), 1);
+            assert!(ns.present_keys.contains("k1"));
+            // Snapshots are lazily built; the filter is restored on demand.
+            assert!(ns.snapshot.is_none());
+        }
+        {
+            let cache = state2.build_snapshot_cached("ns1", 250).await.unwrap();
+            let f = kvs3_common::snapfmt::decode_snapshot_bytes(&cache.binary)
+                .unwrap()
+                .into_filter()
+                .unwrap()
+                .unwrap();
+            assert!(f.contains(b"k1"));
         }
         // List persisted namespaces filters unrelated keys.
         store.put_sync(
@@ -692,5 +765,168 @@ mod tests {
         let map = loader.namespaces.read().unwrap();
         assert!(map.contains_key("old"));
         assert_eq!(map.get("old").unwrap().present_count(), 1);
+    }
+    #[tokio::test]
+    async fn persist_skips_unchanged_and_writes_dirty() {
+        let store = Arc::new(MemoryStore::new());
+        let state = Arc::new(KvcatState::new(cfg(), Some(store.clone())));
+        state.ensure_ns("ns1");
+        state.claim("ns1", "i", 60, &["k1".into()], 0);
+        state.publish("ns1", "i", &[meta("k1")], 100);
+        let errs = persist_all(&state, 10).await;
+        assert!(errs.is_empty(), "{errs:?}");
+        let w1 = store.write_count();
+        assert_eq!(w1, 2, "new ns writes snapshot + state");
+        // No seq change: both files are skipped.
+        let errs = persist_all(&state, 20).await;
+        assert!(errs.is_empty(), "{errs:?}");
+        assert_eq!(store.write_count(), w1);
+        // Explicit persist calls also skip.
+        persist_snapshot(&state, "ns1", 30).await.unwrap();
+        persist_state(&state, "ns1").await.unwrap();
+        assert_eq!(store.write_count(), w1);
+        // A seq change is dirty and rewrites both files.
+        state.claim("ns1", "i", 60, &["k2".into()], 0);
+        state.publish("ns1", "i", &[meta("k2")], 40);
+        let errs = persist_all(&state, 50).await;
+        assert!(errs.is_empty(), "{errs:?}");
+        assert_eq!(store.write_count(), w1 + 2);
+        // Loading marks the loaded seq as persisted: shutdown persist skips clean.
+        let loader = Arc::new(KvcatState::new(cfg(), Some(store.clone())));
+        assert_eq!(load_all_persisted(&loader).await, 1);
+        let w2 = store.write_count();
+        let errs = persist_all(&loader, 60).await;
+        assert!(errs.is_empty(), "{errs:?}");
+        assert_eq!(store.write_count(), w2);
+        // Dirtying after load writes again.
+        loader.claim("ns1", "i", 60, &["k3".into()], 0);
+        loader.publish("ns1", "i", &[meta("k3")], 70);
+        let errs = persist_all(&loader, 80).await;
+        assert!(errs.is_empty(), "{errs:?}");
+        assert_eq!(store.write_count(), w2 + 2);
+    }
+
+    struct FailOnceStore {
+        inner: MemoryStore,
+        fail_next: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for FailOnceStore {
+        async fn get(
+            &self,
+            bucket: &str,
+            key: &str,
+        ) -> Result<kvs3_common::s3::GetObject, kvs3_common::s3::StoreError> {
+            self.inner.get(bucket, key).await
+        }
+        async fn put(
+            &self,
+            bucket: &str,
+            key: &str,
+            body: &[u8],
+            meta: &std::collections::BTreeMap<String, String>,
+        ) -> Result<kvs3_common::s3::PutObjectResult, kvs3_common::s3::StoreError> {
+            if self
+                .fail_next
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Ok(kvs3_common::s3::PutObjectResult {
+                    status: 500,
+                    etag: None,
+                });
+            }
+            self.inner.put(bucket, key, body, meta).await
+        }
+        async fn head(
+            &self,
+            bucket: &str,
+            key: &str,
+        ) -> Result<kvs3_common::s3::GetObject, kvs3_common::s3::StoreError> {
+            self.inner.head(bucket, key).await
+        }
+        async fn delete_objects(
+            &self,
+            bucket: &str,
+            keys: &[String],
+        ) -> Result<kvs3_common::s3::DeleteResult, kvs3_common::s3::StoreError> {
+            self.inner.delete_objects(bucket, keys).await
+        }
+        async fn list(
+            &self,
+            bucket: &str,
+            prefix: Option<&str>,
+            max_keys: Option<u32>,
+            token: Option<&str>,
+        ) -> Result<kvs3_common::s3::ListResult, kvs3_common::s3::StoreError> {
+            self.inner.list(bucket, prefix, max_keys, token).await
+        }
+    }
+
+    #[tokio::test]
+    async fn persist_failure_does_not_mark_clean() {
+        let store = Arc::new(FailOnceStore {
+            inner: MemoryStore::new(),
+            fail_next: std::sync::atomic::AtomicBool::new(false),
+        });
+        let state = Arc::new(KvcatState::new(cfg(), Some(store.clone())));
+        state.ensure_ns("ns1");
+        state.claim("ns1", "i", 60, &["k1".into()], 0);
+        state.publish("ns1", "i", &[meta("k1")], 100);
+        // State put fails: seq not marked, retry writes.
+        store
+            .fail_next
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(persist_state(&state, "ns1").await.is_err());
+        assert_eq!(state.persisted_state_seq("ns1"), None);
+        assert_eq!(store.inner.write_count(), 0);
+        persist_state(&state, "ns1").await.unwrap();
+        assert_eq!(state.persisted_state_seq("ns1"), Some(1));
+        assert_eq!(store.inner.write_count(), 1);
+        // Snapshot put fails: snapshot seq not marked, retry writes.
+        store
+            .fail_next
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(persist_snapshot(&state, "ns1", 110).await.is_err());
+        assert_eq!(state.persisted_snapshot_seq("ns1"), None);
+        persist_snapshot(&state, "ns1", 120).await.unwrap();
+        assert_eq!(state.persisted_snapshot_seq("ns1"), Some(1));
+        assert_eq!(store.inner.write_count(), 2);
+        assert_eq!(store.inner.write_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn load_accepts_persisted_snapshot_field() {
+        let store = Arc::new(MemoryStore::new());
+        let state = Arc::new(KvcatState::new(cfg(), Some(store.clone())));
+        state.ensure_ns("old");
+        state.claim("old", "i", 60, &["k1".into()], 0);
+        state.publish("old", "i", &[meta("k1")], 100);
+        let f = kvs3_common::fuse16::Fuse16::build(&[b"k1".to_vec()]).unwrap();
+        let mut ns_state = {
+            let map = state.namespaces.read().unwrap();
+            map.get("old").unwrap().clone()
+        };
+        ns_state.snapshot = Some(kvs3_common::proto::Snapshot {
+            ns: "old".into(),
+            seq: ns_state.seq,
+            keys: 1,
+            filter: Some(f.to_snapshot()),
+            built_at_ms: 100,
+        });
+        let raw = serde_json::to_vec(&ns_state).unwrap();
+        let compressed = zstd::stream::encode_all(raw.as_slice(), 3).unwrap();
+        store.put_sync(
+            "meta",
+            &state_key("kv", "old"),
+            compressed,
+            Default::default(),
+        );
+        let loader = Arc::new(KvcatState::new(cfg(), Some(store.clone())));
+        assert_eq!(load_all_persisted(&loader).await, 1);
+        let map = loader.namespaces.read().unwrap();
+        let loaded = map.get("old").unwrap();
+        assert!(loaded.filter.is_some());
+        assert!(loaded.filter.as_ref().unwrap().contains(b"k1"));
     }
 }

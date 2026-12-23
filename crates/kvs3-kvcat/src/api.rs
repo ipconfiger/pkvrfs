@@ -119,9 +119,8 @@ async fn snapshot(
     } else {
         match st.state.snapshot_binary(&ns, now).await {
             Ok(binary) => {
-                // Request path only clones the cached Arc; building never holds
-                // the namespaces write lock across an O(N) scan.
-                let mut resp = Response::new(axum::body::Body::from(binary.as_ref().clone()));
+                // Cached bytes are Bytes: this move is O(1), no buffer copy.
+                let mut resp = Response::new(axum::body::Body::from(binary));
                 resp.headers_mut()
                     .insert("content-type", "application/octet-stream".parse().unwrap());
                 resp
@@ -223,7 +222,7 @@ async fn register(
     if let Err(r) = check_auth(&st, &headers) {
         return r;
     }
-    let desc: Descriptor = match serde_json::from_value(req.descriptor.clone()) {
+    let desc: Descriptor = match serde_json::from_value(req.descriptor) {
         Ok(d) => d,
         Err(e) => return json_error(400, "invalid_descriptor", &e.to_string()),
     };

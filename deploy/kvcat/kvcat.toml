@@ -37,6 +37,7 @@ region = "us-east-1"
 # verify_enabled = true             # verify absent/corrupt reports before tombstoning
 # verify_max_queue = 4096           # background verify queue bound
 # verify_max_attempts = 5           # verify retry attempts
+# gc_max_purges_per_tick = 2000     # max due tombstones physically deleted per GC tick
 # write_burst_bytes = 2000000000000 # write burst cap (bytes)
 # w_avg_bytes_per_s = 1000000000    # rolling write budget; default derived from disks/dwpd
 # write_static_rate_bytes_s = 125000000

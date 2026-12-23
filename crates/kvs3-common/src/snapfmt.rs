@@ -27,9 +27,30 @@ impl DecodedSnapshot {
     pub fn filter_obj(&self) -> Result<Option<Fuse16>, String> {
         match &self.filter {
             None => Ok(None),
-            Some((_kind, seed, seg, fps)) => Fuse16::from_raw(*seed, *seg, fps.clone())
-                .map(Some)
-                .map_err(|e| e.to_string()),
+            Some((kind, seed, seg, fps)) => {
+                if kind != "fuse16" {
+                    return Err(format!("unsupported snapshot filter kind {kind}"));
+                }
+                Fuse16::from_raw(*seed, *seg, fps.clone())
+                    .map(Some)
+                    .map_err(|e| e.to_string())
+            }
+        }
+    }
+
+    /// Consuming variant that moves the fingerprint buffer instead of cloning
+    /// it (avoids a full 2-byte-per-fingerprint copy on snapshot apply).
+    pub fn into_filter(self) -> Result<Option<Fuse16>, String> {
+        match self.filter {
+            None => Ok(None),
+            Some((kind, seed, seg, fps)) => {
+                if kind != "fuse16" {
+                    return Err(format!("unsupported snapshot filter kind {kind}"));
+                }
+                Fuse16::from_raw(seed, seg, fps)
+                    .map(Some)
+                    .map_err(|e| e.to_string())
+            }
         }
     }
 }
@@ -39,6 +60,40 @@ fn put_u32(out: &mut Vec<u8>, v: u32) {
 }
 fn put_u64(out: &mut Vec<u8>, v: u64) {
     out.extend_from_slice(&v.to_le_bytes());
+}
+
+/// Encode snapshot v2 binary directly from raw Fuse16 fingerprints without
+/// producing/decoding an intermediate base64 string (used by kvcat background
+/// snapshot builds at 1M+ key scale).
+pub fn encode_snapshot_binary_parts(
+    ns: &str,
+    seq: u64,
+    keys: u64,
+    built_at_ms: u64,
+    filter: Option<&Fuse16>,
+) -> Result<Vec<u8>, String> {
+    let filt_len = filter
+        .map(|f| 8 + 4 + 4 + "fuse16".len() + 4 + f.fingerprints.len() * 2)
+        .unwrap_or(0);
+    let mut out = Vec::with_capacity(8 + 1 + 8 + 8 + 8 + 4 + ns.len() + filt_len);
+    out.extend_from_slice(MAGIC);
+    out.push(if filter.is_some() { 1 } else { 0 });
+    put_u64(&mut out, seq);
+    put_u64(&mut out, keys);
+    put_u64(&mut out, built_at_ms);
+    put_u32(&mut out, ns.len() as u32);
+    out.extend_from_slice(ns.as_bytes());
+    if let Some(f) = filter {
+        put_u64(&mut out, f.seed);
+        put_u32(&mut out, f.segment_length);
+        put_u32(&mut out, "fuse16".len() as u32);
+        out.extend_from_slice(b"fuse16");
+        put_u32(&mut out, f.fingerprints.len() as u32);
+        for v in &f.fingerprints {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    Ok(out)
 }
 
 pub fn encode_snapshot_binary(snap: &Snapshot) -> Result<Vec<u8>, String> {
@@ -175,8 +230,11 @@ mod tests {
                 kind: "fuse16".into(),
                 seed: 5,
                 segment_length: 4,
-                fingerprints: base64::engine::general_purpose::STANDARD
-                    .encode([1u16, 2, 3].map(|v| v.to_le_bytes()).concat()),
+                fingerprints: base64::engine::general_purpose::STANDARD.encode(
+                    (0..20u16)
+                        .flat_map(|v| v.to_le_bytes())
+                        .collect::<Vec<u8>>(),
+                ),
             }),
         }
     }
@@ -188,9 +246,15 @@ mod tests {
         let d = decode_snapshot_bytes(&bin).unwrap();
         assert_eq!(d.ns, "ns1");
         assert_eq!(d.seq, 7);
-        assert_eq!(d.filter.unwrap().3, vec![1, 2, 3]);
+        let fps: Vec<u16> = (0..20).collect();
+        assert_eq!(d.filter.clone().unwrap().3, fps);
         let d2 = decode_snapshot_bytes(&serde_json::to_vec(&s).unwrap()).unwrap();
-        assert_eq!(d2.filter.unwrap().3, vec![1, 2, 3]);
+        assert_eq!(d2.filter.unwrap().3, fps);
+        // Raw-parts encoder produces the same payload as the Snapshot encoder.
+        let f = Fuse16::from_raw(5, 4, fps.clone()).unwrap();
+        let bin_parts = encode_snapshot_binary_parts("ns1", 7, 3, 99, Some(&f)).unwrap();
+        assert_eq!(bin_parts, bin);
+        assert_eq!(d.into_filter().unwrap().unwrap().fingerprints, fps);
         assert!(decode_snapshot_bytes(b"KVS3SNP2").is_err());
         assert!(decode_snapshot_bytes(b"{}").is_err());
     }

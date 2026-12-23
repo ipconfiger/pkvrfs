@@ -1,15 +1,5 @@
 #![allow(dead_code)]
 
-mod admin;
-mod api;
-mod config;
-mod dwpd;
-mod gc;
-mod reconcile;
-mod shares;
-mod snapshot;
-mod state;
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,9 +7,10 @@ use kvs3_common::s3::http1::{HttpConfig, S3Store};
 use kvs3_common::s3::sigv4::Credentials;
 use kvs3_common::s3::ObjectStore;
 
-use crate::api::{router, AppState};
-use crate::config::Config;
-use crate::state::{real_now_ms, KvcatState};
+use kvs3_kvcat::api::{router, AppState};
+use kvs3_kvcat::config::Config;
+use kvs3_kvcat::state::{real_now_ms, KvcatState};
+use kvs3_kvcat::{dwpd, gc, reconcile, snapshot};
 
 fn main() {
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -235,9 +226,12 @@ async fn async_main() {
             let mut interval = tokio::time::interval(Duration::from_millis(interval_ms));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
+                let mut debounce = false;
                 tokio::select! {
                     _ = interval.tick() => {}
-                    _ = st.snapshot_notify.notified() => {}
+                    _ = st.snapshot_notify.notified() => {
+                        debounce = true;
+                    }
                     _ = rx.changed() => {
                         if *rx.borrow() {
                             break;
@@ -245,10 +239,27 @@ async fn async_main() {
                         continue;
                     }
                 }
+                // Coalesce bursts of publish/tombstone notifications: wait one
+                // build interval before snapshotting, so sustained writes build
+                // at most once per interval instead of once per write.
+                if debounce {
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(interval_ms)) => {}
+                        _ = rx.changed() => {
+                            if *rx.borrow() {
+                                break;
+                            }
+                        }
+                    }
+                }
                 let namespaces: Vec<String> =
                     st.namespaces.read().unwrap().keys().cloned().collect();
                 for ns in namespaces {
                     if st.ns_persist_failed(&ns) {
+                        continue;
+                    }
+                    // Skip namespaces whose cache already matches the current seq.
+                    if st.snapshot_cache_hit(&ns).is_some() {
                         continue;
                     }
                     if let Err(e) = st.refresh_snapshot_cache(&ns, real_now_ms()).await {
@@ -348,7 +359,7 @@ async fn async_main() {
                         continue;
                     }
                 }
-                let _ = reconcile::reconcile_all(&st, real_now_ms()).await;
+                let _ = reconcile::reconcile_all(&st, real_now_ms(), false).await;
             }
         });
     }
@@ -366,7 +377,7 @@ async fn async_main() {
     {
         let st = state.clone();
         tokio::spawn(async move {
-            let reconciled = reconcile::reconcile_all(&st, real_now_ms()).await;
+            let reconciled = reconcile::reconcile_all(&st, real_now_ms(), true).await;
             println!("kvcat startup reconcile: {} namespace(s)", reconciled.len());
         });
     }

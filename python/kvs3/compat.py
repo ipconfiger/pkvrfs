@@ -73,16 +73,17 @@ def prefix_keys(ctx, tokens_per_chunk: Optional[int] = None) -> list:
     else:
         pos = getattr(ctx, "_offload_key_positions", None)
         raw = sorted(pos, key=pos.__getitem__) if pos else []
-    if tokens_per_chunk:
-        out = []
-        for k in raw:
-            getter = getattr(ctx, "get_offload_key_position", None)
-            p = getter(k) if getter is not None else None
-            if p is not None and int(p) % int(tokens_per_chunk) != 0:
-                continue
-            out.append(k)
-        return out
-    return raw
+    if not tokens_per_chunk:
+        return raw
+    tpc = int(tokens_per_chunk)
+    getter = getattr(ctx, "get_offload_key_position", None)
+    out = []
+    for k in raw:
+        p = getter(k) if getter is not None else None
+        if p is not None and int(p) % tpc != 0:
+            continue
+        out.append(k)
+    return out
 
 
 def none_hash() -> bytes:

@@ -17,7 +17,7 @@ use kvs3_common::snapfmt::DecodedSnapshot;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::json;
 
 mod breaker;
 mod budget;
@@ -357,13 +357,17 @@ impl EngineInner {
         self.control.lock().unwrap().seq = snap.seq;
     }
 
-    pub(crate) fn apply_decoded_snapshot(&self, snap: &DecodedSnapshot) -> Result<(), String> {
-        let filter = snap.filter_obj()?;
+    pub(crate) fn apply_decoded_snapshot(&self, snap: DecodedSnapshot) -> Result<(), String> {
+        let seq = snap.seq;
+        let keys = snap.keys;
+        // Consume the decoded snapshot and move the fingerprint buffer into
+        // the Fuse16 filter instead of cloning a multi-MB buffer.
+        let filter = snap.into_filter()?;
         self.presence
             .write()
             .unwrap()
-            .apply_snapshot(snap.seq, filter, snap.keys);
-        self.control.lock().unwrap().seq = snap.seq;
+            .apply_snapshot(seq, filter, keys);
+        self.control.lock().unwrap().seq = seq;
         Ok(())
     }
 
@@ -1111,7 +1115,7 @@ async fn initial_init(inner: &Arc<EngineInner>) -> Result<(), String> {
     let snap = fetch_snapshot(inner, &kvcat, &s3, &new_ns.ns_id, true).await?;
     register_descriptor_for(inner, &kvcat, &s3, &new_ns, !fenced_cfg, false).await?;
     *inner.ns.write().unwrap() = new_ns;
-    inner.apply_decoded_snapshot(&snap)?;
+    inner.apply_decoded_snapshot(snap)?;
     {
         let mut ctrl = inner.control.lock().unwrap();
         if fenced_cfg {
@@ -1166,7 +1170,9 @@ async fn attempt_switch(
     );
     register_descriptor_for(inner, &kvcat, &s3, &new_ns, false, true).await?;
     let snap = fetch_snapshot(inner, &kvcat, &s3, &new_id, true).await?;
-    let filter = snap.filter_obj()?;
+    let snap_seq = snap.seq;
+    let snap_keys = snap.keys;
+    let filter = snap.into_filter()?;
     // All remote steps succeeded. Mark fenced during the commit window so
     // readers never observe a half-switched namespace.
     let keep_fenced = {
@@ -1178,11 +1184,11 @@ async fn attempt_switch(
     {
         let mut p = inner.presence.write().unwrap();
         p.reset();
-        p.apply_snapshot(snap.seq, filter, snap.keys);
+        p.apply_snapshot(snap_seq, filter, snap_keys);
     }
     {
         let mut ctrl = inner.control.lock().unwrap();
-        ctrl.seq = snap.seq;
+        ctrl.seq = snap_seq;
         ctrl.local_epoch = target_epoch;
         ctrl.local_generation = target_gen.to_string();
         if target_epoch >= ctrl.observed_epoch {
@@ -1508,7 +1514,7 @@ async fn delta_loop(inner: Arc<EngineInner>) {
                             );
                             continue;
                         }
-                        if let Err(e) = inner.apply_decoded_snapshot(&snap) {
+                        if let Err(e) = inner.apply_decoded_snapshot(snap) {
                             eprintln!("kvs3-engine: snapshot apply failed: {e}");
                             continue;
                         }
@@ -2288,6 +2294,18 @@ impl From<CompletionData> for Completion {
     }
 }
 
+#[derive(Deserialize)]
+struct PutMetaWire {
+    #[serde(default)]
+    key: String,
+    #[serde(default)]
+    pos: u32,
+    #[serde(default)]
+    parent: Option<String>,
+    #[serde(default)]
+    class: Option<String>,
+}
+
 #[pyclass]
 pub struct Engine {
     inner: Arc<EngineInner>,
@@ -2296,34 +2314,19 @@ pub struct Engine {
 
 impl Engine {
     fn parse_put_meta(meta: &str, n: usize) -> Result<Vec<PutMetaItem>, String> {
-        let v: Value = serde_json::from_str(meta).map_err(|e| e.to_string())?;
-        let arr = v.as_array().ok_or("meta must be a JSON array")?;
+        // Deserialize directly into a typed wire struct instead of an
+        // intermediate serde_json::Value tree with per-field clones.
+        let arr: Vec<PutMetaWire> = serde_json::from_str(meta).map_err(|e| e.to_string())?;
         if arr.len() != n {
             return Err(format!("meta length {} != keys length {n}", arr.len()));
         }
         let mut out = Vec::with_capacity(n);
         for item in arr {
-            let key = item
-                .get("key")
-                .and_then(|x| x.as_str())
-                .unwrap_or("")
-                .to_string();
-            let pos = item.get("pos").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-            let parent = item
-                .get("parent")
-                .and_then(|x| x.as_str())
-                .unwrap_or("-")
-                .to_string();
-            let class = item
-                .get("class")
-                .and_then(|x| x.as_str())
-                .unwrap_or("auto")
-                .to_string();
             out.push(PutMetaItem {
-                key,
-                pos,
-                parent,
-                class,
+                key: item.key,
+                pos: item.pos,
+                parent: item.parent.unwrap_or_else(|| "-".to_string()),
+                class: item.class.unwrap_or_else(|| "auto".to_string()),
             });
         }
         Ok(out)
@@ -2482,6 +2485,28 @@ impl Engine {
             self.inner.presence.read().unwrap().is_absent(kid, now)
         })
         .unwrap_or(false)
+    }
+
+    /// Single-key lookup probe returning bit flags:
+    /// bit0 = maybe_present, bit1 = is_absent, bit2 = in_cooldown.
+    /// Uses a stack key id and one presence read lock (zero allocations).
+    fn lookup_probe(&self, key: &[u8]) -> u32 {
+        let now = mono_now_ms();
+        with_key_id(key, |kid| {
+            let p = self.inner.presence.read().unwrap();
+            let mut flags = 0u32;
+            if p.maybe_present(kid, now) {
+                flags |= 1;
+            }
+            if p.is_absent(kid, now) {
+                flags |= 2;
+            }
+            if p.in_cooldown(kid, now) {
+                flags |= 4;
+            }
+            flags
+        })
+        .unwrap_or(0)
     }
 
     /// Batch zero-copy presence query: keys is a concatenated bytes blob and
@@ -2660,14 +2685,24 @@ impl Engine {
         } else {
             (n * self.inner.row_bytes) as f64
         };
-        let mut parents_full = Vec::with_capacity(n);
-        for i in 0..n {
-            parents_full.push(parents.get(i).cloned().unwrap_or_default());
-        }
-        let mut pos_full = Vec::with_capacity(n);
-        for i in 0..n {
-            pos_full.push(pos.get(i).copied().unwrap_or(0));
-        }
+        let parents_full = if parents.len() == n {
+            parents
+        } else {
+            let mut v = Vec::with_capacity(n);
+            for i in 0..n {
+                v.push(parents.get(i).cloned().unwrap_or_default());
+            }
+            v
+        };
+        let pos_full = if pos.len() == n {
+            pos
+        } else {
+            let mut v = Vec::with_capacity(n);
+            for i in 0..n {
+                v.push(pos.get(i).copied().unwrap_or(0));
+            }
+            v
+        };
         q.reads.push(GetJob {
             job_id: job,
             slots,
@@ -2698,7 +2733,6 @@ impl Engine {
         let meta_items = Self::parse_put_meta(meta, keys.len())
             .map_err(pyo3::exceptions::PyValueError::new_err)?;
         let n = keys.len();
-        let pending_kids: Vec<String> = keys.iter().filter_map(|k| key_id_string(k)).collect();
         let job_bytes = (n as u64).saturating_mul(self.inner.row_bytes as u64);
         let max_pending = self.inner.cfg.write_policy.max_pending_bytes;
         {
@@ -2743,8 +2777,10 @@ impl Engine {
         }
         {
             let mut p = self.inner.presence.write().unwrap();
-            for kid in &pending_kids {
-                p.add_pending_write(kid);
+            // Stack-format each key id directly under one presence write lock
+            // instead of allocating a Vec<String> of pending ids.
+            for k in &keys {
+                let _ = with_key_id(k, |kid| p.add_pending_write(kid));
             }
         }
         q.puts.push_back(PutJob {
@@ -2773,9 +2809,9 @@ impl Engine {
 
     fn mark_absent(&self, keys: Vec<Vec<u8>>) {
         for key in &keys {
-            if let Some(kid) = key_id_string(key) {
-                self.inner.mark_absent_key(&kid, "404", false);
-            }
+            let _ = with_key_id(key, |kid| {
+                self.inner.mark_absent_key(kid, "404", false);
+            });
         }
     }
 
@@ -2820,9 +2856,9 @@ impl Engine {
 
     fn note_frontier(&self, keys: Vec<Vec<u8>>, req_tag: &str) {
         for key in &keys {
-            if let Some(kid) = key_id_string(key) {
-                self.inner.queue_frontier(kid, req_tag);
-            }
+            let _ = with_key_id(key, |kid| {
+                self.inner.queue_frontier(kid.to_string(), req_tag);
+            });
         }
     }
 
@@ -3001,7 +3037,7 @@ mod tests {
     use kvs3_common::proto::Snapshot;
     use kvs3_common::s3::sigv4::Credentials;
     use kvs3_common::snapfmt::encode_snapshot_binary;
-    use serde_json::json;
+    use serde_json::{json, Value};
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::AtomicUsize;
     use std::sync::Arc;
@@ -3965,7 +4001,7 @@ mod tests {
         };
         let bin = encode_snapshot_binary(&snap).unwrap();
         let decoded = kvs3_common::snapfmt::decode_snapshot_bytes(&bin).unwrap();
-        inner.apply_decoded_snapshot(&decoded).unwrap();
+        inner.apply_decoded_snapshot(decoded).unwrap();
         assert_eq!(inner.control.lock().unwrap().seq, 42);
         assert!(engine.maybe_present(&k));
         // Legacy JSON snapshot path still works too.
@@ -4020,7 +4056,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(decoded.seq, 9);
-        inner.apply_decoded_snapshot(&decoded).unwrap();
+        inner.apply_decoded_snapshot(decoded).unwrap();
         assert!(engine.maybe_present(&k));
         let seen = s3seen.lock().unwrap();
         assert!(!seen.is_empty());
@@ -4260,5 +4296,368 @@ mod tests {
         assert_eq!(c.report_buf.absent.len(), REPORT_BUF_CAP);
         assert_eq!(c.report_buf.corrupt.len(), REPORT_BUF_CAP);
         assert_eq!(c.report_buf.frontier.len(), REPORT_BUF_CAP);
+    }
+    #[test]
+    fn lookup_probe_flags_and_zero_alloc_cooldown_check() {
+        let engine = make_engine();
+        let inner = engine.inner.clone();
+        let k = offload_key(9);
+        let kid = key_id_string(&k).unwrap();
+        assert_eq!(engine.lookup_probe(&k), 0);
+        assert_eq!(engine.lookup_probe(&[1, 2, 3]), 0);
+        inner.presence.write().unwrap().apply_add(&kid, 1);
+        assert_eq!(engine.lookup_probe(&k) & 1, 1);
+        inner.presence.write().unwrap().mark_cooldown(
+            &kid,
+            mono_now_ms(),
+            KEY_COOLDOWN_DEFAULT_MS,
+            "parent",
+        );
+        assert_eq!(engine.lookup_probe(&k) & 4, 4);
+        inner
+            .presence
+            .write()
+            .unwrap()
+            .mark_absent(&kid, 0, mono_now_ms());
+        let flags = engine.lookup_probe(&k);
+        // is_absent overrides maybe_present, while cooldown is orthogonal.
+        assert_eq!(flags & 1, 0);
+        assert_ne!(flags & 2, 0);
+        assert_ne!(flags & 4, 0);
+        assert!(inner.presence.read().unwrap().has_cooldown(&kid));
+        inner.presence.write().unwrap().clear_cooldown(&kid);
+        assert!(!inner.presence.read().unwrap().has_cooldown(&kid));
+        assert_eq!(engine.lookup_probe(&k) & 4, 0);
+    }
+
+    #[tokio::test]
+    async fn get_success_clears_cooldown_and_cooldown_fast_fails() {
+        let body = vec![7u8; 8];
+        let xxh_hex = kvs3_common::xxh3::xxh3_hex(&body);
+        let engine = make_engine();
+        let inner = engine.inner.clone();
+        let k = offload_key(11);
+        let kid = key_id_string(&k).unwrap();
+        let ns_id = inner.current_ns_id();
+        let inner_srv = inner.clone();
+        let kid_srv = kid.clone();
+        let ns_srv = ns_id.clone();
+        let body_srv = body.clone();
+        let req_count = Arc::new(AtomicUsize::new(0));
+        let req_count2 = req_count.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let inner_srv = inner_srv.clone();
+                let kid_srv = kid_srv.clone();
+                let ns_srv = ns_srv.clone();
+                let body_srv = body_srv.clone();
+                let xxh_hex = xxh_hex.clone();
+                let req_count = req_count2.clone();
+                tokio::spawn(async move {
+                    let bytes = read_http_request(&mut s).await;
+                    let text = String::from_utf8_lossy(&bytes);
+                    if !text.starts_with("GET ") {
+                        return;
+                    }
+                    req_count.fetch_add(1, Ordering::SeqCst);
+                    // Inject a cooldown while the request is in flight so the
+                    // success path must observe it under a read lock and clear it.
+                    inner_srv.presence.write().unwrap().mark_cooldown(
+                        &kid_srv,
+                        mono_now_ms(),
+                        KEY_COOLDOWN_DEFAULT_MS,
+                        "parent",
+                    );
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nx-amz-meta-kv-ns: {}\r\nx-amz-meta-kv-key: {}\r\nx-amz-meta-kv-parent: -\r\nx-amz-meta-kv-xxh3: {}\r\nConnection: close\r\n\r\n",
+                        body_srv.len(),
+                        ns_srv,
+                        kid_srv,
+                        xxh_hex
+                    );
+                    let _ = s.write_all(head.as_bytes()).await;
+                    let _ = s.write_all(&body_srv).await;
+                });
+            }
+        });
+        inner.control.lock().unwrap().s3 = Some(Arc::new(S3Store::new(
+            vec![format!("http://{addr}")],
+            "kv-test-bucket",
+            "us-east-1",
+            s3_creds(),
+        )));
+        inner.ready.store(true, Ordering::SeqCst);
+        let mut buf = vec![0u8; 32];
+        let region = Arc::new(unsafe { SlotRegion::new(buf.as_mut_ptr(), 4, 8) });
+        *inner.slot_region.write().unwrap() = Some(region);
+        let job = make_get_job(&inner, vec![k.clone()]);
+        let comp = get::run_get_job(inner.clone(), job).await;
+        assert_eq!(comp.failures, vec![FAIL_OK]);
+        assert_eq!(comp.bytes, 8);
+        assert_eq!(inner.presence.read().unwrap().cooldown_count(), 0);
+        assert_eq!(inner.metrics.zero_copy_objects.load(Ordering::Relaxed), 1);
+
+        // A pre-existing cooldown fast-fails without any S3 request.
+        inner.presence.write().unwrap().mark_cooldown(
+            &kid,
+            mono_now_ms(),
+            KEY_COOLDOWN_DEFAULT_MS,
+            "parent",
+        );
+        let job2 = make_get_job(&inner, vec![k]);
+        let comp2 = get::run_get_job(inner.clone(), job2).await;
+        assert_eq!(comp2.failures, vec![FAIL_LOCAL]);
+        assert!(inner.presence.read().unwrap().has_cooldown(&kid));
+        assert_eq!(req_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn get_budget_waiters_wake_without_lost_wakeups() {
+        let mut cfg = base_cfg();
+        cfg["io"]["max_inflight_reads"] = json!(12);
+        // Small link rate makes q_max = max(b_share, row_bytes * K_WAY) = 64,
+        // so only 8 of the 12 concurrent 8-byte reads fit the budget.
+        cfg["io"]["link_bytes_per_s"] = json!(10);
+        let engine = make_engine_v(cfg);
+        let inner = engine.inner.clone();
+        inner.ready.store(true, Ordering::SeqCst);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let _ = read_http_request(&mut s).await;
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    let body = b"<Error><Code>NoSuchKey</Code></Error>";
+                    let head = format!(
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = s.write_all(head.as_bytes()).await;
+                    let _ = s.write_all(body).await;
+                });
+            }
+        });
+        inner.control.lock().unwrap().s3 = Some(Arc::new(S3Store::new(
+            vec![format!("http://{addr}")],
+            "kv-test-bucket",
+            "us-east-1",
+            s3_creds(),
+        )));
+        let mut buf = vec![0u8; 12 * 8];
+        let region = Arc::new(unsafe { SlotRegion::new(buf.as_mut_ptr(), 12, 8) });
+        *inner.slot_region.write().unwrap() = Some(region);
+        let keys: Vec<Vec<u8>> = (0..12).map(|i| offload_key((i + 1) as u8)).collect();
+        let mut job = make_get_job(&inner, keys);
+        job.deadline = Instant::now() + Duration::from_secs(3);
+        let comp =
+            tokio::time::timeout(Duration::from_secs(4), get::run_get_job(inner.clone(), job))
+                .await
+                .expect("budget waiters deadlocked");
+        assert!(comp.failures.iter().all(|f| *f == FAIL_NOT_FOUND));
+        assert_eq!(inner.budget.lock().unwrap().inflight_read_bytes, 0);
+        assert_eq!(comp.bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn run_put_job_multi_key_uploads_concurrently_in_order() {
+        let (kv_url, _kvseen) = spawn_http_server(|req| {
+            if req.path.contains("/claim") {
+                (
+                    200,
+                    br#"{"results":["granted","granted","granted"]}"#.to_vec(),
+                )
+            } else {
+                (404, b"{}".to_vec())
+            }
+        })
+        .await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cur = Arc::new(AtomicUsize::new(0));
+        let maxc = Arc::new(AtomicUsize::new(0));
+        let cur2 = cur.clone();
+        let maxc2 = maxc.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let cur = cur2.clone();
+                let maxc = maxc2.clone();
+                tokio::spawn(async move {
+                    let bytes = read_http_request(&mut s).await;
+                    let text = String::from_utf8_lossy(&bytes);
+                    if text.starts_with("PUT ") {
+                        let c = cur.fetch_add(1, Ordering::SeqCst) + 1;
+                        maxc.fetch_max(c, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        cur.fetch_sub(1, Ordering::SeqCst);
+                        let _ = s
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    } else {
+                        let _ = s
+                            .write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                            )
+                            .await;
+                    }
+                });
+            }
+        });
+        let engine = make_engine();
+        let inner = engine.inner.clone();
+        inner.ready.store(true, Ordering::SeqCst);
+        {
+            let mut c = inner.control.lock().unwrap();
+            c.kvcat = Some(Arc::new(KvcatClient::new(&kv_url, None)));
+            c.s3 = Some(Arc::new(S3Store::new(
+                vec![format!("http://{addr}")],
+                "kv-test-bucket",
+                "us-east-1",
+                s3_creds(),
+            )));
+        }
+        let keys = vec![offload_key(1), offload_key(2), offload_key(3)];
+        let kids: Vec<String> = keys.iter().map(|k| key_id_string(k).unwrap()).collect();
+        let mut buf = vec![0u8; 3 * 8];
+        let region = Arc::new(unsafe { SlotRegion::new(buf.as_mut_ptr(), 3, 8) });
+        *inner.slot_region.write().unwrap() = Some(region);
+        let job = make_put_job(&inner, keys);
+        let t0 = Instant::now();
+        let comp =
+            tokio::time::timeout(Duration::from_secs(3), put::run_put_job(inner.clone(), job))
+                .await
+                .unwrap();
+        let elapsed = t0.elapsed();
+        assert_eq!(comp.failures, vec![FAIL_OK, FAIL_OK, FAIL_OK]);
+        assert!(comp.ok.iter().all(|b| *b));
+        assert_eq!(comp.bytes, 24);
+        // 3 keys with window 2 and 150ms server delay overlap; sequential would
+        // take 450ms and max concurrency would be 1.
+        assert!(
+            maxc.load(Ordering::SeqCst) >= 2,
+            "expected concurrent PUTs, max={}",
+            maxc.load(Ordering::SeqCst)
+        );
+        assert!(elapsed < Duration::from_millis(420), "{elapsed:?}");
+        let ctrl = inner.control.lock().unwrap();
+        let published_keys: Vec<String> = ctrl
+            .pending_publishes
+            .iter()
+            .map(|(_, o)| o.key.clone())
+            .collect();
+        assert_eq!(published_keys, kids);
+        assert!(ctrl.pending_releases.is_empty());
+        drop(ctrl);
+        assert_eq!(inner.presence.read().unwrap().own_write_count(), 3);
+        // CompletionData is returned to the dispatcher (sole pusher), not queued.
+        assert!(engine.poll().is_empty());
+    }
+
+    #[tokio::test]
+    async fn run_put_job_partial_failure_cancel_publishes_and_releases() {
+        let (kv_url, _kvseen) = spawn_http_server(|req| {
+            if req.path.contains("/claim") {
+                (
+                    200,
+                    br#"{"results":["granted","granted","granted"]}"#.to_vec(),
+                )
+            } else {
+                (404, b"{}".to_vec())
+            }
+        })
+        .await;
+        let keys = vec![offload_key(1), offload_key(2), offload_key(3)];
+        let kids: Vec<String> = keys.iter().map(|k| key_id_string(k).unwrap()).collect();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let kids_srv = kids.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let kids = kids_srv.clone();
+                tokio::spawn(async move {
+                    let bytes = read_http_request(&mut s).await;
+                    let text = String::from_utf8_lossy(&bytes);
+                    let first = text.lines().next().unwrap_or("");
+                    let path = first.split(' ').nth(1).unwrap_or("");
+                    if path.contains(&kids[0]) {
+                        let _ = s
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    } else if path.contains(&kids[1]) {
+                        let _ = s
+                            .write_all(
+                                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                            )
+                            .await;
+                    } else {
+                        // Exceed the job deadline so this key is cancelled.
+                        tokio::time::sleep(Duration::from_millis(600)).await;
+                        let _ = s
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    }
+                });
+            }
+        });
+        let engine = make_engine();
+        let inner = engine.inner.clone();
+        inner.ready.store(true, Ordering::SeqCst);
+        {
+            let mut c = inner.control.lock().unwrap();
+            c.kvcat = Some(Arc::new(KvcatClient::new(&kv_url, None)));
+            c.s3 = Some(Arc::new(S3Store::new(
+                vec![format!("http://{addr}")],
+                "kv-test-bucket",
+                "us-east-1",
+                s3_creds(),
+            )));
+        }
+        let mut buf = vec![0u8; 3 * 8];
+        let region = Arc::new(unsafe { SlotRegion::new(buf.as_mut_ptr(), 3, 8) });
+        *inner.slot_region.write().unwrap() = Some(region);
+        let mut job = make_put_job(&inner, keys);
+        job.deadline = Instant::now() + Duration::from_millis(200);
+        let comp =
+            tokio::time::timeout(Duration::from_secs(3), put::run_put_job(inner.clone(), job))
+                .await
+                .unwrap();
+        assert_eq!(comp.failures, vec![FAIL_OK, FAIL_CONFIG, FAIL_CANCELLED]);
+        assert_eq!(comp.ok, vec![true, false, false]);
+        assert_eq!(comp.bytes, 8);
+        {
+            let ctrl = inner.control.lock().unwrap();
+            assert_eq!(ctrl.pending_publishes.len(), 1);
+            assert_eq!(ctrl.pending_publishes[0].1.key, kids[0]);
+            let rel: Vec<String> = ctrl
+                .pending_releases
+                .iter()
+                .map(|(_, k)| k.clone())
+                .collect();
+            assert_eq!(rel, vec![kids[1].clone(), kids[2].clone()]);
+        }
+        assert_eq!(inner.presence.read().unwrap().own_write_count(), 1);
+        assert!(inner.metrics.config_error_count() >= 1);
+        let now_s = mono_now_ms() as f64 / 1000.0;
+        assert!(inner.write_breaker.lock().unwrap().window_counts(now_s).1 >= 2);
     }
 }

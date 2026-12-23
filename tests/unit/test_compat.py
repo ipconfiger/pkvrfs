@@ -126,6 +126,9 @@ def test_prefix_keys_filters_unaligned_chunk_boundaries():
                           get_offload_key_position=lambda k: ctx._offload_key_positions.get(k))
     assert compat.prefix_keys(ctx, 4) == [k1, k3]
     assert compat.prefix_keys(ctx, 0) == [k1, k2, k3]
+    # Context without get_offload_key_position keeps raw keys when filtering.
+    ctx_nogetter = SimpleNamespace(get_prefix_keys=lambda _x: [k1, k2])
+    assert compat.prefix_keys(ctx_nogetter, 4) == [k1, k2]
 
 
 def test_spec_helpers_real_and_legacy_shapes():

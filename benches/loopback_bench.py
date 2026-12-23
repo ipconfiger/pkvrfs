@@ -163,7 +163,13 @@ def main() -> int:
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--batch", type=int, default=8)
     ap.add_argument("--out", default="")
+    ap.add_argument("--mocks3-bin", default="",
+                    help="path to a mocks3 binary (e.g. target/release/mocks3); "
+                         "also settable via KVS3_MOCKS3")
     args = ap.parse_args()
+    if args.mocks3_bin:
+        import support.harness as harness
+        harness.MOCKS3 = Path(args.mocks3_bin)
 
     row = args.row_bytes
     objects = args.objects

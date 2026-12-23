@@ -3,13 +3,14 @@ use std::time::{Duration, Instant};
 
 use futures::stream::{FuturesUnordered, StreamExt};
 use kvs3_common::key::object_key_from_offload;
+use kvs3_common::key::object_key_from_offload_into;
 use kvs3_common::s3::{GetSpec, IntoResponse, StoreError};
 
 use crate::config::K_WAY;
 use crate::{
-    get_s3, key_id_string, mono_finished_at, mono_now_ms, refresh_s3_credentials, CompletionData,
-    EngineInner, GetJob, FAIL_CANCELLED, FAIL_CONFIG, FAIL_CORRUPT, FAIL_LOCAL, FAIL_NOT_FOUND,
-    FAIL_OK, FAIL_TRANSIENT, KEY_COOLDOWN_DEFAULT_MS,
+    get_s3, key_id_string, mono_finished_at, mono_now_ms, refresh_s3_credentials, with_key_id,
+    CompletionData, EngineInner, GetJob, FAIL_CANCELLED, FAIL_CONFIG, FAIL_CORRUPT, FAIL_LOCAL,
+    FAIL_NOT_FOUND, FAIL_OK, FAIL_TRANSIENT, KEY_COOLDOWN_DEFAULT_MS,
 };
 
 struct ReadGuard {
@@ -23,7 +24,9 @@ impl Drop for ReadGuard {
             let mut b = self.inner.budget.lock().unwrap();
             b.inflight_read_bytes = b.inflight_read_bytes.saturating_sub(self.bytes);
         }
-        self.inner.notify_budget.notify_waiters();
+        // One release frees room for a single queued object; wake one waiter.
+        // Heartbeat/timer ticks still use notify_waiters.
+        self.inner.notify_budget.notify_one();
     }
 }
 
@@ -74,17 +77,22 @@ async fn fetch_one(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize) -> u
     }
     let key = &job.keys[idx];
     let slot = job.slots.get(idx).copied().unwrap_or(-1);
+    // R2-23: deterministic per-key failure cooldown fast-fails without S3.
+    // Uses the stack-formatted key id so a cooldown hit allocates nothing.
+    let now_ms = mono_now_ms();
+    let invalid_key = with_key_id(key, |kid| {
+        let p = inner.presence.read().unwrap();
+        p.in_cooldown(kid, now_ms)
+    });
+    match invalid_key {
+        Some(true) => return FAIL_LOCAL,
+        Some(false) => {}
+        None => return FAIL_LOCAL,
+    }
     let kid = match key_id_string(key) {
         Some(k) => k,
         None => return FAIL_LOCAL,
     };
-    // R2-23: deterministic per-key failure cooldown fast-fails without S3.
-    {
-        let p = inner.presence.read().unwrap();
-        if p.in_cooldown(&kid, mono_now_ms()) {
-            return FAIL_LOCAL;
-        }
-    }
     let region = match inner.slot_region.read().unwrap().clone() {
         Some(r) => r,
         None => return FAIL_LOCAL,
@@ -124,9 +132,12 @@ async fn fetch_one(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize) -> u
             break;
         }
         let wait = job.deadline.saturating_duration_since(Instant::now());
+        if wait.is_zero() {
+            return FAIL_CANCELLED;
+        }
         tokio::select! {
             _ = notified => {}
-            _ = tokio::time::sleep(wait.min(Duration::from_millis(10))) => {}
+            _ = tokio::time::sleep(wait) => {}
         }
     }
     let _guard = ReadGuard {
@@ -148,8 +159,22 @@ async fn fetch_one(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize) -> u
         }
     };
     let ns_id = inner.current_ns_id();
-    let obj_key = match object_key_from_offload(&ns_id, key) {
-        Ok(k) => k,
+    // Stack-format object key (kv/{ns}/{hex2}/{hex2}/{hex}-g{group}.kv) and
+    // borrow it for the S3 call instead of allocating 4 Strings per object.
+    let mut obj_buf = [0u8; 512];
+    let obj_owned: String;
+    let obj_key: &str = match object_key_from_offload_into(&ns_id, key, &mut obj_buf) {
+        Ok(n) => match std::str::from_utf8(&obj_buf[..n]) {
+            Ok(s) => s,
+            Err(_) => return FAIL_LOCAL,
+        },
+        Err(kvs3_common::key::KeyError::BufferTooSmall(_)) => {
+            obj_owned = match object_key_from_offload(&ns_id, key) {
+                Ok(k) => k,
+                Err(_) => return FAIL_LOCAL,
+            };
+            &obj_owned
+        }
         Err(_) => return FAIL_LOCAL,
     };
     let parent = job.parents.get(idx).map(|p| p.as_slice()).unwrap_or(&[]);
@@ -180,7 +205,7 @@ async fn fetch_one(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize) -> u
     };
     let per_timeout = Instant::now() + Duration::from_millis(inner.cfg.io.get_timeout_ms);
     let fetch_deadline = job.deadline.min(per_timeout);
-    let mut res = call_get_into(inner, &s3, &obj_key, &spec, dst, fetch_deadline).await;
+    let mut res = call_get_into(inner, &s3, obj_key, &spec, dst, fetch_deadline).await;
     // C-2 residual: on 401/403 signature errors reload credentials once and
     // retry the (still not body-written) request.
     if let Ok(Ok(ref r)) = res {
@@ -192,7 +217,7 @@ async fn fetch_one(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize) -> u
             );
             if refresh_s3_credentials(inner).is_ok() {
                 if let Ok(s3b) = get_s3(inner) {
-                    res = call_get_into(inner, &s3b, &obj_key, &spec, dst, fetch_deadline).await;
+                    res = call_get_into(inner, &s3b, obj_key, &spec, dst, fetch_deadline).await;
                 }
             }
         }
@@ -296,7 +321,11 @@ async fn fetch_one(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize) -> u
         return FAIL_CANCELLED;
     }
     inner.breaker.lock().unwrap().record_success(now_s, elapsed);
-    inner.presence.write().unwrap().clear_cooldown(&kid);
+    // Only take the global presence write lock when this key actually has a
+    // cooldown entry; the common success path needs a read lock only.
+    if inner.presence.read().unwrap().has_cooldown(&kid) {
+        inner.presence.write().unwrap().clear_cooldown(&kid);
+    }
     let bytes = resp.bytes_read as u64;
     inner.metrics.add_get_bytes(bytes);
     inner.metrics.add_zero_copy_get(bytes);
@@ -383,8 +412,15 @@ pub(crate) async fn run_get_job(inner: Arc<EngineInner>, job: GetJob) -> Complet
             spawn_next(&mut futs, &mut next, &inner, &job);
         }
     }
-    let ok: Vec<bool> = outcomes.iter().map(|r| *r == FAIL_OK).collect();
-    let ok_count = ok.iter().filter(|b| **b).count() as u64;
+    let mut ok = Vec::with_capacity(n);
+    let mut ok_count = 0u64;
+    for r in &outcomes {
+        let is_ok = *r == FAIL_OK;
+        ok.push(is_ok);
+        if is_ok {
+            ok_count += 1;
+        }
+    }
     CompletionData {
         job_id: job.job_id,
         ok,

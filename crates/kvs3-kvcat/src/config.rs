@@ -78,6 +78,9 @@ fn d_snapshot_build_interval_ms() -> u64 {
 fn d_gc_max_tombstones() -> usize {
     2000
 }
+fn d_gc_max_purges_per_tick() -> usize {
+    2000
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -132,6 +135,8 @@ pub struct Config {
     pub snapshot_build_interval_ms: u64,
     #[serde(default = "d_gc_max_tombstones")]
     pub gc_max_tombstones_per_tick: usize,
+    #[serde(default = "d_gc_max_purges_per_tick")]
+    pub gc_max_purges_per_tick: usize,
     #[serde(default = "d_trash_grace_s")]
     pub trash_grace_s: u64,
     #[serde(default = "d_ns_reclaim_idle_s")]
@@ -184,6 +189,7 @@ impl Default for Config {
             verify_timeout_ms: d_verify_timeout_ms(),
             snapshot_build_interval_ms: d_snapshot_build_interval_ms(),
             gc_max_tombstones_per_tick: d_gc_max_tombstones(),
+            gc_max_purges_per_tick: d_gc_max_purges_per_tick(),
             trash_grace_s: d_trash_grace_s(),
             ns_reclaim_idle_s: d_ns_reclaim_idle_s(),
             s3_max_idle_conns: d_s3_max_idle(),

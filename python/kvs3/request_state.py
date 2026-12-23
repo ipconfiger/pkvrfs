@@ -5,7 +5,7 @@ import os
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
-from . import compat, hints
+from . import compat, hints, packed
 from .config import TierConfig
 from .namespace import group_parent_map, key_to_kid
 
@@ -69,8 +69,10 @@ class ReqState:
     frontier_admitted: bool = False
     store_frontier_ok: bool = True
     max_offload_tokens: Optional[int] = None
+    present_batch: Optional[dict[bytes, bool]] = field(default=None, repr=False, compare=False)
     _prefix_cache: Optional[tuple] = field(default=None, repr=False, compare=False)
     _prefix_sig: Any = field(default=None, repr=False, compare=False)
+    _prefix_packed: Optional[tuple[bytes, list[int]]] = field(default=None, repr=False, compare=False)
     kid_cache: dict[bytes, str] = field(default_factory=dict, repr=False, compare=False)
 
     def prefix_info(self, ctx: Any, cfg: TierConfig) -> tuple:
@@ -83,8 +85,14 @@ class ReqState:
         prev_map = group_parent_map(list(ordered), cfg.sliding_groups)
         index_map = {k: i for i, k in enumerate(ordered)}
         self._prefix_cache = (ordered, pos_map, prev_map, index_map)
+        self._prefix_packed = packed.encode_keys(list(ordered))
         self._prefix_sig = sig
         return self._prefix_cache
+
+    def prefix_packed(self, ctx: Any, cfg: TierConfig) -> tuple[bytes, list[int]]:
+        """Return cached packed (blob, offsets) for the ordered prefix keys."""
+        self.prefix_info(ctx, cfg)
+        return self._prefix_packed  # type: ignore[return-value]
 
     def kid(self, key: bytes) -> str:
         cached = self.kid_cache.get(key)

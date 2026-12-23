@@ -95,6 +95,8 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146097 + doe as i64 - 719468
 }
 
+const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+
 /// RFC 3986 encoding; when encode_slash is false '/' is preserved.
 pub fn uri_encode(input: &str, encode_slash: bool) -> String {
     let mut out = String::with_capacity(input.len());
@@ -104,7 +106,9 @@ pub fn uri_encode(input: &str, encode_slash: bool) -> String {
         if unreserved || (!encode_slash && b == b'/') {
             out.push(ch);
         } else {
-            out.push_str(&format!("%{:02X}", b));
+            out.push('%');
+            out.push(HEX_UPPER[(b >> 4) as usize] as char);
+            out.push(HEX_UPPER[(b & 0x0f) as usize] as char);
         }
     }
     out
@@ -181,31 +185,88 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
     mac.finalize().into_bytes().to_vec()
 }
 
+fn hmac_sha256_array(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts any key length");
+    mac.update(data);
+    let out = mac.finalize().into_bytes();
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&out);
+    arr
+}
+
 pub fn sha256_hex(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
 }
 
+pub fn signing_key_array(secret: &str, date: &str, region: &str, service: &str) -> [u8; 32] {
+    let mut k_date_input = String::with_capacity(4 + secret.len());
+    k_date_input.push_str("AWS4");
+    k_date_input.push_str(secret);
+    let k_date = hmac_sha256_array(k_date_input.as_bytes(), date.as_bytes());
+    let k_region = hmac_sha256_array(&k_date, region.as_bytes());
+    let k_service = hmac_sha256_array(&k_region, service.as_bytes());
+    hmac_sha256_array(&k_service, b"aws4_request")
+}
+
 pub fn signing_key(secret: &str, date: &str, region: &str, service: &str) -> Vec<u8> {
-    let k_date = hmac_sha256(format!("AWS4{secret}").as_bytes(), date.as_bytes());
-    let k_region = hmac_sha256(&k_date, region.as_bytes());
-    let k_service = hmac_sha256(&k_region, service.as_bytes());
-    hmac_sha256(&k_service, b"aws4_request")
+    signing_key_array(secret, date, region, service).to_vec()
+}
+
+fn all_lowercase(headers: &BTreeMap<String, String>) -> bool {
+    headers
+        .keys()
+        .all(|k| !k.bytes().any(|b| b.is_ascii_uppercase()))
+}
+
+type LowerHeaders = BTreeMap<String, String>;
+
+fn lowercase_headers(headers: &BTreeMap<String, String>) -> Option<LowerHeaders> {
+    if all_lowercase(headers) {
+        return None;
+    }
+    Some(
+        headers
+            .iter()
+            .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
+            .collect(),
+    )
 }
 
 fn canonical_headers_string(headers: &BTreeMap<String, String>, signed_names: &[String]) -> String {
-    let mut out = String::new();
+    let cap: usize = signed_names
+        .iter()
+        .map(|n| n.len() + headers.get(n).map(|v| v.len()).unwrap_or(0) + 2)
+        .sum();
+    let mut out = String::with_capacity(cap);
     for name in signed_names {
         let value = headers.get(name).map(|s| s.as_str()).unwrap_or("");
-        let collapsed = value.split_whitespace().collect::<Vec<_>>().join(" ");
         out.push_str(name);
         out.push(':');
-        out.push_str(&collapsed);
+        // Collapse internal whitespace runs to a single space without
+        // allocating an intermediate Vec.
+        let mut first = true;
+        for tok in value.split_whitespace() {
+            if !first {
+                out.push(' ');
+            }
+            out.push_str(tok);
+            first = false;
+        }
         out.push('\n');
     }
     out
 }
 
 pub fn signed_header_names(headers: &BTreeMap<String, String>) -> Vec<String> {
+    if all_lowercase(headers) {
+        // BTreeMap keeps keys unique and sorted, so the lowercase copy,
+        // sort and dedup are all unnecessary.
+        return headers
+            .keys()
+            .filter(|k| k.as_str() != "authorization")
+            .cloned()
+            .collect();
+    }
     let mut names: Vec<String> = headers
         .keys()
         .map(|k| k.to_ascii_lowercase())
@@ -217,24 +278,22 @@ pub fn signed_header_names(headers: &BTreeMap<String, String>) -> Vec<String> {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn compute_signature(
+pub fn compute_signature_with_key(
     method: &str,
     path: &str,
     query: &str,
     headers: &BTreeMap<String, String>,
     signed_names: &[String],
     payload_hash: &str,
-    secret: &str,
+    key: &[u8; 32],
     date: &str,
     region: &str,
     service: &str,
     amz_date: &str,
 ) -> String {
-    let lower: BTreeMap<String, String> = headers
-        .iter()
-        .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
-        .collect();
-    let canonical_headers = canonical_headers_string(&lower, signed_names);
+    let lower_storage = lowercase_headers(headers);
+    let lower: &BTreeMap<String, String> = lower_storage.as_ref().unwrap_or(headers);
+    let canonical_headers = canonical_headers_string(lower, signed_names);
     let signed_headers = signed_names.join(";");
     let canonical_request = format!(
         "{}\n{}\n{}\n{}\n{}\n{}",
@@ -252,8 +311,37 @@ pub fn compute_signature(
         scope,
         sha256_hex(canonical_request.as_bytes())
     );
-    let key = signing_key(secret, date, region, service);
-    hex::encode(hmac_sha256(&key, string_to_sign.as_bytes()))
+    hex::encode(hmac_sha256(key, string_to_sign.as_bytes()))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_signature(
+    method: &str,
+    path: &str,
+    query: &str,
+    headers: &BTreeMap<String, String>,
+    signed_names: &[String],
+    payload_hash: &str,
+    secret: &str,
+    date: &str,
+    region: &str,
+    service: &str,
+    amz_date: &str,
+) -> String {
+    let key = signing_key_array(secret, date, region, service);
+    compute_signature_with_key(
+        method,
+        path,
+        query,
+        headers,
+        signed_names,
+        payload_hash,
+        &key,
+        date,
+        region,
+        service,
+        amz_date,
+    )
 }
 
 /// Sign a request in place, adding x-amz-date, x-amz-content-sha256 (if absent),
@@ -271,26 +359,56 @@ pub fn sign_request(
     amz_date: &str,
 ) {
     let date = &amz_date[..8];
-    headers
-        .entry("x-amz-date".to_string())
-        .or_insert_with(|| amz_date.to_string());
-    headers
-        .entry("x-amz-content-sha256".to_string())
-        .or_insert_with(|| payload_hash.to_string());
+    let key = signing_key_array(&creds.secret_access_key, date, region, service);
+    sign_request_with_key(
+        method,
+        path,
+        query,
+        headers,
+        payload_hash,
+        creds,
+        region,
+        service,
+        amz_date,
+        &key,
+    );
+}
+
+/// Sign a request using a pre-computed signing key (per date/region/service).
+#[allow(clippy::too_many_arguments)]
+pub fn sign_request_with_key(
+    method: &str,
+    path: &str,
+    query: &str,
+    headers: &mut BTreeMap<String, String>,
+    payload_hash: &str,
+    creds: &Credentials,
+    region: &str,
+    service: &str,
+    amz_date: &str,
+    key: &[u8; 32],
+) {
+    let date = &amz_date[..8];
+    if !headers.contains_key("x-amz-date") {
+        headers.insert("x-amz-date".to_string(), amz_date.to_string());
+    }
+    if !headers.contains_key("x-amz-content-sha256") {
+        headers.insert("x-amz-content-sha256".to_string(), payload_hash.to_string());
+    }
     if let Some(tok) = &creds.session_token {
         headers.insert("x-amz-security-token".to_string(), tok.clone());
     }
     headers.remove("Authorization");
     headers.remove("authorization");
     let signed_names = signed_header_names(headers);
-    let signature = compute_signature(
+    let signature = compute_signature_with_key(
         method,
         path,
         query,
         headers,
         &signed_names,
         payload_hash,
-        &creds.secret_access_key,
+        key,
         date,
         region,
         service,
@@ -367,10 +485,8 @@ pub fn verify_request(
     now_epoch: u64,
     max_skew_s: u64,
 ) -> Result<ParsedAuth, SigError> {
-    let lower: BTreeMap<String, String> = headers
-        .iter()
-        .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
-        .collect();
+    let lower_storage = lowercase_headers(headers);
+    let lower: &BTreeMap<String, String> = lower_storage.as_ref().unwrap_or(headers);
     let auth_header = lower
         .get("authorization")
         .ok_or_else(|| SigError::MissingHeader("authorization".into()))?;
@@ -406,14 +522,20 @@ pub fn verify_request(
             return Err(SigError::MissingHeader(name.clone()));
         }
     }
-    let expected = compute_signature(
+    let key = signing_key_array(
+        &creds.secret_access_key,
+        &parsed.date,
+        &parsed.region,
+        &parsed.service,
+    );
+    let expected = compute_signature_with_key(
         method,
         path,
         query,
-        &lower,
+        lower,
         &parsed.signed_headers,
         payload_hash,
-        &creds.secret_access_key,
+        &key,
         &parsed.date,
         &parsed.region,
         &parsed.service,
@@ -820,5 +942,119 @@ mod tests {
         assert!(constant_time_eq(b"abc", b"abc"));
         assert!(!constant_time_eq(b"abc", b"abd"));
         assert!(!constant_time_eq(b"abc", b"ab"));
+    }
+
+    #[test]
+    fn precomputed_key_and_lowercase_shortcuts_match() {
+        let secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+        let key_arr = signing_key_array(secret, "20130524", "us-east-1", "s3");
+        assert_eq!(signing_key(secret, "20130524", "us-east-1", "s3"), key_arr);
+        let mut headers = BTreeMap::new();
+        headers.insert("host".into(), "examplebucket.s3.amazonaws.com".into());
+        headers.insert("range".into(), "bytes=0-9".into());
+        headers.insert(
+            "x-amz-content-sha256".into(),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
+        );
+        headers.insert("x-amz-date".into(), "20130524T000000Z".into());
+        let names = signed_header_names(&headers);
+        assert_eq!(
+            names,
+            vec![
+                "host".to_string(),
+                "range".to_string(),
+                "x-amz-content-sha256".to_string(),
+                "x-amz-date".to_string()
+            ]
+        );
+        let sig_a = compute_signature(
+            "GET",
+            "/test.txt",
+            "",
+            &headers,
+            &names,
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            secret,
+            "20130524",
+            "us-east-1",
+            "s3",
+            "20130524T000000Z",
+        );
+        let sig_b = compute_signature_with_key(
+            "GET",
+            "/test.txt",
+            "",
+            &headers,
+            &names,
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            &key_arr,
+            "20130524",
+            "us-east-1",
+            "s3",
+            "20130524T000000Z",
+        );
+        assert_eq!(sig_a, sig_b);
+        // Mixed-case headers go through the lowercase copy path and produce
+        // the same signature as the lowercase map.
+        let mut mixed = BTreeMap::new();
+        mixed.insert("Host".into(), "examplebucket.s3.amazonaws.com".into());
+        mixed.insert("Range".into(), "  bytes=0-9  ".into());
+        mixed.insert(
+            "X-Amz-Content-Sha256".into(),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
+        );
+        mixed.insert("X-Amz-Date".into(), "20130524T000000Z".into());
+        assert_eq!(
+            signed_header_names(&mixed),
+            vec![
+                "host".to_string(),
+                "range".to_string(),
+                "x-amz-content-sha256".to_string(),
+                "x-amz-date".to_string()
+            ]
+        );
+        let sig_mixed = compute_signature(
+            "GET",
+            "/test.txt",
+            "",
+            &mixed,
+            &names,
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            secret,
+            "20130524",
+            "us-east-1",
+            "s3",
+            "20130524T000000Z",
+        );
+        assert_eq!(sig_mixed, sig_a);
+        // sign_request_with_key matches sign_request and does not overwrite
+        // existing x-amz-date/x-amz-content-sha256.
+        let mut h1 = headers.clone();
+        let mut h2 = headers.clone();
+        let amz = "20130524T000000Z";
+        sign_request(
+            "GET",
+            "/test.txt",
+            "",
+            &mut h1,
+            "UNSIGNED-PAYLOAD",
+            &creds(),
+            "us-east-1",
+            "s3",
+            amz,
+        );
+        sign_request_with_key(
+            "GET",
+            "/test.txt",
+            "",
+            &mut h2,
+            "UNSIGNED-PAYLOAD",
+            &creds(),
+            "us-east-1",
+            "s3",
+            amz,
+            &key_arr,
+        );
+        assert_eq!(h1.get("Authorization"), h2.get("Authorization"));
     }
 }

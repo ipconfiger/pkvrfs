@@ -330,7 +330,7 @@ async fn reclaim_namespaces(state: &KvcatState, now_ms: u64) -> u64 {
             removed
         };
         if removed {
-            state.snapshot_caches.lock().unwrap().remove(&ns);
+            state.forget_namespace_runtime(&ns);
             reclaimed += 1;
             state
                 .metrics
@@ -501,22 +501,35 @@ pub async fn gc_tick(state: &KvcatState, now_ms: u64) -> GcReport {
         let mut map = state.namespaces.write().unwrap();
         for st in map.values_mut() {
             st.claims.retain(|_, c| c.exp_ms > now_ms);
-            st.child_count.retain(|_, c| *c > 0);
+            // child_count entries are removed by parent_dec when they reach 0,
+            // so no O(children) retain scan is needed here.
             st.frontier
                 .retain(|_, f| now_ms.saturating_sub(f.last_ms) <= FRONTIER_TTL_MS);
         }
     }
 
-    let mut due: Vec<(String, String)> = Vec::new();
+    // Collect at most gc_max_purges_per_tick due tombstones, grouped by ns so
+    // each item does not clone its namespace name.
+    let max_purges = state.cfg.gc_max_purges_per_tick.max(1);
+    let mut due_groups: Vec<(String, Vec<String>)> = Vec::new();
     {
         let threshold = now_ms.saturating_sub(grace_ms);
         let mut map = state.namespaces.write().unwrap();
+        let mut budget = max_purges;
         for (ns, st) in map.iter_mut() {
-            while let Some((at_ms, key)) = st.due_index.iter().next().cloned() {
-                if at_ms > threshold {
+            if budget == 0 {
+                break;
+            }
+            let mut local: Vec<String> = Vec::new();
+            while budget > 0 {
+                let Some((at_ms, _)) = st.due_index.first() else {
+                    break;
+                };
+                if *at_ms > threshold {
                     break;
                 }
-                st.due_index.remove(&(at_ms, key.clone()));
+                let (at_ms, key) = st.due_index.pop_first().unwrap();
+                budget -= 1;
                 let Some(obj) = st.objs.get(&key) else {
                     continue;
                 };
@@ -534,49 +547,90 @@ pub async fn gc_tick(state: &KvcatState, now_ms: u64) -> GcReport {
                     st.due_index.insert((t_access, key));
                     continue;
                 }
-                due.push((ns.clone(), key));
+                local.push(key);
+            }
+            if !local.is_empty() {
+                due_groups.push((ns.clone(), local));
             }
         }
     }
 
     if let Some(store) = state.store.clone() {
         let bucket = state.cfg.s3_bucket.clone();
-        for chunk in due.chunks(1000) {
-            let keys: Vec<String> = chunk
-                .iter()
-                .map(|(ns, k)| object_key_for_kid(ns, k))
-                .collect();
+        let mut group_idx = 0usize;
+        let mut key_idx = 0usize;
+        while group_idx < due_groups.len() {
+            let mut chunk: Vec<(usize, usize)> = Vec::new();
+            let mut obj_keys: Vec<String> = Vec::new();
+            while chunk.len() < 1000 && group_idx < due_groups.len() {
+                let (ns, keys_vec) = &due_groups[group_idx];
+                if key_idx >= keys_vec.len() {
+                    group_idx += 1;
+                    key_idx = 0;
+                    continue;
+                }
+                let take = (1000 - chunk.len()).min(keys_vec.len() - key_idx);
+                for (j, k) in keys_vec.iter().enumerate().skip(key_idx).take(take) {
+                    obj_keys.push(object_key_for_kid(ns, k));
+                    chunk.push((group_idx, j));
+                }
+                key_idx += take;
+                if key_idx >= keys_vec.len() {
+                    group_idx += 1;
+                    key_idx = 0;
+                }
+            }
+            if chunk.is_empty() {
+                break;
+            }
             report.delete_batches += 1;
-            match state.s3_timeout(store.delete_objects(&bucket, &keys)).await {
+            match state
+                .s3_timeout(store.delete_objects(&bucket, &obj_keys))
+                .await
+            {
                 Ok(res) if res.status == 200 => {
-                    let deleted: HashSet<String> = res.deleted.iter().cloned().collect();
+                    let deleted: HashSet<&str> = res.deleted.iter().map(|s| s.as_str()).collect();
+                    // Pre-index NoSuchKey/NoSuchVersion errors so matching is
+                    // O(1) per item instead of O(chunk * errors).
+                    let no_such: HashSet<&str> = res
+                        .errors
+                        .iter()
+                        .filter(|e| {
+                            e.code.eq_ignore_ascii_case("NoSuchKey")
+                                || e.code.eq_ignore_ascii_case("NoSuchVersion")
+                        })
+                        .map(|e| e.key.as_str())
+                        .collect();
                     let mut purged = 0u64;
                     let mut purged_phys: Vec<f64> = Vec::new();
                     {
                         let mut map = state.namespaces.write().unwrap();
-                        for (ns, k) in chunk {
-                            let ok_obj = object_key_for_kid(ns, k);
-                            let no_such = res.errors.iter().any(|e| {
-                                e.key == ok_obj
-                                    && (e.code.eq_ignore_ascii_case("NoSuchKey")
-                                        || e.code.eq_ignore_ascii_case("NoSuchVersion"))
-                            });
-                            if !deleted.contains(&ok_obj) && !no_such {
+                        for ((gi, ki), ok_obj) in chunk.into_iter().zip(obj_keys.iter()) {
+                            let (ns, keys_vec) = &due_groups[gi];
+                            let k = &keys_vec[ki];
+                            if !deleted.contains(ok_obj.as_str())
+                                && !no_such.contains(ok_obj.as_str())
+                            {
                                 report.delete_errors += 1;
+                                // Keep the due entry so a failed delete is retried next tick.
+                                if let Some(st) = map.get_mut(ns) {
+                                    if let Some(ObjState::Tomb { at_ms }) =
+                                        st.objs.get(k).map(|o| o.state.clone())
+                                    {
+                                        st.due_index.insert((at_ms, k.clone()));
+                                    }
+                                }
                                 continue;
                             }
                             if let Some(st) = map.get_mut(ns) {
-                                let still_tomb = st
-                                    .objs
-                                    .get(k)
-                                    .map(|o| matches!(o.state, ObjState::Tomb { .. }))
-                                    .unwrap_or(false);
-                                if still_tomb {
-                                    let len = st.objs.get(k).map(|o| o.len).unwrap_or(0);
-                                    if st.purge(k) {
-                                        report.purged += 1;
-                                        purged += 1;
-                                        purged_phys.push(len as f64 * ec);
+                                if let Some(obj) = st.objs.get(k) {
+                                    if matches!(obj.state, ObjState::Tomb { .. }) {
+                                        let len = obj.len;
+                                        if st.purge(k) {
+                                            report.purged += 1;
+                                            purged += 1;
+                                            purged_phys.push(len as f64 * ec);
+                                        }
                                     }
                                 }
                             }
@@ -592,9 +646,33 @@ pub async fn gc_tick(state: &KvcatState, now_ms: u64) -> GcReport {
                 }
                 Ok(_) => {
                     report.delete_errors += 1;
+                    let mut map = state.namespaces.write().unwrap();
+                    for (gi, ki) in chunk.iter() {
+                        let (ns, keys_vec) = &due_groups[*gi];
+                        let k = &keys_vec[*ki];
+                        if let Some(st) = map.get_mut(ns) {
+                            if let Some(ObjState::Tomb { at_ms }) =
+                                st.objs.get(k).map(|o| o.state.clone())
+                            {
+                                st.due_index.insert((at_ms, k.clone()));
+                            }
+                        }
+                    }
                 }
                 Err(_) => {
                     report.delete_errors += 1;
+                    let mut map = state.namespaces.write().unwrap();
+                    for (gi, ki) in chunk.iter() {
+                        let (ns, keys_vec) = &due_groups[*gi];
+                        let k = &keys_vec[*ki];
+                        if let Some(st) = map.get_mut(ns) {
+                            if let Some(ObjState::Tomb { at_ms }) =
+                                st.objs.get(k).map(|o| o.state.clone())
+                            {
+                                st.due_index.insert((at_ms, k.clone()));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1487,5 +1565,150 @@ mod tests {
         assert!(r.usage > s.cfg.hw, "usage={}", r.usage);
         // target = (1.125 - 0.75) * 1000 = 375 physical bytes == one 300-byte object (x1.25).
         assert_eq!(r.tombstoned, 1);
+    }
+    #[tokio::test]
+    async fn due_purge_limited_per_tick() {
+        let store = Arc::new(MemoryStore::new());
+        let mut c = cfg(1_000_000);
+        c.grace_s = 60;
+        c.gc_max_purges_per_tick = 3;
+        let s = KvcatState::new(c, Some(store.clone()));
+        let mut objs = Vec::new();
+        for i in 0..10u8 {
+            let h = vec![i; 32];
+            let kid = key_id(&h, 0).unwrap();
+            let ok = object_key("n", &h, 0).unwrap();
+            store.put_sync("kv", &ok, b"0123456789".to_vec(), BTreeMap::new());
+            objs.push(meta(&kid, "-", 10, "auto"));
+        }
+        seed(&s, &objs).await;
+        {
+            let mut map = s.namespaces.write().unwrap();
+            let st = map.get_mut("n").unwrap();
+            for o in &objs {
+                st.tombstone(&o.key, 1000);
+            }
+        }
+        *s.mock_usage_override.lock().unwrap() = Some(0.1);
+        let mut purged_total = 0u64;
+        for tick in 0..4 {
+            let r = gc_tick(&s, 100_000 + tick * 1000).await;
+            let expect = if tick < 3 { 3 } else { 1 };
+            assert_eq!(r.purged, expect, "tick {tick}");
+            purged_total += r.purged;
+        }
+        assert_eq!(purged_total, 10);
+        let map = s.namespaces.read().unwrap();
+        let st = map.get("n").unwrap();
+        assert_eq!(st.tombstone_count(), 0);
+        assert!(st.due_index.is_empty());
+        assert!(st.objs.is_empty());
+    }
+
+    struct PartialDeleteStore {
+        inner: MemoryStore,
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for PartialDeleteStore {
+        async fn get(
+            &self,
+            bucket: &str,
+            key: &str,
+        ) -> Result<kvs3_common::s3::GetObject, kvs3_common::s3::StoreError> {
+            self.inner.get(bucket, key).await
+        }
+        async fn put(
+            &self,
+            bucket: &str,
+            key: &str,
+            body: &[u8],
+            meta: &BTreeMap<String, String>,
+        ) -> Result<kvs3_common::s3::PutObjectResult, kvs3_common::s3::StoreError> {
+            self.inner.put(bucket, key, body, meta).await
+        }
+        async fn head(
+            &self,
+            bucket: &str,
+            key: &str,
+        ) -> Result<kvs3_common::s3::GetObject, kvs3_common::s3::StoreError> {
+            self.inner.head(bucket, key).await
+        }
+        async fn delete_objects(
+            &self,
+            _bucket: &str,
+            keys: &[String],
+        ) -> Result<kvs3_common::s3::DeleteResult, kvs3_common::s3::StoreError> {
+            let mut deleted = Vec::new();
+            let mut errors = Vec::new();
+            for (i, k) in keys.iter().enumerate() {
+                match i {
+                    0 => {
+                        deleted.push(k.clone());
+                    }
+                    1 => errors.push(kvs3_common::s3::DeleteError {
+                        key: k.clone(),
+                        code: "NoSuchKey".into(),
+                    }),
+                    2 => errors.push(kvs3_common::s3::DeleteError {
+                        key: k.clone(),
+                        code: "AccessDenied".into(),
+                    }),
+                    _ => {}
+                }
+            }
+            Ok(kvs3_common::s3::DeleteResult {
+                status: 200,
+                deleted,
+                errors,
+            })
+        }
+        async fn list(
+            &self,
+            bucket: &str,
+            prefix: Option<&str>,
+            max_keys: Option<u32>,
+            token: Option<&str>,
+        ) -> Result<kvs3_common::s3::ListResult, kvs3_common::s3::StoreError> {
+            self.inner.list(bucket, prefix, max_keys, token).await
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_error_map_does_not_panic_and_retries() {
+        let store = Arc::new(PartialDeleteStore {
+            inner: MemoryStore::new(),
+        });
+        let mut c = cfg(1_000_000);
+        c.grace_s = 60;
+        let s = KvcatState::new(c, Some(store.clone()));
+        let mut objs = Vec::new();
+        for i in 0..5u8 {
+            let h = vec![i; 32];
+            let kid = key_id(&h, 0).unwrap();
+            let ok = object_key("n", &h, 0).unwrap();
+            store
+                .inner
+                .put_sync("kv", &ok, b"0123456789".to_vec(), BTreeMap::new());
+            objs.push(meta(&kid, "-", 10, "auto"));
+        }
+        seed(&s, &objs).await;
+        {
+            let mut map = s.namespaces.write().unwrap();
+            let st = map.get_mut("n").unwrap();
+            for o in &objs {
+                st.tombstone(&o.key, 1000);
+            }
+        }
+        *s.mock_usage_override.lock().unwrap() = Some(0.1);
+        let r = gc_tick(&s, 100_000).await;
+        // keys[0] deleted, keys[1] NoSuchKey -> purged; keys[2] AccessDenied
+        // and keys[3..] omitted -> errors, kept for retry.
+        assert_eq!(r.purged, 2);
+        assert_eq!(r.delete_errors, 3);
+        let map = s.namespaces.read().unwrap();
+        let st = map.get("n").unwrap();
+        assert_eq!(st.tombstone_count(), 3);
+        assert_eq!(st.due_index.len(), 3, "failed deletes re-enter due_index");
     }
 }

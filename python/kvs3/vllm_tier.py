@@ -187,6 +187,8 @@ class RustFSKVTier(SecondaryTierManager):
         self._nh_checked = False
         self._closed = False
         self._reported_ns_id: Optional[str] = None
+        self._denial_label = "not_ready"
+        self._denial_label_at = 0.0
         self._read = ReadPolicy(self._cfg, self._eng)
         self._write = WritePolicy(self._cfg, self._eng, self._metrics)
         kv_events = getattr(offloading_spec, "kv_events_config", None)
@@ -260,12 +262,19 @@ class RustFSKVTier(SecondaryTierManager):
         )
 
     def _ready_denial_label(self) -> str:
+        now = time.monotonic()
+        if self._denial_label_at and now - self._denial_label_at < 0.05:
+            return self._denial_label
         stats = self._eng.stats() or {}
         if stats.get("breaker_state", 0) != 0:
-            return "breaker"
-        if stats.get("fenced"):
-            return "fenced"
-        return "not_ready"
+            label = "breaker"
+        elif stats.get("fenced"):
+            label = "fenced"
+        else:
+            label = "not_ready"
+        self._denial_label = label
+        self._denial_label_at = now
+        return label
 
     def lookup(self, key, ctx):
         st = self._req.get(ctx.req_id)
@@ -280,14 +289,31 @@ class RustFSKVTier(SecondaryTierManager):
             return LookupResult.MISS
         pos = ctx.get_offload_key_position(key) or 0
         d = st.decided.get(key)
-        if d and packed.is_absent(self._eng, [key])[0]:
-            d = None
-            self._metrics.inc("lookup_decisions_total", {"decision": "absent"})
+        rechecked_absent = False
+        if d:
+            probe = getattr(self._eng, "lookup_probe", None)
+            if probe is not None:
+                absent = bool(int(probe(key)) & 2)
+            else:
+                absent = bool(self._eng.is_absent(key))
+            if absent:
+                d = None
+                rechecked_absent = True
+                self._metrics.inc("lookup_decisions_total", {"decision": "absent"})
         if d is None:
             if st.cut_pos is not None and pos >= st.cut_pos:
                 d = False
+            elif rechecked_absent:
+                d = False
             else:
-                if not packed.present_flags(self._eng, [key])[0]:
+                if st.present_batch is None:
+                    ordered = st.prefix_info(ctx, self._cfg)[0]
+                    flags = packed.present_flags(self._eng, list(ordered))
+                    st.present_batch = dict(zip(ordered, flags))
+                present = st.present_batch.get(key)
+                if present is None:
+                    present = bool(self._eng.maybe_present(key))
+                if not present:
                     d = False
                 else:
                     d = self._read.admit(st, ctx, key)
@@ -316,13 +342,22 @@ class RustFSKVTier(SecondaryTierManager):
         if st is not None:
             st.deadline_s = deadline
             st.remaining_bytes = len(keys) * self._cfg.row_bytes
+            _ordered, pos_map, prev_map, _index = st.prefix_info(ctx, self._cfg)
+            positions = []
+            for k in keys:
+                p = pos_map.get(k)
+                if p is None:
+                    p = ctx.get_offload_key_position(k) or 0
+                positions.append(p)
+            parents = [prev_map.get(k, b"") for k in keys]
+        else:
+            positions = [ctx.get_offload_key_position(k) or 0 for k in keys]
+            parents = self._ns.parents(ctx, keys)
         prio = st.remaining_bytes if st is not None else len(keys) * self._cfg.row_bytes
         self._jobs[job.job_id] = _Job(load=True, keys=keys, ctx=ctx, first_pos=first_pos)
         self._eng.submit_get(
             job.job_id, [int(c) for c in job.chunk_ids], keys,
-            [ctx.get_offload_key_position(k) or 0 for k in keys],
-            self._ns.parents(ctx, keys),
-            prio, deadline,
+            positions, parents, prio, deadline,
         )
         self._metrics.set_gauge("inflight", {"op": "get"}, self._count_inflight(True))
 
@@ -332,11 +367,12 @@ class RustFSKVTier(SecondaryTierManager):
             self._done.append(compat.job_result(job_id=job.job_id, success=True, transfer_bytes=0))
             return
         plan = self._write.plan(job, st)
-        if not plan.keys:
+        keys = plan.keys
+        if not keys:
             self._done.append(compat.job_result(job_id=job.job_id, success=True, transfer_bytes=0))
             return
-        self._jobs[job.job_id] = _Job(load=False, keys=list(plan.keys), ctx=job.req_context)
-        self._eng.submit_put(job.job_id, [int(c) for c in plan.chunk_ids], list(plan.keys), plan.meta)
+        self._jobs[job.job_id] = _Job(load=False, keys=keys, ctx=job.req_context)
+        self._eng.submit_put(job.job_id, [int(c) for c in plan.chunk_ids], keys, plan.meta)
         self._metrics.set_gauge("inflight", {"op": "put"}, self._count_inflight(False))
 
     def _count_inflight(self, load: bool) -> int:
@@ -362,9 +398,10 @@ class RustFSKVTier(SecondaryTierManager):
             if j is None:
                 logger.warning("kvs3 tier: ignoring completion for unknown/duplicate job %s", c.job_id)
                 continue
-            ok = [k for k, b in zip(j.keys, c.ok) if b]
-            bad = [k for k, b in zip(j.keys, c.ok) if not b]
-            codes = _completion_failures(c, j.keys, list(c.ok))
+            c_ok = c.ok
+            ok = [k for k, b in zip(j.keys, c_ok) if b]
+            bad = [k for k, b in zip(j.keys, c_ok) if not b]
+            codes = _completion_failures(c, j.keys, c_ok)
             total_s, service_s, queue_s = _latency_parts(c)
             deadline_hit = _deadline_outcome(c)
             if (not deadline_hit and j.load and bad and j.ctx is not None
@@ -534,4 +571,4 @@ class RustFSKVTier(SecondaryTierManager):
         if not isinstance(first, (bytes, bytearray, memoryview)) or len(first) < 32:
             return False
         key = bytes(first[:32]) + int(self._probe_group).to_bytes(4, "big")
-        return bool(packed.present_flags(self._eng, [key])[0])
+        return bool(self._eng.maybe_present(key))

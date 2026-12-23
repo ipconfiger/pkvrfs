@@ -88,6 +88,30 @@ def test_parse_store_and_load_gates(cfg, creds_file):
         c = SimpleNamespace(req_id="r", kv_transfer_params=None, num_prompt_tokens=100, max_offload_tokens=bad)
         assert ReqState.parse(c, cfg).max_offload_tokens is None
 
+
+def test_prefix_info_and_packed_cache(cfg, monkeypatch):
+    from kvs3 import packed as packed_mod
+    from conftest import make_key, make_req_ctx
+
+    k1, k2 = make_key(1), make_key(2)
+    ctx = make_req_ctx("r", positions={k1: 4, k2: 8})
+    st = ReqState("r")
+    calls = []
+    real_encode = packed_mod.encode_keys
+
+    def counting_encode(keys):
+        calls.append(list(keys))
+        return real_encode(keys)
+
+    monkeypatch.setattr("kvs3.request_state.packed.encode_keys", counting_encode)
+    info1 = st.prefix_info(ctx, cfg)
+    info2 = st.prefix_info(ctx, cfg)
+    assert info1 is info2
+    blob, offsets = st.prefix_packed(ctx, cfg)
+    assert blob == k1 + k2 and offsets == [0, len(k1), len(k1) + len(k2)]
+    # encode_keys happened once for the cached prefix.
+    assert len(calls) == 1
+
 def test_signed_none_hints_and_hmac_key_sources(cfg, tmp_path, monkeypatch):
     from kvs3 import hints
     now = 1_700_000_000.0

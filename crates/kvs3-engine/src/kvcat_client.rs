@@ -5,10 +5,54 @@ use kvs3_common::proto::*;
 use kvs3_common::s3::http1::HttpClient;
 use kvs3_common::snapfmt::{decode_snapshot_bytes, DecodedSnapshot};
 use serde::de::DeserializeOwned;
-use serde::Deserialize;
-use serde_json::{json, Value};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 pub const DEFAULT_TIMEOUT_MS: u64 = 5000;
+
+/// Claim result for one key, parsed directly into an enum so put.rs never
+/// allocates/copies per-key status Strings. Unknown future values map to
+/// `Unknown` and are handled as a skip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ClaimStatus {
+    Granted,
+    Busy,
+    Tombstoned,
+    Exists,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Deserialize)]
+struct ClaimWire {
+    results: Vec<ClaimStatus>,
+}
+
+#[derive(Serialize)]
+struct ClaimBody<'a> {
+    owner: &'a str,
+    ttl_s: u64,
+    keys: &'a [String],
+}
+
+#[derive(Serialize)]
+struct ReleaseBody<'a> {
+    owner: &'a str,
+    keys: &'a [String],
+}
+
+#[derive(Serialize)]
+struct PublishBody<'a> {
+    owner: &'a str,
+    objs: &'a [ObjMeta],
+}
+
+#[derive(Serialize)]
+struct RegisterBody<'a> {
+    instance: &'a str,
+    descriptor: &'a Value,
+}
 
 pub enum DeltaResult {
     Delta(Delta),
@@ -52,11 +96,11 @@ impl KvcatClient {
         }
     }
 
-    async fn raw_timeout(
+    async fn raw_bytes_timeout(
         &self,
         method: &str,
         path: &str,
-        body: Option<&Value>,
+        body: Option<&[u8]>,
         timeout_ms: u64,
     ) -> Result<(u16, Vec<u8>), String> {
         let url = format!("{}{}", self.base, path);
@@ -64,19 +108,30 @@ impl KvcatClient {
         if let Some(tok) = &self.token {
             headers.insert("authorization".into(), format!("Bearer {tok}"));
         }
-        let data = match body {
-            Some(v) => {
-                headers.insert("content-type".into(), "application/json".into());
-                Some(serde_json::to_vec(v).map_err(|e| e.to_string())?)
-            }
-            None => None,
-        };
-        let fut = self.client.request(method, &url, &headers, data.as_deref());
+        if body.is_some() {
+            headers.insert("content-type".into(), "application/json".into());
+        }
+        let fut = self.client.request(method, &url, &headers, body);
         let resp = tokio::time::timeout(Duration::from_millis(timeout_ms.max(1)), fut)
             .await
             .map_err(|_| "timeout".to_string())?
             .map_err(|e| e.to_string())?;
         Ok((resp.status, resp.body))
+    }
+
+    async fn raw_timeout(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        timeout_ms: u64,
+    ) -> Result<(u16, Vec<u8>), String> {
+        let data = match body {
+            Some(v) => Some(serde_json::to_vec(v).map_err(|e| e.to_string())?),
+            None => None,
+        };
+        self.raw_bytes_timeout(method, path, data.as_deref(), timeout_ms)
+            .await
     }
 
     async fn raw(
@@ -86,6 +141,28 @@ impl KvcatClient {
         body: Option<&Value>,
     ) -> Result<(u16, Vec<u8>), String> {
         self.raw_timeout(method, path, body, self.timeout_ms).await
+    }
+
+    async fn request_json_bytes_timeout<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+        timeout_ms: u64,
+    ) -> Result<(u16, T), String> {
+        let (status, bytes) = self
+            .raw_bytes_timeout(method, path, body, timeout_ms)
+            .await?;
+        match serde_json::from_slice::<T>(&bytes) {
+            Ok(parsed) => Ok((status, parsed)),
+            Err(e) => {
+                if !(200..300).contains(&status) {
+                    Err(format!("status {status} (non-JSON body: {e})"))
+                } else {
+                    Err(e.to_string())
+                }
+            }
+        }
     }
 
     async fn request_json<T: DeserializeOwned>(
@@ -105,17 +182,12 @@ impl KvcatClient {
         body: Option<&Value>,
         timeout_ms: u64,
     ) -> Result<(u16, T), String> {
-        let (status, bytes) = self.raw_timeout(method, path, body, timeout_ms).await?;
-        match serde_json::from_slice::<T>(&bytes) {
-            Ok(parsed) => Ok((status, parsed)),
-            Err(e) => {
-                if !(200..300).contains(&status) {
-                    Err(format!("status {status} (non-JSON body: {e})"))
-                } else {
-                    Err(e.to_string())
-                }
-            }
-        }
+        let data = match body {
+            Some(v) => Some(serde_json::to_vec(v).map_err(|e| e.to_string())?),
+            None => None,
+        };
+        self.request_json_bytes_timeout(method, path, data.as_deref(), timeout_ms)
+            .await
     }
 
     pub async fn snapshot(&self, ns: &str) -> Result<DecodedSnapshot, String> {
@@ -156,10 +228,11 @@ impl KvcatClient {
         owner: &str,
         ttl_s: u64,
         keys: &[String],
-    ) -> Result<Vec<String>, String> {
-        let body = json!({"owner": owner, "ttl_s": ttl_s, "keys": keys});
-        let (status, resp): (u16, ClaimResponse) = self
-            .request_json_timeout(
+    ) -> Result<Vec<ClaimStatus>, String> {
+        let body =
+            serde_json::to_vec(&ClaimBody { owner, ttl_s, keys }).map_err(|e| e.to_string())?;
+        let (status, resp): (u16, ClaimWire) = self
+            .request_json_bytes_timeout(
                 "POST",
                 &format!("/v1/ns/{ns}/claim"),
                 Some(&body),
@@ -173,9 +246,14 @@ impl KvcatClient {
     }
 
     pub async fn release(&self, ns: &str, owner: &str, keys: &[String]) -> Result<u64, String> {
-        let body = json!({"owner": owner, "keys": keys});
+        let body = serde_json::to_vec(&ReleaseBody { owner, keys }).map_err(|e| e.to_string())?;
         let (status, resp): (u16, ReleaseResponse) = self
-            .request_json("POST", &format!("/v1/ns/{ns}/claim/release"), Some(&body))
+            .request_json_bytes_timeout(
+                "POST",
+                &format!("/v1/ns/{ns}/claim/release"),
+                Some(&body),
+                self.timeout_ms,
+            )
             .await?;
         if status != 200 {
             return Err(format!("release status {status}"));
@@ -197,9 +275,14 @@ impl KvcatClient {
     }
 
     pub async fn publish(&self, ns: &str, owner: &str, objs: &[ObjMeta]) -> Result<(), String> {
-        let body = json!({"owner": owner, "objs": objs});
+        let body = serde_json::to_vec(&PublishBody { owner, objs }).map_err(|e| e.to_string())?;
         let (status, _res): (u16, PublishResponse) = self
-            .request_json("POST", &format!("/v1/ns/{ns}/publish"), Some(&body))
+            .request_json_bytes_timeout(
+                "POST",
+                &format!("/v1/ns/{ns}/publish"),
+                Some(&body),
+                self.timeout_ms,
+            )
             .await?;
         if status != 200 {
             return Err(format!("publish status {status}"));
@@ -208,9 +291,14 @@ impl KvcatClient {
     }
 
     pub async fn report(&self, ns: &str, req: &ReportRequest) -> Result<ReportResponse, String> {
-        let body = serde_json::to_value(req).map_err(|e| e.to_string())?;
+        let body = serde_json::to_vec(req).map_err(|e| e.to_string())?;
         let (status, resp): (u16, ReportResponse) = self
-            .request_json("POST", &format!("/v1/ns/{ns}/report"), Some(&body))
+            .request_json_bytes_timeout(
+                "POST",
+                &format!("/v1/ns/{ns}/report"),
+                Some(&body),
+                self.timeout_ms,
+            )
             .await?;
         if status != 200 {
             return Err(format!("report status {status}"));
@@ -224,9 +312,18 @@ impl KvcatClient {
         instance: &str,
         descriptor: &Value,
     ) -> Result<(u16, RegisterResponse), String> {
-        let body = json!({"instance": instance, "descriptor": descriptor});
-        self.request_json("POST", &format!("/v1/ns/{ns}/register"), Some(&body))
-            .await
+        let body = serde_json::to_vec(&RegisterBody {
+            instance,
+            descriptor,
+        })
+        .map_err(|e| e.to_string())?;
+        self.request_json_bytes_timeout(
+            "POST",
+            &format!("/v1/ns/{ns}/register"),
+            Some(&body),
+            self.timeout_ms,
+        )
+        .await
     }
 
     pub async fn heartbeat_meta(
@@ -234,12 +331,13 @@ impl KvcatClient {
         id: &str,
         req: &HeartbeatRequest,
     ) -> Result<HeartbeatReply, String> {
-        let body = serde_json::to_value(req).map_err(|e| e.to_string())?;
+        let body = serde_json::to_vec(req).map_err(|e| e.to_string())?;
         let (status, bytes) = self
-            .raw(
+            .raw_bytes_timeout(
                 "POST",
                 &format!("/v1/instances/{id}/heartbeat"),
                 Some(&body),
+                self.timeout_ms,
             )
             .await?;
         if status != 200 {
@@ -264,6 +362,7 @@ impl KvcatClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -385,8 +484,33 @@ mod tests {
         let c = KvcatClient::new(&url, None);
         assert_eq!(
             c.claim("n", "i", 60, &["k".into()]).await.unwrap(),
-            vec!["granted".to_string()]
+            vec![ClaimStatus::Granted]
         );
+        // All statuses plus an unknown future value are tolerated via serde(other).
+        let url = one_shot(
+            r#"{"results":["granted","busy","tombstoned","exists","future_status"]}"#,
+            "200 OK",
+        )
+        .await;
+        let c = KvcatClient::new(&url, None);
+        assert_eq!(
+            c.claim("n", "i", 60, &["k".into()]).await.unwrap(),
+            vec![
+                ClaimStatus::Granted,
+                ClaimStatus::Busy,
+                ClaimStatus::Tombstoned,
+                ClaimStatus::Exists,
+                ClaimStatus::Unknown
+            ]
+        );
+        // Release path with borrowed body serialization.
+        let url = one_shot(r#"{"released":2}"#, "200 OK").await;
+        let c = KvcatClient::new(&url, None);
+        assert_eq!(c.release("n", "i", &["k".into()]).await.unwrap(), 2);
+        // Error statuses for release/register paths.
+        let url = one_shot(r#"{}"#, "500 Error").await;
+        let c = KvcatClient::new(&url, None);
+        assert!(c.release("n", "i", &[]).await.is_err());
         let url = one_shot(r#"{"published":1,"skipped":0}"#, "200 OK").await;
         let c = KvcatClient::new(&url, None);
         c.publish("n", "i", &[]).await.unwrap();

@@ -325,7 +325,9 @@ def test_write_policy_frontier_second_hit_and_decode(creds_file):
     # Unknown class falls to False at end of _l2_allowed.
     sty = ReqState("y", cls="weird", store_enabled=True, num_prompt_tokens=10)
     assert wp.plan(make_write_job([k1], make_req_ctx("y", positions={k1: 4})), sty).keys == []
-    # note_frontier records once and updates frontier_admitted.
+    # note_frontier records once and caches frontier_admitted; later misses do
+    # not re-query the engine.
+    eng.frontier_counts = {}
     stn = ReqState("rn")
     wp.note_frontier(stn, k1, 4)
     wp.note_frontier(stn, k2, 8)
@@ -333,4 +335,28 @@ def test_write_policy_frontier_second_hit_and_decode(creds_file):
     assert len(eng.frontiers) == 1
     eng.frontier_counts = {k1: 2}
     wp.note_frontier(stn, k2, 8)
+    assert stn.frontier_admitted is False
+    # plan refreshes frontier_admitted once at the start (auto class).
+    ctx_pl = make_req_ctx("rn", positions={k1: 4}, kv_transfer_params={"kvs3": {"class": "auto"}})
+    plan_pl = wp.plan(make_write_job([k1], ctx_pl), stn)
     assert stn.frontier_admitted is True
+    assert plan_pl.keys == [k1]
+
+
+def test_write_policy_sorts_unsorted_items_and_aggregates_metrics(creds_file):
+    cfg = make_cfg(creds_file)
+    cfg.row_bytes = 100
+    cfg.tokens_per_chunk = 4
+    eng = FakeEngine()
+    metrics = SimpleNamespace(calls=[], inc=lambda name, labels=None, value=1.0: metrics.calls.append((name, labels, value)))
+    wp = WritePolicy(cfg, eng, metrics)
+    k1, k2, k3 = make_key(1), make_key(2), make_key(3)
+    ctx = make_req_ctx("r", positions={k1: 4, k2: 8, k3: 12}, kv_transfer_params={"kvs3": {"class": "shared"}})
+    st = ReqState("r", cls="shared", store_enabled=True)
+    # Job keys arrive unsorted by (pos, chunk_id); plan sorts them.
+    plan = wp.plan(make_write_job([k3, k1, k2], ctx, chunk_ids=[102, 100, 101]), st)
+    assert plan.keys == [k1, k2, k3]
+    assert plan.chunk_ids == [100, 101, 102]
+    # Metrics are aggregated per (level, decision) and emitted once.
+    admits = [c for c in metrics.calls if c[1].get("level") == "L5" and c[1].get("decision") == "admit"]
+    assert len(admits) == 1 and admits[0][2] == 3

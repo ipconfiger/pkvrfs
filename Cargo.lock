@@ -528,6 +528,9 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "axum",
+ "base64",
+ "bytes",
+ "futures",
  "hex",
  "http-body-util",
  "kvs3-common",

@@ -95,8 +95,8 @@ def test_policies_packed_paths_and_fallback_coverage(monkeypatch, creds_file):
     stf = ReqState("rf")
     wp.note_frontier(stf, k1, 4)
     assert any(c[0] == "note_frontier" for c in peng.packed_calls)
-    # Absent lookup uses packed is_absent/is_present via vllm_tier.
-    from kvs3 import vllm_tier as vt
+    # First lookup uses one batch present_flags packed call; cached-HIT absent
+    # recheck uses the direct is_absent fallback when lookup_probe is absent.
     tier, eng, _ = build_tier(monkeypatch, creds_file, engine_cls=FakePackedEngine)
     tier._cfg.trust_client_hints = "all"
     rctx = make_req_ctx("rp", positions={k1: 4})
@@ -108,11 +108,19 @@ def test_policies_packed_paths_and_fallback_coverage(monkeypatch, creds_file):
     st_req = tier._req["rp"]
     st_req.admitted = True
     assert tier.lookup(k1, rctx).value == "HIT"
+    assert len([c for c in eng.packed_calls if c[0] == "present"]) == 1
     eng.absent = {k1}
     eng.present = set()
     assert tier.lookup(k1, rctx).value == "MISS"
-    assert any(c[0] == "absent" for c in eng.packed_calls)
-    assert any(c[0] == "present" for c in eng.packed_calls)
+    assert not any(c[0] == "absent" for c in eng.packed_calls)
+    # packed.contiguous_present_blob supports both packed and legacy engines.
+    blob, offs = packed.encode_keys([k1, k2])
+    peng.contiguous_map = {k1: True, k2: False}
+    assert packed.contiguous_present_blob(peng, blob, offs, 0) == 1
+    fake = FakeEngine()
+    fake.contiguous_map = {k1: True, k2: False}
+    assert packed.contiguous_present_blob(fake, blob, offs, 0) == 1
+    assert packed.contiguous_present(fake, [k1, k2], 0) == 1
 
 
 # ---------------------------------------------------------------------------

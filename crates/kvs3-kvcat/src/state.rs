@@ -3,11 +3,13 @@ use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use kvs3_common::fuse16::Fuse16;
+use base64::Engine as _;
+use bytes::Bytes;
+use kvs3_common::fuse16::{FilterSnapshot, Fuse16};
 use kvs3_common::ns::Descriptor;
 use kvs3_common::proto::*;
 use kvs3_common::s3::{ObjectStore, PutObjectResult, StoreError};
-use kvs3_common::snapfmt::encode_snapshot_binary;
+use kvs3_common::snapfmt::{decode_snapshot_bytes, encode_snapshot_binary_parts};
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
@@ -89,8 +91,10 @@ pub struct Frontier {
 #[derive(Debug, Clone)]
 pub struct SnapshotCache {
     pub seq: u64,
-    pub snapshot: Arc<Snapshot>,
-    pub binary: Arc<Vec<u8>>,
+    /// Lazy decoded JSON view: built only when the legacy ?format=json
+    /// endpoint needs it; binary is the canonical cached form.
+    pub snapshot: Option<Arc<Snapshot>>,
+    pub binary: Bytes,
 }
 
 pub type LeafKey = (u8, u64, String);
@@ -798,10 +802,15 @@ pub struct KvcatState {
     pub mock_write_override: Mutex<Option<u64>>,
     pub failed_namespaces: Mutex<HashMap<String, String>>,
     pub snapshot_caches: Mutex<HashMap<String, SnapshotCache>>,
+    /// Per-namespace async build lock (single-flight snapshot builds).
+    pub snapshot_build_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub snapshot_notify: tokio::sync::Notify,
     pub gc_evicting: std::sync::atomic::AtomicBool,
     pub trash_pending: Mutex<VecDeque<TrashEntry>>,
     pub last_usage: Mutex<Option<f64>>,
+    /// Last seq successfully written to state-latest / snap-latest per ns.
+    pub persisted_state_seq: Mutex<HashMap<String, u64>>,
+    pub persisted_snapshot_seq: Mutex<HashMap<String, u64>>,
 }
 
 pub fn real_now_ms() -> u64 {
@@ -836,10 +845,13 @@ impl KvcatState {
             mock_write_override: Mutex::new(None),
             failed_namespaces: Mutex::new(HashMap::new()),
             snapshot_caches: Mutex::new(HashMap::new()),
+            snapshot_build_locks: Mutex::new(HashMap::new()),
             snapshot_notify: tokio::sync::Notify::new(),
             gc_evicting: std::sync::atomic::AtomicBool::new(false),
             trash_pending: Mutex::new(VecDeque::new()),
             last_usage: Mutex::new(None),
+            persisted_state_seq: Mutex::new(HashMap::new()),
+            persisted_snapshot_seq: Mutex::new(HashMap::new()),
         }
     }
 
@@ -910,7 +922,7 @@ impl KvcatState {
         let mut keys: Vec<Vec<u8>> = Vec::new();
         let mut cursor: Option<String> = None;
         loop {
-            let (batch, more) = {
+            let (batch, next_cursor, more) = {
                 let map = self.namespaces.read().unwrap();
                 let Some(st) = map.get(ns) else {
                     return Err("changed".into());
@@ -918,41 +930,35 @@ impl KvcatState {
                 if st.seq != seq {
                     return Err("changed".into());
                 }
-                let mut batch: Vec<(String, Vec<u8>)> = Vec::with_capacity(BATCH);
-                let mut last: Option<String> = None;
+                let start = match &cursor {
+                    Some(cur) => Bound::Excluded(cur.clone()),
+                    None => Bound::Unbounded,
+                };
+                let mut batch: Vec<Vec<u8>> = Vec::with_capacity(BATCH);
+                let mut last_ref: Option<&str> = None;
                 let mut count = 0usize;
-                if let Some(cur) = cursor.clone() {
-                    for k in st
-                        .present_keys
-                        .range((Bound::Excluded(cur), Bound::Unbounded))
-                    {
-                        batch.push((k.clone(), k.as_bytes().to_vec()));
-                        last = Some(k.clone());
-                        count += 1;
-                        if count >= BATCH {
-                            break;
-                        }
-                    }
-                } else {
-                    for k in st.present_keys.iter() {
-                        batch.push((k.clone(), k.as_bytes().to_vec()));
-                        last = Some(k.clone());
-                        count += 1;
-                        if count >= BATCH {
-                            break;
-                        }
+                for k in st.present_keys.range((start, Bound::Unbounded)) {
+                    // Only the bytes are copied; no per-key String allocation.
+                    batch.push(k.as_bytes().to_vec());
+                    last_ref = Some(k.as_str());
+                    count += 1;
+                    if count >= BATCH {
+                        break;
                     }
                 }
-                (batch, (last, count == BATCH))
+                let more = count == BATCH;
+                let next_cursor = if more {
+                    last_ref.map(|s| s.to_string())
+                } else {
+                    None
+                };
+                (batch, next_cursor, more)
             };
-            let (last, more) = more;
-            for (_, bytes) in batch {
-                keys.push(bytes);
-            }
+            keys.extend(batch);
             if !more {
                 break;
             }
-            cursor = last;
+            cursor = next_cursor;
             tokio::task::yield_now().await;
         }
         {
@@ -966,17 +972,27 @@ impl KvcatState {
 
     /// Build and cache the binary snapshot for `ns`. Building happens outside
     /// the namespaces lock (keys are copied in short batches), so writers are
-    /// never blocked for an O(N) scan.
+    /// never blocked for an O(N) scan. Concurrent builders for the same
+    /// namespace are serialized and re-check the cache after acquiring the
+    /// per-ns build lock (single-flight).
     pub async fn build_snapshot_cached(
         &self,
         ns: &str,
         now_ms: u64,
     ) -> Result<SnapshotCache, String> {
         self.ensure_ns(ns);
+        let build_lock = {
+            let mut locks = self.snapshot_build_locks.lock().unwrap();
+            locks
+                .entry(ns.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        let _build_guard = build_lock.lock().await;
+        if let Some(c) = self.snapshot_cache_hit(ns) {
+            return Ok(c);
+        }
         for _ in 0..4 {
-            if let Some(c) = self.snapshot_cache_hit(ns) {
-                return Ok(c);
-            }
             let seq = {
                 let map = self.namespaces.read().unwrap();
                 let st = map.get(ns).ok_or_else(|| format!("unknown ns {ns}"))?;
@@ -989,15 +1005,13 @@ impl KvcatState {
             };
             let t0 = std::time::Instant::now();
             let filter = Fuse16::build(&keys).ok();
-            let snap = Snapshot {
-                ns: ns.to_string(),
+            let binary = Bytes::from(encode_snapshot_binary_parts(
+                ns,
                 seq,
-                keys: keys.len() as u64,
-                filter: filter.as_ref().map(|f| f.to_snapshot()),
-                built_at_ms: now_ms,
-            };
-            let binary = Arc::new(encode_snapshot_binary(&snap)?);
-            let snapshot = Arc::new(snap);
+                keys.len() as u64,
+                now_ms,
+                filter.as_ref(),
+            )?);
             let current_seq = {
                 let map = self.namespaces.read().unwrap();
                 map.get(ns).map(|st| st.seq)
@@ -1007,7 +1021,7 @@ impl KvcatState {
             }
             let cache = SnapshotCache {
                 seq,
-                snapshot: snapshot.clone(),
+                snapshot: None,
                 binary,
             };
             {
@@ -1043,12 +1057,55 @@ impl KvcatState {
         Ok(self.build_snapshot_cached(ns, now_ms).await?.seq)
     }
 
-    pub async fn snapshot_binary(&self, ns: &str, now_ms: u64) -> Result<Arc<Vec<u8>>, String> {
+    pub async fn snapshot_binary(&self, ns: &str, now_ms: u64) -> Result<Bytes, String> {
         self.ensure_ns(ns);
         if let Some(c) = self.snapshot_cache_hit(ns) {
             return Ok(c.binary);
         }
         Ok(self.build_snapshot_cached(ns, now_ms).await?.binary)
+    }
+
+    pub async fn snapshot_binary_with_seq(
+        &self,
+        ns: &str,
+        now_ms: u64,
+    ) -> Result<(Bytes, u64), String> {
+        self.ensure_ns(ns);
+        if let Some(c) = self.snapshot_cache_hit(ns) {
+            return Ok((c.binary, c.seq));
+        }
+        let c = self.build_snapshot_cached(ns, now_ms).await?;
+        Ok((c.binary, c.seq))
+    }
+
+    pub fn snapshot_json_from_cache(cache: &SnapshotCache) -> Result<Vec<u8>, String> {
+        if let Some(snap) = &cache.snapshot {
+            return serde_json::to_vec(&**snap).map_err(|e| e.to_string());
+        }
+        let d = decode_snapshot_bytes(&cache.binary)?;
+        let filter = match d.filter {
+            Some((kind, seed, segment_length, fps)) => {
+                let mut raw = Vec::with_capacity(fps.len() * 2);
+                for v in &fps {
+                    raw.extend_from_slice(&v.to_le_bytes());
+                }
+                Some(FilterSnapshot {
+                    kind,
+                    seed,
+                    segment_length,
+                    fingerprints: base64::engine::general_purpose::STANDARD.encode(raw),
+                })
+            }
+            None => None,
+        };
+        let snap = Snapshot {
+            ns: d.ns,
+            seq: d.seq,
+            keys: d.keys,
+            filter,
+            built_at_ms: d.built_at_ms,
+        };
+        serde_json::to_vec(&snap).map_err(|e| e.to_string())
     }
 
     pub async fn snapshot_json(&self, ns: &str, now_ms: u64) -> Result<Vec<u8>, String> {
@@ -1058,7 +1115,44 @@ impl KvcatState {
         } else {
             self.build_snapshot_cached(ns, now_ms).await?
         };
-        serde_json::to_vec(&*cache.snapshot).map_err(|e| e.to_string())
+        Self::snapshot_json_from_cache(&cache)
+    }
+
+    /// Last seq successfully written to the persisted state / snapshot file.
+    pub fn persisted_state_seq(&self, ns: &str) -> Option<u64> {
+        self.persisted_state_seq.lock().unwrap().get(ns).copied()
+    }
+
+    pub fn persisted_snapshot_seq(&self, ns: &str) -> Option<u64> {
+        self.persisted_snapshot_seq.lock().unwrap().get(ns).copied()
+    }
+
+    pub fn mark_state_persisted(&self, ns: &str, seq: u64) {
+        self.persisted_state_seq
+            .lock()
+            .unwrap()
+            .insert(ns.to_string(), seq);
+    }
+
+    pub fn mark_snapshot_persisted(&self, ns: &str, seq: u64) {
+        self.persisted_snapshot_seq
+            .lock()
+            .unwrap()
+            .insert(ns.to_string(), seq);
+    }
+
+    /// After loading a persisted namespace, record both files as up to date.
+    pub fn mark_loaded_persisted(&self, ns: &str, seq: u64) {
+        self.mark_state_persisted(ns, seq);
+        self.mark_snapshot_persisted(ns, seq);
+    }
+
+    /// Drop persisted seq bookkeeping when a namespace is reclaimed.
+    pub fn forget_namespace_runtime(&self, ns: &str) {
+        self.snapshot_caches.lock().unwrap().remove(ns);
+        self.snapshot_build_locks.lock().unwrap().remove(ns);
+        self.persisted_state_seq.lock().unwrap().remove(ns);
+        self.persisted_snapshot_seq.lock().unwrap().remove(ns);
     }
 
     pub fn delta(&self, ns: &str, since: u64) -> Result<Delta, TooFarBehind> {
@@ -1073,14 +1167,15 @@ impl KvcatState {
             });
         }
         let mut final_state: HashMap<String, Option<ObjMeta>> = HashMap::new();
-        for d in st.log.iter() {
-            if d.seq > since {
-                for r in &d.removes {
-                    final_state.insert(r.clone(), None);
-                }
-                for a in &d.adds {
-                    final_state.insert(a.key.clone(), Some(a.clone()));
-                }
+        // Entries are appended in increasing seq order; binary-search the first
+        // delta with seq > since instead of scanning the whole retained log.
+        let start = st.log.partition_point(|d| d.seq <= since);
+        for d in st.log.iter().skip(start) {
+            for r in &d.removes {
+                final_state.insert(r.clone(), None);
+            }
+            for a in &d.adds {
+                final_state.insert(a.key.clone(), Some(a.clone()));
             }
         }
         let mut adds = Vec::new();
@@ -1179,9 +1274,10 @@ impl KvcatState {
         let verify = self.cfg.verify_enabled && self.store.is_some();
         let mut to_verify: Vec<(String, bool, String)> = Vec::new();
         let mut counts = Vec::new();
-        {
+        let seq_changed = {
             let mut map = self.namespaces.write().unwrap();
             let st = map.get_mut(ns).unwrap();
+            let seq_before = st.seq;
             let grace_ms = self.cfg.grace_s.saturating_mul(1000);
             for key in &req.access {
                 let mut old_leaf: Option<LeafKey> = None;
@@ -1231,11 +1327,13 @@ impl KvcatState {
                 st.tombstone(&k, now_ms);
             }
             st.touch(now_ms);
-            // Prune expired frontier entries.
-            st.frontier
-                .retain(|_, f| now_ms.saturating_sub(f.last_ms) <= FRONTIER_TTL_MS);
+            // Expiry is handled lazily for reported keys here; the full
+            // frontier prune runs in the GC loop instead of on every report.
             for f in &req.frontier {
                 let entry = st.frontier.entry(f.key.clone()).or_default();
+                if now_ms.saturating_sub(entry.last_ms) > FRONTIER_TTL_MS {
+                    entry.reqs.clear();
+                }
                 entry.last_ms = now_ms;
                 if entry.reqs.len() < 2 || entry.reqs.contains(&f.req) {
                     entry.reqs.insert(f.req.clone());
@@ -1245,8 +1343,12 @@ impl KvcatState {
                     count: entry.reqs.len() as u32,
                 });
             }
+            st.seq != seq_before
+        };
+        // Only wake snapshot builders when a delta was actually appended.
+        if seq_changed {
+            self.snapshot_notify.notify_waiters();
         }
-        self.snapshot_notify.notify_waiters();
         if verify && !to_verify.is_empty() {
             let mut q = self.pending_verify.lock().unwrap();
             for (key, corrupt, reason) in to_verify {
@@ -2076,29 +2178,34 @@ mod tests {
     async fn snapshot_and_filter() {
         let s = state();
         let empty = s.build_snapshot_cached("n", 10).await.unwrap();
-        assert_eq!(empty.snapshot.seq, 0);
-        assert_eq!(empty.snapshot.keys, 0);
-        assert!(empty.snapshot.filter.is_some());
+        let de = decode_snapshot_bytes(&empty.binary).unwrap();
+        assert_eq!(de.seq, 0);
+        assert_eq!(de.keys, 0);
+        assert!(de.filter.is_some());
+        assert!(empty.snapshot.is_none());
         s.claim("n", "i", 60, &["k1".into(), "k2".into()], 0);
         s.publish("n", "i", &[meta("k1", "-"), meta("k2", "-")], 20);
         let cached = s.build_snapshot_cached("n", 30).await.unwrap();
-        let snap = &*cached.snapshot;
-        assert_eq!(snap.keys, 2);
-        assert_eq!(snap.seq, 2);
-        let f = Fuse16::from_snapshot(snap.filter.as_ref().unwrap()).unwrap();
+        assert!(cached.snapshot.is_none());
+        let decoded = decode_snapshot_bytes(&cached.binary).unwrap();
+        assert_eq!(decoded.keys, 2);
+        assert_eq!(decoded.seq, 2);
+        let built_at = decoded.built_at_ms;
+        let f = decoded.into_filter().unwrap().unwrap();
         assert!(f.contains(b"k1"));
         assert!(f.contains(b"k2"));
-        // Binary encoding decodes to the same snapshot.
-        let decoded = kvs3_common::snapfmt::decode_snapshot_bytes(&cached.binary).unwrap();
-        assert_eq!(decoded.seq, 2);
-        assert_eq!(decoded.keys, 2);
-        assert!(Arc::ptr_eq(
-            &cached.binary,
-            &s.snapshot_binary("n", 35).await.unwrap()
-        ));
+        // Binary bytes are shared (Bytes O(1) clone) on cache hits.
+        let hit = s.snapshot_binary("n", 35).await.unwrap();
+        assert_eq!(cached.binary.as_ptr(), hit.as_ptr());
         // Unchanged seq returns cached snapshot.
         let snap2 = s.build_snapshot_cached("n", 40).await.unwrap();
-        assert_eq!(snap.built_at_ms, snap2.snapshot.built_at_ms);
+        let d2 = decode_snapshot_bytes(&snap2.binary).unwrap();
+        assert_eq!(built_at, d2.built_at_ms);
+        // JSON compatibility decodes from cached binary.
+        let json = s.snapshot_json("n", 45).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(v["keys"], 2);
+        assert_eq!(v["filter"]["kind"], "fuse16");
         // Tombstone invalidates (new seq) and reduces next snapshot count.
         s.report(
             "n",
@@ -2112,18 +2219,22 @@ mod tests {
             50,
         );
         let snap3 = s.build_snapshot_cached("n", 60).await.unwrap();
-        assert_eq!(snap3.snapshot.keys, 1);
-        assert_eq!(snap3.snapshot.seq, 3);
-        assert!(
-            Fuse16::from_snapshot(snap3.snapshot.filter.as_ref().unwrap())
-                .unwrap()
-                .contains(b"k2")
-        );
+        let d3 = decode_snapshot_bytes(&snap3.binary).unwrap();
+        assert_eq!(d3.keys, 1);
+        assert_eq!(d3.seq, 3);
+        let f3 = d3.into_filter().unwrap().unwrap();
+        assert!(f3.contains(b"k2"));
         // Filter lazily restored from a persisted snapshot (ensure_filter).
         let mut map = s.namespaces.write().unwrap();
         let ns = map.get_mut("n").unwrap();
         assert!(ns.filter.is_some());
-        ns.snapshot = Some((*snap3.snapshot).clone());
+        ns.snapshot = Some(Snapshot {
+            ns: "n".into(),
+            seq: 3,
+            keys: 1,
+            filter: Some(f3.to_snapshot()),
+            built_at_ms: 60,
+        });
         ns.filter = None;
         ns.ensure_filter();
         assert!(ns.filter.is_some());
@@ -2441,5 +2552,101 @@ mod tests {
         assert_eq!(st.tombstone_count(), 0);
         assert!(st.due_index.is_empty());
         assert!(st.leaf_index.contains(&(0, 50, "j".to_string())));
+    }
+    #[tokio::test]
+    async fn report_notifies_only_on_seq_change() {
+        use tokio::time::{timeout, Duration};
+        let s = state();
+        s.claim("n", "i", 60, &["k".into()], 0);
+        s.publish("n", "i", &[meta("k", "-")], 10);
+        let notified = s.snapshot_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        // Access-only report updates t_access but does not change seq.
+        s.report(
+            "n",
+            &ReportRequest {
+                access: vec!["k".into()],
+                ..Default::default()
+            },
+            20,
+        );
+        assert!(
+            timeout(Duration::from_millis(30), &mut notified)
+                .await
+                .is_err(),
+            "no notify without seq change"
+        );
+        // Tombstone appends a delta and wakes snapshot builders.
+        s.report(
+            "n",
+            &ReportRequest {
+                absent: vec![AbsentReport {
+                    key: "k".into(),
+                    reason: "404".into(),
+                }],
+                ..Default::default()
+            },
+            30,
+        );
+        assert!(
+            timeout(Duration::from_millis(30), &mut notified)
+                .await
+                .is_ok(),
+            "notify on seq change"
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_build_single_flight() {
+        let s = state();
+        s.ensure_ns("n");
+        {
+            let mut map = s.namespaces.write().unwrap();
+            let st = map.get_mut("n").unwrap();
+            for i in 0..200 {
+                st.insert_present(&format!("k{i:04}"), &meta(&format!("k{i:04}"), "-"), 1, 1);
+            }
+        }
+        let (a, b) = tokio::join!(
+            s.build_snapshot_cached("n", 10),
+            s.build_snapshot_cached("n", 11)
+        );
+        let a = a.unwrap();
+        let b = b.unwrap();
+        assert_eq!(a.binary.as_ptr(), b.binary.as_ptr());
+        assert_eq!(a.seq, b.seq);
+    }
+
+    #[test]
+    fn delta_partition_point_boundaries() {
+        let s = state();
+        s.ensure_ns("n");
+        {
+            let mut map = s.namespaces.write().unwrap();
+            let st = map.get_mut("n").unwrap();
+            for i in 0..8000usize {
+                st.append_delta(
+                    vec![ObjMeta {
+                        key: format!("k{i:05}"),
+                        len: 1,
+                        pos: 0,
+                        parent: "-".into(),
+                        class: "auto".into(),
+                        xxh3: "aa".into(),
+                    }],
+                    vec![],
+                );
+            }
+        }
+        let mid = s.delta("n", 4000).unwrap();
+        assert_eq!(mid.seq, 8000);
+        assert_eq!(mid.adds.len(), 4000);
+        assert_eq!(mid.adds[0].key, "k04000");
+        assert_eq!(mid.adds[3999].key, "k07999");
+        assert!(s.delta("n", 8000).unwrap().adds.is_empty());
+        let last = s.delta("n", 7999).unwrap();
+        assert_eq!(last.adds.len(), 1);
+        assert_eq!(last.adds[0].key, "k07999");
     }
 }

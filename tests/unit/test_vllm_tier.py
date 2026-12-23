@@ -172,7 +172,7 @@ def test_on_new_request_and_request_state(monkeypatch, creds_file):
 
 def test_lookup_full_flow_and_metrics(monkeypatch, creds_file):
     tier, eng, _ = build_tier(monkeypatch, creds_file)
-    k1, k2, k3 = make_key(1), make_key(2), make_key(3)
+    k1, k2, k3, k_u = make_key(1), make_key(2), make_key(3), make_key(9)
     ctx = make_req_ctx("r1", positions={k1: 4, k2: 8, k3: 12})
     # Missing request state -> MISS not_ready.
     assert tier.lookup(k1, ctx) == LookupResult.MISS
@@ -190,9 +190,23 @@ def test_lookup_full_flow_and_metrics(monkeypatch, creds_file):
     ]:
         eng.stats_data = stats
         eng.ready = False
+        tier._denial_label_at = 0.0
         assert tier.lookup(k1, ctx) == LookupResult.MISS
         key = ("lookup_decisions_total", (("decision", label),))
         assert key in tier._metrics.counters
+    # Rejection label is cached for a short interval so repeated misses do not
+    # call stats() every time; it refreshes when the cache expires.
+    eng.ready = False
+    eng.stats_data = {"breaker_state": 1, "fenced": 0}
+    tier._denial_label_at = 0.0
+    assert tier.lookup(k1, ctx) == LookupResult.MISS
+    before = tier._metrics.counters[("lookup_decisions_total", (("decision", "breaker"),))]
+    eng.stats_data = {"breaker_state": 0, "fenced": 1}
+    assert tier.lookup(k1, ctx) == LookupResult.MISS
+    assert tier._metrics.counters[("lookup_decisions_total", (("decision", "breaker"),))] > before
+    tier._denial_label_at = 0.0
+    assert tier.lookup(k1, ctx) == LookupResult.MISS
+    assert ("lookup_decisions_total", (("decision", "fenced"),)) in tier._metrics.counters
     eng.ready = True
     eng.stats_data = {"breaker_state": 0, "fenced": 0}
 
@@ -219,13 +233,32 @@ def test_lookup_full_flow_and_metrics(monkeypatch, creds_file):
     assert tier._metrics.counters[("lookup_decisions_total", (("decision", "hit"),))] >= 1
     # Cached HIT returned again.
     assert tier.lookup(k1, ctx2) == LookupResult.HIT
-    # Cached HIT invalidated by absent set.
+    # Cached HIT invalidated by absent set (old engine fallback path).
     eng.absent.add(k1)
     eng.present.discard(k1)
     assert tier.lookup(k1, ctx2) == LookupResult.MISS
     assert st2.decided[k1] is False
     assert ("lookup_decisions_total", (("decision", "absent"),)) in tier._metrics.counters
     assert ("lookup_decisions_total", (("decision", "small"),)) in tier._metrics.counters or True
+
+    # New-engine lookup_probe path: bit1 absent invalidates, clear bit keeps HIT.
+    ctxp = make_req_ctx("rp", positions={k1: 4})
+    tier.on_new_request(ctxp)
+    stp = tier._req["rp"]
+    eng.present = {k1}
+    eng.absent = set()
+    eng.contiguous_map = {k1: True}
+    stp.admitted = True
+    tier._cfg.read_policy.mode = "throughput"
+    tier._cfg.read_policy.ttft_budget_s = 100.0
+    eng.b_share = 1e12
+    assert tier.lookup(k1, ctxp) == LookupResult.HIT
+    eng.lookup_probe = lambda key: 1 if key == k1 else 0
+    assert tier.lookup(k1, ctxp) == LookupResult.HIT
+    eng.lookup_probe = lambda key: 2 if key == k1 else 0
+    assert tier.lookup(k1, ctxp) == LookupResult.MISS
+    assert stp.decided[k1] is False
+    del eng.lookup_probe
 
     # Admission denial labels.
     ctx3 = make_req_ctx("r3", positions={k1: 4})
@@ -267,6 +300,23 @@ def test_lookup_full_flow_and_metrics(monkeypatch, creds_file):
     # Cached False returned without recalculating.
     assert tier.lookup(k2, ctx5) == LookupResult.MISS
 
+    # First lookup builds the present batch from prefix order; keys outside the
+    # ordered prefix fall back to a direct single-key maybe_present check.
+    ctx6 = make_req_ctx("r6", positions={k1: 4, k_u: 6})
+    tier.on_new_request(ctx6)
+    eng.present = {k1, k_u}
+    eng.contiguous_map = {k1: True}
+    eng.b_share = 1e12
+    tier._cfg.read_policy.mode = "throughput"
+    tier._cfg.read_policy.ttft_budget_s = 100.0
+    assert tier.lookup(k_u, ctx6) == LookupResult.HIT
+    assert tier._req["r6"].present_batch is not None
+    ctx7 = make_req_ctx("r7", positions={k1: 4, k_u: 6})
+    tier.on_new_request(ctx7)
+    eng.present = {k1}
+    eng.contiguous_map = {k1: True}
+    assert tier.lookup(k_u, ctx7) == LookupResult.MISS
+
 
 def test_submit_load_store_and_finish_jobs(monkeypatch, creds_file):
     tier, eng, _ = build_tier(monkeypatch, creds_file, extra_cfg=None)
@@ -302,6 +352,13 @@ def test_submit_load_store_and_finish_jobs(monkeypatch, creds_file):
     # submit_load with empty keys.
     tier.submit_load(make_job(13, [], ctx=ctx))
     assert eng.gets[-1].pos == []
+    # submit_load falls back to ctx position for keys filtered out of prefix_info.
+    k_u = make_key(9)
+    ctx_u = make_req_ctx("ru", positions={k1: 4, k_u: 6})
+    tier.on_new_request(ctx_u)
+    tier.submit_load(make_job(16, [k_u], ctx=ctx_u))
+    assert eng.gets[-1].pos == [6]
+    assert eng.gets[-1].parents == [b""]
     # submit_store plan empty -> success 0 bytes.
     eng.present = {k1}
     ctx_s = make_req_ctx("rs", positions={k1: 4}, kv_transfer_params={"kvs3": {"class": "shared"}}, num_prompt_tokens=20)

@@ -16,9 +16,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[2]
-BIN_DIR = ROOT / "target" / "debug"
-MOCKS3 = BIN_DIR / "mocks3"
-KVCAT = BIN_DIR / "kvcat"
+BIN_DIR = Path(os.environ.get("KVS3_BIN_DIR") or (ROOT / "target" / "debug"))
+MOCKS3 = Path(os.environ.get("KVS3_MOCKS3") or (BIN_DIR / "mocks3"))
+KVCAT = Path(os.environ.get("KVS3_KVCAT") or (BIN_DIR / "kvcat"))
 NATIVE_SO = ROOT / "python" / "kvs3" / "_native.abi3.so"
 TEST_AK = "kvs3tier1"
 TEST_SK = "kvs3tier1secret"
