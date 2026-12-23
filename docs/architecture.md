@@ -16,8 +16,15 @@ vLLM keeps GPU↔CPU DMA, the CPU primary tier and promotion/cascade orchestrati
 3. **kvcat** (Rust) — existence snapshots/deltas, claims, publish, front-line frontier counts,
    weighted max-min bandwidth shares (heartbeat read_demand = configured link_bytes_per_s),
    DWPD token bucket, leaf-first LRU GC with tombstones and grace period, descriptor
-   registration, epoch fences and instance flags. Startup loads persisted namespaces and
-   reconciles via LIST kv/ discovery.
+   registration, epoch fences and instance flags. Persistence runs an incremental WAL loop
+   (`kvcat-meta/<bucket>/<ns>/wal-latest.zst`, deltas after the state-latest `base_seq`, default
+   every 30 s → RPO ~30 s) and a full state-latest + snapshot loop (default every 300 s; 0 disables
+   periodic full persists, shutdown still flushes full; the incremental path falls back to full when
+   there is no base, the delta log was trimmed, descriptor metadata changed, or the WAL would exceed
+   200k ops / 32 MiB). Startup loads state-latest (with legacy key fallback), then validates and
+   replays the WAL (`base_seq` must equal the state seq, `base_state_id` must match the state
+   incarnation, delta seqs must be contiguous); a corrupt, failed or mismatched WAL is logged and
+   ignored so the base state remains authoritative, and startup reconciles via LIST kv/ discovery.
 4. **mocks3** — tier-1 S3 subset with SigV4, key-name validation, metadata echo, fixed-length
    bodies, fault rules and admin API.
 
@@ -42,6 +49,38 @@ NIXL library or UCX plugin is unavailable the engine logs a warning and stays on
 offload keys instead of heap Strings. At runtime the presence filter stays bounded: when the
 delta set (adds/removes) grows it is compacted by fetching a fresh snapshot (a `None`
 snapshot does not prune local entries).
+
+**RDMA adaptive fallback:** when `rdma.adaptive_fallback` is true and `decline_threshold > 0`
+(default 5), consecutive actual RDMA failures (server decline, HTTP fallback, uncertain outcome,
+or local RDMA header-generation failure; plain HTTP traffic is not counted) put the engine into a
+degraded state: both RDMA GET and multipart RDMA PUT route to HTTP and `rdma_degraded`=1.
+After `fallback_cooldown_ms` (default 30000) the engine goes half-open so the next RDMA request
+acts as a probe; a success clears the flag and resets the counter, a failure starts a fresh
+cooldown. Setting `adaptive_fallback=false` or `decline_threshold=0` disables this path. The
+degradation/fallback does not shorten the safety wait for uncertain outcomes: deferred GET release
+and uncertain PUT abort still wait the full `transfer_timeout_ms + release_margin_ms` window.
+
+**Prefetch scratch cache:** on a lookup HIT, Python `RustFSKVTier` submits up to
+`read_policy.prefetch_window` (default 0 = off) next prefix chunks through the engine's
+`submit_prefetch` (older engines without the method safely skip it). The engine validates and
+fetches them over plain HTTP into an internal scratch cache (TTL 10 s, bounded to 64 entries /
+256 MiB). The normal GET path consults it only after the slot, byte budget and object permit are
+secured: a Ready entry is copied once into the slot and counted as a normal get byte
+(`prefetch_hits`, not `zero_copy_*`); InFlight falls through to a normal S3 GET without waiting;
+stale/expired/wrong-namespace entries are discarded (`prefetch_drops`). This respects the vLLM
+tier API limit: lookup runs before vLLM assigns a primary slot and must never write the primary
+view/slot, so prefetch only warms scratch memory and cannot pre-reserve or fill a vLLM slot; the
+later GET hit is a copy, not zero-copy. Prefetch metrics are exported in `stats_map` as
+`prefetch_requests`, `prefetch_hits` and `prefetch_drops`.
+
+**GET hot path and access reports:** the GET path collapses hot-path lock and allocation work:
+q_max lookup and budget fit share one budget lock, `ReadGuard` success settles inflight release
+and completed-window accounting in one lock, non-RDMA S3 store + MAC key come from one control
+lock, object keys are stack-formatted and the namespace id is borrowed instead of cloned, and
+successful-GET access reports queue the compact inline `PresKey` raw key with no heap
+allocation; the 1 Hz report loop formats `kid` strings in batches. The report buffer is bounded
+(16,384) and overflow/failed-report requeue drops are counted by `report_access_dropped` /
+`report_buf_access_len`.
 
 Data layout: one chunk = one row = one S3 object, key
 kv/<ns_id>/<h0h1>/<h2h3>/<hash>-g<group>.kv. Metadata is

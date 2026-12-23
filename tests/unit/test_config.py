@@ -345,6 +345,9 @@ def test_rdma_config_defaults_to_json_and_overrides(creds_file):
     assert cfg.rdma.transfer_timeout_ms == 60000
     assert cfg.rdma.release_margin_ms == 5000
     assert cfg.rdma.require is False
+    assert cfg.rdma.adaptive_fallback is True
+    assert cfg.rdma.decline_threshold == 5
+    assert cfg.rdma.fallback_cooldown_ms == 30000
     data = json.loads(cfg.to_json())
     assert data["rdma"] == {
         "enabled": False,
@@ -354,6 +357,9 @@ def test_rdma_config_defaults_to_json_and_overrides(creds_file):
         "transfer_timeout_ms": 60000,
         "release_margin_ms": 5000,
         "require": False,
+        "adaptive_fallback": True,
+        "decline_threshold": 5,
+        "fallback_cooldown_ms": 30000,
     }
     d = tier_cfg_dict(creds_file, rdma={
         "enabled": True,
@@ -363,6 +369,9 @@ def test_rdma_config_defaults_to_json_and_overrides(creds_file):
         "transfer_timeout_ms": 123,
         "release_margin_ms": 7,
         "require": True,
+        "adaptive_fallback": False,
+        "decline_threshold": 2,
+        "fallback_cooldown_ms": 0,
     })
     cfg2 = TierConfig.parse(d)
     assert cfg2.rdma.enabled is True
@@ -372,6 +381,9 @@ def test_rdma_config_defaults_to_json_and_overrides(creds_file):
     assert cfg2.rdma.transfer_timeout_ms == 123
     assert cfg2.rdma.release_margin_ms == 7
     assert cfg2.rdma.require is True
+    assert cfg2.rdma.adaptive_fallback is False
+    assert cfg2.rdma.decline_threshold == 2
+    assert cfg2.rdma.fallback_cooldown_ms == 0
     assert json.loads(cfg2.to_json())["rdma"] == {
         "enabled": True,
         "put_enabled": True,
@@ -380,6 +392,9 @@ def test_rdma_config_defaults_to_json_and_overrides(creds_file):
         "transfer_timeout_ms": 123,
         "release_margin_ms": 7,
         "require": True,
+        "adaptive_fallback": False,
+        "decline_threshold": 2,
+        "fallback_cooldown_ms": 0,
     }
     # Explicit put_enabled false serializes and resolves legacy mode=get.
     d_put_off = tier_cfg_dict(creds_file, rdma={
@@ -401,16 +416,29 @@ def test_rdma_config_defaults_to_json_and_overrides(creds_file):
     assert cfg3.rdma.transfer_timeout_ms == 60000
     assert cfg3.rdma.release_margin_ms == 5000
     assert cfg3.rdma.require is False
+    assert cfg3.rdma.adaptive_fallback is True
+    assert cfg3.rdma.decline_threshold == 5
+    assert cfg3.rdma.fallback_cooldown_ms == 30000
 
-    # Boundary values accepted.
+    # Boundary values accepted (0 disables adaptive fallback threshold/cooldown).
     d4 = tier_cfg_dict(creds_file)
-    d4["rdma"] = {"agent_name": "a" * 128, "transfer_timeout_ms": 1, "release_margin_ms": 0}
+    d4["rdma"] = {
+        "agent_name": "a" * 128,
+        "transfer_timeout_ms": 1,
+        "release_margin_ms": 0,
+        "adaptive_fallback": False,
+        "decline_threshold": 0,
+        "fallback_cooldown_ms": 0,
+    }
     cfg4 = TierConfig.parse(d4)
     assert cfg4.rdma.agent_name == "a" * 128
     assert cfg4.rdma.transfer_timeout_ms == 1
     assert cfg4.rdma.release_margin_ms == 0
     assert cfg4.rdma.mode == "http"
     assert cfg4.rdma.put_enabled is True
+    assert cfg4.rdma.adaptive_fallback is False
+    assert cfg4.rdma.decline_threshold == 0
+    assert cfg4.rdma.fallback_cooldown_ms == 0
 
 
 def test_transport_mode_resolution_and_env_override(creds_file, monkeypatch):
@@ -498,6 +526,19 @@ def test_rdma_config_validation(creds_file):
         ("put_enabled", "no"),
         ("mode", 5),
         ("mode", "bogus"),
+        ("adaptive_fallback", 1),
+        ("adaptive_fallback", "true"),
+        ("adaptive_fallback", None),
+        ("decline_threshold", -1),
+        ("decline_threshold", True),
+        ("decline_threshold", "5"),
+        ("decline_threshold", 1.5),
+        ("decline_threshold", None),
+        ("fallback_cooldown_ms", -1),
+        ("fallback_cooldown_ms", False),
+        ("fallback_cooldown_ms", "30000"),
+        ("fallback_cooldown_ms", 1.5),
+        ("fallback_cooldown_ms", None),
     ]:
         d = tier_cfg_dict(creds_file)
         d["rdma"] = {key: bad}

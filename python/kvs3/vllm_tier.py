@@ -305,8 +305,8 @@ class RustFSKVTier(SecondaryTierManager):
         pos = ctx.get_offload_key_position(key) or 0
         d = st.decided.get(key)
         rechecked_absent = False
+        probe = getattr(self._eng, "lookup_probe", None)
         if d:
-            probe = getattr(self._eng, "lookup_probe", None)
             if probe is not None:
                 absent = bool(int(probe(key)) & 2)
             else:
@@ -339,10 +339,26 @@ class RustFSKVTier(SecondaryTierManager):
                         )
                 if d:
                     self._metrics.inc("lookup_decisions_total", {"decision": "hit"})
+            # A tentative (claimed, not yet published) key returns RETRY
+            # without caching MISS/cut_pos/frontier so a later publish can HIT.
+            if not d and probe is not None and int(probe(key)) & 8:
+                st.present_batch = None
+                self._metrics.inc("lookup_decisions_total", {"decision": "tentative"})
+                return LookupResult.RETRY
             st.decided[key] = d
             if not d:
                 st.cut_pos = pos if st.cut_pos is None else min(st.cut_pos, pos)
                 self._write.note_frontier(st, key, pos)
+        elif d is False:
+            # A key previously cached MISS may have been claimed meanwhile;
+            # drop the stale decision so the next lookup observes tentative
+            # (RETRY) or the published object (HIT).
+            if probe is not None and int(probe(key)) & 8:
+                st.decided.pop(key, None)
+                st.cut_pos = None
+                st.present_batch = None
+                self._metrics.inc("lookup_decisions_total", {"decision": "tentative"})
+                return LookupResult.RETRY
         if d:
             self._maybe_prefetch(st, ctx, key)
         return LookupResult.HIT if d else LookupResult.MISS

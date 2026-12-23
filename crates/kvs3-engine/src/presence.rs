@@ -6,6 +6,8 @@ use kvs3_common::fuse16::Fuse16;
 use kvs3_common::key::{key_id_from_offload, key_id_from_offload_into, key_id_into};
 
 pub const KEY_COOLDOWN_CAP: usize = 4096;
+/// Bound on locally cached tentative (claimed, not yet published) hints.
+pub const TENTATIVE_CAP: usize = 16384;
 
 /// Length of the canonical production offload key: 32-byte block hash plus
 /// 4-byte big-endian group index.
@@ -200,6 +202,8 @@ pub struct Presence {
     pending_writes: HashSet<PresKey>,
     absent: HashMap<PresKey, AbsentEntry>,
     cooldown: HashMap<PresKey, CooldownEntry>,
+    /// Active claim hints from kvcat deltas: key -> local expiry mono_ms.
+    tentative: HashMap<PresKey, u64>,
 }
 
 impl Presence {
@@ -221,6 +225,7 @@ impl Presence {
 
     fn apply_add_key(&mut self, key: PresKey, seq: u64) {
         self.removes.remove(&key);
+        self.tentative.remove(&key);
         let clear_absent = self.absent.get(&key).is_some_and(|a| seq > a.seq);
         if clear_absent {
             self.absent.remove(&key);
@@ -242,6 +247,7 @@ impl Presence {
     fn apply_remove_key(&mut self, key: PresKey, seq: u64) {
         self.adds.remove(&key);
         self.own_writes.remove(&key);
+        self.tentative.remove(&key);
         self.removes.insert(key, seq);
     }
 
@@ -316,6 +322,7 @@ impl Presence {
         self.absent
             .retain(|_, a| now_ms.saturating_sub(a.at_ms) < ttl_ms);
         self.cooldown.retain(|_, c| c.until_ms > now_ms);
+        self.tentative.retain(|_, exp| *exp > now_ms);
     }
 
     /// Drop delta adds/removes already covered by the current snapshot.
@@ -487,6 +494,47 @@ impl Presence {
     pub fn maybe_present_for_write_raw(&self, offload_key: &[u8], now_ms: u64) -> bool {
         PresKey::from_raw(offload_key)
             .is_some_and(|key| self.maybe_present_for_write_key(&key, now_ms))
+    }
+
+    /// Replace the tentative hint set with one delta response. Expired or
+    /// zero-TTL entries are skipped, expiry is local `now_ms + ttl_ms`
+    /// (saturating), and entries beyond `TENTATIVE_CAP` are ignored in the
+    /// stable input order so the map stays bounded.
+    pub fn set_tentative_kids<'a, I>(&mut self, entries: I, now_ms: u64)
+    where
+        I: IntoIterator<Item = (&'a str, u64)>,
+    {
+        let mut next: HashMap<PresKey, u64> = HashMap::new();
+        for (kid, ttl_ms) in entries {
+            if next.len() >= TENTATIVE_CAP {
+                break;
+            }
+            let expiry = now_ms.saturating_add(ttl_ms);
+            if expiry > now_ms {
+                next.insert(PresKey::from_kid(kid), expiry);
+            }
+        }
+        self.tentative = next;
+    }
+
+    fn is_tentative_key(&self, key: &PresKey, now_ms: u64) -> bool {
+        self.tentative.get(key).is_some_and(|exp| *exp > now_ms)
+            && !self.removes.contains_key(key)
+            && !self.maybe_present_key(key, now_ms)
+            && !self.is_absent_now_key(key, now_ms)
+            && !self.in_cooldown_key(key, now_ms)
+    }
+
+    pub fn is_tentative(&self, key: &str, now_ms: u64) -> bool {
+        self.is_tentative_key(&PresKey::from_kid(key), now_ms)
+    }
+
+    pub fn is_tentative_raw(&self, offload_key: &[u8], now_ms: u64) -> bool {
+        PresKey::from_raw(offload_key).is_some_and(|key| self.is_tentative_key(&key, now_ms))
+    }
+
+    pub fn tentative_count(&self) -> usize {
+        self.tentative.len()
     }
 
     pub fn filter_keys(&self) -> u64 {
@@ -960,6 +1008,74 @@ mod tests {
         set2.insert(PresKey::from_raw(b"k1-g").unwrap());
         set2.insert(PresKey::from_kid("k1-g"));
         assert_eq!(set2.len(), 2);
+    }
+
+    #[test]
+    fn tentative_set_replace_ttl_priority_and_cap() {
+        let raw = raw_for(21, 4);
+        let kid = kid_for(&raw);
+        let mut p = Presence::new();
+        p.set_tentative_kids([(kid.as_str(), 5000), ("k2", 0)], 1000);
+        assert_eq!(p.tentative_count(), 1);
+        assert!(p.is_tentative(&kid, 1000));
+        assert!(p.is_tentative_raw(&raw, 1000));
+        assert!(p.is_tentative(&kid, 5999));
+        assert!(!p.is_tentative(&kid, 6000));
+        assert!(!p.is_tentative("k2", 1000));
+        assert!(!p.is_tentative_raw(&[1, 2, 3], 1000));
+        // Snapshot apply keeps tentative hints until expiry/supersession.
+        p.apply_snapshot(3, Some(filter(&["other"])), 1);
+        assert!(p.is_tentative(&kid, 1000));
+        // Replace with a different key clears the previous set.
+        p.set_tentative_kids([("k3", 7000)], 1000);
+        assert_eq!(p.tentative_count(), 1);
+        assert!(!p.is_tentative(&kid, 1000));
+        assert!(p.is_tentative("k3", 1000));
+        // Expiry pruning drops only expired entries.
+        p.set_tentative_kids([("short", 10), ("long", 100)], 1000);
+        p.prune_expired(1009);
+        assert_eq!(p.tentative_count(), 2);
+        p.prune_expired(1010);
+        assert_eq!(p.tentative_count(), 1);
+        assert!(p.is_tentative("long", 1010));
+        assert!(!p.is_tentative("short", 1010));
+        // Empty list clears everything.
+        p.set_tentative_kids([], 1000);
+        assert_eq!(p.tentative_count(), 0);
+        assert!(!p.is_tentative("long", 1000));
+
+        // Present, removed, absent and cooldown states take priority.
+        p.set_tentative_kids([("k1", 5000)], 1000);
+        p.apply_add("k1", 1);
+        assert_eq!(p.tentative_count(), 0);
+        p.set_tentative_kids([("k1", 5000)], 1000);
+        assert!(!p.is_tentative("k1", 1000));
+        p.apply_remove("k1", 2);
+        assert_eq!(p.tentative_count(), 0);
+        p.set_tentative_kids([("k1", 5000)], 1000);
+        assert!(!p.is_tentative("k1", 1000));
+        p.apply_add("k4", 3);
+        p.set_tentative_kids([("k4", 5000)], 1000);
+        assert!(!p.is_tentative("k4", 1000));
+        p.mark_absent("k5", 4, 1000);
+        p.set_tentative_kids([("k5", 5000)], 1000);
+        assert!(!p.is_tentative("k5", 1000));
+        p.mark_cooldown("k6", 1000, 60_000, "local");
+        p.set_tentative_kids([("k6", 5000)], 1000);
+        assert!(!p.is_tentative("k6", 1000));
+        p.clear_cooldown("k6");
+        assert!(p.is_tentative("k6", 1000));
+        p.reset();
+        assert_eq!(p.tentative_count(), 0);
+
+        // Stable cap: entries past the cap are ignored in input order.
+        let mut q = Presence::new();
+        let kids: Vec<String> = (0..TENTATIVE_CAP + 2).map(|i| format!("t{i}")).collect();
+        q.set_tentative_kids(kids.iter().map(|s| (s.as_str(), 1000)), 100);
+        assert_eq!(q.tentative_count(), TENTATIVE_CAP);
+        assert!(q.is_tentative("t0", 100));
+        assert!(q.is_tentative(&format!("t{}", TENTATIVE_CAP - 1), 100));
+        assert!(!q.is_tentative(&format!("t{}", TENTATIVE_CAP), 100));
     }
 
     #[test]

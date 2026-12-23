@@ -73,3 +73,41 @@ Four-level switches: request-level, instance-level (read_enabled/write_enabled o
   `umask 077`; insecure=true is tests only); engine sends catalog_token_file as Bearer.
   healthz/metrics are unauthenticated; all snapshot/delta/claim/publish/report/register/epoch and
   admin routes require Bearer. Current HTTP client does not support https:// endpoints.
+- kvcat WAL recovery/corruption: incremental persistence writes
+  `kvcat-meta/<s3_bucket>/<ns>/wal-latest.zst` every `persist_interval_s` (default 30s, RPO ~30s)
+  and full `state-latest.zst` + snapshot every `persist_full_interval_s` (default 300s; 0 disables
+  periodic full, shutdown still flushes full). Startup loads state-latest, then validates/replays
+  the WAL; logs such as `WAL decode/parse for ns ... failed; ignoring WAL`,
+  `WAL get for ns ... failed/status/timeout; ignoring WAL`, or
+  `ignoring WAL for ns ...: wal base_seq ... != state seq ...` means the WAL was skipped and the
+  base state remains authoritative (engine startup reconcile via LIST kv/ still runs). Check meta
+  bucket IAM/write errors (`wal put status`, `persist error:`) and S3 timeouts; a later full
+  persist rewrites state-latest and clears the WAL. Do not manually delete state-latest to "fix"
+  a WAL warning.
+- Prefetch metrics/tuning: `vllm:kv_offload_rustfs_prefetch_requests` (submitted items),
+  `prefetch_hits` (GETs served from scratch cache), `prefetch_drops` (expired/evicted/cleared/
+  failed validation, and stale-ns discards). The cache is scratch-only (not a vLLM primary slot):
+  TTL 10s, max 64 entries / 256 MiB, plain-HTTP prefetch. High drops with low hits can mean the
+  cache is too small/slow for the workload or requests switch namespace/close before GET; check
+  GET latency/engine logs. `prefetch_window=0` disables it; older engines without
+  `submit_prefetch` safely skip hints. Prefetch hits copy once into the slot and do not increment
+  `zero_copy_*`.
+- RDMA degraded/adaptive fallback: when `rdma_degraded`=1 (stats/log
+  `RDMA adaptive fallback degraded after N consecutive failures for Xms; using HTTP`), both RDMA
+  GET and multipart RDMA PUT are temporarily routed over HTTP after repeated real declines/
+  fallbacks/uncertain/header-generation failures. After `fallback_cooldown_ms` (default 30000) a
+  half-open probe runs; success logs `RDMA adaptive fallback recovered; RDMA re-enabled` and
+  clears `rdma_degraded`, failure re-enters cooldown. Tune `decline_threshold` (default 5) /
+  `fallback_cooldown_ms`, or disable with `adaptive_fallback=false`; for immediate rollback set
+  `KVS3_TRANSPORT_MODE=http` and restart. The safety wait for uncertain GET/PUT outcomes still
+  uses the full `transfer_timeout_ms + release_margin_ms` and is not shortened by fallback.
+- `KVS3_OFF_THREAD_POLLING` rollback: `KVS3_OFF_THREAD_POLLING=1|true|on` sets
+  `RustFSKVTier.tolerates_off_thread_polling` for real vLLM measurement/off-thread polling
+  (default off; other values off). If enabling it causes stalls/races, unset or set `0` in the
+  vLLM environment and restart vLLM; no config JSON change is needed.
+- jemalloc / CPU baseline build rollback: engine wheel is built by default without the optional
+  `jemalloc` feature. If a jemalloc-enabled build causes memory/allocator issues, rebuild the
+  wheel without `--features jemalloc` and redeploy it. If a wheel built with
+  `RUSTFLAGS="-C target-cpu=x86-64-v3"` hits `SIGILL`/illegal instruction on an older CPU,
+  rebuild with `x86-64-v2` or no target-cpu override (do not use `native` when build/release
+  hosts differ).

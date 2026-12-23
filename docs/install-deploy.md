@@ -64,6 +64,13 @@ python3 -m venv .venv && . .venv/bin/activate
 pip install maturin
 maturin build --release --manifest-path crates/kvs3-engine/Cargo.toml --out dist
 # 产物示例：dist/kvs3-0.1.0-cp312-abi3-manylinux_2_34_x86_64.whl
+# 建议：release wheel 使用 RUSTFLAGS="-C target-cpu=x86-64-v3"（构建机 Ultra5 235 与部署机 Xeon 8380
+# 不同，不要用 -C target-cpu=native）；若目标机不支持 v3 则退回 x86-64-v2/不指定。
+# 可选：crates/kvs3-engine 的 jemalloc feature 默认 off（已验证 --features jemalloc 可编译/测试）；
+# 启用后必须重建并重新部署 wheel：
+#   RUSTFLAGS="-C target-cpu=x86-64-v3" maturin build --release --features jemalloc \
+#     --manifest-path crates/kvs3-engine/Cargo.toml --out dist
+# GET 热路径已包含锁合并（q_max/fit 与 ReadGuard 结算）与分配优化（栈格式化 key、PresKey 紧凑访问报告）。
 ~~~
 
 测试环境中部署 wheel 的方式（不修改 vLLM venv，只解包到独立目录）：
@@ -171,6 +178,8 @@ lw = 0.75
 ew = 0.92
 grace_s = 60
 link_bytes_per_s = 11500000000
+persist_interval_s = 30        # 增量 WAL 间隔（秒）；写 kvcat-meta/<bucket>/<ns>/wal-latest.zst，RPO ~30s
+persist_full_interval_s = 300  # 全量 state+snapshot 间隔（秒）；写 state-latest.zst 并清 WAL；0 禁用周期全量（关闭仍全量）
 ~~~
 
 kvcat 各字段、默认值及 systemd 环境文件见 docs/config-reference.md；kvcat.service 模板在 deploy/kvcat/kvcat.service。
@@ -264,7 +273,7 @@ journalctl -u kvcat -f
 # kvcat listening on 127.0.0.1:7070（多机为配置的 listen 地址）
 ~~~
 
-- kvcat 启动时加载持久化命名空间，并扫描数据桶 kv/ 前缀对账，自动发现/收编已有有效对象；对账不再收编 Tomb（跳过 Present/Tomb 状态），只有 404 HEAD 结果才隔离/删除。
+- kvcat 启动时加载持久化命名空间（state-latest.zst + 校验并 replay 增量 WAL wal-latest.zst；WAL 损坏/base_seq 或 base_state_id 校验失败时打印 warning 并忽略 WAL，仅用 base state），并扫描数据桶 kv/ 前缀对账，自动发现/收编已有有效对象；对账不再收编 Tomb（跳过 Present/Tomb 状态），只有 404 HEAD 结果才隔离/删除。关闭流程仍执行全量 state+snapshot 持久化。
 - 若 GPU 节点与 kvcat 不在同一主机，将 listen 显式绑定到内网可达地址（如 0.0.0.0:7070），并限制安全组/防火墙只允许 GPU 节点访问；默认 127.0.0.1:7070 仅本机可达。
 - 健康与指标：/v1/healthz、/metrics 无需鉴权；/v1/ns/<ns_id>/snapshot 等数据面路由需 data token Bearer；kvcat-meta 桶保存状态/快照/epoch，需持久化且不要与数据桶混淆。
 
@@ -304,6 +313,7 @@ nohup /opt/deepseek/venv/bin/vllm serve /opt/deepseek/models/DeepSeek-R1-Distill
 - 各实例 kv_connector_extra_config.secondary_tiers[0] 的 catalog_url 必须指向可达 kvcat；共享同一 bucket 与 namespace 才能跨实例复用。catalog_token_file 为 data token 文件（0600），catalog_meta_bucket 与 kvcat_meta_bucket 必须一致。
 - 真实 vLLM 0.35.0 适配（已在当前代码包含）：2D primary view 行数、tokens_per_chunk = tokens_per_hash * blocks_per_chunk、OffloadingConfig 字段、OffloadingMetricMetadata/OffloadingConnectorStats、config_info_keys classmethod、job.chunk_ids numpy 转 int、backpressure detector 属性读取；kv_load_failure_policy=recompute 必须保留。
 - 如果需要放行更大的 prompt/慢链路，才调大 read_policy.deadline_floor_ms/ttft_budget_s/breaker.p99_s；生产按实际 T0.7 标定值，不要沿用 benchmark 覆盖值。
+- 可选 off-thread polling 实测开关：vLLM 环境变量 `KVS3_OFF_THREAD_POLLING=1|true|on`（默认关闭，其它值关闭）会置位 `RustFSKVTier.tolerates_off_thread_polling`；不需要时 unset/设 0 重启即可。
 
 ### 6.4.1 可选 RDMA（RustFS NIXL；部署切换）
 
@@ -313,10 +323,11 @@ nohup /opt/deepseek/venv/bin/vllm serve /opt/deepseek/models/DeepSeek-R1-Distill
   - `rdma`：GET + 安全 multipart RDMA PUT（自动 HTTP 回退）。
   回滚：设置 `KVS3_TRANSPORT_MODE=http` 重启即可，无需改 JSON。
 - 服务端：RustFS 以 `--features nixl` 构建并设置 `RUSTFS_NIXL_ENABLE=true`（NIXL 1.5.x 服务端 + UCX 插件，需无损网络/PFC 与 `LimitMEMLOCK=infinity`；见 RustFS 官方 `nixl-s3-over-rdma` 文档）。
-- 客户端：安装 NIXL 1.6 C API（`libnixl_capi.so` + `libplugin_UCX.so`）并确保位于动态链接器搜索路径（`LD_LIBRARY_PATH`）；tier 配置 `rdma: {"mode": "rdma", "agent_name": null, "transfer_timeout_ms": 60000, "release_margin_ms": 5000, "require": false}`（旧字段 `enabled`/`put_enabled` 仍兼容）。引擎启动时注册整个 slot region。
+- 客户端：安装 NIXL 1.6 C API（`libnixl_capi.so` + `libplugin_UCX.so`）并确保位于动态链接器搜索路径（`LD_LIBRARY_PATH`）；tier 配置 `rdma: {"mode": "rdma", "agent_name": null, "transfer_timeout_ms": 60000, "release_margin_ms": 5000, "require": false, "adaptive_fallback": true, "decline_threshold": 5, "fallback_cooldown_ms": 30000}`（旧字段 `enabled`/`put_enabled` 仍兼容）。引擎启动时注册整个 slot region。
+- 自适应回退：`adaptive_fallback=true` 且 `decline_threshold>0` 时，连续 decline/HTTP fallback/uncertain/本地头生成失败达到阈值后进入降级（GET/PUT 均暂时回退 HTTP，`rdma_degraded`=1）；`fallback_cooldown_ms` 后 half-open 探测，成功恢复、失败重新计时。`adaptive_fallback=false` 或 `decline_threshold=0` 关闭；降级不缩短 uncertain 的 `transfer_timeout_ms + release_margin_ms` 安全等待窗口。
 - GET：发送 `x-rustfs-nixl-agent/metadata/buffer`，RustFS 直接写槽位并返回 `x-amz-rdma-reply`/`x-amz-rdma-bytes-transferred`；无 reply 走普通 HTTP body，501/decline 重试 plain HTTP；不确定失败通过 `release_token`/`deferred_release` 延迟释放槽位（`transfer_timeout_ms + release_margin_ms`）。
 - PUT（mode=rdma）：**绝不直接 PutObject RDMA**（服务端拒绝时空体会覆盖为 0 字节对象）。流程：CreateMultipartUpload(HTTP) → UploadPart(RDMA 三头、空体、从槽位 NIXL READ) → 校验 `x-amz-rdma-reply:200` + `x-amz-rdma-bytes-transferred == row_bytes` + ETag → CompleteMultipartUpload(HTTP)；拒绝/忽略/字节不符/4xx 则 Abort + 普通 HTTP PutObject 回退；UploadPart 不确定超时需在任务内等待 `transfer_timeout_ms + release_margin_ms` 关闭源缓冲读取窗口后再 abort/回退，PUT 不带 release_token。Complete 5xx/超时按失败处理不重复写。
-- 无库/无 UCX/拒绝时自动回退 HTTP（`require=true` 且 mode!=http 时启动失败；mode=http 不初始化 NIXL）；指标见 `vllm:kv_offload_rustfs_rdma_*`（`rdma_mode/rdma_enabled/rdma_get_objects/rdma_get_bytes/rdma_put_objects/rdma_put_bytes/rdma_put_fallbacks/rdma_put_declines/rdma_put_uncertain/rdma_fallbacks/rdma_declines/rdma_uncertain/rdma_pending_releases`）。
+- 无库/无 UCX/拒绝时自动回退 HTTP（`require=true` 且 mode!=http 时启动失败；mode=http 不初始化 NIXL）；指标见 `vllm:kv_offload_rustfs_rdma_*`（`rdma_mode/rdma_enabled/rdma_degraded/rdma_get_objects/rdma_get_bytes/rdma_put_objects/rdma_put_bytes/rdma_put_fallbacks/rdma_put_declines/rdma_put_uncertain/rdma_fallbacks/rdma_declines/rdma_uncertain/rdma_pending_releases`）。
 - 校验：RDMA GET 成功不要求 HTTP `Content-Length == row_bytes`（服务端回复 Content-Length=0），改为校验 `x-amz-rdma-bytes-transferred == row_bytes` 与响应返回的 `x-amz-meta-kv-*`，并在响应后对槽位重算 xxh3/MAC。
 
 ### 6.5 两主机 + 真实 RustFS 的映射占位示例
@@ -355,7 +366,8 @@ curl -fsS http://127.0.0.1:8001/health
 curl -fsS http://127.0.0.1:8001/metrics | grep -E 'kv_offload_(rustfs|tiering)'
 # 重点指标：kv_offload_tiering_chunk_hits_total / read_bytes_total /
 # promotion_latency_seconds / rustfs_request_seconds / bytes_total /
-# verify_fail_total / absent_keys / breaker_state / catalog_lag_seconds
+# verify_fail_total / absent_keys / breaker_state / catalog_lag_seconds /
+# prefetch_requests / prefetch_hits / prefetch_drops / rdma_degraded
 # kvcat: objects / instances_active / tombstones / claim_conflicts_total / grace_violation_total
 ~~~
 

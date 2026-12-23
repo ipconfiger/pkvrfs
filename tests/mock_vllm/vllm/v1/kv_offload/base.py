@@ -18,6 +18,7 @@ class Locality(str, Enum):
 class LookupResult(Enum):
     HIT = "HIT"
     MISS = "MISS"
+    RETRY = "RETRY"
 
 
 class OffloadPolicy(Enum):

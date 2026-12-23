@@ -318,6 +318,91 @@ def test_lookup_full_flow_and_metrics(monkeypatch, creds_file):
     assert tier.lookup(k_u, ctx7) == LookupResult.MISS
 
 
+def test_lookup_tentative_returns_retry(monkeypatch, creds_file):
+    tier, eng, _ = build_tier(monkeypatch, creds_file)
+    k1, k2 = make_key(1), make_key(2)
+    tier._cfg.read_policy.mode = "throughput"
+    tier._cfg.read_policy.ttft_budget_s = 100.0
+    tier._cfg.read_policy.min_load_tokens = 4
+    eng.present = set()
+    eng.contiguous_map = {}
+    eng.b_share = 1e12
+    eng.inflight_read = 0
+
+    # Fresh key with probe bit3 -> RETRY without caching MISS/cut/frontier.
+    ctx = make_req_ctx("rt1", positions={k1: 4})
+    tier.on_new_request(ctx)
+    st = tier._req["rt1"]
+    eng.lookup_probe = lambda key: 8 if key == k1 else 0
+    assert tier.lookup(k1, ctx) == LookupResult.RETRY
+    assert k1 not in st.decided
+    assert st.cut_pos is None
+    assert st.frontier_key is None
+    assert eng.frontiers == []
+    assert st.present_batch is None
+    tkey = ("lookup_decisions_total", (("decision", "tentative"),))
+    assert tier._metrics.counters[tkey] == 1
+    # Repeated tentative lookup still RETRY and counts again.
+    assert tier.lookup(k1, ctx) == LookupResult.RETRY
+    assert tier._metrics.counters[tkey] == 2
+    # Publish observed: probe clears bit3 and maybe_present true -> HIT.
+    eng.present = {k1}
+    eng.contiguous_map = {k1: True}
+    st.admitted = True
+    eng.lookup_probe = lambda key: 1 if key == k1 else 0
+    assert tier.lookup(k1, ctx) == LookupResult.HIT
+    assert st.decided[k1] is True
+
+    # Probe present but bit3 clear -> normal MISS caches decision/cut/frontier.
+    ctx2 = make_req_ctx("rt2", positions={k2: 8})
+    tier.on_new_request(ctx2)
+    st2 = tier._req["rt2"]
+    eng.present = set()
+    eng.contiguous_map = {}
+    eng.lookup_probe = lambda key: 0
+    assert tier.lookup(k2, ctx2) == LookupResult.MISS
+    assert st2.decided[k2] is False
+    assert st2.cut_pos == 8
+    assert st2.frontier_key == k2
+    n_front = len(eng.frontiers)
+    assert n_front == 1
+
+    # Cached MISS later becomes tentative -> RETRY and clears stale state.
+    st2.present_batch = {k2: False}
+    eng.lookup_probe = lambda key: 8 if key == k2 else 0
+    assert tier.lookup(k2, ctx2) == LookupResult.RETRY
+    assert k2 not in st2.decided
+    assert st2.cut_pos is None
+    assert st2.present_batch is None
+    assert len(eng.frontiers) == n_front
+    assert tier.lookup(k2, ctx2) == LookupResult.RETRY
+    # Once published and probe says present -> HIT.
+    eng.present = {k2}
+    eng.contiguous_map = {k2: True}
+    st2.admitted = True
+    eng.lookup_probe = lambda key: 1 if key == k2 else 0
+    assert tier.lookup(k2, ctx2) == LookupResult.HIT
+    assert st2.decided[k2] is True
+
+    # Cached FALSE with probe present but bit3 clear -> stays MISS.
+    ctx3 = make_req_ctx("rt3", positions={k2: 8})
+    tier.on_new_request(ctx3)
+    st3 = tier._req["rt3"]
+    eng.present = set()
+    eng.contiguous_map = {}
+    st3.decided[k2] = False
+    eng.lookup_probe = lambda key: 0
+    assert tier.lookup(k2, ctx3) == LookupResult.MISS
+    assert st3.decided[k2] is False
+
+    # Old engine without lookup_probe stays on normal MISS semantics.
+    del eng.lookup_probe
+    ctx4 = make_req_ctx("rt4", positions={k2: 8})
+    tier.on_new_request(ctx4)
+    assert tier.lookup(k2, ctx4) == LookupResult.MISS
+    assert tier._req["rt4"].decided[k2] is False
+
+
 def test_submit_load_store_and_finish_jobs(monkeypatch, creds_file):
     tier, eng, _ = build_tier(monkeypatch, creds_file, extra_cfg=None)
     k1, k2 = make_key(1), make_key(2)

@@ -40,6 +40,16 @@ pub struct ObjMeta {
     pub xxh3: String,
 }
 
+/// Active claim hint propagated in a delta so peer instances can return
+/// RETRY instead of MISS while an upload is in progress (W11).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TentativeKey {
+    /// Claim key id string `{64hex}-g{group}`, same as the claim key.
+    pub key: String,
+    /// Remaining claim TTL in milliseconds (server clock).
+    pub ttl_ms: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct Delta {
     pub seq: u64,
@@ -47,6 +57,10 @@ pub struct Delta {
     pub adds: Vec<ObjMeta>,
     #[serde(default)]
     pub removes: Vec<String>,
+    /// Active tentative (claimed, not yet published) keys. Omitted when empty
+    /// so old peers/WAL JSON stay unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tentative: Vec<TentativeKey>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -305,5 +319,30 @@ mod tests {
         };
         let _ = ClaimResponse { results: vec![] };
         let _ = ReportResponse::default();
+    }
+
+    #[test]
+    fn delta_tentative_defaults_and_roundtrip() {
+        // Old JSON without the tentative field still deserializes.
+        let old: Delta = serde_json::from_str(r#"{"seq":4,"adds":[],"removes":["k"]}"#).unwrap();
+        assert_eq!(old.seq, 4);
+        assert!(old.tentative.is_empty());
+        // Empty tentative is omitted from serialized JSON.
+        let empty = serde_json::to_string(&old).unwrap();
+        assert!(!empty.contains("tentative"));
+        // Non-empty tentative round-trips.
+        let d = Delta {
+            seq: 5,
+            adds: vec![],
+            removes: vec![],
+            tentative: vec![TentativeKey {
+                key: "k".into(),
+                ttl_ms: 1500,
+            }],
+        };
+        let v = serde_json::to_value(&d).unwrap();
+        assert_eq!(v["tentative"][0]["key"], json!("k"));
+        assert_eq!(v["tentative"][0]["ttl_ms"], json!(1500));
+        assert_eq!(d.clone(), serde_json::from_value(v).unwrap());
     }
 }

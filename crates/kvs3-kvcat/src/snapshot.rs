@@ -1654,6 +1654,7 @@ mod tests {
                 seq: 100,
                 adds: vec![meta("ghost")],
                 removes: vec![],
+                tentative: vec![],
             }],
         };
         store.put_sync(
@@ -1697,6 +1698,7 @@ mod tests {
                 seq: 3,
                 adds: vec![meta("ghost")],
                 removes: vec![],
+                tentative: vec![],
             }],
         };
         store.put_sync(
@@ -1722,6 +1724,7 @@ mod tests {
                 seq: 2,
                 adds: vec![meta("ghost")],
                 removes: vec![],
+                tentative: vec![],
             }],
         };
         store.put_sync(

@@ -43,7 +43,8 @@ _WRITE_KEYS = {
 }
 _RDMA_KEYS = {
     "enabled", "put_enabled", "mode", "agent_name", "transfer_timeout_ms",
-    "release_margin_ms", "require",
+    "release_margin_ms", "require", "adaptive_fallback", "decline_threshold",
+    "fallback_cooldown_ms",
 }
 
 
@@ -226,6 +227,9 @@ class RdmaConfig:
     transfer_timeout_ms: int = 60000
     release_margin_ms: int = 5000
     require: bool = False
+    adaptive_fallback: bool = True
+    decline_threshold: int = 5
+    fallback_cooldown_ms: int = 30000
 
 
 def _parse_transport_mode(
@@ -361,6 +365,9 @@ class TierConfig:
                 "transfer_timeout_ms": self.rdma.transfer_timeout_ms,
                 "release_margin_ms": self.rdma.release_margin_ms,
                 "require": self.rdma.require,
+                "adaptive_fallback": self.rdma.adaptive_fallback,
+                "decline_threshold": self.rdma.decline_threshold,
+                "fallback_cooldown_ms": self.rdma.fallback_cooldown_ms,
             },
             "tokens_per_chunk": self.tokens_per_chunk,
             "tp_size": self.tp_size,
@@ -595,6 +602,12 @@ class TierConfig:
             release_margin_ms=_get_int(
                 rdma_raw, "release_margin_ms", 5000, 0, None, "rdma"),
             require=_get_bool(rdma_raw, "require", False, "rdma"),
+            adaptive_fallback=_get_bool(
+                rdma_raw, "adaptive_fallback", True, "rdma"),
+            decline_threshold=_get_int(
+                rdma_raw, "decline_threshold", 5, 0, None, "rdma"),
+            fallback_cooldown_ms=_get_int(
+                rdma_raw, "fallback_cooldown_ms", 30000, 0, None, "rdma"),
         )
 
         # Python-only trust/gateway compatibility settings.

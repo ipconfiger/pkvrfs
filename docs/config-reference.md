@@ -140,6 +140,9 @@
 | t_fixed_s | 0.05 | >= 0；ETA 固定开销 |
 | h2d_bytes_per_s_per_gpu | 25000000000 | >= 1；CPU→GPU 每卡带宽假设（实测大块约 15–24 GB/s） |
 | prefill_cost | 对象 / 必填 | 必须包含 a_s_per_tok >= 0 与 b_s_per_tok2 >= 0（T_rec(L,c)=a*L+b*((c+L)^2-c^2)） |
+| prefetch_window | 0 | >= 0；lookup HIT 后向引擎提交接下来的 N 个 prefix chunks 的 scratch prefetch（引擎需支持 submit_prefetch，旧引擎安全跳过）；prefetch 只预热引擎内部 scratch 缓存，不写 vLLM primary slot，命中后 GET 仍以一次拷贝写入 slot（不计 zero_copy 指标）；0 关闭 |
+
+prefetch 相关 `stats_map` 指标（Python metrics 均定义为 gauge）：`prefetch_requests`、`prefetch_hits`、`prefetch_drops`。
 
 ### 2.7 write_policy
 
@@ -169,9 +172,12 @@
 | transfer_timeout_ms | 60000 | 不确定 RDMA 的等待基准（对应 RustFS `RUSTFS_NIXL_TRANSFER_TIMEOUT_SECS`，默认 60s）；≥1；GET 用于 deferred_release，PUT uncertain 在任务内等待该窗口+余量关闭源缓冲读取后才 abort/回退 |
 | release_margin_ms | 5000 | 额外安全余量；≥0 |
 | require | false | false 时 NIXL 库/UCX 不可用会告警并回退 HTTP；true 时 Engine.start 返回错误（mode=http 时忽略） |
+| adaptive_fallback | true | bool；自适应降级开关。连续实际 RDMA 失败（decline/HTTP fallback/uncertain/本地 RDMA 头生成失败）达到 decline_threshold 后进入降级：GET/PUT 均暂时回退 HTTP 并置 `rdma_degraded`=1；fallback_cooldown_ms 后转 half-open（首个 RDMA 请求作探测，成功恢复、失败重新计时）；false 关闭 |
+| decline_threshold | 5 | >= 0；触发降级的连续 RDMA 失败次数阈值；0 关闭自适应降级 |
+| fallback_cooldown_ms | 30000 | >= 0；降级冷却毫秒数；到期后 half-open 探测。降级/回退不会缩短 uncertain GET/PUT 的安全等待窗口（仍为 transfer_timeout_ms + release_margin_ms） |
 
 环境变量覆盖：`KVS3_TRANSPORT_MODE=http|get|rdma`（或别名 `off/on/all`）优先于配置文件，便于部署时只改环境变量切换（Rust/Python 解析均支持；非法值报错）。解析优先级：环境变量 > 显式
-`rdma.mode` > `enabled/put_enabled`。`stats_map` 导出 `rdma_mode`（0=http,1=get,2=rdma）与 rdma_* 指标。
+`rdma.mode` > `enabled/put_enabled`。`stats_map` 导出 `rdma_mode`（0=http,1=get,2=rdma）、`rdma_degraded`（0/1，自适应降级状态）与 rdma_* 指标（`rdma_get_*`、`rdma_put_*`、`rdma_fallbacks`、`rdma_declines`、`rdma_uncertain`、`rdma_pending_releases`）。
 
 服务端要求：RustFS 以 `--features nixl` 构建并设置 `RUSTFS_NIXL_ENABLE=true`（见 RustFS 官方
 nixl-s3-over-rdma 文档）；客户端需有 NIXL 1.6 C API（`libnixl_capi.so` + UCX 插件，置于
@@ -252,6 +258,7 @@ CreateMultipartUpload(HTTP) → UploadPart(RDMA，空体，校验 `x-amz-rdma-re
           "ttft_budget_s": 10.0,
           "t_fixed_s": 0.05,
           "h2d_bytes_per_s_per_gpu": 25000000000,
+          "prefetch_window": 0,
           "prefill_cost": {
             "a_s_per_tok": 0.0000505,
             "b_s_per_tok2": 4.73e-10
@@ -311,6 +318,8 @@ io.threads=4；benchmark 期间另有 deadline_floor_ms=30000、deadline_cap_ms=
 | delta_resync_max_keys | 100000 | delta 合并后唯一键数上限；超限直接返回 410 TooFarBehind（引擎走二进制快照重载），避免百万级 retire 单条 delta 超过引擎 64MiB 响应上限；0 关闭 |
 | s3_max_idle_conns / s3_keepalive / s3_max_conn_age_s | 16 / true / 55 | kvcat S3 连接池空闲上限、TCP keepalive 与连接最大空闲年龄（秒） |
 | snapshot_build_interval_ms | 500 | 后台二进制快照构建的节流/防抖间隔（毫秒）；单飞行构建，缓存命中返回共享 Bytes 零拷贝 |
+| persist_interval_s | 30 | 增量 WAL 持久化间隔（秒）；0 回退默认 30；写 `kvcat-meta/{s3_bucket}/{ns}/wal-latest.zst`（base_seq 之后 deltas，zstd JSON），默认 RPO 约 30s；日志被裁剪/元数据变化/超过 200k ops 或 32MiB 时该命名空间回退全量持久化 |
+| persist_full_interval_s | 300 | 全量 state+snapshot 持久化间隔（秒）；写 `state-latest.zst` 并以空 WAL 锚定新 state seq；0 禁用周期全量（仅增量 WAL，进程关闭时仍全量落盘） |
 | gc_max_tombstones_per_tick | 2000 | 每轮 GC 最多新墓碑数（同轮合并为单条 delta）；validate 1..=1_000_000 |
 | gc_max_purges_per_tick | 2000 | 每轮 GC 最多物理清除的到期墓碑数（S3 删除在锁外分批）；validate 1..=1_000_000；失败键指数退避（5s起至300s，10次后隔离计数） |
 | gc_delete_concurrency | 4 | 每轮 GC 并发 DeleteObjects 批数（validate 1..=16；1=串行；S3 await 不持 namespaces 锁） |
@@ -328,6 +337,8 @@ io.threads=4；benchmark 期间另有 deadline_floor_ms=30000、deadline_cap_ms=
 
 校验：s3_endpoint/s3_bucket/kvcat_meta_bucket 非空；hw/lw/ew 在 [0,1] 且 lw <= hw <= ew；link_bytes_per_s > 0；非 insecure 时 auth_token/auth_token_file 必配，admin_token/admin_token_file 同样必配且不能回退复用数据 token（建议生成两个不同的 0600 文件，生成前 `umask 077`）。token 文件必须是普通文件、权限恰好 0600、内容非空。
 session_token 通过环境变量 AWS_SESSION_TOKEN 传入（TOML 中无此字段）；access_key/secret_key 建议通过 AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY 环境变量提供。
+
+持久化加载语义：kvcat 启动时先加载 `state-latest.zst`（兼容旧布局），再读取 `wal-latest.zst` 并校验 replay：要求 WAL `base_seq` 等于 base state seq、`base_state_id` 匹配（旧 WAL 为 0 时不校验）、delta seq 严格连续。WAL 解压/解析/GET 失败或校验不通过时只打印 warning 并忽略 WAL，仅使用 base state（随后仍通过 LIST kv/ 对账收编有效对象）；关闭流程始终执行全量持久化。
 
 kvcat HTTP 接口（实现参考 crates/kvs3-kvcat/src/api.rs；healthz/metrics 无需鉴权，其余需 Bearer）：
 
@@ -355,6 +366,7 @@ kvcat HTTP 接口（实现参考 crates/kvs3-kvcat/src/api.rs；healthz/metrics 
 | Tier-1 测试 env（tests/env/tier1.sh） | KVS3_MOCKS3、KVS3_KVCAT、KVS3_MOCKS3_LISTEN、KVS3_KVCAT_LISTEN |
 | Tier-2 测试 env（tests/env/tier2.sh） | KVS3_TIER2_ENDPOINT、KVS3_TIER2_BUCKET、KVS3_TIER2_CREDS_FILE、KVS3_TIER2_CATALOG_URL、KVS3_LOCKLESS_BUCKETS |
 | SSH 中继 env（测试环境 relay_client.py） | KVS3_RELAY_SSH、KVS3_RELAY_LISTEN、KVS3_RELAY_DEST_HOST、KVS3_RELAY_DEST_PORT |
+| KVS3_OFF_THREAD_POLLING | `1` / `true` / `on`（大小写不敏感）时开启 `RustFSKVTier.tolerates_off_thread_polling`（默认关闭）；用于实测/启用 vLLM off-thread polling，其它值视为关闭 |
 
 凭据安全要求：
 

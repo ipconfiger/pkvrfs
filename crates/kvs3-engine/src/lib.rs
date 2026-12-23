@@ -1326,7 +1326,7 @@ impl EngineInner {
                 ctrl.mac_key.is_some(),
             )
         };
-        let (absent, filter_keys, adds, removes, own_writes, cooldown) = {
+        let (absent, filter_keys, adds, removes, own_writes, cooldown, tentative) = {
             let p = self.presence.read().unwrap();
             (
                 p.absent_count(now_ms) as f64,
@@ -1335,6 +1335,7 @@ impl EngineInner {
                 p.remove_count() as f64,
                 p.own_write_count() as f64,
                 p.cooldown_count() as f64,
+                p.tentative_count() as f64,
             )
         };
         let breaker_state = {
@@ -1516,6 +1517,7 @@ impl EngineInner {
         map.insert("presence_removes_len".into(), removes);
         map.insert("own_writes_keys".into(), own_writes);
         map.insert("key_cooldown".into(), cooldown);
+        map.insert("presence_tentative_len".into(), tentative);
         map.insert(
             "numa_bind_failures".into(),
             numa::NUMA_BIND_FAILURES.load(Ordering::Relaxed) as f64,
@@ -2381,6 +2383,22 @@ async fn maybe_compact_presence(
     }
 }
 
+/// Apply one delta response to local presence: adds/removes first, then
+/// replace the tentative claim hint set from `d.tentative` (old kvcat omits
+/// it -> empty -> hints cleared).
+fn apply_delta_to_presence(p: &mut Presence, d: &Delta, now_ms: u64) {
+    for a in &d.adds {
+        p.apply_add(&a.key, d.seq);
+    }
+    for r in &d.removes {
+        p.apply_remove(r, d.seq);
+    }
+    p.set_tentative_kids(
+        d.tentative.iter().map(|t| (t.key.as_str(), t.ttl_ms)),
+        now_ms,
+    );
+}
+
 async fn delta_loop(inner: Arc<EngineInner>) {
     let mut interval = tokio::time::interval(Duration::from_millis(DELTA_POLL_MS));
     interval.tick().await;
@@ -2406,13 +2424,9 @@ async fn delta_loop(inner: Arc<EngineInner>) {
                     continue;
                 }
                 {
+                    let now_ms = mono_now_ms();
                     let mut p = inner.presence.write().unwrap();
-                    for a in &d.adds {
-                        p.apply_add(&a.key, d.seq);
-                    }
-                    for r in &d.removes {
-                        p.apply_remove(r, d.seq);
-                    }
+                    apply_delta_to_presence(&mut p, &d, now_ms);
                 }
                 let mut ctrl = inner.control.lock().unwrap();
                 ctrl.seq = d.seq;
@@ -3660,7 +3674,8 @@ impl Engine {
     }
 
     /// Single-key lookup probe returning bit flags:
-    /// bit0 = maybe_present, bit1 = is_absent, bit2 = in_cooldown.
+    /// bit0 = maybe_present, bit1 = is_absent, bit2 = in_cooldown,
+    /// bit3 = tentative claim (present/absent/cooldown take priority).
     /// Uses a stack key id and one presence read lock (zero allocations).
     fn lookup_probe(&self, key: &[u8]) -> u32 {
         let now = mono_now_ms();
@@ -3674,6 +3689,9 @@ impl Engine {
         }
         if p.in_cooldown_raw(key, now) {
             flags |= 4;
+        }
+        if p.is_tentative_raw(key, now) {
+            flags |= 8;
         }
         flags
     }
@@ -4944,6 +4962,7 @@ mod tests {
             "write_budget_enforced",
             "presence_adds_len",
             "presence_removes_len",
+            "presence_tentative_len",
             "dropped_publishes_stale_ns",
             "dropped_publishes_queue_full",
         ] {
@@ -5780,6 +5799,66 @@ mod tests {
         inner.presence.write().unwrap().clear_cooldown(&kid);
         assert!(!inner.presence.read().unwrap().has_cooldown(&kid));
         assert_eq!(engine.lookup_probe(&k) & 4, 0);
+    }
+
+    #[test]
+    fn lookup_probe_tentative_flag_and_delta_apply() {
+        let engine = make_engine();
+        let inner = engine.inner.clone();
+        let k = offload_key(13);
+        let kid = key_id_string(&k).unwrap();
+        assert_eq!(engine.lookup_probe(&k) & 8, 0);
+        let now = mono_now_ms();
+        inner
+            .presence
+            .write()
+            .unwrap()
+            .set_tentative_kids([(kid.as_str(), 5000)], now);
+        let flags = engine.lookup_probe(&k);
+        assert_ne!(flags & 8, 0);
+        assert_eq!(flags & 1, 0);
+        assert_eq!(inner.stats_map().get("presence_tentative_len"), Some(&1.0));
+        // Published/add key takes priority over stale tentative.
+        inner.presence.write().unwrap().apply_add(&kid, 1);
+        let flags = engine.lookup_probe(&k);
+        assert_eq!(flags & 8, 0);
+        assert_eq!(flags & 1, 1);
+
+        // Delta apply: adds/removes plus tentative replacement; an old kvcat
+        // delta without tentative clears prior hints.
+        let mut p = Presence::new();
+        let k2 = offload_key(14);
+        let kid2 = key_id_string(&k2).unwrap();
+        let meta = ObjMeta {
+            key: kid.clone(),
+            len: 1,
+            pos: 0,
+            parent: "-".into(),
+            class: "auto".into(),
+            xxh3: String::new(),
+        };
+        let d = Delta {
+            seq: 2,
+            adds: vec![meta],
+            removes: vec!["gone".into()],
+            tentative: vec![TentativeKey {
+                key: kid2.clone(),
+                ttl_ms: 5000,
+            }],
+        };
+        apply_delta_to_presence(&mut p, &d, 100);
+        assert!(p.maybe_present(&kid, 100));
+        assert!(!p.maybe_present("gone", 100));
+        assert!(p.is_tentative(&kid2, 100));
+        assert_eq!(p.tentative_count(), 1);
+        let old = Delta {
+            seq: 3,
+            adds: vec![],
+            removes: vec![],
+            tentative: vec![],
+        };
+        apply_delta_to_presence(&mut p, &old, 200);
+        assert_eq!(p.tentative_count(), 0);
     }
 
     #[tokio::test]

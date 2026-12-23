@@ -23,6 +23,10 @@ pub const FRONTIER_TTL_MS: u64 = 6 * 3600 * 1000;
 pub const GC_RETRY_BASE_MS: u64 = 5_000;
 pub const GC_RETRY_MAX_MS: u64 = 300_000;
 pub const GC_RETRY_MAX_FAILURES: u32 = 10;
+/// Soft upper bound on tentative hints carried by one delta response when the
+/// configured delta resync limit is unlimited; larger claim sets truncate
+/// deterministically after sorting by key.
+pub const TENTATIVE_MAX_KEYS: usize = 100_000;
 
 /// Deterministic exponential backoff delay for the nth failed delete.
 pub fn gc_retry_delay_ms(failures: u32) -> u64 {
@@ -320,7 +324,12 @@ impl NsState {
         self.seq += 1;
         let seq = self.seq;
         let added = adds.len() as u64;
-        self.log.push_back(Delta { seq, adds, removes });
+        self.log.push_back(Delta {
+            seq,
+            adds,
+            removes,
+            tentative: Vec::new(),
+        });
         let cap = self.log_capacity.max(1);
         while self.log.len() > cap {
             self.log.pop_front();
@@ -1506,10 +1515,33 @@ impl KvcatState {
                 None => removes.push(k.clone()),
             }
         }
+        // W11: advertise active claims (not published/removed) as tentative
+        // hints on every delta poll, including since == seq. Old kvcat/engine
+        // peers ignore the unknown field or see an empty list.
+        let now_ms = real_now_ms();
+        let tent_limit = if max_keys > 0 {
+            max_keys.min(TENTATIVE_MAX_KEYS)
+        } else {
+            TENTATIVE_MAX_KEYS
+        };
+        let mut tentative: Vec<TentativeKey> = st
+            .claims
+            .iter()
+            .filter(|(k, c)| c.exp_ms > now_ms && !final_state.contains_key(*k))
+            .map(|(k, c)| TentativeKey {
+                key: k.clone(),
+                ttl_ms: c.exp_ms - now_ms,
+            })
+            .collect();
+        tentative.sort_by(|a, b| a.key.cmp(&b.key));
+        if tentative.len() > tent_limit {
+            tentative.truncate(tent_limit);
+        }
         Ok(Delta {
             seq: st.seq,
             adds,
             removes,
+            tentative,
         })
     }
 
@@ -2238,6 +2270,88 @@ mod tests {
         let ns = map.get("n").unwrap();
         assert_eq!(ns.child_count.get("k1").copied(), Some(1));
         assert_eq!(ns.objs["k4"].parent, "-");
+    }
+
+    #[test]
+    fn delta_tentative_claim_lifecycle_and_bounds() {
+        let s = state();
+        let now = real_now_ms();
+        let keys = vec!["k2".to_string(), "k1".to_string()];
+        assert_eq!(
+            s.claim("n", "i", 60, &keys, now),
+            vec!["granted".to_string(), "granted".to_string()]
+        );
+        let seq0 = s.namespaces.read().unwrap().get("n").unwrap().seq;
+        // since == seq still returns active tentative hints, sorted by key.
+        let d = s.delta("n", seq0).unwrap();
+        assert_eq!(d.seq, seq0);
+        assert!(d.adds.is_empty() && d.removes.is_empty());
+        assert_eq!(
+            d.tentative
+                .iter()
+                .map(|t| t.key.as_str())
+                .collect::<Vec<_>>(),
+            vec!["k1", "k2"]
+        );
+        assert!(d
+            .tentative
+            .iter()
+            .all(|t| t.ttl_ms > 0 && t.ttl_ms <= 60_000));
+        // Polling does not advance seq.
+        assert_eq!(s.namespaces.read().unwrap().get("n").unwrap().seq, seq0);
+        // Legacy JSON without tentative still deserializes.
+        let old: Delta = serde_json::from_str(r#"{"seq":1,"adds":[],"removes":[]}"#).unwrap();
+        assert!(old.tentative.is_empty());
+
+        // Publishing k1 removes its tentative hint and emits the add.
+        assert_eq!(s.publish("n", "i", &[meta("k1", "-")], now), (1, 0));
+        let d2 = s.delta("n", seq0).unwrap();
+        assert_eq!(d2.adds.len(), 1);
+        assert_eq!(d2.adds[0].key, "k1");
+        assert_eq!(
+            d2.tentative
+                .iter()
+                .map(|t| t.key.as_str())
+                .collect::<Vec<_>>(),
+            vec!["k2"]
+        );
+
+        // Releasing the claim removes the tentative hint.
+        assert_eq!(s.release_claims("n", "i", &["k2".into()]), 1);
+        let d3 = s.delta("n", d2.seq).unwrap();
+        assert!(d3.tentative.is_empty());
+        assert!(d3.adds.is_empty() && d3.removes.is_empty());
+
+        // Expired claims are not advertised.
+        let past = real_now_ms().saturating_sub(120_000);
+        assert_eq!(
+            s.claim("n", "i", 60, &["k3".into()], past),
+            vec!["granted".to_string()]
+        );
+        assert!(s.delta("n", d3.seq).unwrap().tentative.is_empty());
+
+        // Tentative hints share delta_resync_max_keys as a deterministic bound.
+        let s2 = state_with_delta_limit(2);
+        let ks = vec!["c".to_string(), "a".to_string(), "b".to_string()];
+        assert_eq!(s2.claim("n", "i", 60, &ks, real_now_ms()).len(), 3);
+        let d5 = s2.delta("n", 0).unwrap();
+        assert_eq!(
+            d5.tentative
+                .iter()
+                .map(|t| t.key.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "b"]
+        );
+        // No log entries -> tentative-only delta is not a 410.
+        let s3 = state_with_delta_limit(1);
+        assert_eq!(
+            s3.claim("n", "i", 60, &["z".into(), "y".into()], real_now_ms())
+                .len(),
+            2
+        );
+        let d6 = s3.delta("n", 0).unwrap();
+        assert_eq!(d6.tentative.len(), 1);
+        assert_eq!(d6.tentative[0].key, "y");
     }
 
     #[test]
