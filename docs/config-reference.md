@@ -121,9 +121,9 @@
 | segment_max_bytes | 268435456 | >= 0；单个 segment 对象最大字节数（默认 256 MiB；0 由引擎规范化为 256 MiB） |
 | segment_gap_max_rows | 4 | >= 0；ranged GET 允许跨过的空洞行数上限；0 表示仅相邻连续行合并为一个 range |
 
-Segment 打包（默认关闭）：开启条件为 `segment_max_chunks >= 2` 且 `rdma.resolved_mode == http`。PUT 将连续（按原顺序）的最多 `segment_max_chunks` 行且总字节 <= `segment_max_bytes` 打包为一个对象，单行组仍走 legacy 逐 key PUT；segment 对象 key 形如 `seg/{ns}/{h0h1}/{h2h3}/{ms}-{inst16}-{job_id}-{n}.seg`，请求头携带 `kv-seg/kv-ns/kv-writer/kv-row/kv-chunks/kv-durability`，逐行发布 `ObjMeta{seg, seg_off, mac, xxh3, durability}`；segment PUT 非 200/超时/错误时回退逐 key legacy PUT（不重复写成功对象；响应丢失可能留下孤儿 seg，由 kvcat reconcile 在创建时间 >1h 后清理）。GET 在调度前批量调用 kvcat `POST /v1/ns/{ns}/segmap`；命中 Present 且 `seg` 非空的 chunk 按 `seg` 分组、按 `seg_off` 升序合并为 span（空洞 <= `segment_gap_max_rows` 且整除 `row_bytes` 才合并），每个 span 发一个 HTTP `Range: bytes=start-end` 请求；仅接受 206 或 200（服务器忽略 Range 时从 0 流式跳过，计入 `get_seg_range_ignored`，会读取整段对象，带宽放大）；数据按行流式写入目标 slot，无整段用户态 buffer，逐行校验 `xxh3` 与 MAC，`zero_copy_*` 按行计数；segment 路径纯 HTTP，不使用 RDMA。kvcat segmap 不可用/超时会使整个 GET job 返回 `FAIL_TRANSIENT`（`get_seg_map_fail`），不会回退 legacy。GC 按 segment key refcount 管理对象（多个 chunk 共享同一 seg 对象），孤儿 seg 在 reconcile 中按创建时间超过 1 小时清理。混跑注意：kvcat 必须先升级提供 segmap；所有读写引擎都升级后再启用 segment，旧引擎读 segment 数据会按 legacy key 查到 404 并可能误标 absent，旧 kvcat 无 segmap 路由会让新引擎 GET 整 job FAIL_TRANSIENT；滚动升级期间保持 `segment_max_chunks=0`。
+Segment 打包（默认关闭）：开启条件为 `segment_max_chunks >= 2` 且 `rdma.resolved_mode == http`。PUT 将同一 durability 类内连续（按原顺序）的最多 `segment_max_chunks` 行且总字节 <= `segment_max_bytes` 打包为一个对象，durability 变化处强制断开分组，单行组仍走 legacy 逐 key PUT；segment 对象 key 形如 `seg/{ns}/{h0h1}/{h2h3}/{ms}-{inst16}-{job_id}-{n}.seg`，bucket/请求头 `kv-seg/kv-ns/kv-writer/kv-row/kv-chunks/kv-durability` 使用组内解析后的 durability，逐行发布 `ObjMeta{seg, seg_off, mac, xxh3, durability}`；导致回退的 segment PUT 非 200/超时/错误先 best-effort 删除本次 segment key，再回退逐 key legacy PUT（不重复写成功对象；删除失败、迟到写入或作业取消路径仍可能留下孤儿 seg，由 kvcat reconcile 在创建时间 >1h 后清理）；回退废弃 segment 的 total bytes 计入 `put_orphan_bytes`。GET 在调度前批量调用 kvcat `POST /v1/ns/{ns}/segmap`；命中 Present 且 `seg` 非空的 chunk 按 `seg` 分组、按 `seg_off` 升序合并为 span（空洞 <= `segment_gap_max_rows` 且整除 `row_bytes` 才合并），每个 span 发一个 HTTP `Range: bytes=start-end` 请求；仅接受 206 或 200（服务器忽略 Range 时从 0 流式跳过，计入 `get_seg_range_ignored`，会读取整段对象，带宽放大）；数据按行流式写入目标 slot，无整段用户态 buffer，逐行校验 `xxh3` 与 MAC，`zero_copy_*` 按行计数；segment 路径纯 HTTP，不使用 RDMA。kvcat segmap 不可用/超时会使整个 GET job 返回 `FAIL_TRANSIENT`（`get_seg_map_fail`），不会回退 legacy。GC 按 segment key refcount 管理对象（多个 chunk 共享同一 seg 对象），孤儿 seg 在 reconcile 中按创建时间超过 1 小时清理。混跑注意：kvcat 必须先升级提供 segmap；所有读写引擎都升级后再启用 segment，旧引擎读 segment 数据会按 legacy key 查到 404 并可能误标 absent，旧 kvcat 无 segmap 路由会让新引擎 GET 整 job FAIL_TRANSIENT；滚动升级期间保持 `segment_max_chunks=0`。
 
-Segment 相关 `stats_map` 指标（Python metrics 均定义为 gauge）：`put_seg_objects`、`put_seg_chunks`、`put_seg_fallbacks`、`get_seg_requests`、`get_seg_chunks`、`get_seg_range_ignored`、`get_seg_map_fail`。
+Segment 相关 `stats_map` 指标（Python metrics 均定义为 gauge）：`put_seg_objects`、`put_seg_chunks`、`put_seg_fallbacks`、`put_attempts`、`put_attempt_bytes`、`put_orphan_bytes`、`put_physical_wa`、`get_seg_requests`、`get_seg_chunks`、`get_seg_range_ignored`、`get_seg_map_fail`。
 
 ### 2.5 breaker
 
@@ -166,10 +166,13 @@ prefetch 相关 `stats_map` 指标（Python metrics 均定义为 gauge）：`pre
 | allow_unclaimed_writes | false | claim 不可用/超时是否允许本地判重后写入；默认 false（避免 lockless 并发写） |
 | enforce_write_budget | true | bool；true 时 PUT 准入按 static_rate_bytes_s/write_burst_bytes 写令牌桶扣减，余额不足按 R2-37 FAIL_SKIPPED；成功写入字节计入消耗，其余在作业结束/取消时退款；false 为回滚开关（仍受 write_enabled/breaker 约束） |
 | claim_mode | sync | sync 或 advisory；sync 保持原行为；advisory 下 claim 与上传并行（claim 不串行阻塞上传启动），claim 失败/超时且 allow_unclaimed_writes=false 时中止作业并按 R2-08 best-effort release 已授权键；内容寻址幂等使 claim 成为协调优化而非写前闸门 |
-| durability | durable | durable 或 temp；PUT 请求头/对象元数据携带 `kv-durability`，temp 对象写入 temp_bucket（若配置）并走短 TTL/短 grace；默认 durable 保持现状 |
-| temp_bucket | null | 可选独立 temp 桶（空串/空白归一为 null）；仅在 durability=temp 时用于 PUT；GET 在主桶 404 NoSuchKey 时回退该桶；未配置时 temp 对象仍写主桶（仅 TTL/grace 生效）。temp 桶的单副本/无 file-sync/短生命周期由运维在 RustFS bucket 策略配置，KVS3 只负责标记、路由、TTL/grace、GC/对账 |
+| durability | durable | durable 或 temp；无 `durability_by_class` 命中（或 class 为空/未知）时的 fallback；PUT 请求头/对象元数据携带 `kv-durability`，temp 对象写入 temp_bucket（若配置）并走短 TTL/短 grace；显式 JSON 设置可覆盖 fallback |
+| durability_by_class | `{"auto":"temp","session":"temp","shared":"durable"}` | 可选对象（缺失用默认映射，显式 `{}` 关闭 class 路由）；key 仅允许 `auto`/`session`/`shared`，value 仅允许 `durable`/`temp`，未知 key/value 或非字符串校验失败；按 `PutJob.meta[i].class` 为每个 key 解析 durability，未命中/空 class 回退 `durability`；HTTP/RDMA PUT 的请求头、ObjMeta.durability、bucket 选择及 segment 分组（durability 变化处断开）均按解析结果 |
+| temp_bucket | null | 可选独立 temp 桶（空串/空白归一为 null）；durability 解析为 temp 时用于 PUT；GET 在主桶 404 NoSuchKey 时回退该桶；未配置时 temp 对象仍写主桶（仅 TTL/grace 生效）。temp 桶的单副本/无 file-sync/短生命周期由运维在 RustFS bucket 策略配置，KVS3 只负责标记、路由、TTL/grace、GC/对账 |
 
-写预算、Durability 与 Presence 相关 `stats_map` 指标（Python metrics 均定义为 gauge）：`write_budget_denied`、`write_budget_refunded_bytes`、`write_budget_enforced`、`write_durability_temp`（durability=temp 时为 1）、`presence_adds_len`、`presence_removes_len`、`dropped_publishes`、`dropped_publishes_stale_ns`、`dropped_publishes_queue_full`。
+写预算、Durability 与 Presence 相关 `stats_map` 指标（Python metrics 均定义为 gauge）：`write_budget_denied`、`write_budget_refunded_bytes`、`write_budget_enforced`、`write_durability_temp`（`durability=temp` 或 `durability_by_class` 存在任意 temp 映射时为 1；默认映射含 temp 故默认=1）、`put_temp_objects`（成功 PUT 且解析为 temp 的 key/对象数；segment 按成功 key 数计）、`put_durable_objects`（成功 PUT 且解析为 durable 的 key/对象数；segment 按成功 key 数计）、`put_attempts`、`put_attempt_bytes`、`put_orphan_bytes`、`put_physical_wa`、`presence_adds_len`、`presence_removes_len`、`dropped_publishes`、`dropped_publishes_stale_ns`、`dropped_publishes_queue_full`。
+
+写放大/孤儿口径：`put_attempts`/`put_attempt_bytes` 统计实际发起的 PUT 数据尝试：HTTP PUT 每次调用（含 401/403 凭据刷新重试与 503 重试）计 1 次、`body.len()` 字节；segment PUT 每次调用（含同样重试）计 1 次、segment `total_bytes` 字节；RDMA PUT 在 CreateMultipartUpload 成功并实际尝试 UploadPart 时计 1 次、`row_bytes` 字节（Create 失败未上传不计；UploadPart decline/uncertain 后回退 HTTP 会再计 HTTP 尝试）。`bytes_put` 仍只计成功 PUT 的逻辑字节；`put_physical_wa` = `put_attempt_bytes / max(bytes_put, 1)`，`bytes_put==0` 时为 0（不含 kvcat/reconcile 写量）。`put_orphan_bytes` 统计已上传/尝试但未发布或废弃的逻辑字节：segment PUT 失败最终回退时本次 segment `total_bytes`；advisory claim 失败/超时且 `allow_unclaimed_writes=false`，或 claim 成功后因 Exists/Busy/Tombstoned/Unknown/None 被丢弃的上传成功 ObjMeta `len`；publish 因队列满或 stale ns 被丢弃的 ObjMeta `len`（包括 `enqueue_publishes`、`flush_pending_publishes`、`select_publish_batch`、put.rs stale ns 丢弃）。普通 HTTP fallback 逐 key 成功不计孤儿；单次 HTTP 失败未成功也不计孤儿。
 
 ### 2.8 rdma（可选 NIXL RDMA；部署切换）
 | 字段 | 默认 | 约束/说明 |
@@ -285,6 +288,11 @@ CreateMultipartUpload(HTTP) → UploadPart(RDMA，空体，校验 `x-amz-rdma-re
           "enforce_write_budget": true,
           "claim_mode": "sync",
           "durability": "durable",
+          "durability_by_class": {
+            "auto": "temp",
+            "session": "temp",
+            "shared": "durable"
+          },
           "temp_bucket": null
         }
       }
@@ -340,7 +348,7 @@ io.threads=4；benchmark 期间另有 deadline_floor_ms=30000、deadline_cap_ms=
 | gc_delete_batch_keys | 500 | 每个 DeleteObjects 请求的 key 数（validate 100..=1000）；与并发默认 4 配合默认 2000/tick 为 4 路并发 |
 | trash_grace_s / ns_reclaim_idle_s | 300 / 3600 | purge 后 trash 回收滞后的保守窗口（秒）与空闲命名空间回收阈值（秒） |
 
-Temp durability 说明：engine 在 PUT 时按 `write_policy.durability=temp` 路由到 `write_policy.temp_bucket`（若配置且不同于主桶），写 `kv-durability: temp` 头并在 publish ObjMeta 携带 `durability="temp"`；默认 durable 仍写主桶。GET 先查主桶，仅当返回 404 `NoSuchKey` 且配置了 temp_bucket（且不同于主桶）时再用同一 GetSpec/RDMA headers 查询 temp 桶；`NoSuchBucket`/`AccessDenied`/5xx/timeout 不回退。kvcat 对 Temp 对象按 `temp_ttl_s` 墓碑化、按 `temp_grace_s` 宽限后从对象所属桶（temp→temp_bucket，否则 s3_bucket）删除；verify 与 reconcile 同样按 durability 选桶（reconcile 同时 LIST 主桶与 temp 桶，temp 桶孤儿只入账不删除）。**运维需在 RustFS 为 temp_bucket 配置单副本（EC 1/x）、关闭 file-sync/同步复制并使用短生命周期策略**；KVS3 负责标记、路由、TTL/grace、GC 与对账/verify，不负责改变服务端存储策略。不配置 `temp_bucket` 时 temp 对象仍在主桶，仅 TTL/grace 与标记生效。回滚：`durability` 改回 `durable` 并将 `temp_bucket` 置空/null。
+Temp durability 说明：engine 在 PUT 时先按 `write_policy.durability_by_class[PutJob.meta[i].class]` 解析每个 key 的 durability（未命中/空 class 回退 `write_policy.durability`；默认映射 `auto/session→temp`、`shared→durable`），解析为 temp 时路由到 `write_policy.temp_bucket`（若配置且不同于主桶），写 `kv-durability: temp` 头并在 publish ObjMeta 携带 `durability="temp"`；durable 仍写主桶。GET 先查主桶，仅当返回 404 `NoSuchKey` 且配置了 temp_bucket（且不同于主桶）时再用同一 GetSpec/RDMA headers 查询 temp 桶；`NoSuchBucket`/`AccessDenied`/5xx/timeout 不回退。kvcat 对 Temp 对象按 `temp_ttl_s` 墓碑化、按 `temp_grace_s` 宽限后从对象所属桶（temp→temp_bucket，否则 s3_bucket）删除；verify 与 reconcile 同样按 durability 选桶（reconcile 同时 LIST 主桶与 temp 桶，temp 桶孤儿只入账不删除）。**运维需在 RustFS 为 temp_bucket 配置单副本（EC 1/x）、关闭 file-sync/同步复制并使用短生命周期策略**；KVS3 负责标记、路由、TTL/grace、GC 与对账/verify，不负责改变服务端存储策略。不配置 `temp_bucket` 时 temp 对象仍在主桶，仅 TTL/grace 与标记生效。回滚：`durability_by_class` 置 `{}`、`durability` 改回 `durable` 并将 `temp_bucket` 置空/null。
 | bucket_quota_bytes | null | 可选；用于容量/水位估算的桶配额（字节） |
 | region | us-east-1 | SigV4 region |
 | access_key | null | 可选；缺省读取环境变量 AWS_ACCESS_KEY_ID |

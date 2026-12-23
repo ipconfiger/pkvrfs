@@ -41,8 +41,11 @@ _WRITE_KEYS = {
     "session_decode_blocks", "prefix_closed", "static_rate_bytes_s",
     "max_pending_bytes", "allow_unclaimed_writes",
     "enforce_write_budget", "claim_mode",
-    "durability", "temp_bucket",
+    "durability", "durability_by_class", "temp_bucket",
 }
+_DURABILITY_CLASSES = ("auto", "session", "shared")
+_DURABILITY_VALUES = ("durable", "temp")
+_DEFAULT_DURABILITY_BY_CLASS = {"auto": "temp", "session": "temp", "shared": "durable"}
 _RDMA_KEYS = {
     "enabled", "put_enabled", "mode", "agent_name", "transfer_timeout_ms",
     "release_margin_ms", "require", "adaptive_fallback", "decline_threshold",
@@ -222,6 +225,9 @@ class WritePolicyConfig:
     enforce_write_budget: bool = True
     claim_mode: str = "sync"
     durability: str = "durable"
+    durability_by_class: dict[str, str] = field(
+        default_factory=lambda: dict(_DEFAULT_DURABILITY_BY_CLASS)
+    )
     temp_bucket: Optional[str] = None
 
 
@@ -366,6 +372,7 @@ class TierConfig:
                 "enforce_write_budget": self.write_policy.enforce_write_budget,
                 "claim_mode": self.write_policy.claim_mode,
                 "durability": self.write_policy.durability,
+                "durability_by_class": dict(self.write_policy.durability_by_class),
                 "temp_bucket": self.write_policy.temp_bucket,
             },
             "mac_key_file": self.mac_key_file,
@@ -566,6 +573,31 @@ class TierConfig:
         durability = wp_raw.get("durability", "durable")
         if not isinstance(durability, str) or durability not in ("durable", "temp"):
             _fail("write_policy.durability", "must be durable or temp", durability)
+        if "durability_by_class" in wp_raw:
+            raw_map = wp_raw["durability_by_class"]
+            if not isinstance(raw_map, dict):
+                _fail(
+                    "write_policy.durability_by_class",
+                    "must be an object mapping class to durability",
+                    raw_map,
+                )
+            durability_by_class: dict[str, str] = {}
+            for cls, dur in raw_map.items():
+                if not isinstance(cls, str) or cls not in _DURABILITY_CLASSES:
+                    _fail(
+                        "write_policy.durability_by_class",
+                        "keys must be auto, session or shared",
+                        cls,
+                    )
+                if not isinstance(dur, str) or dur not in _DURABILITY_VALUES:
+                    _fail(
+                        f"write_policy.durability_by_class.{cls}",
+                        "must be durable or temp",
+                        dur,
+                    )
+                durability_by_class[cls] = dur
+        else:
+            durability_by_class = dict(_DEFAULT_DURABILITY_BY_CLASS)
         temp_bucket = wp_raw.get("temp_bucket", None)
         if temp_bucket is not None:
             if not isinstance(temp_bucket, str) or not temp_bucket.strip():
@@ -587,6 +619,7 @@ class TierConfig:
             enforce_write_budget=_get_bool(wp_raw, "enforce_write_budget", True, "write_policy"),
             claim_mode=claim_mode,
             durability=durability,
+            durability_by_class=durability_by_class,
             temp_bucket=temp_bucket,
         )
 

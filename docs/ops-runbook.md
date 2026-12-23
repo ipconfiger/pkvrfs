@@ -101,18 +101,23 @@ Four-level switches: request-level, instance-level (read_enabled/write_enabled o
   `fallback_cooldown_ms`, or disable with `adaptive_fallback=false`; for immediate rollback set
   `KVS3_TRANSPORT_MODE=http` and restart. The safety wait for uncertain GET/PUT outcomes still
   uses the full `transfer_timeout_ms + release_margin_ms` and is not shortened by fallback.
-- Temp durability / disposable KV: `write_policy.durability=temp` routes PUTs to
-  `write_policy.temp_bucket` when configured (otherwise main bucket), adds `kv-durability`
-  metadata and `write_durability_temp=1`; GET falls back to temp_bucket only on 404
-  `NoSuchKey` (never on NoSuchBucket/AccessDenied/5xx/timeout). kvcat expires Temp objects
+- Temp durability / disposable KV: durability is resolved per key from
+  `write_policy.durability_by_class` (default `auto/session→temp`, `shared→durable`; unknown or
+  empty class falls back to `write_policy.durability`). Temp keys route PUTs to
+  `write_policy.temp_bucket` when configured (otherwise main bucket), add `kv-durability`
+  metadata and make `write_durability_temp=1` whenever `durability=temp` or any class maps to
+  temp (default map => 1); watch `put_temp_objects`/`put_durable_objects` for per-class success
+  counts. GET falls back to temp_bucket only on 404 `NoSuchKey` (never on
+  NoSuchBucket/AccessDenied/5xx/timeout). kvcat expires Temp objects
   after `temp_ttl_s` (default 300s, 0=off), purges Temp tombstones after `temp_grace_s`
   (default 5s) from the object's physical bucket, and verify/reconcile use both buckets
   (`reconcile` never deletes temp-bucket orphans). **Operational prerequisite:** create the
   temp bucket in RustFS with single-replica/no-EC, no file-sync/replication and a short
   lifecycle; KVS3 does not change server-side storage policy. If temp_bucket is misconfigured
-  or lacks that policy, disable immediately by setting `durability=durable` and `temp_bucket=null`
-  and redeploy (existing Temp objects still age out via TTL/GC; reconcile/verify continue to
-  select buckets by stored durability). Note: after a kvcat restart/WAL replay, an object's
+  or lacks that policy, disable immediately by setting `durability_by_class={}`,
+  `durability=durable`, `temp_bucket=null` and redeploy (explicit `{}` disables class routing;
+  existing Temp objects still age out via TTL/GC; reconcile/verify continue to select buckets by
+  stored durability). Note: after a kvcat restart/WAL replay, an object's
   `t_store` may be reset to load time by WAL replay semantics, so temp TTL may effectively start
   at restart for WAL-replayed entries; monitor `kvs3_kvcat_gc_due_backlog`/`gc_purged_total`.
 - Segment packing (W10): default off (`io.segment_max_chunks=0` or 1; enabled at >=2 and
@@ -128,9 +133,16 @@ Four-level switches: request-level, instance-level (read_enabled/write_enabled o
   jobs returning `FAIL_TRANSIENT` with no S3 request — restore kvcat (segmap route) or disable
   segment. `get_seg_range_ignored` counts 200 responses from a server/proxy ignoring Range:
   reads still succeed but each span transfers the whole segment object (bandwidth amplification),
-  so fix Range support or disable segment. Segment PUT timeout/500 or advisory-discarded publishes
-  can leave orphan `seg/...` objects; kvcat reconcile deletes orphan segments older than 1 hour,
-  so orphan count may stay elevated until then (monitor kvcat reconcile/logs). **Rollback:**
+  so fix Range support or disable segment. Segment PUT timeout/500 now records the abandoned
+  segment total bytes in `put_orphan_bytes`, best-effort deletes the unique segment key before
+  per-key fallback (1s timeout), and advisory-discarded segments are deleted only when no
+  retained key shares them; delete failure/late writes or publish-side drops can still leave
+  orphan `seg/...` objects for kvcat reconcile (older than 1 hour). Watch `put_attempts` /
+  `put_attempt_bytes` / `put_orphan_bytes` / `put_physical_wa` alongside `bytes_put`: physical WA
+  = `put_attempt_bytes / max(bytes_put,1)` (0 if no successful bytes), covering HTTP retries,
+  RDMA->HTTP fallback, and segment fallback duplicate writes; high WA with low `bytes_put` often
+  means retries or failed uploads, while rising `put_orphan_bytes` means abandoned segments,
+  advisory-discarded uploads, or publish queue-full/stale-ns drops. **Rollback:**
   set `io.segment_max_chunks=0` and restart engines (no data migration; legacy GET for
   already-segment-published keys requires `segmap`/segment reads or kvcat/GC to expire those
   chunks, so roll back reads only after planning; do not mix old engines that cannot read

@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -99,6 +101,16 @@ fn default_durability() -> String {
     "durable".to_string()
 }
 
+/// Default KV class -> durability mapping. `auto` and `session` are treated as
+/// disposable temp KV, while `shared` KV keeps durable semantics.
+pub fn default_durability_by_class() -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    map.insert("auto".to_string(), "temp".to_string());
+    map.insert("session".to_string(), "temp".to_string());
+    map.insert("shared".to_string(), "durable".to_string());
+    map
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WritePolicyCfg {
@@ -121,13 +133,30 @@ pub struct WritePolicyCfg {
     /// "advisory" (claim concurrently with upload, reconcile afterwards).
     #[serde(default = "default_claim_mode")]
     pub claim_mode: String,
-    /// Durability class for PUTs: "durable" (default) or "temp".
+    /// Fallback durability class for PUTs when the key's KV class is not in
+    /// `durability_by_class`: "durable" (default) or "temp".
     #[serde(default = "default_durability")]
     pub durability: String,
+    /// Per-KV-class durability overrides: keys are `auto`, `session` or
+    /// `shared`; values are `durable` or `temp`. Missing keys fall back to
+    /// `durability`. Explicit `{}` disables class routing.
+    #[serde(default = "default_durability_by_class")]
+    pub durability_by_class: BTreeMap<String, String>,
     /// Optional separate bucket for temp-durability objects. When unset, temp
     /// objects are written to `bucket` and only kvcat TTL/grace differ.
     #[serde(default)]
     pub temp_bucket: Option<String>,
+}
+
+impl WritePolicyCfg {
+    /// Resolve the durability class for a KV class. Unknown and empty classes
+    /// use the configured `durability` fallback.
+    pub fn durability_for_class(&self, class: &str) -> &str {
+        self.durability_by_class
+            .get(class)
+            .map(String::as_str)
+            .unwrap_or(self.durability.as_str())
+    }
 }
 
 impl Default for WritePolicyCfg {
@@ -145,6 +174,7 @@ impl Default for WritePolicyCfg {
             enforce_write_budget: true,
             claim_mode: default_claim_mode(),
             durability: default_durability(),
+            durability_by_class: default_durability_by_class(),
             temp_bucket: None,
         }
     }
@@ -345,6 +375,18 @@ impl EngineConfig {
                 ));
             }
         }
+        for (class, durability) in &cfg.write_policy.durability_by_class {
+            if !matches!(class.as_str(), "auto" | "session" | "shared") {
+                return Err(format!(
+                    "write_policy.durability_by_class key must be auto, session or shared (got \"{class}\")"
+                ));
+            }
+            if !matches!(durability.as_str(), "durable" | "temp") {
+                return Err(format!(
+                    "write_policy.durability_by_class[{class:?}] must be \"durable\" or \"temp\" (got \"{durability}\")"
+                ));
+            }
+        }
         cfg.write_policy.temp_bucket = cfg
             .write_policy
             .temp_bucket
@@ -538,10 +580,20 @@ mod tests {
         assert_eq!(cfg.write_policy.claim_mode, "sync");
         assert_eq!(cfg.write_policy.durability, "durable");
         assert!(cfg.write_policy.temp_bucket.is_none());
+        assert_eq!(
+            cfg.write_policy.durability_by_class,
+            default_durability_by_class()
+        );
+        assert_eq!(cfg.write_policy.durability_for_class("auto"), "temp");
+        assert_eq!(cfg.write_policy.durability_for_class("session"), "temp");
+        assert_eq!(cfg.write_policy.durability_for_class("shared"), "durable");
+        assert_eq!(cfg.write_policy.durability_for_class("unknown"), "durable");
+        assert_eq!(cfg.write_policy.durability_for_class(""), "durable");
         let def_wp = WritePolicyCfg::default();
         assert!(def_wp.enforce_write_budget);
         assert_eq!(def_wp.claim_mode, "sync");
         assert_eq!(def_wp.durability, "durable");
+        assert_eq!(def_wp.durability_by_class, default_durability_by_class());
         assert!(def_wp.temp_bucket.is_none());
         assert_eq!(cfg.row_bytes, 4096);
         assert_eq!(cfg.tp_size, 1);
@@ -743,6 +795,70 @@ mod tests {
                 .expect_err("invalid durability must fail")
                 .to_string();
             assert!(err.contains("durability"), "{err}");
+        }
+        // durability_by_class: default map, explicit override, empty map
+        // fallback, and validation of class keys/values.
+        let cfg_map = EngineConfig::parse(
+            r#"{"endpoints":["http://127.0.0.1:9100"],"bucket":"b1","write_policy":{"durability":"durable","durability_by_class":{"auto":"durable","shared":"temp"}}}"#,
+            64,
+        )
+        .unwrap();
+        assert_eq!(cfg_map.write_policy.durability_for_class("auto"), "durable");
+        assert_eq!(cfg_map.write_policy.durability_for_class("shared"), "temp");
+        assert_eq!(
+            cfg_map.write_policy.durability_for_class("session"),
+            "durable"
+        );
+        let cfg_empty_map = EngineConfig::parse(
+            r#"{"endpoints":["http://127.0.0.1:9100"],"bucket":"b1","write_policy":{"durability":"temp","durability_by_class":{}}}"#,
+            64,
+        )
+        .unwrap();
+        assert!(cfg_empty_map.write_policy.durability_by_class.is_empty());
+        assert_eq!(
+            cfg_empty_map.write_policy.durability_for_class("auto"),
+            "temp"
+        );
+        assert_eq!(
+            cfg_empty_map.write_policy.durability_for_class("shared"),
+            "temp"
+        );
+        for bad_class in ["other", "AUTO", "", "auto "] {
+            let mut m = serde_json::Map::new();
+            m.insert(bad_class.to_string(), json!("temp"));
+            let v = json!({
+                "endpoints": ["http://127.0.0.1:9100"],
+                "bucket": "b1",
+                "write_policy": {"durability_by_class": Value::Object(m)},
+            });
+            let err = EngineConfig::parse(&v.to_string(), 64)
+                .expect_err("invalid durability_by_class key must fail")
+                .to_string();
+            assert!(err.contains("durability_by_class"), "{err}");
+        }
+        for bad_value in ["DURABLE", "TEMP", "ephemeral", ""] {
+            let v = json!({
+                "endpoints": ["http://127.0.0.1:9100"],
+                "bucket": "b1",
+                "write_policy": {"durability_by_class": {"auto": bad_value}},
+            });
+            let err = EngineConfig::parse(&v.to_string(), 64)
+                .expect_err("invalid durability_by_class value must fail")
+                .to_string();
+            assert!(err.contains("durability_by_class"), "{err}");
+        }
+        for bad_type in [
+            json!({"auto": true}),
+            json!({"auto": 1}),
+            json!([]),
+            json!("auto=temp"),
+        ] {
+            let v = json!({
+                "endpoints": ["http://127.0.0.1:9100"],
+                "bucket": "b1",
+                "write_policy": {"durability_by_class": bad_type},
+            });
+            assert!(EngineConfig::parse(&v.to_string(), 64).is_err());
         }
     }
 

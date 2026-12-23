@@ -207,17 +207,24 @@ pub(crate) fn estimate_obj_meta_bytes(o: &ObjMeta) -> usize {
     o.key.len() + o.parent.len() + o.class.len() + o.xxh3.len() + 64
 }
 
+/// Count and logical bytes of publish ObjMeta entries dropped by a bounded
+/// queue/selection operation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PublishDropInfo {
+    pub count: u64,
+    pub bytes: u64,
+}
+
 /// Merge incoming publishes into a bounded queue keyed by (ns, key).
 /// When incoming_is_newer is true the incoming ObjMeta replaces an existing
 /// entry (later queue order wins); otherwise an existing entry wins (used when
-/// requeueing an older failed batch while newer publishes arrived). Returns
-/// the number dropped because the distinct-key capacity was reached.
-pub(crate) fn merge_publish_into(
+/// requeueing an older failed batch while newer publishes arrived).
+pub(crate) fn merge_publish_into_with_drops(
     queue: &mut Vec<(String, ObjMeta)>,
     incoming: Vec<(String, ObjMeta)>,
     incoming_is_newer: bool,
-) -> u64 {
-    let mut dropped = 0u64;
+) -> PublishDropInfo {
+    let mut drops = PublishDropInfo::default();
     for (ns, o) in incoming {
         let existing = queue
             .iter()
@@ -229,10 +236,20 @@ pub(crate) fn merge_publish_into(
         } else if queue.len() < PENDING_PUBLISHES_CAP {
             queue.push((ns, o));
         } else {
-            dropped += 1;
+            drops.count += 1;
+            drops.bytes += o.len as u64;
         }
     }
-    dropped
+    drops
+}
+
+/// Compatibility wrapper returning the dropped entry count.
+pub(crate) fn merge_publish_into(
+    queue: &mut Vec<(String, ObjMeta)>,
+    incoming: Vec<(String, ObjMeta)>,
+    incoming_is_newer: bool,
+) -> u64 {
+    merge_publish_into_with_drops(queue, incoming, incoming_is_newer).count
 }
 
 /// Collapse duplicate (ns, key) entries keeping the later ObjMeta (queue order
@@ -255,19 +272,21 @@ pub(crate) fn dedupe_publish_queue(queue: Vec<(String, ObjMeta)>) -> Vec<(String
 /// Select one bounded publish batch for ns_id: at most
 /// PUBLISH_BATCH_MAX_OBJS entries and ~PUBLISH_BATCH_MAX_BYTES estimated
 /// serialized bytes, always taking at least one matching entry. Remaining
-/// entries keep their original order. Returns (matched, keep, stale_dropped).
-pub(crate) fn select_publish_batch(
+/// entries keep their original order. Stale-ns entries are dropped and both
+/// their count and logical bytes are returned.
+pub(crate) fn select_publish_batch_with_drops(
     orig: Vec<(String, ObjMeta)>,
     ns_id: &str,
-) -> (Vec<ObjMeta>, Vec<(String, ObjMeta)>, u64) {
+) -> (Vec<ObjMeta>, Vec<(String, ObjMeta)>, PublishDropInfo) {
     let mut matched: Vec<ObjMeta> = Vec::new();
     let mut matched_bytes = 0usize;
     let mut keep: Vec<(String, ObjMeta)> = Vec::with_capacity(orig.len());
-    let mut stale = 0u64;
+    let mut stale = PublishDropInfo::default();
     let mut batch_full = false;
     for (ns, o) in orig {
         if ns != ns_id {
-            stale += 1;
+            stale.count += 1;
+            stale.bytes += o.len as u64;
             continue;
         }
         let est = estimate_obj_meta_bytes(&o);
@@ -284,6 +303,15 @@ pub(crate) fn select_publish_batch(
         }
     }
     (matched, keep, stale)
+}
+
+/// Compatibility wrapper returning the stale-ns dropped entry count.
+pub(crate) fn select_publish_batch(
+    orig: Vec<(String, ObjMeta)>,
+    ns_id: &str,
+) -> (Vec<ObjMeta>, Vec<(String, ObjMeta)>, u64) {
+    let (matched, keep, stale) = select_publish_batch_with_drops(orig, ns_id);
+    (matched, keep, stale.count)
 }
 
 /// Format an offload key id on the stack and pass the borrowed &str to `f`.
@@ -820,9 +848,9 @@ impl EngineInner {
         mono_now_ms()
     }
 
-    /// Bucket selected for PUTs under the configured durability class.
-    pub(crate) fn put_bucket(&self) -> &str {
-        if self.cfg.write_policy.durability == "temp" {
+    /// Bucket selected for PUTs under the resolved key durability class.
+    pub(crate) fn put_bucket_for(&self, durability: &str) -> &str {
+        if durability == "temp" {
             if let Some(b) = self.cfg.write_policy.temp_bucket.as_deref() {
                 return b;
             }
@@ -1212,13 +1240,19 @@ impl EngineInner {
     pub(crate) fn enqueue_publishes(&self, ns_id: &str, objs: Vec<ObjMeta>) {
         let incoming: Vec<(String, ObjMeta)> =
             objs.into_iter().map(|o| (ns_id.to_string(), o)).collect();
-        let dropped = {
+        let drops = {
             let mut ctrl = self.control.lock().unwrap();
-            merge_publish_into(&mut ctrl.pending_publishes, incoming, true)
+            merge_publish_into_with_drops(&mut ctrl.pending_publishes, incoming, true)
         };
-        if dropped > 0 {
-            self.metrics.dropped_publish_queue_full(dropped);
-            eprintln!("kvs3-engine: pending_publishes full, dropped {dropped} publish(es)");
+        if drops.count > 0 {
+            self.metrics.dropped_publish_queue_full(drops.count);
+            eprintln!(
+                "kvs3-engine: pending_publishes full, dropped {} publish(es)",
+                drops.count
+            );
+        }
+        if drops.bytes > 0 {
+            self.metrics.add_put_orphan_bytes(drops.bytes);
         }
         self.notify_publish.notify_one();
     }
@@ -1474,6 +1508,33 @@ impl EngineInner {
         map.insert(
             "put_seg_fallbacks".into(),
             self.metrics.put_seg_fallbacks.load(Ordering::Relaxed) as f64,
+        );
+        let bytes_put = self.metrics.bytes_put.load(Ordering::Relaxed);
+        let put_attempt_bytes = self.metrics.put_attempt_bytes.load(Ordering::Relaxed);
+        map.insert(
+            "put_attempts".into(),
+            self.metrics.put_attempts.load(Ordering::Relaxed) as f64,
+        );
+        map.insert("put_attempt_bytes".into(), put_attempt_bytes as f64);
+        map.insert(
+            "put_orphan_bytes".into(),
+            self.metrics.put_orphan_bytes.load(Ordering::Relaxed) as f64,
+        );
+        map.insert(
+            "put_temp_objects".into(),
+            self.metrics.put_temp_objects.load(Ordering::Relaxed) as f64,
+        );
+        map.insert(
+            "put_durable_objects".into(),
+            self.metrics.put_durable_objects.load(Ordering::Relaxed) as f64,
+        );
+        map.insert(
+            "put_physical_wa".into(),
+            if bytes_put == 0 {
+                0.0
+            } else {
+                put_attempt_bytes as f64 / bytes_put.max(1) as f64
+            },
         );
         map.insert(
             "get_seg_requests".into(),
@@ -2847,16 +2908,22 @@ async fn flush_pending_publishes(inner: &Arc<EngineInner>) -> bool {
     let _guard = inner.publish_mu.lock().await;
     let ns_id = inner.current_ns_id();
     let generation = inner.current_generation();
-    let (objs, stale_dropped) = {
+    let (objs, stale_drops) = {
         let mut ctrl = inner.control.lock().unwrap();
         let orig = dedupe_publish_queue(std::mem::take(&mut ctrl.pending_publishes));
-        let (matched, keep, stale) = select_publish_batch(orig, &ns_id);
+        let (matched, keep, stale) = select_publish_batch_with_drops(orig, &ns_id);
         ctrl.pending_publishes = keep;
         (matched, stale)
     };
-    if stale_dropped > 0 {
-        inner.metrics.dropped_publish_stale_ns(stale_dropped);
-        eprintln!("kvs3-engine: dropped {stale_dropped} stale-ns publish(es)");
+    if stale_drops.count > 0 {
+        inner.metrics.dropped_publish_stale_ns(stale_drops.count);
+        eprintln!(
+            "kvs3-engine: dropped {} stale-ns publish(es)",
+            stale_drops.count
+        );
+    }
+    if stale_drops.bytes > 0 {
+        inner.metrics.add_put_orphan_bytes(stale_drops.bytes);
     }
     let mut all_ok = true;
     if !objs.is_empty() {
@@ -2872,6 +2939,8 @@ async fn flush_pending_publishes(inner: &Arc<EngineInner>) -> bool {
         }
         if !ok {
             all_ok = false;
+            let objs_len = objs.len() as u64;
+            let objs_bytes: u64 = objs.iter().map(|o| o.len as u64).sum();
             let same_ns =
                 inner.current_ns_id() == ns_id && inner.current_generation() == generation;
             if same_ns {
@@ -2881,17 +2950,26 @@ async fn flush_pending_publishes(inner: &Arc<EngineInner>) -> bool {
                 // Retries are unlimited (no attempt cap/drop).
                 let requeue: Vec<(String, ObjMeta)> =
                     objs.into_iter().map(|o| (ns_id.clone(), o)).collect();
-                let dropped2 = merge_publish_into(&mut ctrl.pending_publishes, requeue, false);
+                let drops2 =
+                    merge_publish_into_with_drops(&mut ctrl.pending_publishes, requeue, false);
                 drop(ctrl);
-                if dropped2 > 0 {
-                    inner.metrics.dropped_publish_queue_full(dropped2);
-                    eprintln!("kvs3-engine: dropped {dropped2} publish(es) (full queue)");
+                if drops2.count > 0 {
+                    inner.metrics.dropped_publish_queue_full(drops2.count);
+                    eprintln!(
+                        "kvs3-engine: dropped {} publish(es) (full queue)",
+                        drops2.count
+                    );
+                }
+                if drops2.bytes > 0 {
+                    inner.metrics.add_put_orphan_bytes(drops2.bytes);
                 }
             } else {
-                let dropped2 = objs.len() as u64;
-                if dropped2 > 0 {
-                    inner.metrics.dropped_publish_stale_ns(dropped2);
-                    eprintln!("kvs3-engine: dropped {dropped2} publish(es) (stale ns)");
+                if objs_len > 0 {
+                    inner.metrics.dropped_publish_stale_ns(objs_len);
+                    eprintln!("kvs3-engine: dropped {objs_len} publish(es) (stale ns)");
+                    if objs_bytes > 0 {
+                        inner.metrics.add_put_orphan_bytes(objs_bytes);
+                    }
                 }
             }
         } else if inner.current_ns_id() != ns_id {
@@ -3564,7 +3642,13 @@ impl Engine {
         let fenced_cfg = cfg.namespace.weights_epoch.starts_with("fenced");
         let metrics = EngineMetrics::default();
         metrics.set_write_budget_enforced(cfg.write_policy.enforce_write_budget);
-        metrics.set_write_durability_temp(cfg.write_policy.durability == "temp");
+        let has_temp_durability = cfg.write_policy.durability == "temp"
+            || cfg
+                .write_policy
+                .durability_by_class
+                .values()
+                .any(|v| v == "temp");
+        metrics.set_write_durability_temp(has_temp_durability);
         let inner = Arc::new(EngineInner {
             cfg: cfg.clone(),
             ns: RwLock::new(ns),
@@ -4383,6 +4467,19 @@ mod tests {
         }
     }
 
+    fn make_put_job_classes(
+        inner: &Arc<EngineInner>,
+        keys: Vec<Vec<u8>>,
+        classes: &[&str],
+    ) -> PutJob {
+        let mut job = make_put_job(inner, keys);
+        assert_eq!(job.meta.len(), classes.len());
+        for (i, class) in classes.iter().enumerate() {
+            job.meta[i].class = PutMetaStr::from_text(class);
+        }
+        job
+    }
+
     fn make_get_job(inner: &Arc<EngineInner>, keys: Vec<Vec<u8>>) -> GetJob {
         let n = keys.len();
         let now = Instant::now();
@@ -5019,9 +5116,16 @@ mod tests {
             "presence_tentative_len",
             "dropped_publishes_stale_ns",
             "dropped_publishes_queue_full",
+            "put_attempts",
+            "put_attempt_bytes",
+            "put_orphan_bytes",
+            "put_physical_wa",
+            "put_temp_objects",
+            "put_durable_objects",
         ] {
             assert!(stats.contains_key(key), "missing stats key {key}");
         }
+        assert_eq!(stats.get("put_physical_wa"), Some(&0.0));
     }
 
     #[test]
@@ -5753,6 +5857,7 @@ mod tests {
             PENDING_PUBLISHES_CAP
         );
         assert_eq!(inner.metrics.dropped_publishes.load(Ordering::Relaxed), 5);
+        assert_eq!(inner.metrics.put_orphan_bytes.load(Ordering::Relaxed), 40);
         // report_buf bounded; access has a larger per-second cap and overflow
         // is accounted rather than silently dropped.
         for i in 0..(REPORT_ACCESS_CAP + 10) {
@@ -6717,6 +6822,13 @@ mod tests {
             assert_eq!(inner.metrics.rdma_put_fallbacks.load(Ordering::Relaxed), 1);
             assert_eq!(inner.metrics.rdma_put_uncertain.load(Ordering::Relaxed), 0);
             assert_eq!(inner.metrics.bytes_put.load(Ordering::Relaxed), 8);
+            // RDMA UploadPart attempt + plain HTTP fallback attempt both count.
+            assert_eq!(inner.metrics.put_attempts.load(Ordering::Relaxed), 2);
+            assert_eq!(inner.metrics.put_attempt_bytes.load(Ordering::Relaxed), 16);
+            assert_eq!(inner.metrics.put_orphan_bytes.load(Ordering::Relaxed), 0);
+            assert_eq!(inner.metrics.put_temp_objects.load(Ordering::Relaxed), 1);
+            assert_eq!(inner.metrics.put_durable_objects.load(Ordering::Relaxed), 0);
+            assert_eq!(inner.stats_map().get("put_physical_wa"), Some(&2.0));
             {
                 let ctrl = inner.control.lock().unwrap();
                 assert_eq!(ctrl.pending_publishes.len(), 1);
@@ -8076,6 +8188,11 @@ mod tests {
                 .count(),
             2
         );
+        assert_eq!(inner.metrics.put_attempts.load(Ordering::Relaxed), 2);
+        assert_eq!(inner.metrics.put_attempt_bytes.load(Ordering::Relaxed), 16);
+        assert_eq!(inner.metrics.bytes_put.load(Ordering::Relaxed), 16);
+        assert_eq!(inner.metrics.put_orphan_bytes.load(Ordering::Relaxed), 16);
+        assert_eq!(inner.metrics.put_temp_objects.load(Ordering::Relaxed), 2);
         assert!(flush_pending_publishes(&inner).await);
         assert!(inner.control.lock().unwrap().pending_releases.is_empty());
         {
@@ -8120,6 +8237,10 @@ mod tests {
         assert_eq!(comp2.bytes, 0);
         assert!(inner2.control.lock().unwrap().pending_publishes.is_empty());
         assert_eq!(inner2.control.lock().unwrap().pending_releases.len(), 1);
+        assert_eq!(inner2.metrics.put_attempts.load(Ordering::Relaxed), 1);
+        assert_eq!(inner2.metrics.put_attempt_bytes.load(Ordering::Relaxed), 8);
+        assert_eq!(inner2.metrics.bytes_put.load(Ordering::Relaxed), 8);
+        assert_eq!(inner2.metrics.put_orphan_bytes.load(Ordering::Relaxed), 8);
     }
 
     #[tokio::test]
@@ -8182,6 +8303,12 @@ mod tests {
             assert_eq!(ctrl.pending_releases[0].1, kids[0]);
         }
         assert_eq!(inner.presence.read().unwrap().own_write_count(), 1);
+        // Uploaded Exists/Busy keys are discarded and counted as orphans.
+        assert_eq!(inner.metrics.put_attempts.load(Ordering::Relaxed), 3);
+        assert_eq!(inner.metrics.put_attempt_bytes.load(Ordering::Relaxed), 24);
+        assert_eq!(inner.metrics.bytes_put.load(Ordering::Relaxed), 24);
+        assert_eq!(inner.metrics.put_orphan_bytes.load(Ordering::Relaxed), 16);
+        assert_eq!(inner.metrics.put_temp_objects.load(Ordering::Relaxed), 3);
         // 32 B reserved, 8 B consumed -> 24 B refunded.
         assert_eq!(
             inner
@@ -8467,9 +8594,12 @@ mod tests {
                 .load(Ordering::Relaxed),
             0
         );
+        // Dropped queue-full publishes count their logical lengths as orphans.
+        assert_eq!(inner.metrics.put_orphan_bytes.load(Ordering::Relaxed), 24);
         // Replacing an existing key at capacity does not drop.
         inner.enqueue_publishes(&ns_now, vec![mk("f0".to_string())]);
         assert_eq!(inner.metrics.dropped_publishes.load(Ordering::Relaxed), 3);
+        assert_eq!(inner.metrics.put_orphan_bytes.load(Ordering::Relaxed), 24);
 
         let engine2 = make_engine();
         let inner2 = engine2.inner.clone();
@@ -8491,9 +8621,11 @@ mod tests {
                 .load(Ordering::Relaxed),
             0
         );
+        assert_eq!(inner2.metrics.put_orphan_bytes.load(Ordering::Relaxed), 16);
         let stats = inner2.stats_map();
         assert_eq!(stats.get("dropped_publishes_stale_ns"), Some(&2.0));
         assert_eq!(stats.get("dropped_publishes_queue_full"), Some(&0.0));
+        assert_eq!(stats.get("put_orphan_bytes"), Some(&16.0));
     }
 
     fn cfg_with_rdma_adaptive(threshold: u32, cooldown_ms: u64, adaptive: bool) -> Value {
@@ -9445,14 +9577,18 @@ mod tests {
         let (_engine, inner) = setup_put_engine(base_cfg(), s3_url, 1, &mut buf, None);
         buf.copy_from_slice(&pattern);
         attach_granted_kvcat(&inner, 1).await;
-        let job = make_put_job(&inner, vec![offload_key(102)]);
+        let job = make_put_job_classes(&inner, vec![offload_key(102)], &["shared"]);
         let comp = put::run_put_job(inner.clone(), job).await;
         assert_eq!(comp.failures, vec![FAIL_OK]);
+        // The default durability_by_class map contains temp entries, so the
+        // compatibility gauge reflects that temp routing is configured.
         assert_eq!(
             inner.metrics.write_durability_temp.load(Ordering::Relaxed),
-            0
+            1
         );
-        assert_eq!(inner.stats_map().get("write_durability_temp"), Some(&0.0));
+        assert_eq!(inner.stats_map().get("write_durability_temp"), Some(&1.0));
+        assert_eq!(inner.metrics.put_durable_objects.load(Ordering::Relaxed), 1);
+        assert_eq!(inner.metrics.put_temp_objects.load(Ordering::Relaxed), 0);
         {
             let ctrl = inner.control.lock().unwrap();
             assert_eq!(ctrl.pending_publishes.len(), 1);
@@ -9889,7 +10025,7 @@ mod tests {
         attach_granted_kvcat(&inner, 2).await;
         let keys = vec![offload_key(1), offload_key(2)];
         let kids: Vec<String> = keys.iter().map(|k| key_id_string(k).unwrap()).collect();
-        let job = make_put_job(&inner, keys);
+        let job = make_put_job_classes(&inner, keys, &["shared", "shared"]);
         let comp = put::run_put_job(inner.clone(), job).await;
         assert_eq!(comp.failures, vec![FAIL_OK, FAIL_OK]);
         assert_eq!(comp.ok, vec![true, true]);
@@ -9971,10 +10107,16 @@ mod tests {
         assert_eq!(inner.metrics.put_seg_chunks.load(Ordering::Relaxed), 2);
         assert_eq!(inner.metrics.put_seg_fallbacks.load(Ordering::Relaxed), 0);
         assert_eq!(inner.metrics.bytes_put.load(Ordering::Relaxed), 16);
+        assert_eq!(inner.metrics.put_attempts.load(Ordering::Relaxed), 1);
+        assert_eq!(inner.metrics.put_attempt_bytes.load(Ordering::Relaxed), 16);
+        assert_eq!(inner.metrics.put_orphan_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(inner.metrics.put_durable_objects.load(Ordering::Relaxed), 2);
+        assert_eq!(inner.metrics.put_temp_objects.load(Ordering::Relaxed), 0);
         let stats = inner.stats_map();
         assert_eq!(stats.get("put_seg_objects"), Some(&1.0));
         assert_eq!(stats.get("put_seg_chunks"), Some(&2.0));
         assert_eq!(stats.get("put_seg_fallbacks"), Some(&0.0));
+        assert_eq!(stats.get("put_physical_wa"), Some(&1.0));
     }
 
     #[tokio::test]
@@ -10035,11 +10177,24 @@ mod tests {
         assert_eq!(comp.failures, vec![FAIL_OK, FAIL_OK]);
         assert_eq!(comp.bytes, 16);
         let recs = seen.lock().unwrap().clone();
-        assert_eq!(recs.len(), 3);
-        let seg_calls: Vec<&FullReq> = recs.iter().filter(|r| r.path.contains("/seg/")).collect();
+        assert_eq!(recs.len(), 4);
+        let seg_calls: Vec<&FullReq> = recs
+            .iter()
+            .filter(|r| r.method == "PUT" && r.path.contains("/seg/"))
+            .collect();
         assert_eq!(seg_calls.len(), 1);
-        let legacy: Vec<&FullReq> = recs.iter().filter(|r| !r.path.contains("/seg/")).collect();
+        let legacy: Vec<&FullReq> = recs
+            .iter()
+            .filter(|r| r.method == "PUT" && !r.path.contains("/seg/"))
+            .collect();
         assert_eq!(legacy.len(), 2);
+        let delete_calls: Vec<&FullReq> = recs
+            .iter()
+            .filter(|r| r.method == "POST" && r.path.contains("delete="))
+            .collect();
+        assert_eq!(delete_calls.len(), 1);
+        let delete_body = String::from_utf8_lossy(&delete_calls[0].body);
+        assert!(delete_body.contains("<Key>seg/"), "{delete_body}");
         for (i, kid) in kids.iter().enumerate() {
             let rec = legacy.iter().find(|r| r.path.contains(kid)).unwrap();
             assert!(rec.path.starts_with("/kv-test-bucket/kv/"), "{}", rec.path);
@@ -10050,6 +10205,15 @@ mod tests {
         assert_eq!(inner.metrics.put_seg_objects.load(Ordering::Relaxed), 0);
         assert_eq!(inner.metrics.put_seg_chunks.load(Ordering::Relaxed), 0);
         assert_eq!(inner.metrics.bytes_put.load(Ordering::Relaxed), 16);
+        assert_eq!(inner.metrics.put_attempts.load(Ordering::Relaxed), 3);
+        assert_eq!(inner.metrics.put_attempt_bytes.load(Ordering::Relaxed), 32);
+        assert_eq!(inner.metrics.put_orphan_bytes.load(Ordering::Relaxed), 16);
+        assert_eq!(inner.metrics.put_temp_objects.load(Ordering::Relaxed), 2);
+        let stats = inner.stats_map();
+        assert_eq!(stats.get("put_attempts"), Some(&3.0));
+        assert_eq!(stats.get("put_attempt_bytes"), Some(&32.0));
+        assert_eq!(stats.get("put_orphan_bytes"), Some(&16.0));
+        assert_eq!(stats.get("put_physical_wa"), Some(&2.0));
         let ctrl = inner.control.lock().unwrap();
         assert_eq!(ctrl.pending_publishes.len(), 2);
         for (_, p) in ctrl.pending_publishes.iter() {
@@ -10072,9 +10236,25 @@ mod tests {
         assert_eq!(comp.failures, vec![FAIL_OK, FAIL_OK]);
         assert_eq!(inner.metrics.put_seg_fallbacks.load(Ordering::Relaxed), 1);
         assert_eq!(inner.metrics.put_seg_objects.load(Ordering::Relaxed), 0);
+        assert_eq!(inner.metrics.put_attempts.load(Ordering::Relaxed), 3);
+        assert_eq!(inner.metrics.put_attempt_bytes.load(Ordering::Relaxed), 32);
+        assert_eq!(inner.metrics.put_orphan_bytes.load(Ordering::Relaxed), 16);
+        assert_eq!(inner.metrics.bytes_put.load(Ordering::Relaxed), 16);
+        assert_eq!(inner.stats_map().get("put_physical_wa"), Some(&2.0));
         let recs = seen.lock().unwrap().clone();
-        assert_eq!(recs.len(), 3);
-        assert_eq!(recs.iter().filter(|r| r.path.contains("/seg/")).count(), 1);
+        assert_eq!(recs.len(), 4);
+        assert_eq!(
+            recs.iter()
+                .filter(|r| r.method == "PUT" && r.path.contains("/seg/"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            recs.iter()
+                .filter(|r| r.method == "POST" && r.path.contains("delete="))
+                .count(),
+            1
+        );
     }
 
     #[tokio::test]
@@ -10797,5 +10977,734 @@ mod tests {
         assert_eq!(recs.len(), 1, "later legacy task must not be dispatched");
         assert!(recs[0].path.contains("/seg/"), "{}", recs[0].path);
         let _ = ns_id;
+    }
+
+    #[tokio::test]
+    async fn write_durability_temp_gauge_reflects_map_and_fallback() {
+        let engine = make_engine();
+        assert_eq!(
+            engine
+                .inner
+                .metrics
+                .write_durability_temp
+                .load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            engine.inner.stats_map().get("write_durability_temp"),
+            Some(&1.0)
+        );
+        let mut cfg_empty = base_cfg();
+        cfg_empty["write_policy"]["durability_by_class"] = json!({});
+        let engine_empty = make_engine_v(cfg_empty);
+        assert_eq!(
+            engine_empty
+                .inner
+                .metrics
+                .write_durability_temp
+                .load(Ordering::Relaxed),
+            0
+        );
+        let mut cfg_temp = base_cfg();
+        cfg_temp["write_policy"]["durability"] = json!("temp");
+        cfg_temp["write_policy"]["durability_by_class"] = json!({});
+        let engine_temp = make_engine_v(cfg_temp);
+        assert_eq!(
+            engine_temp
+                .inner
+                .metrics
+                .write_durability_temp
+                .load(Ordering::Relaxed),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn put_durability_by_class_routes_http_buckets_headers_and_counts() {
+        let (s3_url, seen) = spawn_full_http_server(|req| {
+            if req.method == "PUT" {
+                FullResp::new(200)
+            } else {
+                FullResp::new(404).body(b"{}".to_vec())
+            }
+        })
+        .await;
+        let mut cfg = base_cfg();
+        cfg["write_policy"]["temp_bucket"] = json!("kv-temp-bucket");
+        let mut buf = Vec::new();
+        let (_engine, inner) = setup_put_engine(cfg, s3_url, 3, &mut buf, None);
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        attach_granted_kvcat(&inner, 3).await;
+        let keys = vec![offload_key(111), offload_key(112), offload_key(113)];
+        let kids: Vec<String> = keys.iter().map(|k| key_id_string(k).unwrap()).collect();
+        let job = make_put_job_classes(&inner, keys, &["auto", "session", "shared"]);
+        let comp = put::run_put_job(inner.clone(), job).await;
+        assert_eq!(comp.failures, vec![FAIL_OK, FAIL_OK, FAIL_OK]);
+        assert_eq!(comp.bytes, 24);
+        {
+            let recs = seen.lock().unwrap();
+            assert_eq!(recs.len(), 3);
+            for (i, kid) in kids.iter().enumerate() {
+                let rec = recs.iter().find(|r| r.path.contains(kid)).unwrap();
+                let expected_dur = if i == 2 { "durable" } else { "temp" };
+                let expected_bucket = if i == 2 {
+                    "/kv-test-bucket/"
+                } else {
+                    "/kv-temp-bucket/"
+                };
+                assert!(rec.path.starts_with(expected_bucket), "{}", rec.path);
+                assert_eq!(
+                    rec.headers
+                        .get("x-amz-meta-kv-durability")
+                        .map(String::as_str),
+                    Some(expected_dur)
+                );
+            }
+        }
+        {
+            let ctrl = inner.control.lock().unwrap();
+            assert_eq!(ctrl.pending_publishes.len(), 3);
+            for (_, p) in ctrl.pending_publishes.iter() {
+                if p.key == kids[2] {
+                    assert_eq!(p.durability, "durable");
+                } else {
+                    assert_eq!(p.durability, "temp");
+                }
+            }
+        }
+        assert_eq!(inner.metrics.put_temp_objects.load(Ordering::Relaxed), 2);
+        assert_eq!(inner.metrics.put_durable_objects.load(Ordering::Relaxed), 1);
+        assert_eq!(inner.metrics.put_attempts.load(Ordering::Relaxed), 3);
+        assert_eq!(inner.metrics.put_attempt_bytes.load(Ordering::Relaxed), 24);
+        assert_eq!(inner.metrics.put_orphan_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(inner.metrics.bytes_put.load(Ordering::Relaxed), 24);
+
+        // Without temp_bucket, temp keys stay in the main bucket but keep
+        // temp headers/ObjMeta and counts.
+        let (s3_url2, seen2) = spawn_full_http_server(|req| {
+            if req.method == "PUT" {
+                FullResp::new(200)
+            } else {
+                FullResp::new(404).body(b"{}".to_vec())
+            }
+        })
+        .await;
+        let mut buf2 = Vec::new();
+        let (_engine2, inner2) = setup_put_engine(base_cfg(), s3_url2, 2, &mut buf2, None);
+        attach_granted_kvcat(&inner2, 2).await;
+        let keys2 = vec![offload_key(114), offload_key(115)];
+        let kid2: Vec<String> = keys2.iter().map(|k| key_id_string(k).unwrap()).collect();
+        let job2 = make_put_job_classes(&inner2, keys2, &["auto", "shared"]);
+        let comp2 = put::run_put_job(inner2.clone(), job2).await;
+        assert_eq!(comp2.failures, vec![FAIL_OK, FAIL_OK]);
+        {
+            let recs = seen2.lock().unwrap();
+            assert_eq!(recs.len(), 2);
+            for rec in recs.iter() {
+                assert!(rec.path.starts_with("/kv-test-bucket/"), "{}", rec.path);
+            }
+            let auto_rec = recs.iter().find(|r| r.path.contains(&kid2[0])).unwrap();
+            let shared_rec = recs.iter().find(|r| r.path.contains(&kid2[1])).unwrap();
+            assert_eq!(
+                auto_rec
+                    .headers
+                    .get("x-amz-meta-kv-durability")
+                    .map(String::as_str),
+                Some("temp")
+            );
+            assert_eq!(
+                shared_rec
+                    .headers
+                    .get("x-amz-meta-kv-durability")
+                    .map(String::as_str),
+                Some("durable")
+            );
+        }
+        assert_eq!(inner2.metrics.put_temp_objects.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            inner2.metrics.put_durable_objects.load(Ordering::Relaxed),
+            1
+        );
+
+        // Unknown/empty classes fall back to write_policy.durability.
+        let (s3_url3, seen3) = spawn_full_http_server(|req| {
+            if req.method == "PUT" {
+                FullResp::new(200)
+            } else {
+                FullResp::new(404).body(b"{}".to_vec())
+            }
+        })
+        .await;
+        let mut cfg3 = base_cfg();
+        cfg3["write_policy"]["temp_bucket"] = json!("kv-temp-bucket");
+        let mut buf3 = Vec::new();
+        let (_engine3, inner3) = setup_put_engine(cfg3, s3_url3, 4, &mut buf3, None);
+        attach_granted_kvcat(&inner3, 4).await;
+        let keys3 = vec![
+            offload_key(116),
+            offload_key(117),
+            offload_key(118),
+            offload_key(119),
+        ];
+        let kid3: Vec<String> = keys3.iter().map(|k| key_id_string(k).unwrap()).collect();
+        let job3 = make_put_job_classes(&inner3, keys3, &["unknown", "", "shared", "auto"]);
+        let comp3 = put::run_put_job(inner3.clone(), job3).await;
+        assert_eq!(comp3.failures, vec![FAIL_OK, FAIL_OK, FAIL_OK, FAIL_OK]);
+        {
+            let recs = seen3.lock().unwrap();
+            assert_eq!(recs.len(), 4);
+            for (i, kid) in kid3.iter().enumerate() {
+                let rec = recs.iter().find(|r| r.path.contains(kid)).unwrap();
+                if i == 3 {
+                    assert!(rec.path.starts_with("/kv-temp-bucket/"), "{}", rec.path);
+                    assert_eq!(
+                        rec.headers
+                            .get("x-amz-meta-kv-durability")
+                            .map(String::as_str),
+                        Some("temp")
+                    );
+                } else {
+                    assert!(rec.path.starts_with("/kv-test-bucket/"), "{}", rec.path);
+                    assert_eq!(
+                        rec.headers
+                            .get("x-amz-meta-kv-durability")
+                            .map(String::as_str),
+                        Some("durable")
+                    );
+                }
+            }
+        }
+        assert_eq!(inner3.metrics.put_temp_objects.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            inner3.metrics.put_durable_objects.load(Ordering::Relaxed),
+            3
+        );
+
+        // Explicit empty map disables class routing; fallback durability=temp
+        // applies to every class.
+        let (s3_url4, seen4) = spawn_full_http_server(|req| {
+            if req.method == "PUT" {
+                FullResp::new(200)
+            } else {
+                FullResp::new(404).body(b"{}".to_vec())
+            }
+        })
+        .await;
+        let mut cfg4 = base_cfg();
+        cfg4["write_policy"]["durability"] = json!("temp");
+        cfg4["write_policy"]["durability_by_class"] = json!({});
+        cfg4["write_policy"]["temp_bucket"] = json!("kv-temp-bucket");
+        let mut buf4 = Vec::new();
+        let (_engine4, inner4) = setup_put_engine(cfg4, s3_url4, 2, &mut buf4, None);
+        attach_granted_kvcat(&inner4, 2).await;
+        let job4 = make_put_job_classes(
+            &inner4,
+            vec![offload_key(120), offload_key(121)],
+            &["shared", "auto"],
+        );
+        let comp4 = put::run_put_job(inner4.clone(), job4).await;
+        assert_eq!(comp4.failures, vec![FAIL_OK, FAIL_OK]);
+        {
+            let recs = seen4.lock().unwrap();
+            assert_eq!(recs.len(), 2);
+            for rec in recs.iter() {
+                assert!(rec.path.starts_with("/kv-temp-bucket/"), "{}", rec.path);
+                assert_eq!(
+                    rec.headers
+                        .get("x-amz-meta-kv-durability")
+                        .map(String::as_str),
+                    Some("temp")
+                );
+            }
+        }
+        assert_eq!(inner4.metrics.put_temp_objects.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            inner4.metrics.put_durable_objects.load(Ordering::Relaxed),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn put_http_503_retry_counts_attempts_bytes_and_wa() {
+        let pattern = put_pattern();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_srv = calls.clone();
+        let (s3_url, seen) = spawn_full_http_server(move |req| {
+            if req.method == "PUT" {
+                let n = calls_srv.fetch_add(1, Ordering::SeqCst);
+                if n < 2 {
+                    FullResp::new(503)
+                } else {
+                    FullResp::new(200)
+                }
+            } else {
+                FullResp::new(404).body(b"{}".to_vec())
+            }
+        })
+        .await;
+        let mut buf = Vec::new();
+        let (_engine, inner) = setup_put_engine(base_cfg(), s3_url, 1, &mut buf, None);
+        buf.copy_from_slice(&pattern);
+        attach_granted_kvcat(&inner, 1).await;
+        let job = make_put_job_classes(&inner, vec![offload_key(122)], &["shared"]);
+        let comp = put::run_put_job(inner.clone(), job).await;
+        assert_eq!(comp.failures, vec![FAIL_OK]);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(seen.lock().unwrap().len(), 3);
+        assert_eq!(inner.metrics.put_attempts.load(Ordering::Relaxed), 3);
+        assert_eq!(inner.metrics.put_attempt_bytes.load(Ordering::Relaxed), 24);
+        assert_eq!(inner.metrics.bytes_put.load(Ordering::Relaxed), 8);
+        assert_eq!(inner.metrics.put_orphan_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(inner.metrics.put_durable_objects.load(Ordering::Relaxed), 1);
+        assert_eq!(inner.metrics.put_temp_objects.load(Ordering::Relaxed), 0);
+        assert_eq!(inner.stats_map().get("put_physical_wa"), Some(&3.0));
+    }
+
+    #[tokio::test]
+    async fn put_segment_groups_break_on_durability_change() {
+        let cfg = set_segment_io(base_cfg(), 8, 268_435_456, 4);
+        let mut cfg = cfg;
+        cfg["write_policy"]["temp_bucket"] = json!("kv-temp-bucket");
+        let (s3_url, seen) = spawn_seg_put_server(None, 0).await;
+        let mut buf = Vec::new();
+        let (_engine, inner) = setup_put_engine(cfg, s3_url, 4, &mut buf, None);
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        attach_granted_kvcat(&inner, 4).await;
+        let keys = vec![
+            offload_key(123),
+            offload_key(124),
+            offload_key(125),
+            offload_key(126),
+        ];
+        let job = make_put_job_classes(&inner, keys, &["shared", "shared", "auto", "auto"]);
+        let comp = put::run_put_job(inner.clone(), job).await;
+        assert_eq!(comp.failures, vec![FAIL_OK; 4]);
+        assert_eq!(comp.bytes, 32);
+        {
+            let recs = seen.lock().unwrap();
+            assert_eq!(recs.len(), 2);
+            let mut main_seg = 0;
+            let mut temp_seg = 0;
+            for r in recs.iter() {
+                assert_eq!(r.method, "PUT");
+                assert!(r.path.contains("/seg/"), "{}", r.path);
+                if r.path.starts_with("/kv-test-bucket/") {
+                    main_seg += 1;
+                    assert_eq!(
+                        r.headers
+                            .get("x-amz-meta-kv-durability")
+                            .map(String::as_str),
+                        Some("durable")
+                    );
+                    assert_eq!(
+                        r.headers.get("x-amz-meta-kv-chunks").map(String::as_str),
+                        Some("2")
+                    );
+                } else {
+                    assert!(r.path.starts_with("/kv-temp-bucket/"), "{}", r.path);
+                    temp_seg += 1;
+                    assert_eq!(
+                        r.headers
+                            .get("x-amz-meta-kv-durability")
+                            .map(String::as_str),
+                        Some("temp")
+                    );
+                    assert_eq!(
+                        r.headers.get("x-amz-meta-kv-chunks").map(String::as_str),
+                        Some("2")
+                    );
+                }
+            }
+            assert_eq!(main_seg, 1);
+            assert_eq!(temp_seg, 1);
+        }
+        {
+            let ctrl = inner.control.lock().unwrap();
+            assert_eq!(ctrl.pending_publishes.len(), 4);
+            let segs: std::collections::HashSet<String> = ctrl
+                .pending_publishes
+                .iter()
+                .map(|(_, p)| p.seg.clone())
+                .collect();
+            assert_eq!(segs.len(), 2);
+            for (_, p) in ctrl.pending_publishes.iter() {
+                if p.class == "shared" {
+                    assert_eq!(p.durability, "durable");
+                } else {
+                    assert_eq!(p.durability, "temp");
+                }
+            }
+        }
+        assert_eq!(inner.metrics.put_seg_objects.load(Ordering::Relaxed), 2);
+        assert_eq!(inner.metrics.put_seg_chunks.load(Ordering::Relaxed), 4);
+        assert_eq!(inner.metrics.put_attempts.load(Ordering::Relaxed), 2);
+        assert_eq!(inner.metrics.put_attempt_bytes.load(Ordering::Relaxed), 32);
+        assert_eq!(inner.metrics.bytes_put.load(Ordering::Relaxed), 32);
+        assert_eq!(inner.metrics.put_orphan_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(inner.metrics.put_temp_objects.load(Ordering::Relaxed), 2);
+        assert_eq!(inner.metrics.put_durable_objects.load(Ordering::Relaxed), 2);
+        assert_eq!(inner.stats_map().get("put_physical_wa"), Some(&1.0));
+        // Direct helper check: durability changes split contiguous runs before
+        // max_chunks/size grouping.
+        let vals = vec![0usize, 1, 2, 3, 4];
+        let durs: Vec<String> = ["temp", "durable", "durable", "temp", "temp"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            put::group_upload_indices_by_durability(&vals, 8, 1000, 8, &durs),
+            vec![vec![0], vec![1, 2], vec![3, 4]]
+        );
+    }
+
+    #[tokio::test]
+    async fn rdma_put_durability_by_class_routes_to_temp_bucket_and_counts() {
+        let pattern = put_pattern();
+        let (url, seen, _parts) = spawn_mpu_s3(200, MockPart::RdmaOk, MockComplete::Ok).await;
+        let mut cfg = cfg_with_rdma(1000, 100);
+        cfg["write_policy"]["temp_bucket"] = json!("kv-temp-bucket");
+        let mut buf = Vec::new();
+        let (_engine, inner) = setup_put_engine(
+            cfg,
+            url,
+            1,
+            &mut buf,
+            Some(Arc::new(crate::rdma::SimulatedRdmaTransport::new())),
+        );
+        buf.copy_from_slice(&pattern);
+        attach_granted_kvcat(&inner, 1).await;
+        let keys = vec![offload_key(127)];
+        let kid = key_id_string(&keys[0]).unwrap();
+        let job = make_put_job_classes(&inner, keys, &["session"]);
+        let comp = put::run_put_job(inner.clone(), job).await;
+        assert_eq!(comp.failures, vec![FAIL_OK]);
+        assert_eq!(inner.metrics.rdma_put_objects.load(Ordering::Relaxed), 1);
+        assert_eq!(inner.metrics.put_attempts.load(Ordering::Relaxed), 1);
+        assert_eq!(inner.metrics.put_attempt_bytes.load(Ordering::Relaxed), 8);
+        assert_eq!(inner.metrics.bytes_put.load(Ordering::Relaxed), 8);
+        assert_eq!(inner.metrics.put_temp_objects.load(Ordering::Relaxed), 1);
+        assert_eq!(inner.metrics.put_durable_objects.load(Ordering::Relaxed), 0);
+        assert_eq!(inner.stats_map().get("put_physical_wa"), Some(&1.0));
+        {
+            let ctrl = inner.control.lock().unwrap();
+            assert_eq!(ctrl.pending_publishes.len(), 1);
+            assert_eq!(ctrl.pending_publishes[0].1.key, kid);
+            assert_eq!(ctrl.pending_publishes[0].1.durability, "temp");
+        }
+        let recs = seen.lock().unwrap();
+        assert_eq!(recs.len(), 3);
+        for rec in recs.iter() {
+            assert!(rec.path.starts_with("/kv-temp-bucket/"), "{}", rec.path);
+        }
+    }
+
+    #[tokio::test]
+    async fn advisory_claim_failure_with_segment_discard_counts_orphan_and_deletes_segment() {
+        let (kv_url, _kv_seen) = spawn_http_server(|req| {
+            if req.path.ends_with("/claim") {
+                (500, b"{}".to_vec())
+            } else {
+                (404, b"{}".to_vec())
+            }
+        })
+        .await;
+        let (s3_url, seen) = spawn_full_http_server(|req| {
+            if req.method == "PUT" {
+                FullResp::new(200)
+            } else if req.method == "POST" && req.path.contains("delete=") {
+                FullResp::new(200).body(b"<DeleteResult></DeleteResult>".to_vec())
+            } else {
+                FullResp::new(404).body(b"{}".to_vec())
+            }
+        })
+        .await;
+        let mut cfg = set_segment_io(base_cfg(), 2, 268_435_456, 4);
+        cfg["write_policy"]["claim_mode"] = json!("advisory");
+        let (_engine, inner, _buf) = put_test_engine(cfg, Some(&kv_url), &s3_url, 2);
+        let comp = tokio::time::timeout(
+            Duration::from_secs(2),
+            put::run_put_job(
+                inner.clone(),
+                make_put_job(&inner, vec![offload_key(128), offload_key(129)]),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(comp.failures, vec![FAIL_SKIPPED, FAIL_SKIPPED]);
+        assert_eq!(comp.bytes, 0);
+        assert!(inner.control.lock().unwrap().pending_publishes.is_empty());
+        assert_eq!(inner.metrics.put_seg_objects.load(Ordering::Relaxed), 1);
+        assert_eq!(inner.metrics.put_seg_chunks.load(Ordering::Relaxed), 2);
+        assert_eq!(inner.metrics.put_attempts.load(Ordering::Relaxed), 1);
+        assert_eq!(inner.metrics.put_attempt_bytes.load(Ordering::Relaxed), 16);
+        assert_eq!(inner.metrics.bytes_put.load(Ordering::Relaxed), 16);
+        assert_eq!(inner.metrics.put_orphan_bytes.load(Ordering::Relaxed), 16);
+        assert_eq!(inner.metrics.put_temp_objects.load(Ordering::Relaxed), 2);
+        let recs = seen.lock().unwrap();
+        let deletes: Vec<&FullReq> = recs
+            .iter()
+            .filter(|r| r.method == "POST" && r.path.contains("delete="))
+            .collect();
+        assert_eq!(deletes.len(), 1);
+        let body = String::from_utf8_lossy(&deletes[0].body);
+        assert!(body.contains("<Key>seg/"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn advisory_discard_cleans_unshared_segment_but_keeps_shared_segment() {
+        // Two 2-key segments: keys [0,1] granted (retained), keys [2,3] busy
+        // (discarded) -> only the discarded segment is deleted.
+        let (kv_url, _kv_seen) = spawn_http_server(|req| {
+            if req.path.ends_with("/claim") {
+                (
+                    200,
+                    br#"{"results":["granted","granted","busy","busy"]}"#.to_vec(),
+                )
+            } else {
+                (404, b"{}".to_vec())
+            }
+        })
+        .await;
+        let (s3_url, seen) = spawn_full_http_server(|req| {
+            if req.method == "PUT" {
+                FullResp::new(200)
+            } else if req.method == "POST" && req.path.contains("delete=") {
+                FullResp::new(200).body(b"<DeleteResult></DeleteResult>".to_vec())
+            } else {
+                FullResp::new(404).body(b"{}".to_vec())
+            }
+        })
+        .await;
+        let mut cfg = set_segment_io(base_cfg(), 2, 268_435_456, 4);
+        cfg["write_policy"]["claim_mode"] = json!("advisory");
+        let (_engine, inner, _buf) = put_test_engine(cfg, Some(&kv_url), &s3_url, 4);
+        let keys = vec![
+            offload_key(130),
+            offload_key(131),
+            offload_key(132),
+            offload_key(133),
+        ];
+        let comp = tokio::time::timeout(
+            Duration::from_secs(2),
+            put::run_put_job(inner.clone(), make_put_job(&inner, keys)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            comp.failures,
+            vec![FAIL_OK, FAIL_OK, FAIL_SKIPPED, FAIL_SKIPPED]
+        );
+        assert_eq!(comp.bytes, 16);
+        assert_eq!(inner.metrics.put_seg_objects.load(Ordering::Relaxed), 2);
+        assert_eq!(inner.metrics.put_seg_chunks.load(Ordering::Relaxed), 4);
+        assert_eq!(inner.metrics.put_attempts.load(Ordering::Relaxed), 2);
+        assert_eq!(inner.metrics.put_attempt_bytes.load(Ordering::Relaxed), 32);
+        assert_eq!(inner.metrics.bytes_put.load(Ordering::Relaxed), 32);
+        assert_eq!(inner.metrics.put_orphan_bytes.load(Ordering::Relaxed), 16);
+        assert_eq!(inner.metrics.put_temp_objects.load(Ordering::Relaxed), 4);
+        let kept_segs: std::collections::HashSet<String> = {
+            let ctrl = inner.control.lock().unwrap();
+            assert_eq!(ctrl.pending_publishes.len(), 2);
+            ctrl.pending_publishes
+                .iter()
+                .map(|(_, p)| p.seg.clone())
+                .collect()
+        };
+        assert_eq!(kept_segs.len(), 1);
+        let kept_seg = kept_segs.into_iter().next().unwrap();
+        {
+            let recs = seen.lock().unwrap();
+            let put_segs: Vec<String> = recs
+                .iter()
+                .filter(|r| r.method == "PUT" && r.path.contains("/seg/"))
+                .map(|r| r.path.trim_start_matches("/kv-test-bucket/").to_string())
+                .collect();
+            assert_eq!(put_segs.len(), 2);
+            let discarded_seg = put_segs
+                .iter()
+                .find(|s| **s != kept_seg)
+                .expect("discarded segment")
+                .clone();
+            let deletes: Vec<&FullReq> = recs
+                .iter()
+                .filter(|r| r.method == "POST" && r.path.contains("delete="))
+                .collect();
+            assert_eq!(deletes.len(), 1);
+            let body = String::from_utf8_lossy(&deletes[0].body);
+            assert!(body.contains(&discarded_seg), "{body}");
+            assert!(!body.contains(&kept_seg), "{body}");
+        }
+
+        // Shared segment: two keys in one segment, one granted and one busy;
+        // the retained key keeps the segment alive and no delete is issued.
+        let (kv_url2, _kv_seen2) = spawn_http_server(|req| {
+            if req.path.ends_with("/claim") {
+                (200, br#"{"results":["granted","busy"]}"#.to_vec())
+            } else {
+                (404, b"{}".to_vec())
+            }
+        })
+        .await;
+        let (s3_url2, seen2) = spawn_full_http_server(|req| {
+            if req.method == "PUT" {
+                FullResp::new(200)
+            } else if req.method == "POST" && req.path.contains("delete=") {
+                FullResp::new(200).body(b"<DeleteResult></DeleteResult>".to_vec())
+            } else {
+                FullResp::new(404).body(b"{}".to_vec())
+            }
+        })
+        .await;
+        let mut cfg2 = set_segment_io(base_cfg(), 4, 268_435_456, 4);
+        cfg2["write_policy"]["claim_mode"] = json!("advisory");
+        let (_engine2, inner2, _buf2) = put_test_engine(cfg2, Some(&kv_url2), &s3_url2, 2);
+        let comp2 = tokio::time::timeout(
+            Duration::from_secs(2),
+            put::run_put_job(
+                inner2.clone(),
+                make_put_job(&inner2, vec![offload_key(134), offload_key(135)]),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(comp2.failures, vec![FAIL_OK, FAIL_SKIPPED]);
+        assert_eq!(inner2.metrics.put_seg_objects.load(Ordering::Relaxed), 1);
+        assert_eq!(inner2.metrics.bytes_put.load(Ordering::Relaxed), 16);
+        assert_eq!(inner2.metrics.put_orphan_bytes.load(Ordering::Relaxed), 8);
+        assert_eq!(inner2.control.lock().unwrap().pending_publishes.len(), 1);
+        let recs2 = seen2.lock().unwrap();
+        assert_eq!(
+            recs2
+                .iter()
+                .filter(|r| r.method == "POST" && r.path.contains("delete="))
+                .count(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn put_stale_ns_publish_drop_counts_orphan_bytes() {
+        for advisory in [false, true] {
+            let (kv_url, _kv_seen) = spawn_http_server(|req| {
+                if req.path.ends_with("/claim") {
+                    (200, br#"{"results":["granted"]}"#.to_vec())
+                } else {
+                    (404, b"{}".to_vec())
+                }
+            })
+            .await;
+            let (s3_url, _seen) = spawn_full_http_server(|req| {
+                if req.method == "PUT" {
+                    FullResp::new(200)
+                } else {
+                    FullResp::new(404).body(b"{}".to_vec())
+                }
+            })
+            .await;
+            let mut cfg = base_cfg();
+            if advisory {
+                cfg["write_policy"]["claim_mode"] = json!("advisory");
+            }
+            let (_engine, inner, _buf) = put_test_engine(cfg, Some(&kv_url), &s3_url, 1);
+            let mut job = make_put_job(&inner, vec![offload_key(136)]);
+            job.ns_id = "stale-ns".into();
+            let comp = put::run_put_job(inner.clone(), job).await;
+            assert_eq!(comp.failures, vec![FAIL_OK]);
+            assert_eq!(comp.bytes, 8);
+            assert!(inner.control.lock().unwrap().pending_publishes.is_empty());
+            assert_eq!(inner.metrics.dropped_publishes.load(Ordering::Relaxed), 1);
+            assert_eq!(
+                inner
+                    .metrics
+                    .dropped_publishes_stale_ns
+                    .load(Ordering::Relaxed),
+                1
+            );
+            assert_eq!(inner.metrics.put_orphan_bytes.load(Ordering::Relaxed), 8);
+            assert_eq!(inner.metrics.put_attempts.load(Ordering::Relaxed), 1);
+            assert_eq!(inner.metrics.put_attempt_bytes.load(Ordering::Relaxed), 8);
+        }
+    }
+
+    #[tokio::test]
+    async fn flush_publish_requeue_queue_full_counts_orphan_bytes() {
+        let entered = Arc::new(AtomicBool::new(false));
+        let entered_srv = entered.clone();
+        let (kv_url, _seen) = spawn_full_http_server(move |req| {
+            if req.path.ends_with("/publish") {
+                entered_srv.store(true, Ordering::SeqCst);
+                FullResp::new(500).delay(Duration::from_millis(100))
+            } else {
+                FullResp::new(404).body(b"{}".to_vec())
+            }
+        })
+        .await;
+        let engine = make_engine();
+        let inner = engine.inner.clone();
+        inner.control.lock().unwrap().kvcat = Some(Arc::new(KvcatClient::new(&kv_url, None)));
+        let ns_now = inner.current_ns_id();
+        let mk = |key: String| ObjMeta {
+            key,
+            len: 8,
+            pos: 0,
+            parent: "-".into(),
+            class: "auto".into(),
+            xxh3: "00".into(),
+            durability: String::new(),
+            seg: String::new(),
+            seg_off: 0,
+            mac: String::new(),
+        };
+        let initial: Vec<ObjMeta> = (0..PENDING_PUBLISHES_CAP)
+            .map(|i| mk(format!("old{i}")))
+            .collect();
+        inner.enqueue_publishes(&ns_now, initial);
+        let flush_inner = inner.clone();
+        let handle = tokio::spawn(async move { flush_pending_publishes(&flush_inner).await });
+        for _ in 0..200 {
+            if entered.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(
+            entered.load(Ordering::SeqCst),
+            "publish request not started"
+        );
+        // Publish batch (500) was removed from the queue; add 500 new entries
+        // to fill the freed slots before the failed batch is requeued.
+        let newer: Vec<ObjMeta> = (0..PUBLISH_BATCH_MAX_OBJS)
+            .map(|i| mk(format!("new{i}")))
+            .collect();
+        inner.enqueue_publishes(&ns_now, newer);
+        assert_eq!(
+            inner.control.lock().unwrap().pending_publishes.len(),
+            PENDING_PUBLISHES_CAP
+        );
+        let ok = handle.await.unwrap();
+        assert!(!ok);
+        assert_eq!(
+            inner.metrics.dropped_publishes.load(Ordering::Relaxed),
+            PUBLISH_BATCH_MAX_OBJS as u64
+        );
+        assert_eq!(
+            inner
+                .metrics
+                .dropped_publishes_queue_full
+                .load(Ordering::Relaxed),
+            PUBLISH_BATCH_MAX_OBJS as u64
+        );
+        assert_eq!(
+            inner.metrics.put_orphan_bytes.load(Ordering::Relaxed),
+            (PUBLISH_BATCH_MAX_OBJS * 8) as u64
+        );
+        assert_eq!(
+            inner.control.lock().unwrap().pending_publishes.len(),
+            PENDING_PUBLISHES_CAP
+        );
     }
 }

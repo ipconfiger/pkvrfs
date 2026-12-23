@@ -85,35 +85,66 @@ allocation; the 1 Hz report loop formats `kid` strings in batches. The report bu
 **Durability classes:** one-shot KV rows are write-amplified by RustFS EC/file-sync; a
 `temp` durability class lets disposable objects avoid that cost when operators configure a
 separate RustFS `temp_bucket` with single-replica/no-file-sync/short-lifecycle policy. Engine
-PUTs select the bucket from `write_policy.durability` / `temp_bucket`, send
-`kv-durability: temp|durable`, and publish `ObjMeta.durability` (empty/`durable` is the legacy
-default; old JSON/deltas remain compatible). GET checks the main bucket first and falls back
+PUTs resolve durability per key from `write_policy.durability_by_class[PutJob.meta[i].class]`
+(default map `auto→temp`, `session→temp`, `shared→durable`; unknown/empty class falls back to
+`write_policy.durability`, and explicit `{}` disables class routing). The resolved durability
+drives the bucket (`temp_bucket` for temp when configured, else main), `kv-durability:` header,
+and published `ObjMeta.durability` (empty/`durable` is the legacy default; old JSON/deltas remain
+compatible). GET checks the main bucket first and falls back
 to `temp_bucket` only on 404 `NoSuchKey` (same GetSpec/RDMA headers; NoSuchBucket/AccessDenied/
 5xx/timeout do not fall back), still enforcing all header/xxh3/MAC/parent/len checks. kvcat
 stores `Obj.durability` (persisted/WAL-replayed), indexes Present Temp objects by `t_store`
 (`temp_index`) for bounded per-tick TTL expiry (`temp_ttl_s`), purges Temp tombstones after
 `temp_grace_s` (durable keeps `grace_s`), groups DeleteObjects batches by physical bucket,
 selects the bucket in verify HEAD/GET, and reconciles both main and temp buckets (temp-bucket
-orphans are adopted, not deleted). `write_durability_temp` gauge exports whether PUTs use temp.
-Without `temp_bucket`, temp objects stay in the main bucket and only TTL/grace differ; rollback
-is `durability=durable` and `temp_bucket=null` (temp objects still expire via TTL).
+orphans are adopted, not deleted). `write_durability_temp` gauge is 1 when `durability=temp`
+or any `durability_by_class` value is temp (the default map contains temp, so it is 1 by
+default). `put_temp_objects`/`put_durable_objects` count successful PUT keys/objects by
+resolved durability (a successful segment adds its key count to the group durability; a
+single HTTP/RDMA object adds 1). Without `temp_bucket`, temp objects stay in the main bucket and
+only TTL/grace differ; rollback is `durability_by_class={}`, `durability=durable` and
+`temp_bucket=null` (temp objects still expire via TTL).
+
+**Write amplification and orphan accounting:** `put_attempts`/`put_attempt_bytes` count every
+actual PUT data attempt independently from `bytes_put` (successful logical bytes): every HTTP
+PUT call and retry counts `body.len()`; every segment PUT call/retry counts `total_bytes`; every
+RDMA PUT counts one `row_bytes` attempt when multipart Create succeeded and UploadPart is
+attempted (Create failure is metadata only and not counted). A fallback after RDMA decline or a
+segment failure therefore accumulates both attempts. `put_physical_wa` in `stats_map` is
+`put_attempt_bytes / max(bytes_put, 1)` (0 when `bytes_put == 0`). `put_orphan_bytes` counts
+uploaded/attempted logical bytes that were never published or were abandoned: failed segment
+PUT bytes before per-key fallback; successful uploads discarded by advisory claim failure
+(`allow_unclaimed_writes=false`) or by Exists/Busy/Tombstoned/Unknown/None reconciliation; and
+publish ObjMeta dropped by bounded-queue overflow or stale namespace (enqueue, flush/requeue,
+select batch, put stale-ns drop). Normal successful HTTP fallbacks and failed single HTTP PUTs
+are not orphans. Segment fallback best-effort deletes the unique un-published segment key with
+`delete_objects` under a 1s timeout; advisory-discarded segments are deleted only when no
+retained key shares them (legacy single-key objects are never deleted as they may overwrite an
+existing same-key object). Publish-side segment drops cannot be deleted safely and are only
+counted; kvcat reconcile still cleans residual orphan segments after 1 hour.
 
 **Segment packing (W10; default off):** with `io.segment_max_chunks >= 2` and resolved
-transport `http`, consecutive PUT rows (preserving request order, bounded by
-`segment_max_chunks` and `segment_max_bytes`, default 256 MiB) are copied once on the PUT side
-into one segment object; single-row groups stay on the legacy per-key PUT path. The segment key is
+transport `http`, consecutive PUT rows of the same resolved durability class (preserving
+request order, bounded by `segment_max_chunks` and `segment_max_bytes`, default 256 MiB; groups
+break wherever durability changes) are copied once on the PUT side into one segment object;
+single-row groups stay on the legacy per-key PUT path. The segment key is
 `seg/{ns}/{h0h1}/{h2h3}/{ms}-{inst16}-{job_id}-{n}.seg` (uniquely parseable by
-`parse_segment_object_key`), the bucket follows `write_policy.durability`/temp_bucket routing,
-and the PUT carries `kv-seg/kv-ns/kv-writer/kv-row/kv-chunks/kv-durability` headers (signed as
+`parse_segment_object_key`), the bucket and `kv-durability` follow the group's resolved
+durability/temp_bucket routing, and the PUT carries
+`kv-seg/kv-ns/kv-writer/kv-row/kv-chunks/kv-durability` headers (signed as
 `x-amz-meta-*`). Each row publishes `ObjMeta{seg, seg_off, xxh3, mac, durability}` where
 `seg_off` is the row offset, `xxh3` is the row digest and `mac` is
 `kv_mac_hex_with_key(mac_key, ns, kid, xxh3)` when a MAC key is configured. Segment PUT uses
-401/403 credential reload and 503 retry; any non-200/timeout/error falls back to the existing
-per-key HTTP PUT path for every key in the group (after releasing the segment permit), so a
-successful segment is never rewritten (`put_seg_fallbacks` counts groups; a lost response or
-timeout can leave an orphan segment object that reconcile cleans after 1 hour). Segment PUT never
-uses RDMA (direct or multipart). Advisory claim mode that later discards publishes can likewise
-leave orphan segments for reconcile. On the vLLM side, when segment packing is enabled
+401/403 credential reload and 503 retry; any non-200/timeout/error that ends in per-key
+fallback records the abandoned segment bytes as `put_orphan_bytes`, best-effort deletes the
+unique segment key with a 1s `delete_objects` timeout, and falls back to the existing per-key
+HTTP PUT path for every key in the group (after releasing the segment permit), so a successful
+segment is never rewritten (`put_seg_fallbacks` counts groups; cancelled deadline paths,
+delete failures or late writes can still leave an orphan segment object that reconcile cleans
+after 1 hour). Segment PUT never uses RDMA (direct or
+multipart). Advisory claim reconciliation that discards uploaded keys counts their logical bytes
+as orphans and deletes segments not shared with any retained key, while retained keys keep
+their segment. On the vLLM side, when segment packing is enabled
 (`io.segment_max_chunks>=2` with `rdma.mode=http`), single-chunk cascade store jobs are
 coalesced per class in the Python tier over a short (~50ms) window, bounded by
 `segment_max_chunks`, into one synthetic multi-key PUT job so the engine can group them into

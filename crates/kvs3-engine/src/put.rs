@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -102,6 +102,7 @@ struct SegmentTask {
     region: Arc<crate::slots::SlotRegion>,
     s3: Arc<kvs3_common::s3::http1::S3Store>,
     mac_key: Option<[u8; 32]>,
+    durability: String,
     members: Vec<SegmentMember>,
     seq: u32,
 }
@@ -153,6 +154,34 @@ pub(crate) fn group_upload_indices(
     groups
 }
 
+/// Partition indices like `group_upload_indices`, but never pack keys with
+/// different resolved durability classes into one segment object (segment
+/// headers/bucket/published durability are per group).
+pub(crate) fn group_upload_indices_by_durability(
+    upload_indices: &[usize],
+    max_chunks: usize,
+    max_bytes: u64,
+    row_bytes: usize,
+    durability_of: &[String],
+) -> Vec<Vec<usize>> {
+    let mut groups = Vec::new();
+    let mut run: Vec<usize> = Vec::new();
+    let mut run_durability: Option<&str> = None;
+    for &idx in upload_indices {
+        let durability = durability_of.get(idx).map(String::as_str).unwrap_or("");
+        if !run.is_empty() && run_durability != Some(durability) {
+            groups.extend(group_upload_indices(&run, max_chunks, max_bytes, row_bytes));
+            run.clear();
+        }
+        run_durability = Some(durability);
+        run.push(idx);
+    }
+    if !run.is_empty() {
+        groups.extend(group_upload_indices(&run, max_chunks, max_bytes, row_bytes));
+    }
+    groups
+}
+
 fn fail_results(members: &[SegmentMember], code: u8) -> Vec<KeyResult> {
     members
         .iter()
@@ -192,6 +221,65 @@ async fn fallback_upload_members(
     out
 }
 
+/// Best-effort single-object delete for abandoned segment objects. Any
+/// failure/timeout is ignored (no metric); the unique segment key cannot
+/// alias a published object because the caller only invokes this when the
+/// segment was never used for publication.
+async fn delete_object_best_effort(
+    s3: &kvs3_common::s3::http1::S3Store,
+    bucket: &str,
+    obj_key: &str,
+) {
+    let _ = tokio::time::timeout(
+        Duration::from_millis(1000),
+        s3.delete_objects(bucket, &[obj_key.to_string()]),
+    )
+    .await;
+}
+
+/// Account uploaded-but-discarded logical bytes as orphans and best-effort
+/// delete segment objects owned only by discarded keys. Legacy single-key
+/// objects are never deleted here: they may overwrite an existing same-key
+/// object. Segments shared with any retained/published key are kept.
+async fn cleanup_discarded_uploads(
+    inner: &Arc<EngineInner>,
+    discarded: &[ObjMeta],
+    retained: &[ObjMeta],
+) {
+    let orphan_bytes: u64 = discarded.iter().map(|p| p.len as u64).sum();
+    if orphan_bytes > 0 {
+        inner.metrics.add_put_orphan_bytes(orphan_bytes);
+    }
+    let mut retained_segs: HashSet<(String, String)> = HashSet::new();
+    for p in retained {
+        if !p.seg.is_empty() {
+            retained_segs.insert((
+                inner.put_bucket_for(&p.durability).to_string(),
+                p.seg.clone(),
+            ));
+        }
+    }
+    let mut discarded_segs: HashSet<(String, String)> = HashSet::new();
+    for p in discarded {
+        if !p.seg.is_empty() {
+            discarded_segs.insert((
+                inner.put_bucket_for(&p.durability).to_string(),
+                p.seg.clone(),
+            ));
+        }
+    }
+    discarded_segs.retain(|seg| !retained_segs.contains(seg));
+    if discarded_segs.is_empty() {
+        return;
+    }
+    let Ok(s3) = get_s3(inner) else {
+        return;
+    };
+    for (bucket, seg) in discarded_segs {
+        delete_object_best_effort(&s3, &bucket, &seg).await;
+    }
+}
+
 async fn upload_segment_group(task: SegmentTask) -> Vec<KeyResult> {
     let SegmentTask {
         inner,
@@ -199,6 +287,7 @@ async fn upload_segment_group(task: SegmentTask) -> Vec<KeyResult> {
         region,
         s3,
         mac_key,
+        durability,
         members,
         seq,
     } = task;
@@ -243,8 +332,7 @@ async fn upload_segment_group(task: SegmentTask) -> Vec<KeyResult> {
             return fail_results(&members, code);
         }
     };
-    let durability = inner.cfg.write_policy.durability.clone();
-    let bucket = inner.put_bucket().to_string();
+    let bucket = inner.put_bucket_for(&durability).to_string();
     let ts_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -332,6 +420,7 @@ async fn upload_segment_group(task: SegmentTask) -> Vec<KeyResult> {
         let call_deadline = now_i
             + Duration::from_millis(inner.cfg.io.put_timeout_ms)
                 .min(job_deadline.saturating_duration_since(now_i));
+        inner.metrics.add_put_attempt(total_bytes);
         let res = tokio::time::timeout_at(
             call_deadline.into(),
             current_s3.put(&bucket, &seg_key, &body, &headers),
@@ -393,6 +482,9 @@ async fn upload_segment_group(task: SegmentTask) -> Vec<KeyResult> {
         inner.metrics.add_put_segment(chunks);
         inner.metrics.add_put_bytes(total_bytes);
         inner
+            .metrics
+            .add_put_objects_for_durability(&durability, chunks);
+        inner
             .write_breaker
             .lock()
             .unwrap()
@@ -420,6 +512,8 @@ async fn upload_segment_group(task: SegmentTask) -> Vec<KeyResult> {
         "kvs3-engine: segment PUT failed (status {last_status}) for bucket {bucket}; falling back to per-key HTTP PUTs"
     );
     inner.metrics.inc_put_seg_fallback();
+    inner.metrics.add_put_orphan_bytes(total_bytes);
+    delete_object_best_effort(&current_s3, &bucket, &seg_key).await;
     fallback_upload_members(&inner, &job, &region, &s3, mac_key, members).await
 }
 
@@ -555,6 +649,9 @@ async fn try_rdma_put(
         return RdmaPutAction::Cancelled;
     }
     // UploadPart: single attempt, empty HTTP body, three NIXL headers signed.
+    // Count this as one actual PUT data attempt (row bytes); an eventual HTTP
+    // fallback/retry adds its own attempts independently.
+    inner.metrics.add_put_attempt(expected_len as u64);
     let part_res = match tokio::time::timeout_at(
         put_call_deadline(inner, job_deadline).into(),
         s3.upload_part_rdma(bucket, obj_key, &upload_id, 1, &rdma_headers, expected_len),
@@ -735,8 +832,12 @@ async fn upload_one(task: UploadTask) -> KeyResult {
     };
     let meta = &job.meta[idx];
     let xxh3 = xxh3_hex(body);
-    let bucket = inner.put_bucket().to_string();
-    let durability = inner.cfg.write_policy.durability.clone();
+    let durability = inner
+        .cfg
+        .write_policy
+        .durability_for_class(meta.class.as_str())
+        .to_string();
+    let bucket = inner.put_bucket_for(&durability).to_string();
     let mut headers = BTreeMap::new();
     headers.insert("kv-fmt".to_string(), "1".to_string());
     headers.insert("kv-ns".to_string(), job.ns_id.clone());
@@ -855,6 +956,7 @@ async fn upload_one(task: UploadTask) -> KeyResult {
             let call_deadline = now_i
                 + Duration::from_millis(inner.cfg.io.put_timeout_ms)
                     .min(job_deadline.saturating_duration_since(now_i));
+            inner.metrics.add_put_attempt(body.len() as u64);
             let res = tokio::time::timeout_at(
                 call_deadline.into(),
                 current_s3.put(&bucket, obj_key, body, &headers),
@@ -916,6 +1018,7 @@ async fn upload_one(task: UploadTask) -> KeyResult {
     let now_s = mono_now_ms() as f64 / 1000.0;
     if success {
         inner.metrics.add_put_bytes(body.len() as u64);
+        inner.metrics.add_put_objects_for_durability(&durability, 1);
         inner
             .write_breaker
             .lock()
@@ -1016,12 +1119,24 @@ async fn perform_uploads(
         .mac_key
         .as_deref()
         .map(kv_mac_key_from_secret);
+    let durability_of: Vec<String> = job
+        .meta
+        .iter()
+        .map(|m| {
+            inner
+                .cfg
+                .write_policy
+                .durability_for_class(m.class.as_str())
+                .to_string()
+        })
+        .collect();
     let groups: Vec<Vec<usize>> = if segment_writes_enabled(inner) {
-        group_upload_indices(
+        group_upload_indices_by_durability(
             upload_indices,
             inner.cfg.io.segment_max_chunks,
             inner.cfg.io.segment_max_bytes,
             inner.row_bytes,
+            &durability_of,
         )
     } else {
         upload_indices.iter().map(|&idx| vec![idx]).collect()
@@ -1053,6 +1168,7 @@ async fn perform_uploads(
                 region: region.clone(),
                 s3: s3.clone(),
                 mac_key,
+                durability: durability_of[group[0]].clone(),
                 members,
                 seq: seq as u32,
             })
@@ -1321,6 +1437,18 @@ pub(crate) async fn run_put_job(inner: Arc<EngineInner>, job: PutJob) -> Complet
                 release_keys = releases;
             }
         }
+        let retained_indices: HashSet<usize> = final_success_indices.iter().copied().collect();
+        let mut discarded_uploads: Vec<ObjMeta> = Vec::new();
+        for &i in &phase.success_indices {
+            if !retained_indices.contains(&i) {
+                if let Some(p) = phase.publish_slots[i].clone() {
+                    discarded_uploads.push(p);
+                }
+            }
+        }
+        if !discarded_uploads.is_empty() {
+            cleanup_discarded_uploads(&inner, &discarded_uploads, &final_publish).await;
+        }
         let written_count = final_success_indices.len() as u64;
         let bytes = written_count * inner.row_bytes as u64;
         {
@@ -1355,6 +1483,10 @@ pub(crate) async fn run_put_job(inner: Arc<EngineInner>, job: PutJob) -> Complet
                 inner
                     .metrics
                     .dropped_publish_stale_ns(final_publish.len() as u64);
+                let dropped_bytes: u64 = final_publish.iter().map(|p| p.len as u64).sum();
+                if dropped_bytes > 0 {
+                    inner.metrics.add_put_orphan_bytes(dropped_bytes);
+                }
             } else {
                 inner.enqueue_publishes(&ns_id, final_publish);
             }
@@ -1525,6 +1657,10 @@ pub(crate) async fn run_put_job(inner: Arc<EngineInner>, job: PutJob) -> Complet
                 inner
                     .metrics
                     .dropped_publish_stale_ns(published.len() as u64);
+                let dropped_bytes: u64 = published.iter().map(|p| p.len as u64).sum();
+                if dropped_bytes > 0 {
+                    inner.metrics.add_put_orphan_bytes(dropped_bytes);
+                }
             } else {
                 inner.enqueue_publishes(&ns_id, published);
             }

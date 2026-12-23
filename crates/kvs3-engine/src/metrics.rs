@@ -37,6 +37,11 @@ pub struct EngineMetrics {
     pub put_seg_objects: AtomicU64,
     pub put_seg_chunks: AtomicU64,
     pub put_seg_fallbacks: AtomicU64,
+    pub put_attempts: AtomicU64,
+    pub put_attempt_bytes: AtomicU64,
+    pub put_orphan_bytes: AtomicU64,
+    pub put_temp_objects: AtomicU64,
+    pub put_durable_objects: AtomicU64,
     pub get_seg_requests: AtomicU64,
     pub get_seg_chunks: AtomicU64,
     pub get_seg_range_ignored: AtomicU64,
@@ -123,6 +128,28 @@ impl EngineMetrics {
 
     pub fn add_put_bytes(&self, n: u64) {
         self.bytes_put.fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// Record one actual PUT data attempt (HTTP PUT attempt, RDMA UploadPart
+    /// attempt, or segment PUT attempt) and its logical data bytes.
+    pub fn add_put_attempt(&self, bytes: u64) {
+        self.put_attempts.fetch_add(1, Ordering::Relaxed);
+        self.put_attempt_bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// Record uploaded/attempted logical bytes that were never published (or
+    /// whose segment/upload was abandoned).
+    pub fn add_put_orphan_bytes(&self, n: u64) {
+        self.put_orphan_bytes.fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// Record successful PUT keys/objects under the resolved durability class.
+    pub fn add_put_objects_for_durability(&self, durability: &str, n: u64) {
+        if durability == "temp" {
+            self.put_temp_objects.fetch_add(n, Ordering::Relaxed);
+        } else {
+            self.put_durable_objects.fetch_add(n, Ordering::Relaxed);
+        }
     }
 
     /// Record one successful direct-to-slot (zero-copy) GET object.
@@ -330,5 +357,17 @@ mod tests {
         assert_eq!(m.get_seg_chunks.load(Ordering::Relaxed), 5);
         assert_eq!(m.get_seg_range_ignored.load(Ordering::Relaxed), 1);
         assert_eq!(m.get_seg_map_fail.load(Ordering::Relaxed), 1);
+        m.add_put_attempt(8);
+        m.add_put_attempt(16);
+        m.add_put_orphan_bytes(5);
+        m.add_put_orphan_bytes(7);
+        m.add_put_objects_for_durability("temp", 2);
+        m.add_put_objects_for_durability("durable", 3);
+        m.add_put_objects_for_durability("other", 1);
+        assert_eq!(m.put_attempts.load(Ordering::Relaxed), 2);
+        assert_eq!(m.put_attempt_bytes.load(Ordering::Relaxed), 24);
+        assert_eq!(m.put_orphan_bytes.load(Ordering::Relaxed), 12);
+        assert_eq!(m.put_temp_objects.load(Ordering::Relaxed), 2);
+        assert_eq!(m.put_durable_objects.load(Ordering::Relaxed), 4);
     }
 }

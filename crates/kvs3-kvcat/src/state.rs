@@ -1013,6 +1013,9 @@ pub struct Metrics {
     pub verify_errors_total: AtomicU64,
     pub verify_queue_dropped_total: AtomicU64,
     pub persisted_load_errors_total: AtomicU64,
+    pub wal_bytes_written_total: AtomicU64,
+    pub state_bytes_written_total: AtomicU64,
+    pub snapshot_bytes_written_total: AtomicU64,
     pub namespaces_reclaimed_total: AtomicU64,
     pub namespaces: AtomicU64,
     pub foreign_partitions_detected: AtomicU64,
@@ -1137,6 +1140,24 @@ impl Metrics {
             "persisted_load_errors_total",
             "counter",
             self.persisted_load_errors_total.load(Ordering::Relaxed) as f64,
+        );
+        add(
+            &mut out,
+            "wal_bytes_written_total",
+            "counter",
+            self.wal_bytes_written_total.load(Ordering::Relaxed) as f64,
+        );
+        add(
+            &mut out,
+            "state_bytes_written_total",
+            "counter",
+            self.state_bytes_written_total.load(Ordering::Relaxed) as f64,
+        );
+        add(
+            &mut out,
+            "snapshot_bytes_written_total",
+            "counter",
+            self.snapshot_bytes_written_total.load(Ordering::Relaxed) as f64,
         );
         add(
             &mut out,
@@ -1671,6 +1692,13 @@ impl KvcatState {
             .lock()
             .unwrap()
             .insert(ns.to_string(), seq);
+    }
+
+    /// Drop runtime WAL bookkeeping after a full state persist cleaned up the
+    /// WAL segments (or when a fresh load found no usable WAL).
+    pub fn mark_wal_cleared(&self, ns: &str) {
+        self.wal_present.lock().unwrap().remove(ns);
+        self.persisted_wal_seq.lock().unwrap().remove(ns);
     }
 
     pub fn wal_is_present(&self, ns: &str) -> bool {
@@ -3160,6 +3188,9 @@ mod tests {
             "snapshot_build_seconds",
             "reconcile_seconds",
             "persisted_load_errors_total",
+            "wal_bytes_written_total",
+            "state_bytes_written_total",
+            "snapshot_bytes_written_total",
             "namespaces_reclaimed_total",
             "namespaces",
             "foreign_partitions_detected",

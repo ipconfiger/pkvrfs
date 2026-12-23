@@ -656,3 +656,56 @@ def test_write_policy_durability_and_temp_bucket(creds_file):
         with pytest.raises(ConfigError) as ei:
             TierConfig.parse(bad)
         assert "write_policy.temp_bucket" in str(ei.value)
+
+
+def test_write_policy_durability_by_class(creds_file):
+    expected_default = {"auto": "temp", "session": "temp", "shared": "durable"}
+    cfg = TierConfig.parse(tier_cfg_dict(creds_file))
+    assert cfg.write_policy.durability_by_class == expected_default
+    data = json.loads(cfg.to_json())
+    assert data["write_policy"]["durability_by_class"] == expected_default
+    # Default maps are independent dict copies per parsed config.
+    cfg_other = TierConfig.parse(tier_cfg_dict(creds_file))
+    cfg_other.write_policy.durability_by_class["auto"] = "durable"
+    assert cfg.write_policy.durability_by_class["auto"] == "temp"
+
+    # Explicit override map round-trips through to_json.
+    override = {"auto": "durable", "session": "durable", "shared": "temp"}
+    cfg2 = TierConfig.parse(tier_cfg_dict(
+        creds_file, write_policy={"durability_by_class": override},
+    ))
+    assert cfg2.write_policy.durability_by_class == override
+    data2 = json.loads(cfg2.to_json())
+    assert data2["write_policy"]["durability_by_class"] == override
+
+    # Empty map is valid and means fall back to write_policy.durability.
+    cfg3 = TierConfig.parse(tier_cfg_dict(
+        creds_file,
+        write_policy={"durability": "temp", "durability_by_class": {}},
+    ))
+    assert cfg3.write_policy.durability_by_class == {}
+    assert json.loads(cfg3.to_json())["write_policy"]["durability_by_class"] == {}
+
+    # Mapping itself must be a dict (not list/bool/string/null).
+    for bad_map in ([], "auto=temp", True, 1, None):
+        bad = tier_cfg_dict(creds_file)
+        bad["write_policy"]["durability_by_class"] = bad_map
+        with pytest.raises(ConfigError) as ei:
+            TierConfig.parse(bad)
+        assert "write_policy.durability_by_class" in str(ei.value)
+
+    # Keys must be strings in auto/session/shared.
+    for bad_key in ("other", "AUTO", "", 1, True, None):
+        bad = tier_cfg_dict(creds_file)
+        bad["write_policy"]["durability_by_class"] = {bad_key: "temp"}
+        with pytest.raises(ConfigError) as ei:
+            TierConfig.parse(bad)
+        assert "write_policy.durability_by_class" in str(ei.value)
+
+    # Values must be strings durable/temp (reject bool/int/unknown).
+    for bad_dur in ("DURABLE", "ephemeral", "", True, 1, None, []):
+        bad = tier_cfg_dict(creds_file)
+        bad["write_policy"]["durability_by_class"] = {"auto": bad_dur}
+        with pytest.raises(ConfigError) as ei:
+            TierConfig.parse(bad)
+        assert "write_policy.durability_by_class.auto" in str(ei.value)
