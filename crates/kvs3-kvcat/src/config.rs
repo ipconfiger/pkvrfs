@@ -22,10 +22,10 @@ fn d_grace() -> u64 {
     60
 }
 fn d_temp_ttl_s() -> u64 {
-    300
+    3600
 }
 fn d_temp_grace_s() -> u64 {
-    5
+    60
 }
 
 fn deserialize_temp_bucket<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
@@ -210,6 +210,15 @@ pub struct Config {
     /// full persists (incremental WAL only; shutdown still flushes full).
     #[serde(default = "d_persist_full_interval_s")]
     pub persist_full_interval_s: u64,
+    /// Raw `[features]` table (CP-01). Unknown keys warn, wrong types fail.
+    #[serde(default)]
+    pub features: toml::Table,
+    /// Typed features parsed from `features` (not serialized).
+    #[serde(skip)]
+    pub parsed_features: crate::features::Features,
+    /// Non-fatal feature warnings collected during parsing.
+    #[serde(skip)]
+    pub feature_warnings: Vec<String>,
 }
 
 impl Default for Config {
@@ -266,6 +275,9 @@ impl Default for Config {
             s3_max_conn_age_s: d_s3_max_conn_age_s(),
             persist_interval_s: d_persist_interval_s(),
             persist_full_interval_s: d_persist_full_interval_s(),
+            features: toml::Table::new(),
+            parsed_features: crate::features::Features::default(),
+            feature_warnings: Vec::new(),
         }
     }
 }
@@ -280,7 +292,17 @@ impl Config {
             .map(str::trim)
             .filter(|b| !b.is_empty())
             .map(str::to_string);
+        let (parsed, warnings) = crate::features::parse(&cfg.features)?;
+        cfg.parsed_features = parsed;
+        cfg.feature_warnings = warnings;
         Ok(cfg)
+    }
+
+    pub fn unknown_feature_warnings(&self) -> usize {
+        self.feature_warnings
+            .iter()
+            .filter(|w| w.starts_with("config_unknown_feature"))
+            .count()
     }
 
     pub fn total_capacity_bytes(&self) -> u64 {
@@ -362,6 +384,26 @@ impl Config {
         if self.kvcat_meta_bucket.is_empty() {
             return Err("kvcat_meta_bucket is required".into());
         }
+        for (name, v) in [
+            ("hw", self.hw),
+            ("lw", self.lw),
+            ("ew", self.ew),
+            ("dwpd_budget", self.dwpd_budget),
+        ] {
+            if !v.is_finite() {
+                return Err(format!("{name} must be finite"));
+            }
+        }
+        if let Some(v) = self.w_avg_bytes_per_s {
+            if !v.is_finite() {
+                return Err("w_avg_bytes_per_s must be finite".into());
+            }
+        }
+        if let Some(v) = self.ec_factor {
+            if !v.is_finite() {
+                return Err("ec_factor must be finite".into());
+            }
+        }
         if !(0.0..=1.0).contains(&self.hw)
             || !(0.0..=1.0).contains(&self.lw)
             || !(0.0..=1.0).contains(&self.ew)
@@ -383,6 +425,12 @@ impl Config {
         if self.verify_concurrency == 0 {
             return Err("verify_concurrency must be > 0".into());
         }
+        if self.verify_max_queue == 0 {
+            return Err("verify_max_queue must be >= 1".into());
+        }
+        if self.dwpd_budget < 0.0 {
+            return Err("dwpd_budget must be >= 0".into());
+        }
         if self.gc_max_tombstones_per_tick == 0 || self.gc_max_tombstones_per_tick > 1_000_000 {
             return Err("gc_max_tombstones_per_tick must be in 1..=1000000".into());
         }
@@ -400,6 +448,9 @@ impl Config {
         }
         if !matches!(self.usage_source.as_str(), "statvfs" | "accounted" | "mock") {
             return Err("usage_source must be statvfs, accounted or mock".into());
+        }
+        if !matches!(self.write_meter_source.as_str(), "smart_log" | "mock") {
+            return Err("write_meter_source must be smart_log or mock".into());
         }
         Ok(())
     }
@@ -435,8 +486,8 @@ mod tests {
         assert_eq!(c.listen, "127.0.0.1:7070");
         assert_eq!(c.hw, 0.85);
         assert!(c.temp_bucket.is_none());
-        assert_eq!(c.temp_ttl_s, 300);
-        assert_eq!(c.temp_grace_s, 5);
+        assert_eq!(c.temp_ttl_s, 3600);
+        assert_eq!(c.temp_grace_s, 60);
         assert_eq!(c.persist_interval_s, 30);
         assert_eq!(c.persist_full_interval_s, 300);
         assert_eq!(c.persist_interval_secs(), 30);
@@ -506,8 +557,8 @@ mod tests {
         assert_eq!(parsed.persist_interval_s, 30);
         assert_eq!(parsed.persist_full_interval_s, 300);
         assert!(parsed.temp_bucket.is_none());
-        assert_eq!(parsed.temp_ttl_s, 300);
-        assert_eq!(parsed.temp_grace_s, 5);
+        assert_eq!(parsed.temp_ttl_s, 3600);
+        assert_eq!(parsed.temp_grace_s, 60);
         let custom = Config::from_toml_str(
             "s3_endpoint=\"http://x\"\ns3_bucket=\"b\"\nkvcat_meta_bucket=\"m\"\ns3_timeout_ms=2500\ndelta_log_capacity=17\ns3_max_idle_conns=4\n",
         )
@@ -596,5 +647,43 @@ mod tests {
         )
         .is_err());
         assert!(Config::from_toml_str("bad = [").is_err());
+    }
+
+    #[test]
+    fn features_and_new_validation() {
+        let parsed = Config::from_toml_str(
+            "s3_endpoint=\"http://x\"\ns3_bucket=\"b\"\nkvcat_meta_bucket=\"m\"\n[features]\nsegment_v1_unsafe=true\nfoo=1\n",
+        )
+        .unwrap();
+        assert!(parsed.parsed_features.segment_v1_unsafe);
+        assert!(!parsed.parsed_features.legacy_epoch_import);
+        assert_eq!(parsed.unknown_feature_warnings(), 1);
+        assert!(Config::from_toml_str(
+            "s3_endpoint=\"http://x\"\ns3_bucket=\"b\"\nkvcat_meta_bucket=\"m\"\n[features]\nsegment_v1_unsafe=\"yes\"\n"
+        )
+        .is_err());
+        let base = Config {
+            s3_endpoint: "http://x".into(),
+            s3_bucket: "b".into(),
+            kvcat_meta_bucket: "m".into(),
+            insecure: true,
+            ..Default::default()
+        };
+        assert!(base.validate().is_ok());
+        let mut bad = base.clone();
+        bad.write_meter_source = "bogus".into();
+        assert!(bad.validate().is_err());
+        bad = base.clone();
+        bad.verify_max_queue = 0;
+        assert!(bad.validate().is_err());
+        bad = base.clone();
+        bad.hw = f64::NAN;
+        assert!(bad.validate().is_err());
+        bad = base.clone();
+        bad.w_avg_bytes_per_s = Some(f64::INFINITY);
+        assert!(bad.validate().is_err());
+        bad = base;
+        bad.dwpd_budget = f64::NAN;
+        assert!(bad.validate().is_err());
     }
 }

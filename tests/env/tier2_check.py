@@ -81,9 +81,31 @@ def s3_request(endpoint: str, method: str, bucket: str, key: str, body: bytes | 
         return exc.code, exc.read()
 
 
+def probe_default_credentials(endpoint: str) -> int:
+    """Equivalent of check-credentials.sh probe: public defaults must return 403."""
+    parsed = urllib.parse.urlparse(endpoint)
+    host = parsed.netloc
+    headers = sign("GET", "/", "", {"host": host}, "UNSIGNED-PAYLOAD",
+                   "rustfsadmin", "rustfsadmin")
+    url = endpoint.rstrip("/") + "/"
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status
+    except urllib.error.HTTPError as exc:
+        return exc.code
+    except Exception:  # noqa: BLE001
+        return 0
+
+
 def main() -> int:
     endpoint = os.environ.get("KVS3_TIER2_ENDPOINT", "http://10.10.0.10:9000")
     bucket = os.environ.get("KVS3_TIER2_BUCKET", "kv-llama31-70b")
+    code = probe_default_credentials(endpoint)
+    if code != 403:
+        print(f"[fail] endpoint {endpoint} 对公开默认凭据返回 {code}（需要 403）", file=sys.stderr)
+        return 1
+    print("[ok] public default credentials rejected (403)")
     ak, sk = load_creds()
     t0 = time.time()
     # Connectivity.
@@ -98,8 +120,8 @@ def main() -> int:
             print(f"[fail] invalid key {bad!r} returned {status}: {body[:120]!r}", file=sys.stderr)
             return 1
     print("[ok] key name checks (// and leading / rejected)")
-    # 20 MiB object PUT + GET.
-    key = f"kv/tier2-check/{os.getpid()}/{int(time.time())}.kv"
+    # 20 MiB object PUT + GET using the fixed engine probe key (no fake namespace).
+    key = f"kv/_kvs3_probe/{os.urandom(8).hex()}"
     payload = bytes([0xA5]) * (20 * 1024 * 1024)
     status, body = s3_request(endpoint, "PUT", bucket, key, payload, ak, sk,
                               {"content-type": "application/octet-stream"})

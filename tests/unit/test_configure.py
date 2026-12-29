@@ -2,6 +2,7 @@ import json
 import math
 import os
 import runpy
+import struct
 import sys
 from types import SimpleNamespace
 
@@ -50,7 +51,7 @@ def mkd(tmp_path, cfg, name="m", weights=True):
     d.mkdir(parents=True, exist_ok=True)
     (d / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
     if weights:
-        (d / "model.safetensors").write_bytes(b"x")
+        (d / "model.safetensors").write_bytes(struct.pack("<Q", 2) + b"{}")
     return str(d)
 
 
@@ -160,7 +161,7 @@ def test_model_config_and_weight_evidence(tmp_path):
     d = mkd(tmp_path, QWEN15, weights=False)
     assert c.load_model_config(d)["model_type"] == "qwen2"
     assert c.has_weight_evidence(d) is False
-    (tmp_path / "m" / "model.safetensors").write_bytes(b"x")
+    (tmp_path / "m" / "model.safetensors").write_bytes(struct.pack("<Q", 2) + b"{}")
     assert c.has_weight_evidence(d) is True
     d2 = mkd(tmp_path, QWEN15, name="m2", weights=False)
     (tmp_path / "m2" / "model.safetensors.index.json").write_text("{}")
@@ -461,8 +462,7 @@ def test_topology_and_benchmark_signature():
     assert c.resolve_topology({"io": {"link_bytes_per_s": 5, "fleet_size": 2}}, None, None, []) == (5, 2)
     assert c.resolve_topology(None, 7, 3, []) == (7, 3)
     assert c.resolve_topology({"io": "bad"}, 7, 3, []) == (7, 3)
-    with pytest.raises(c.ConfigureError):
-        c.resolve_topology(None, 1, 29, [])
+    assert c.resolve_topology(None, 1, 29, []) == (1, 29)
     with pytest.raises(c.ConfigureError):
         c.resolve_topology(None, 0, 1, [])
     tier = {"read_policy": {"deadline_floor_ms": 30000, "ttft_budget_s": 60}, "breaker": {"p99_s": 2}}
@@ -1153,7 +1153,8 @@ def test_lint_config_credentials_toggle_and_entrypoint(tmp_path, capsys, creds_f
     # weights_epoch fenced valid branch
     cfg3 = json.loads(json.dumps(cfg))
     cfg3["kv_connector_extra_config"]["secondary_tiers"][0]["namespace"] = {
-        "model_fp": "aaaaaaaaaaaaaaaa", "hash_algo": "sha256_cbor", "weights_epoch": "fenced", "tenant_partition": None}
+        "model_fp": "aaaaaaaaaaaaaaaa", "hash_algo": "sha256_cbor", "weights_epoch": "fenced",
+        "tenant_partition": None, "weights_version_file": "/run/kvs3/weights-version"}
     fenced_errors = lint.lint_config(cfg3, require_credentials_file=False, check_credentials_file=False)
     assert any("allow-fenced" in e for e in fenced_errors)
     assert lint.lint_config(cfg3, require_credentials_file=False, check_credentials_file=False,

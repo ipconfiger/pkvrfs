@@ -66,7 +66,7 @@ def test_e2e_01_write_read_same_bytes(env):
     # Objects were published and visible in mocks3.
     time.sleep(0.2)
     objs = env.s3.admin_get("/_mock/objects?bucket=kv-tier1")
-    keys = [o["key"] for o in objs["objects"]]
+    keys = [o["key"] for o in objs["objects"] if not o["key"].startswith("kv/_kvs3_probe/")]
     assert len(keys) == 2
     assert all(k.startswith("kv/") and "//" not in k for k in keys)
 
@@ -149,7 +149,10 @@ def test_e2e_04_corruption_detected_as_miss(env):
     fill_row(view_a, 1, 0x55)
     assert mgr_a.store(req.ctx, [k1, k2], slots=[0, 1]).success is True
     time.sleep(0.2)
-    objs = env.s3.admin_get("/_mock/objects?bucket=kv-tier1")["objects"]
+    objs = [
+        o for o in env.s3.admin_get("/_mock/objects?bucket=kv-tier1")["objects"]
+        if not o["key"].startswith("kv/_kvs3_probe/")
+    ]
     obj_for = {o["meta"]["kv-key"]: o["key"] for o in objs}
     kid1 = k1[:-4].hex() + "-g0"
     kid2 = k2[:-4].hex() + "-g0"
@@ -235,7 +238,10 @@ def test_e2e_09_crash_visibility_and_recovery(env):
     time.sleep(0.2)
     # Simulate power loss losing the most recent write name in the store.
     env.s3.crash(1)
-    assert env.s3.admin_get("/_mock/objects?bucket=kv-tier1")["objects"] == []
+    assert [
+        o for o in env.s3.admin_get("/_mock/objects?bucket=kv-tier1")["objects"]
+        if not o["key"].startswith("kv/_kvs3_probe/")
+    ] == []
     tier_b, view_b, _ = env.tier("inst-b")
     assert wait_ready(tier_b)
     mgr_b = MockManager(tier_b)

@@ -2,20 +2,25 @@
 set -euo pipefail
 shopt -s nullglob
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 cd "$ROOT"
 
-TAG="${TAG:-kvs3:0.1.0-vllm0.35.0}"
+VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+[ -n "$VERSION" ] || { echo "build-image: error: cannot read workspace version from Cargo.toml" >&2; exit 1; }
+KVS3_VERSION="$VERSION"
+DEFAULT_TAG="kvs3:${VERSION}-vllm0.35.0"
+DEFAULT_SAVE_TAR="dist/kvs3-${VERSION}-vllm0.35.0-linux-amd64.tar.gz"
+TAG="${TAG:-$DEFAULT_TAG}"
 BASE_IMAGE="${BASE_IMAGE:-vllm/vllm-openai:v0.35.0@sha256:626d4b152473e627bf5e90e91e4e37a654e9e3701c27926e89acec55a6cc3c56}"
 PLATFORM="${PLATFORM:-linux/amd64}"
 RUST_VERSION="${RUST_VERSION:-1.98.0}"
-KVS3_VERSION="${KVS3_VERSION:-0.1.0}"
+KVS3_SOURCE="${KVS3_SOURCE:-https://github.com/ipconfiger/pkvrfs}"
 PIP_INDEX_URL="${PIP_INDEX_URL:-https://pypi.org/simple}"
 APT_MIRROR="${APT_MIRROR:-}"
 RUSTUP_DIST_SERVER="${RUSTUP_DIST_SERVER:-https://static.rust-lang.org}"
 RUSTUP_UPDATE_ROOT="${RUSTUP_UPDATE_ROOT:-https://static.rust-lang.org/rustup}"
 CARGO_REGISTRIES_CRATES_IO_INDEX="${CARGO_REGISTRIES_CRATES_IO_INDEX:-}"
-SAVE_TAR="${SAVE_TAR:-dist/kvs3-0.1.0-vllm0.35.0-linux-amd64.tar.gz}"
+SAVE_TAR="${SAVE_TAR:-$DEFAULT_SAVE_TAR}"
 MANIFEST="${MANIFEST:-dist/kvs3-image-manifest.json}"
 SAVE=1
 PUSH=0
@@ -33,7 +38,7 @@ MOCKS3=""
 die() { echo "build-image: error: $*" >&2; exit 1; }
 log() { echo "==> $*"; }
 usage() {
-  cat <<'EOF'
+  cat <<EOF
 Usage: deploy/docker/build-image.sh [options]
 
 Builds the kvs3 + vLLM 0.35.0 image. Default path requires only Docker/buildx and
@@ -42,7 +47,7 @@ kvcat/mocks3, validates the wheel, then the runtime stage copies only artifacts.
 A compressed docker-save tar and sha256 are written by default for two-host deploy.
 
 Options:
-  --tag REF              image tag (default kvs3:0.1.0-vllm0.35.0)
+  --tag REF              image tag (default $DEFAULT_TAG)
   --base-image REF       pinned base (default vllm/vllm-openai:v0.35.0@sha256:626d4b...)
   --platform linux/amd64 only supported platform
   --rust-version VER     Rust toolchain installed in builder stage (default 1.98.0)
@@ -60,7 +65,7 @@ Options:
   --no-smoke             skip image smoke checks
   --gpu-smoke            also run a torch CUDA available check (needs --gpus all)
   --no-save              do not write the docker-save tar
-  --save PATH            tar.gz output path (default dist/kvs3-0.1.0-vllm0.35.0-linux-amd64.tar.gz)
+  --save PATH            tar.gz output path (default $DEFAULT_SAVE_TAR)
   --push                 docker push TAG after smoke tests
   --allow-tag-base       allow a base image tag without @sha256 (not recommended)
   --dry-run              print resolved inputs and exit
@@ -114,7 +119,18 @@ done
 [ "$(uname -m)" = "x86_64" ] || die "build host must be x86_64"
 command -v docker >/dev/null 2>&1 || die "docker CLI not found"
 docker buildx version >/dev/null 2>&1 || die "docker buildx is required"
-[ "$KVS3_VERSION" = "0.1.0" ] || die "KVS3_VERSION mismatch: expected 0.1.0"
+
+INPUTS=(Cargo.toml Cargo.lock rust-toolchain.toml pyproject.toml crates python deploy)
+HEAD_ID=""
+if [ "$(git -C "$ROOT" rev-parse --show-toplevel 2>/dev/null || true)" = "$ROOT" ]; then
+  HEAD_ID="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || true)"
+fi
+BUILD_ID="${KVS3_BUILD_ID:-$HEAD_ID}"
+[[ "$BUILD_ID" =~ ^[0-9a-f]{40}$ ]] || die "缺少构建标识：在 git 工作区运行，或设置 KVS3_BUILD_ID"
+if [ -n "$HEAD_ID" ]; then
+  [ "$BUILD_ID" = "$HEAD_ID" ] || die "KVS3_BUILD_ID 与工作区提交不一致"
+  [ -z "$(git -C "$ROOT" status --porcelain -- "${INPUTS[@]}")" ] || die "构建输入有未提交或未跟踪的文件，拒绝构建"
+fi
 
 BASE_DIGEST=""
 if [[ "$BASE_IMAGE" =~ @sha256:([0-9a-f]{64})$ ]]; then
@@ -144,6 +160,9 @@ fi
 if [ "$DRY_RUN" = "1" ]; then
   echo "DRY RUN"
   echo "TAG=$TAG"
+  echo "KVS3_VERSION=$KVS3_VERSION"
+  echo "BUILD_ID=$BUILD_ID"
+  echo "KVS3_SOURCE=$KVS3_SOURCE"
   echo "BASE_IMAGE=$BASE_IMAGE"
   echo "BASE_DIGEST=$BASE_DIGEST"
   echo "PLATFORM=$PLATFORM"
@@ -160,6 +179,12 @@ else
   log "pulling base image $BASE_IMAGE"
   docker pull --platform "$PLATFORM" "$BASE_IMAGE"
 fi
+
+VLLM_COMMIT="${VLLM_COMMIT:-}"
+if [ -z "$VLLM_COMMIT" ]; then
+  VLLM_COMMIT="$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$BASE_IMAGE" 2>/dev/null || true)"
+fi
+case "$VLLM_COMMIT" in ''|'<no value>') VLLM_COMMIT="unknown" ;; esac
 
 include_repo_files=1
 command -v python3 >/dev/null 2>&1 || die "python3 is required on the build host for wheel verification/manifest"
@@ -187,7 +212,9 @@ if [ "$PREBUILT" = "1" ]; then
 else
   log "building kvs3 artifacts inside pinned base (builder stage)"
   build_args=(--build-arg "BASE_IMAGE=$BASE_IMAGE" --build-arg "RUST_VERSION=$RUST_VERSION"
-              --build-arg "KVS3_VERSION=$KVS3_VERSION" --build-arg "PIP_INDEX_URL=$PIP_INDEX_URL"
+              --build-arg "KVS3_VERSION=$KVS3_VERSION" --build-arg "KVS3_BUILD_ID=$BUILD_ID"
+              --build-arg "KVS3_SOURCE=$KVS3_SOURCE" --build-arg "VLLM_COMMIT=$VLLM_COMMIT"
+              --build-arg "PIP_INDEX_URL=$PIP_INDEX_URL"
               --build-arg "APT_MIRROR=$APT_MIRROR"
               --build-arg "RUSTUP_DIST_SERVER=$RUSTUP_DIST_SERVER"
               --build-arg "RUSTUP_UPDATE_ROOT=$RUSTUP_UPDATE_ROOT"
@@ -207,9 +234,14 @@ fi
 wheel_files=("$BUILD_DIR/artifacts/wheels"/kvs3-*.whl)
 [ "${#wheel_files[@]}" -eq 1 ] || die "expected exactly one kvs3 wheel, found ${wheel_files[*]:-none}"
 WHEEL_FILE="${wheel_files[0]}"
-python3 "$ROOT/deploy/docker/scripts/verify_wheel.py" "$WHEEL_FILE" "$KVS3_VERSION"
+python3 "$ROOT/deploy/docker/scripts/verify_wheel.py" "$WHEEL_FILE" \
+  --version "$KVS3_VERSION" --build-id "$BUILD_ID"
 "$BUILD_DIR/artifacts/kvcat" --help >/dev/null || die "kvcat --help failed"
 "$BUILD_DIR/artifacts/mocks3" --help >/dev/null || die "mocks3 --help failed"
+KVCAT_BUILD_ID="$("$BUILD_DIR/artifacts/kvcat" --build-id 2>/dev/null)" || die "kvcat --build-id failed"
+[ "$KVCAT_BUILD_ID" = "$BUILD_ID" ] || die "kvcat build id mismatch: $KVCAT_BUILD_ID != $BUILD_ID"
+MOCKS3_BUILD_ID="$("$BUILD_DIR/artifacts/mocks3" --build-id 2>/dev/null)" || die "mocks3 --build-id failed"
+[ "$MOCKS3_BUILD_ID" = "$BUILD_ID" ] || die "mocks3 build id mismatch: $MOCKS3_BUILD_ID != $BUILD_ID"
 WHEEL_SHA="$(sha256sum "$WHEEL_FILE" | awk '{print $1}')"
 KVCAT_SHA="$(sha256sum "$BUILD_DIR/artifacts/kvcat" | awk '{print $1}')"
 MOCKS3_SHA="$(sha256sum "$BUILD_DIR/artifacts/mocks3" | awk '{print $1}')"
@@ -225,7 +257,10 @@ BUILT_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 cat > "$BUILD_DIR/artifacts/provenance/manifest.json" <<EOF
 {
   "kvs3_version": "$KVS3_VERSION",
+  "build_id": "$BUILD_ID",
+  "source": "$KVS3_SOURCE",
   "vllm_version": "0.35.0",
+  "vllm_commit": "$VLLM_COMMIT",
   "rust_version": "$RUST_VERSION",
   "base_image": "$BASE_IMAGE",
   "base_digest": "$BASE_DIGEST",
@@ -242,10 +277,15 @@ cp -a "$BUILD_DIR/artifacts/." "$CTX/artifacts/"
 
 log "building runtime image $TAG"
 runtime_args=(--build-arg "BASE_IMAGE=$BASE_IMAGE" --build-arg "KVS3_VERSION=$KVS3_VERSION"
+              --build-arg "KVS3_BUILD_ID=$BUILD_ID" --build-arg "KVS3_SOURCE=$KVS3_SOURCE"
+              --build-arg "VLLM_COMMIT=$VLLM_COMMIT"
               --build-arg "WHEEL_SHA256=$WHEEL_SHA" --build-arg "KVCAT_SHA256=$KVCAT_SHA"
               --build-arg "MOCKS3_SHA256=$MOCKS3_SHA")
 label_args=(--label "org.opencontainers.image.title=kvs3-vllm"
             --label "org.opencontainers.image.version=$KVS3_VERSION"
+            --label "org.opencontainers.image.revision=$BUILD_ID"
+            --label "org.opencontainers.image.source=$KVS3_SOURCE"
+            --label "ai.vllm.build.commit=$VLLM_COMMIT"
             --label "com.kvs3.base.image=$BASE_IMAGE"
             --label "com.kvs3.base.digest=$BASE_DIGEST"
             --label "com.kvs3.wheel.sha256=$WHEEL_SHA"
@@ -256,6 +296,12 @@ nc_args=()
 docker buildx build --platform "$PLATFORM" --target runtime --load \
   "${runtime_args[@]}" "${label_args[@]}" "${nc_args[@]}" \
   -t "$TAG" -f "$CTX/Dockerfile" "$CTX"
+
+in_img() { local ep="$1"; shift; docker run --rm --network none --entrypoint "$ep" "$TAG" "$@"; }
+[ "$(in_img python3 -c 'import kvs3._native as n; print(n.__build_id__())')" = "$BUILD_ID" ] || die "wheel 标识不符"
+[ "$(in_img /opt/kvs3/bin/kvcat --build-id)" = "$BUILD_ID" ] || die "kvcat 标识不符"
+[ "$(in_img /opt/kvs3/bin/mocks3 --build-id)" = "$BUILD_ID" ] || die "mocks3 标识不符"
+[ "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$TAG")" = "$BUILD_ID" ] || die "镜像标签不符"
 
 if [ "$SMOKE" = "1" ]; then
   log "running image smoke checks"
@@ -301,6 +347,9 @@ cat > "$MANIFEST" <<EOF
   "base_digest": "$BASE_DIGEST",
   "platform": "$PLATFORM",
   "kvs3_version": "$KVS3_VERSION",
+  "build_id": "$BUILD_ID",
+  "source": "$KVS3_SOURCE",
+  "vllm_commit": "$VLLM_COMMIT",
   "rust_version": "$RUST_VERSION",
   "artifacts": {
     "wheel": {"name": "$WHEEL_NAME", "sha256": "$WHEEL_SHA"},

@@ -28,6 +28,11 @@ lw = 0.75
 ew = 0.92
 grace_s = 60
 link_bytes_per_s = 11500000000
+# Temp retention (CS-02), v1 state period:
+# temp_ttl_s = max(60, min(3600, floor(0.5 * 516000 / row_rate) - temp_grace_s))
+# where row_rate = write budget / row size (16-20 MiB templates yield 3600 / 60 below).
+temp_ttl_s = 3600
+temp_grace_s = 60
 region = "us-east-1"
 
 # --- optional / newer kvcat settings (defaults shown as comments) ---

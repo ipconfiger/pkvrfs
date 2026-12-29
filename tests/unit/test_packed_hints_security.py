@@ -390,10 +390,10 @@ def test_tier_failure_classification_metrics_and_latency(monkeypatch, creds_file
     tier.on_new_request(ctx)
     # SKIPPED and CANCELLED are not layer failures -> success True, zero backpressure impact.
     for idx, (failures, expect_success, expect_result) in enumerate([
-        ([7, 4], True, "skipped"),
-        ([3, 2], False, "failed"),
-        ([True, "skipped"], True, "skipped"),
-        ([None, "corrupt"], False, "failed"),
+        ((7, 4), True, "skipped"),
+        ((3, 2), False, "failed"),
+        ((0, 7), True, "skipped"),
+        ((5, 2), False, "failed"),
     ]):
         eng.present = set()
         tier.submit_store(make_job(100 + idx, [k1, k2], ctx=ctx))
@@ -410,7 +410,7 @@ def test_tier_failure_classification_metrics_and_latency(monkeypatch, creds_file
     # Load completion: deadline + failure metrics + queue/service histograms.
     tier.submit_load(make_job(201, [k1, k2], ctx=ctx))
     c = Completion(201, [True, False], bytes=ROW_BYTES, seconds=0.3, finished_at=2.0)
-    c.failures = [0, 7]
+    c.failures = (0, 7)
     c.service_seconds = 0.2
     c.queue_seconds = 0.1
     c.outcome = "queue_expired"
@@ -519,32 +519,29 @@ def test_cross_job_write_after_l5_and_https_reject(creds_file):
         assert "http://" in str(ei.value)
 
 
-def test_load_deadline_inferred_from_cancelled_timeout(monkeypatch, creds_file):
+def test_load_deadline_only_from_outcome(monkeypatch, creds_file):
     from vllm.v1.kv_offload.tiering.base import Completion
     tier, eng, _ = build_tier(monkeypatch, creds_file)
     k1 = make_key(1)
     ctx = make_req_ctx("d", positions={k1: 4},
                        kv_transfer_params={"kvs3": {"class": "shared"}}, num_prompt_tokens=16)
     tier.on_new_request(ctx)
-    st = tier._req["d"]
     tier.submit_load(make_job(9, [k1], ctx=ctx))
-    st.deadline_s = 0.2
-    c = Completion(9, [False], bytes=0, seconds=0.25, finished_at=1.0, failures=[4])
+    # Cancelled loads are not inferred as deadline hits.
+    c = Completion(9, [False], bytes=0, seconds=0.25, finished_at=1.0,
+                   failures=(4,), outcome="cancelled")
     eng.polled.append(c)
     tier.get_finished_jobs()
-    assert ("load_deadline_total", ()) in tier._metrics.counters
-    # Cancelled load below its deadline is not counted as a deadline hit.
-    k2 = make_key(2)
-    ctx2 = make_req_ctx("d2", positions={k2: 4},
-                        kv_transfer_params={"kvs3": {"class": "shared"}}, num_prompt_tokens=16)
-    tier.on_new_request(ctx2)
-    tier._req["d2"].deadline_s = 10.0
-    tier.submit_load(make_job(10, [k2], ctx=ctx2))
-    c2 = Completion(10, [False], bytes=0, seconds=0.1, finished_at=1.0, failures=[4])
-    eng.polled.append(c2)
-    before = tier._metrics.counters.get(("load_deadline_total", ()), 0.0)
-    tier.get_finished_jobs()
-    assert tier._metrics.counters.get(("load_deadline_total", ()), 0.0) == before
+    assert ("load_deadline_total", ()) not in tier._metrics.counters
+    assert ("load_outcome_total", (("outcome", "cancelled"),)) in tier._metrics.counters
+    # queue_expired / transfer_timeout count deadline hits.
+    for jid, outcome in ((10, "queue_expired"), (11, "transfer_timeout")):
+        tier.submit_load(make_job(jid, [k1], ctx=ctx))
+        eng.polled.append(Completion(jid, [False], bytes=0, seconds=0.1,
+                                     finished_at=1.0, failures=(4,), outcome=outcome))
+        before = tier._metrics.counters.get(("load_deadline_total", ()), 0.0)
+        tier.get_finished_jobs()
+        assert tier._metrics.counters.get(("load_deadline_total", ()), 0.0) == before + 1
 
 
 def test_tier_duplicate_completion_and_close_exception(monkeypatch, creds_file):

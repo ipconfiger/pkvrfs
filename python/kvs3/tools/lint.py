@@ -54,7 +54,9 @@ def _check_shared_catalog(models: list[tuple[str, dict]]) -> list[str]:
 
 
 def lint_config(config: dict, *, require_credentials_file: bool = True,
-                check_credentials_file: bool = True, allow_fenced: bool = False) -> list[str]:
+                check_credentials_file: bool = True, allow_fenced: bool = False,
+                strict_features: bool = False,
+                warnings: Optional[list[str]] = None) -> list[str]:
     errors: list[str] = []
     if not isinstance(config, dict):
         return ["config: expected object"]
@@ -86,6 +88,14 @@ def lint_config(config: dict, *, require_credentials_file: bool = True,
         except ConfigError as exc:
             errors.append(f"secondary_tiers[{i}]: {exc}")
             parsed = None
+        else:
+            for note in parsed.notes:
+                msg = (f"secondary_tiers[{i}]: config note [{note.kind}] "
+                       f"{note.path}: {note.detail}")
+                if strict_features and note.kind == "unknown":
+                    errors.append(msg)
+                elif warnings is not None:
+                    warnings.append(msg)
         ns_cfg = tier.get("namespace")
         if isinstance(ns_cfg, dict):
             epoch = ns_cfg.get("weights_epoch", "static")
@@ -140,6 +150,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--config", required=True)
     parser.add_argument("--fleet", nargs="*", default=[])
     parser.add_argument("--allow-fenced", action="store_true")
+    parser.add_argument("--strict-features", action="store_true")
     args = parser.parse_args(argv)
     try:
         with open(args.config, "r", encoding="utf-8") as fh:
@@ -147,7 +158,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     except (OSError, json.JSONDecodeError) as exc:
         print(f"config: {exc}", file=sys.stderr)
         return 2
-    errors = lint_config(cfg, allow_fenced=args.allow_fenced)
+    warnings: list[str] = []
+    errors = lint_config(cfg, allow_fenced=args.allow_fenced,
+                         strict_features=args.strict_features, warnings=warnings)
     if args.fleet:
         configs = [cfg]
         for p in args.fleet:
@@ -157,6 +170,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             except (OSError, json.JSONDecodeError) as exc:
                 errors.append(f"{p}: {exc}")
         errors.extend(check_fleet(configs))
+    for w in warnings:
+        print(f"warning: {w}", file=sys.stderr)
     for e in errors:
         print(e, file=sys.stderr)
     return 0 if not errors else 1

@@ -47,6 +47,18 @@ pub struct EngineMetrics {
     pub get_seg_range_ignored: AtomicU64,
     pub get_seg_map_fail: AtomicU64,
     pub verify_fail: Mutex<HashMap<String, u64>>,
+    pub frontier_len: AtomicU64,
+    pub frontier_dropped: AtomicU64,
+    pub frontier_rtt_us: AtomicU64,
+    pub write_rows_written: AtomicU64,
+    pub write_rows_exists: AtomicU64,
+    pub write_rows_budget: AtomicU64,
+    pub write_rows_busy: AtomicU64,
+    pub write_rows_unclaimed: AtomicU64,
+    pub write_rows_cancelled: AtomicU64,
+    pub write_rows_error: AtomicU64,
+    pub load_outcomes: Mutex<HashMap<String, u64>>,
+    pub register_rejected: Mutex<HashMap<String, u64>>,
 }
 
 impl EngineMetrics {
@@ -253,6 +265,59 @@ impl EngineMetrics {
     /// Record one failed kvcat segmap lookup (whole GET job fails transient).
     pub fn inc_get_seg_map_fail(&self) {
         self.get_seg_map_fail.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record write rows by result label (DP-02 write_rows_total{result}).
+    pub fn write_rows(&self, result: &str, rows: u64) {
+        let ctr = match result {
+            "written" => &self.write_rows_written,
+            "exists" => &self.write_rows_exists,
+            "budget" => &self.write_rows_budget,
+            "busy" => &self.write_rows_busy,
+            "unclaimed" => &self.write_rows_unclaimed,
+            "cancelled" => &self.write_rows_cancelled,
+            "error" => &self.write_rows_error,
+            _ => return,
+        };
+        ctr.fetch_add(rows, Ordering::Relaxed);
+    }
+
+    pub fn write_rows_snapshot(&self) -> Vec<(&'static str, u64)> {
+        vec![
+            ("written", self.write_rows_written.load(Ordering::Relaxed)),
+            ("exists", self.write_rows_exists.load(Ordering::Relaxed)),
+            ("budget", self.write_rows_budget.load(Ordering::Relaxed)),
+            ("busy", self.write_rows_busy.load(Ordering::Relaxed)),
+            (
+                "unclaimed",
+                self.write_rows_unclaimed.load(Ordering::Relaxed),
+            ),
+            (
+                "cancelled",
+                self.write_rows_cancelled.load(Ordering::Relaxed),
+            ),
+            ("error", self.write_rows_error.load(Ordering::Relaxed)),
+        ]
+    }
+
+    /// Count load job outcomes (DP-01 load_outcome_total{outcome}).
+    pub fn note_load_outcome(&self, outcome: &str) {
+        let mut m = self.load_outcomes.lock().unwrap();
+        *m.entry(outcome.to_string()).or_insert(0) += 1;
+    }
+
+    pub fn load_outcome_snapshot(&self) -> HashMap<String, u64> {
+        self.load_outcomes.lock().unwrap().clone()
+    }
+
+    /// Count rejected registrations by reason (AV-01 register_rejected_total{reason}).
+    pub fn inc_register_rejected(&self, reason: &str) {
+        let mut m = self.register_rejected.lock().unwrap();
+        *m.entry(reason.to_string()).or_insert(0) += 1;
+    }
+
+    pub fn register_rejected_snapshot(&self) -> HashMap<String, u64> {
+        self.register_rejected.lock().unwrap().clone()
     }
 }
 

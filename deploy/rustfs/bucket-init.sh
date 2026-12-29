@@ -44,22 +44,44 @@ if ! printf '%s\n' "$curl_ver" | awk -F. '{exit !($1 > 8 || ($1 == 8 && $2 >= 0)
   exit 1
 fi
 
-TMP_OUT="$(mktemp)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+CHECK_CRED="${KVS3_CHECK_CREDENTIALS:-}"
+if [ -z "$CHECK_CRED" ]; then
+  if [ -x "$SCRIPT_DIR/check-credentials.sh" ]; then
+    CHECK_CRED="$SCRIPT_DIR/check-credentials.sh"
+  elif [ -x /usr/local/lib/kvs3/check-credentials.sh ]; then
+    CHECK_CRED=/usr/local/lib/kvs3/check-credentials.sh
+  else
+    echo "check-credentials.sh not found (set KVS3_CHECK_CREDENTIALS)" >&2
+    exit 78
+  fi
+fi
+# Probe first: the endpoint must reject public default credentials with 403.
+"$CHECK_CRED" probe "$ENDPOINT"
+
+TMP_OUT="$(umask 077 && mktemp)"
 trap 'rm -f "$TMP_OUT"' EXIT
 
-# S3 API calls explicitly use the admin credentials from RUSTFS_ADMIN_AK/SK.
-S3=(aws --endpoint-url "$ENDPOINT" s3api)
-S3_ENV=(env -u AWS_SESSION_TOKEN AWS_ACCESS_KEY_ID="$ADMIN_AK" AWS_SECRET_ACCESS_KEY="$ADMIN_SK" AWS_DEFAULT_REGION=us-east-1)
-ADM=(--aws-sigv4 "aws:amz:us-east-1:s3" --user "${ADMIN_AK}:${ADMIN_SK}")
+# Credentials never appear on a command line: curl reads them via -K - stdin,
+# and aws gets them from a subshell environment export.
+s3_api() {
+  (
+    export AWS_ACCESS_KEY_ID="$ADMIN_AK"
+    export AWS_SECRET_ACCESS_KEY="$ADMIN_SK"
+    export AWS_DEFAULT_REGION=us-east-1
+    unset AWS_SESSION_TOKEN
+    aws --endpoint-url "$ENDPOINT" s3api "$@"
+  )
+}
 
 # Perform an admin request and print the HTTP status code; body is saved in TMP_OUT.
 request_admin() {
   local path="$1" method="$2" body="${3:-}"
-  local args=(-sS -o "$TMP_OUT" -w '%{http_code}' "${ADM[@]}" -X "$method")
+  local args=(-sS -o "$TMP_OUT" -w '%{http_code}' -K - --aws-sigv4 "aws:amz:us-east-1:s3" -X "$method")
   if [ -n "$body" ]; then
     args+=(-H 'content-type: application/json' --data-binary "$body")
   fi
-  curl "${args[@]}" "$ENDPOINT$path"
+  printf 'user = "%s:%s"\n' "$ADMIN_AK" "$ADMIN_SK" | curl "${args[@]}" "$ENDPOINT$path"
 }
 
 check_admin() {
@@ -118,7 +140,7 @@ if val != expected:
 
 create_bucket() {
   local bucket="$1" out
-  if out="$("${S3_ENV[@]}" "${S3[@]}" create-bucket --bucket "$bucket" 2>&1)"; then
+  if out="$(s3_api create-bucket --bucket "$bucket" 2>&1)"; then
     return 0
   fi
   if printf '%s\n' "$out" | grep -q 'BucketAlreadyOwnedByYou'; then
@@ -190,6 +212,6 @@ for bucket in ${KVS3_BUCKETS:-kv-tier1 kv-baseline kv-llama31-8b kv-llama31-70b 
   fi
   # This PUT replaces the full lifecycle config, removing any legacy 30-day
   # Expiration rule; only abort-incomplete-multipart remains.
-  "${S3_ENV[@]}" "${S3[@]}" put-bucket-lifecycle-configuration --bucket "$bucket" --lifecycle-configuration '{"Rules":[{"ID":"abort-multipart","Status":"Enabled","Filter":{"Prefix":"kv/"},"AbortIncompleteMultipartUpload":{"DaysAfterInitiation":1}}]}' >/dev/null
+  s3_api put-bucket-lifecycle-configuration --bucket "$bucket" --lifecycle-configuration '{"Rules":[{"ID":"abort-multipart","Status":"Enabled","Filter":{"Prefix":"kv/"},"AbortIncompleteMultipartUpload":{"DaysAfterInitiation":1}}]}' >/dev/null
 done
 echo "buckets initialized (durability/etag admin: ${ADMIN_CAPABILITY:-not-checked})"

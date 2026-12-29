@@ -2,12 +2,12 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use kvs3_common::fuse16::Fuse16;
-use kvs3_common::key::key_id_from_offload_into;
+use kvs3_common::key::{inst16, key_id_from_offload_into};
 use kvs3_common::ns::{sha256_hex, Descriptor};
 use kvs3_common::proto::*;
 use kvs3_common::s3::http1::{HttpConfig, S3Store};
@@ -20,7 +20,7 @@ use kvs3_common::xxh3::kv_mac_key_from_secret;
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyBytes, PyDict};
+use pyo3::types::{PyAny, PyBytes, PyDict, PyTuple};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -28,6 +28,7 @@ mod breaker;
 mod budget;
 mod config;
 mod flags;
+mod frontier;
 mod get;
 mod kvcat_client;
 mod metrics;
@@ -42,6 +43,7 @@ mod verify;
 use breaker::{Breaker, BreakerState};
 use budget::Budget;
 use config::*;
+use frontier::FrontierState;
 use kvcat_client::{DeltaResult, KvcatClient};
 use metrics::EngineMetrics;
 use presence::{PresKey, Presence};
@@ -143,6 +145,19 @@ pub(crate) const FAIL_CONFIG: u8 = 6;
 /// Policy/claim skip: not a storage-layer failure; Python must not trigger
 /// layer-failure backpressure or count bytes (R2-11 / R2-33 / R2-37).
 pub(crate) const FAIL_SKIPPED: u8 = 7;
+
+/// AV-01 / CS-01 read/write block reason bitmap. Any non-zero value makes the
+/// engine MISS-only; each writer clears only its own bits.
+pub(crate) const BLOCK_NONE_HASH: u32 = 1;
+pub(crate) const BLOCK_DESCRIPTOR: u32 = 2;
+pub(crate) const BLOCK_BUCKET: u32 = 4;
+pub(crate) const BLOCK_DUPLICATE: u32 = 8;
+pub(crate) const BLOCK_WEIGHTS_UNVERIFIED: u32 = 16;
+pub(crate) const BLOCK_WEIGHTS_MISMATCH: u32 = 32;
+pub(crate) const BLOCK_FENCED: u32 = 64;
+
+/// Write-only block bits (AV-01).
+pub(crate) const WRITE_BLOCK_TEMP_BUCKET: u32 = 1;
 
 pub(crate) const FRONTIER_COUNTS_CAP: usize = 4096;
 pub(crate) const PENDING_PUBLISHES_CAP: usize = 4096;
@@ -327,8 +342,60 @@ pub(crate) fn key_id_string(key: &[u8]) -> Option<String> {
     with_key_id(key, |s| s.to_string())
 }
 
+/// Absolute system monotonic clock in seconds, same domain as Python
+/// time.monotonic() on Linux (DP-01).
 pub(crate) fn mono_finished_at() -> f64 {
-    mono_now_ms() as f64 / 1000.0
+    #[cfg(target_os = "macos")]
+    const CLK: libc::clockid_t = libc::CLOCK_UPTIME_RAW;
+    #[cfg(not(target_os = "macos"))]
+    const CLK: libc::clockid_t = libc::CLOCK_MONOTONIC;
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: ts is a valid writable pointer and CLK is always available on
+    // the target platforms.
+    unsafe {
+        libc::clock_gettime(CLK, &mut ts);
+    }
+    ts.tv_sec as f64 + ts.tv_nsec as f64 * 1e-9
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    Ok,
+    Partial,
+    Stopped,
+    Infeasible,
+    QueueExpired,
+    NoFirstByte,
+    TransferTimeout,
+    Skipped,
+    Cancelled,
+    Error,
+}
+
+impl Outcome {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Outcome::Ok => "ok",
+            Outcome::Partial => "partial",
+            Outcome::Stopped => "stopped",
+            Outcome::Infeasible => "infeasible",
+            Outcome::QueueExpired => "queue_expired",
+            Outcome::NoFirstByte => "no_first_byte",
+            Outcome::TransferTimeout => "transfer_timeout",
+            Outcome::Skipped => "skipped",
+            Outcome::Cancelled => "cancelled",
+            Outcome::Error => "error",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JobKind {
+    Load,
+    Store,
 }
 
 #[derive(Debug, Clone)]
@@ -336,10 +403,104 @@ pub(crate) struct CompletionData {
     pub job_id: u64,
     pub ok: Vec<bool>,
     pub failures: Vec<u8>,
+    pub outcome: Outcome,
+    pub kind: JobKind,
     pub bytes: u64,
     pub seconds: f64,
+    pub queue_seconds: f64,
+    pub service_seconds: f64,
+    pub retries: u32,
     pub finished_at: f64,
     pub release_token: u64,
+}
+
+/// Classify a finished job's outcome from its row codes (DP-01).
+pub(crate) fn classify(
+    kind: JobKind,
+    codes: &[u8],
+    deadline_hit: bool,
+    hint: Option<Outcome>,
+) -> Outcome {
+    if let Some(h) = hint {
+        return h;
+    }
+    let n = codes.len();
+    let count = |c: u8| codes.iter().filter(|&&x| x == c).count();
+    let (ok, cancelled, skipped) = (count(FAIL_OK), count(FAIL_CANCELLED), count(FAIL_SKIPPED));
+    let bad = n - ok - cancelled - skipped;
+    if ok == n {
+        return Outcome::Ok;
+    }
+    match kind {
+        JobKind::Load if deadline_hit && cancelled > 0 => Outcome::TransferTimeout,
+        JobKind::Load if ok > 0 => Outcome::Partial,
+        JobKind::Load if cancelled == n => Outcome::Cancelled,
+        JobKind::Load => Outcome::Error,
+        JobKind::Store if ok > 0 => Outcome::Partial,
+        JobKind::Store if bad > 0 => Outcome::Error,
+        JobKind::Store if cancelled > 0 => Outcome::Cancelled,
+        JobKind::Store => Outcome::Skipped,
+    }
+}
+
+/// Single construction point for CompletionData (DP-01).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn complete(
+    kind: JobKind,
+    job_id: u64,
+    submitted: Instant,
+    started: Option<Instant>,
+    ok: Vec<bool>,
+    failures: Vec<u8>,
+    bytes: u64,
+    deadline_hit: bool,
+    hint: Option<Outcome>,
+    release_token: u64,
+) -> CompletionData {
+    let outcome = classify(kind, &failures, deadline_hit, hint);
+    let seconds = submitted.elapsed().as_secs_f64();
+    let (queue_seconds, service_seconds) = match started {
+        Some(st) => (
+            st.saturating_duration_since(submitted).as_secs_f64(),
+            st.elapsed().as_secs_f64(),
+        ),
+        None => (seconds, 0.0),
+    };
+    CompletionData {
+        job_id,
+        ok,
+        failures,
+        outcome,
+        kind,
+        bytes,
+        seconds,
+        queue_seconds,
+        service_seconds,
+        retries: 0,
+        finished_at: mono_finished_at(),
+        release_token,
+    }
+}
+
+/// Only explicit server errors or missing replies are write-breaker samples;
+/// cancellation, expiry, skips and configuration errors are not (DP-02).
+pub(crate) fn note_put(inner: &EngineInner, code: u8, rows: u64, elapsed_s: f64) {
+    let (sample, result) = match code {
+        FAIL_OK => (Some(true), "written"),
+        FAIL_TRANSIENT => (Some(false), "error"),
+        FAIL_CANCELLED => (None, "cancelled"),
+        FAIL_SKIPPED => return,
+        _ => (None, "error"),
+    };
+    if let Some(ok) = sample {
+        let now_s = mono_now_ms() as f64 / 1000.0;
+        inner
+            .write_breaker
+            .lock()
+            .unwrap()
+            .record(now_s, ok, elapsed_s);
+    }
+    inner.metrics.write_rows(result, rows);
 }
 
 /// Borrow one segment of a packed key arena. Out-of-range/invalid offsets
@@ -560,7 +721,6 @@ pub(crate) struct ReportBuffer {
     pub access: Vec<PresKey>,
     pub absent: Vec<AbsentReport>,
     pub corrupt: Vec<AbsentReport>,
-    pub frontier: Vec<(Instant, FrontierReport)>,
 }
 
 pub(crate) struct ControlState {
@@ -568,7 +728,6 @@ pub(crate) struct ControlState {
     pub report_buf: ReportBuffer,
     pub pending_publishes: Vec<(String, ObjMeta)>,
     pub pending_releases: Vec<(String, String)>,
-    pub frontier_counts: HashMap<String, u32>,
     pub local_epoch: u64,
     pub local_generation: String,
     pub observed_epoch: u64,
@@ -611,7 +770,6 @@ impl Default for ControlState {
             report_buf: ReportBuffer::default(),
             pending_publishes: Vec::new(),
             pending_releases: Vec::new(),
-            frontier_counts: HashMap::new(),
             local_epoch: 0,
             local_generation: String::new(),
             observed_epoch: 0,
@@ -816,7 +974,12 @@ pub(crate) struct EngineInner {
     pub breaker: Mutex<Breaker>,
     pub write_breaker: Mutex<Breaker>,
     pub ready: AtomicBool,
-    pub miss_only: AtomicBool,
+    /// AV-01/CS-01 read/write block reason bitmap; non-zero => MISS-only.
+    pub block: AtomicU32,
+    /// Write-only block bitmap (AV-01 TEMP_BUCKET).
+    pub write_block: AtomicU32,
+    pub frontier: FrontierState,
+    pub boot_id: String,
     pub draining: AtomicBool,
     pub nh_dirty: AtomicBool,
     pub slot_region: RwLock<Option<Arc<SlotRegion>>>,
@@ -916,8 +1079,30 @@ impl EngineInner {
     }
 
     pub(crate) fn push_completion(&self, c: CompletionData) {
+        if c.kind == JobKind::Load {
+            self.metrics.note_load_outcome(c.outcome.as_str());
+        }
         self.completions.lock().unwrap().push_back(c);
         self.notify_dispatcher.notify_one();
+    }
+
+    /// Set or clear one reason bit; returns true iff availability changed
+    /// (old == 0) != (new == 0) for a single log at the caller (CS-01).
+    pub(crate) fn set_block_bit(&self, bit: u32, on: bool) -> bool {
+        let old = if on {
+            self.block.fetch_or(bit, Ordering::AcqRel)
+        } else {
+            self.block.fetch_and(!bit, Ordering::AcqRel)
+        };
+        let new = if on { old | bit } else { old & !bit };
+        (old == 0) != (new == 0)
+    }
+
+    pub(crate) fn note_frontier_raw(&self, key: &[u8], req_tag: &str) -> u32 {
+        let Some(raw) = frontier::raw36(key) else {
+            return 0;
+        };
+        self.frontier.note(&raw, req_tag, &self.metrics) as u32
     }
 
     pub(crate) fn set_rdma_transport(&self, t: Arc<dyn rdma::RdmaTransport>) {
@@ -1192,19 +1377,6 @@ impl EngineInner {
         }
     }
 
-    pub(crate) fn queue_frontier(&self, key: String, req_tag: &str) {
-        let mut ctrl = self.control.lock().unwrap();
-        if ctrl.report_buf.frontier.len() < REPORT_BUF_CAP {
-            ctrl.report_buf.frontier.push((
-                Instant::now(),
-                FrontierReport {
-                    key,
-                    req: req_tag.to_string(),
-                },
-            ));
-        }
-    }
-
     pub(crate) fn mark_absent_key(&self, key: &str, reason: &str, corrupt: bool) {
         let seq = self.control.lock().unwrap().seq;
         self.presence
@@ -1267,11 +1439,8 @@ impl EngineInner {
     }
 
     pub(crate) fn enqueue_frontier_count(&self, key: String, count: u32) {
-        let mut ctrl = self.control.lock().unwrap();
-        if ctrl.frontier_counts.contains_key(&key)
-            || ctrl.frontier_counts.len() < FRONTIER_COUNTS_CAP
-        {
-            ctrl.frontier_counts.insert(key, count);
+        if let Some(raw) = frontier::kid_to_raw36(&key) {
+            self.frontier.receipt(&raw, count, &self.metrics);
         }
     }
 
@@ -1288,7 +1457,7 @@ impl EngineInner {
     pub(crate) fn is_read_ready(&self) -> bool {
         if self.closed.load(Ordering::Relaxed)
             || !self.ready.load(Ordering::Relaxed)
-            || self.miss_only.load(Ordering::Relaxed)
+            || self.block.load(Ordering::Relaxed) != 0
         {
             return false;
         }
@@ -1305,7 +1474,8 @@ impl EngineInner {
     pub(crate) fn write_gate_ready(&self) -> bool {
         if self.closed.load(Ordering::Relaxed)
             || !self.ready.load(Ordering::Relaxed)
-            || self.miss_only.load(Ordering::Relaxed)
+            || self.block.load(Ordering::Relaxed) != 0
+            || self.write_block.load(Ordering::Relaxed) != 0
         {
             return false;
         }
@@ -1351,11 +1521,12 @@ impl EngineInner {
             switch_attempts,
             read_enabled,
             write_enabled,
-            frontier_counts_len,
             pending_publishes_len,
             pending_releases_len,
             report_sizes,
             mac_enabled,
+            block_bits,
+            write_block_bits,
         ) = {
             let ctrl = self.control.lock().unwrap();
             (
@@ -1363,24 +1534,26 @@ impl EngineInner {
                     .map(|t| t.elapsed().as_secs_f64())
                     .unwrap_or(0.0),
                 ctrl.fenced,
-                self.miss_only.load(Ordering::Relaxed),
+                self.block.load(Ordering::Relaxed) != 0,
                 ctrl.none_hash_mismatch,
                 ctrl.switch_pending || ctrl.switch_in_flight,
                 ctrl.switch_attempts,
                 ctrl.read_enabled,
                 ctrl.write_enabled,
-                ctrl.frontier_counts.len(),
                 ctrl.pending_publishes.len(),
                 ctrl.pending_releases.len(),
                 (
                     ctrl.report_buf.access.len(),
                     ctrl.report_buf.absent.len(),
                     ctrl.report_buf.corrupt.len(),
-                    ctrl.report_buf.frontier.len(),
+                    0usize,
                 ),
                 ctrl.mac_key.is_some(),
+                self.block.load(Ordering::Relaxed),
+                self.write_block.load(Ordering::Relaxed),
             )
         };
+        let frontier_len = self.frontier.len();
         let (absent, filter_keys, adds, removes, own_writes, cooldown, tentative) = {
             let p = self.presence.read().unwrap();
             (
@@ -1614,7 +1787,18 @@ impl EngineInner {
             "write_durability_temp".into(),
             self.metrics.write_durability_temp.load(Ordering::Relaxed) as f64,
         );
-        map.insert("frontier_counts_len".into(), frontier_counts_len as f64);
+        map.insert("frontier_counts_len".into(), frontier_len as f64);
+        map.insert("frontier_len".into(), frontier_len as f64);
+        map.insert(
+            "frontier_dropped".into(),
+            self.metrics.frontier_dropped.load(Ordering::Relaxed) as f64,
+        );
+        map.insert(
+            "frontier_rtt_ms".into(),
+            self.metrics.frontier_rtt_us.load(Ordering::Relaxed) as f64 / 1000.0,
+        );
+        map.insert("block".into(), block_bits as f64);
+        map.insert("write_block".into(), write_block_bits as f64);
         map.insert("pending_publishes_len".into(), pending_publishes_len as f64);
         map.insert("pending_releases_len".into(), pending_releases_len as f64);
         map.insert("report_buf_access_len".into(), report_sizes.0 as f64);
@@ -1639,6 +1823,16 @@ impl EngineInner {
         for (reason, count) in self.metrics.verify_fail_snapshot() {
             map.insert(format!("verify_fail:{reason}"), count as f64);
         }
+        for (outcome, count) in self.metrics.load_outcome_snapshot() {
+            map.insert(format!("load_outcome_total:{outcome}"), count as f64);
+        }
+        for (result, count) in self.metrics.write_rows_snapshot() {
+            map.insert(format!("write_rows_total:{result}"), count as f64);
+        }
+        for (reason, count) in self.metrics.register_rejected_snapshot() {
+            map.insert(format!("register_rejected_total:{reason}"), count as f64);
+            map.insert(format!("register_rejected:{reason}"), count as f64);
+        }
         map.insert(
             "ready".into(),
             if self.ready.load(Ordering::Relaxed) {
@@ -1649,6 +1843,22 @@ impl EngineInner {
         );
         map
     }
+}
+
+/// Per-boot random 16 hex chars sent with register (AV-01).
+fn random_boot_id() -> String {
+    let mut b = [0u8; 8];
+    // SAFETY: b is a valid writable buffer of the requested length.
+    let n = unsafe { libc::getrandom(b.as_mut_ptr() as *mut libc::c_void, b.len(), 0) };
+    if n != b.len() as isize {
+        let t = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        b = t.to_le_bytes();
+        b[0] ^= std::process::id() as u8;
+    }
+    hex::encode(b)
 }
 
 fn get_s3(inner: &Arc<EngineInner>) -> Result<Arc<S3Store>, String> {
@@ -1917,6 +2127,85 @@ fn weights_version_confirmed(
         || v == format!("{target_epoch}:{target_gen}")
 }
 
+fn register_field_reason(field: &str) -> (u32, &'static str) {
+    match field {
+        "bucket" => (BLOCK_BUCKET, "bucket"),
+        "ns_id" => (BLOCK_DESCRIPTOR, "ns_id"),
+        "duplicate_instance" | "duplicate" | "instance" => (BLOCK_DUPLICATE, "duplicate_instance"),
+        _ => (BLOCK_DESCRIPTOR, "descriptor"),
+    }
+}
+
+fn handle_register_ok(inner: &EngineInner, resp: &RegisterResponse) {
+    // 200 clears only descriptor/bucket/duplicate; NONE_HASH and weights bits
+    // belong to other writers and are never touched here (AV-01, CS-01).
+    inner.block.fetch_and(
+        !(BLOCK_DESCRIPTOR | BLOCK_BUCKET | BLOCK_DUPLICATE),
+        Ordering::AcqRel,
+    );
+    if let Some(auth) = &resp.authority {
+        let main = inner.cfg.bucket.as_str();
+        let local_temp = inner.cfg.write_policy.temp_bucket.as_deref().unwrap_or("");
+        let lt = if local_temp.is_empty() || local_temp == main {
+            ""
+        } else {
+            local_temp
+        };
+        let rt = if auth.temp_bucket.is_empty() || auth.temp_bucket == main {
+            ""
+        } else {
+            auth.temp_bucket.as_str()
+        };
+        if lt != rt {
+            let old = inner
+                .write_block
+                .fetch_or(WRITE_BLOCK_TEMP_BUCKET, Ordering::AcqRel);
+            if old & WRITE_BLOCK_TEMP_BUCKET == 0 {
+                inner.record_config_error(&format!(
+                    "authority temp_bucket mismatch: local '{}' authority '{}'",
+                    lt, rt
+                ));
+            }
+        } else {
+            inner
+                .write_block
+                .fetch_and(!WRITE_BLOCK_TEMP_BUCKET, Ordering::AcqRel);
+        }
+        if !auth.meta_bucket.is_empty() && auth.meta_bucket != inner.cfg.catalog_meta_bucket {
+            eprintln!(
+                "kvs3-engine: WARNING authority meta_bucket '{}' differs from local '{}'",
+                auth.meta_bucket, inner.cfg.catalog_meta_bucket
+            );
+        }
+    }
+}
+
+fn handle_register_409(inner: &EngineInner, ns: &NsInfo, resp: &RegisterResponse) {
+    let fields: Vec<String> = if resp.fields.is_empty() {
+        vec!["descriptor".to_string()]
+    } else {
+        resp.fields.clone()
+    };
+    let mut seen: Vec<&'static str> = Vec::new();
+    for f in &fields {
+        let (bit, reason) = register_field_reason(f);
+        inner.block.fetch_or(bit, Ordering::AcqRel);
+        if !seen.contains(&reason) {
+            seen.push(reason);
+            inner.metrics.inc_register_rejected(reason);
+        }
+    }
+    let got_bucket = resp
+        .authority
+        .as_ref()
+        .map(|a| a.bucket.as_str())
+        .unwrap_or("");
+    eprintln!(
+        "kvs3-engine: register_rejected ns={} fields={:?} want_bucket={} got_bucket={}",
+        ns.ns_id, fields, inner.cfg.bucket, got_bucket
+    );
+}
+
 async fn register_descriptor_for(
     inner: &Arc<EngineInner>,
     kvcat: &Arc<KvcatClient>,
@@ -1933,17 +2222,21 @@ async fn register_descriptor_for(
         "created_at": amz_date_from_epoch(epoch_now()),
         "fields": ns.fields,
     });
-    match kvcat
-        .register(&ns.ns_id, &inner.cfg.instance_id, &descriptor)
-        .await
-    {
-        Ok((200, _)) => {
-            inner.miss_only.store(false, Ordering::Relaxed);
+    let reg_req = RegisterRequest {
+        instance: inner.cfg.instance_id.clone(),
+        descriptor: descriptor.clone(),
+        build_id: env!("KVS3_BUILD_ID").to_string(),
+        boot_id: inner.boot_id.clone(),
+        row_bytes: inner.row_bytes as u64,
+        ..Default::default()
+    };
+    match kvcat.register_req(&ns.ns_id, &reg_req).await {
+        Ok((200, resp)) => {
+            handle_register_ok(inner, &resp);
             return Ok(());
         }
         Ok((409, resp)) => {
-            inner.miss_only.store(true, Ordering::Relaxed);
-            eprintln!("kvs3-engine: descriptor mismatch fields {:?}", resp.fields);
+            handle_register_409(inner, ns, &resp);
             if strict_mismatch {
                 return Err(format!("descriptor mismatch fields {:?}", resp.fields));
             }
@@ -1975,7 +2268,9 @@ async fn register_descriptor_for(
         if put.status != 200 {
             return Err(format!("s3 register status {}", put.status));
         }
-        inner.miss_only.store(false, Ordering::Relaxed);
+        inner
+            .block
+            .fetch_and(!(BLOCK_DESCRIPTOR | BLOCK_BUCKET), Ordering::AcqRel);
         Ok(())
     } else if existing.status == 200 {
         let existing_desc: Descriptor =
@@ -1986,13 +2281,17 @@ async fn register_descriptor_for(
             created_by: inner.cfg.instance_id.clone(),
             created_at: String::new(),
             fields: ns.fields.clone(),
+            bucket: inner.cfg.bucket.clone(),
         };
         let diff = our_desc.diff_fields(&existing_desc);
         if diff.is_empty() {
-            inner.miss_only.store(false, Ordering::Relaxed);
+            inner
+                .block
+                .fetch_and(!(BLOCK_DESCRIPTOR | BLOCK_BUCKET), Ordering::AcqRel);
             Ok(())
         } else {
-            inner.miss_only.store(true, Ordering::Relaxed);
+            inner.block.fetch_or(BLOCK_DESCRIPTOR, Ordering::AcqRel);
+            inner.metrics.inc_register_rejected("descriptor");
             eprintln!("kvs3-engine: descriptor mismatch fields {:?}", diff);
             if strict_mismatch {
                 Err(format!("descriptor mismatch fields {:?}", diff))
@@ -2099,7 +2398,7 @@ async fn initial_init(inner: &Arc<EngineInner>) -> Result<(), String> {
         }
         if ctrl.none_hash_mismatch {
             ctrl.none_hash_mismatch = false;
-            inner.miss_only.store(false, Ordering::Relaxed);
+            inner.set_block_bit(BLOCK_NONE_HASH, false);
         }
         // Preserve any drain fence raised during init (R2-05).
         let keep_fence = ctrl.drain_counter != start_drain || ctrl.drained_for.is_some();
@@ -2172,11 +2471,11 @@ async fn attempt_switch(
                 ctrl.observed_generation = target_gen.to_string();
             }
         }
-        ctrl.frontier_counts.clear();
         ctrl.report_buf = ReportBuffer::default();
+        inner.frontier.clear(&inner.metrics);
         if ctrl.none_hash_mismatch {
             ctrl.none_hash_mismatch = false;
-            inner.miss_only.store(false, Ordering::Relaxed);
+            inner.set_block_bit(BLOCK_NONE_HASH, false);
         }
         ctrl.fenced = keep_fenced;
         if keep_fenced {
@@ -2293,6 +2592,49 @@ fn spawn_loops(inner: &Arc<EngineInner>) {
     handle.spawn(async move {
         publish_loop(i6).await;
     });
+    let i7 = inner.clone();
+    handle.spawn(async move {
+        frontier::frontier_loop(i7).await;
+    });
+    let i8 = inner.clone();
+    handle.spawn(async move {
+        background_probe_put(i8).await;
+    });
+}
+
+fn probe_key(inner: &EngineInner) -> String {
+    format!("kv/_kvs3_probe/{}", inst16(&inner.cfg.instance_id))
+}
+
+fn log_probe_failed(op: &str, status: impl std::fmt::Display) {
+    eprintln!("kvs3-engine: probe_failed op={op} status={status}");
+}
+
+/// One background PUT of the authorized probe object after init (DP-02).
+/// Failures never affect readiness; 401/403 is a configuration error.
+async fn background_probe_put(inner: Arc<EngineInner>) {
+    let Ok(s3) = get_s3(&inner) else {
+        return;
+    };
+    let key = probe_key(&inner);
+    let inst = inst16(&inner.cfg.instance_id);
+    let headers = BTreeMap::new();
+    match tokio::time::timeout(
+        Duration::from_secs(2),
+        s3.put(&inner.cfg.bucket, &key, inst.as_bytes(), &headers),
+    )
+    .await
+    {
+        Ok(Ok(r)) if (200..300).contains(&r.status) => {}
+        Ok(Ok(r)) => {
+            if r.status == 401 || r.status == 403 {
+                inner.record_config_error(&format!("probe PUT status {}", r.status));
+            }
+            log_probe_failed("put", r.status);
+        }
+        Ok(Err(e)) => log_probe_failed("put", e),
+        Err(_) => log_probe_failed("put", "timeout"),
+    }
 }
 
 async fn background_init(inner: Arc<EngineInner>) {
@@ -2354,32 +2696,38 @@ pub(crate) fn expire_queued(inner: &Arc<EngineInner>, now: Instant) -> usize {
         (er, ep)
     };
     let count = exp_reads.len() + exp_puts.len();
-    let finished_at = mono_finished_at();
     for j in exp_reads {
         let n = j.len();
-        inner.push_completion(CompletionData {
-            job_id: j.job_id,
-            ok: vec![false; n],
-            failures: vec![FAIL_CANCELLED; n],
-            bytes: 0,
-            seconds: j.submitted.elapsed().as_secs_f64(),
-            finished_at,
-            release_token: 0,
-        });
+        inner.push_completion(complete(
+            JobKind::Load,
+            j.job_id,
+            j.submitted,
+            None,
+            vec![false; n],
+            vec![FAIL_CANCELLED; n],
+            0,
+            false,
+            Some(Outcome::QueueExpired),
+            0,
+        ));
     }
     for j in exp_puts {
         let n = j.keys.len();
-        let seconds = j.submitted.elapsed().as_secs_f64();
         release_put_accounting(inner, &j);
-        inner.push_completion(CompletionData {
-            job_id: j.job_id,
-            ok: vec![false; n],
-            failures: vec![FAIL_CANCELLED; n],
-            bytes: 0,
-            seconds,
-            finished_at,
-            release_token: 0,
-        });
+        let seconds = j.submitted.elapsed().as_secs_f64();
+        note_put(inner, FAIL_CANCELLED, n as u64, seconds);
+        inner.push_completion(complete(
+            JobKind::Store,
+            j.job_id,
+            j.submitted,
+            None,
+            vec![false; n],
+            vec![FAIL_CANCELLED; n],
+            0,
+            false,
+            Some(Outcome::QueueExpired),
+            0,
+        ));
     }
     if count > 0 {
         inner.notify_job_done.notify_waiters();
@@ -2393,20 +2741,23 @@ pub(crate) fn fail_queued_puts(inner: &Arc<EngineInner>, failure: u8) -> usize {
         std::mem::take(&mut q.puts)
     };
     let count = puts.len();
-    let finished_at = mono_finished_at();
     for j in puts {
         let n = j.keys.len();
-        let seconds = j.submitted.elapsed().as_secs_f64();
         release_put_accounting(inner, &j);
-        inner.push_completion(CompletionData {
-            job_id: j.job_id,
-            ok: vec![false; n],
-            failures: vec![failure; n],
-            bytes: 0,
-            seconds,
-            finished_at,
-            release_token: 0,
-        });
+        let seconds = j.submitted.elapsed().as_secs_f64();
+        note_put(inner, failure, n as u64, seconds);
+        inner.push_completion(complete(
+            JobKind::Store,
+            j.job_id,
+            j.submitted,
+            None,
+            vec![false; n],
+            vec![failure; n],
+            0,
+            false,
+            None,
+            0,
+        ));
     }
     if count > 0 {
         inner.notify_job_done.notify_waiters();
@@ -2421,18 +2772,20 @@ pub(crate) fn fail_queued_reads(inner: &Arc<EngineInner>, failure: u8) -> usize 
         std::mem::take(&mut q.reads)
     };
     let count = reads.len();
-    let finished_at = mono_finished_at();
     for j in reads {
         let n = j.len();
-        inner.push_completion(CompletionData {
-            job_id: j.job_id,
-            ok: vec![false; n],
-            failures: vec![failure; n],
-            bytes: 0,
-            seconds: j.submitted.elapsed().as_secs_f64(),
-            finished_at,
-            release_token: 0,
-        });
+        inner.push_completion(complete(
+            JobKind::Load,
+            j.job_id,
+            j.submitted,
+            None,
+            vec![false; n],
+            vec![failure; n],
+            0,
+            false,
+            None,
+            0,
+        ));
     }
     if count > 0 {
         inner.notify_job_done.notify_waiters();
@@ -2602,6 +2955,7 @@ async fn delta_loop(inner: Arc<EngineInner>) {
 async fn heartbeat_loop(inner: Arc<EngineInner>) {
     let mut interval = tokio::time::interval(Duration::from_millis(HEARTBEAT_MS));
     interval.tick().await;
+    let mut reregister_at = Instant::now() + Duration::from_secs(60);
     loop {
         interval.tick().await;
         if inner.closed.load(Ordering::Relaxed) {
@@ -2799,6 +3153,27 @@ async fn heartbeat_loop(inner: Arc<EngineInner>) {
                 }
             }
         }
+        // AV-01: while a registration rejection bit is set, retry registration
+        // every 60 s (+/-20%); a 200 clears the reject bits automatically.
+        let blocked = inner.block.load(Ordering::Relaxed)
+            & (BLOCK_DESCRIPTOR | BLOCK_BUCKET | BLOCK_DUPLICATE)
+            != 0
+            || inner.write_block.load(Ordering::Relaxed) & WRITE_BLOCK_TEMP_BUCKET != 0;
+        if !blocked {
+            reregister_at = Instant::now() + Duration::from_secs(60);
+        } else if Instant::now() >= reregister_at {
+            let jitter_ms = 48_000 + (mono_now_ms() % 24_000);
+            reregister_at = Instant::now() + Duration::from_millis(jitter_ms);
+            if let (Ok(s3), Ok(kvcat2)) = (get_s3(&inner), get_kvcat(&inner)) {
+                let ns = inner.ns.read().unwrap().clone();
+                let allow_fallback = !inner.cfg.namespace.weights_epoch.starts_with("fenced");
+                if let Err(e) =
+                    register_descriptor_for(&inner, &kvcat2, &s3, &ns, allow_fallback, false).await
+                {
+                    eprintln!("kvs3-engine: periodic re-register failed: {e}");
+                }
+            }
+        }
     }
 }
 
@@ -2835,12 +3210,6 @@ async fn report_loop(inner: Arc<EngineInner>) {
         let (req, access_keys) = {
             let mut ctrl = inner.control.lock().unwrap();
             let buf = std::mem::take(&mut ctrl.report_buf);
-            let frontier: Vec<FrontierReport> = buf
-                .frontier
-                .into_iter()
-                .filter(|(at, _)| at.elapsed() <= Duration::from_secs(10))
-                .map(|(_, f)| f)
-                .collect();
             let access_keys = buf.access;
             let access = access_report_kids(&access_keys);
             (
@@ -2850,26 +3219,19 @@ async fn report_loop(inner: Arc<EngineInner>) {
                     access,
                     absent: buf.absent,
                     corrupt: buf.corrupt,
-                    frontier,
+                    frontier: Vec::new(),
                 },
                 access_keys,
             )
         };
-        if req.access.is_empty()
-            && req.absent.is_empty()
-            && req.corrupt.is_empty()
-            && req.frontier.is_empty()
-        {
+        if req.access.is_empty() && req.absent.is_empty() && req.corrupt.is_empty() {
             continue;
         }
         match kvcat.report(&ns_id, &req).await {
-            Ok(resp) => {
+            Ok(_resp) => {
                 if inner.current_ns_id() != ns_id || inner.current_generation() != generation {
                     eprintln!("kvs3-engine: discarding stale report response for old ns {ns_id}");
                     continue;
-                }
-                for c in resp.frontier_counts {
-                    inner.enqueue_frontier_count(c.key, c.count);
                 }
             }
             Err(_) => {
@@ -3147,16 +3509,37 @@ async fn timer_loop(inner: Arc<EngineInner>) {
             };
             (nr, nw)
         };
+        let pkey = probe_key(&inner);
+        let inst = inst16(&inner.cfg.instance_id);
         if need_read {
             let ok = if let Ok(s3) = get_s3(&inner) {
                 match tokio::time::timeout(
                     Duration::from_millis(2000),
-                    s3.list(&inner.cfg.bucket, Some("kv/"), Some(1), None),
+                    s3.head(&inner.cfg.bucket, &pkey),
                 )
                 .await
                 {
-                    Ok(Ok(resp)) => resp.status == 200,
-                    _ => false,
+                    Ok(Ok(resp)) => {
+                        let ok = resp.status == 200 || resp.status == 404;
+                        if !ok {
+                            if resp.status == 401 || resp.status == 403 {
+                                inner.record_config_error(&format!(
+                                    "read probe HEAD status {}",
+                                    resp.status
+                                ));
+                            }
+                            log_probe_failed("head", resp.status);
+                        }
+                        ok
+                    }
+                    Ok(Err(e)) => {
+                        log_probe_failed("head", e);
+                        false
+                    }
+                    Err(_) => {
+                        log_probe_failed("head", "timeout");
+                        false
+                    }
                 }
             } else {
                 false
@@ -3165,17 +3548,37 @@ async fn timer_loop(inner: Arc<EngineInner>) {
             inner.breaker.lock().unwrap().record_probe(now_s2, ok);
         }
         if need_write {
-            // Independent write-breaker probe: HEAD is a cheap reachability
-            // check; 404 means reachable/auth ok (C-10 residual separation).
+            // Authorized write probe: PUT 16 bytes (inst16) to the same probe
+            // object; 2xx is alive.
             let ok = if let Ok(s3) = get_s3(&inner) {
+                let headers = BTreeMap::new();
                 match tokio::time::timeout(
                     Duration::from_millis(2000),
-                    s3.head(&inner.cfg.bucket, "_kvs3_probe_write"),
+                    s3.put(&inner.cfg.bucket, &pkey, inst.as_bytes(), &headers),
                 )
                 .await
                 {
-                    Ok(Ok(resp)) => resp.status == 200 || resp.status == 404,
-                    _ => false,
+                    Ok(Ok(resp)) => {
+                        let ok = (200..300).contains(&resp.status);
+                        if !ok {
+                            if resp.status == 401 || resp.status == 403 {
+                                inner.record_config_error(&format!(
+                                    "write probe PUT status {}",
+                                    resp.status
+                                ));
+                            }
+                            log_probe_failed("put", resp.status);
+                        }
+                        ok
+                    }
+                    Ok(Err(e)) => {
+                        log_probe_failed("put", e);
+                        false
+                    }
+                    Err(_) => {
+                        log_probe_failed("put", "timeout");
+                        false
+                    }
                 }
             } else {
                 false
@@ -3312,17 +3715,23 @@ async fn dispatcher_loop(inner: Arc<EngineInner>) {
                 let submitted = job.submitted;
                 tokio::spawn(async move {
                     use futures::FutureExt;
+                    let started = Instant::now();
                     let comp = std::panic::AssertUnwindSafe(get::run_get_job(inner2.clone(), job))
                         .catch_unwind()
                         .await
-                        .unwrap_or_else(|_| CompletionData {
-                            job_id,
-                            ok: vec![false; n],
-                            failures: vec![FAIL_TRANSIENT; n],
-                            bytes: 0,
-                            seconds: submitted.elapsed().as_secs_f64(),
-                            finished_at: mono_finished_at(),
-                            release_token: 0,
+                        .unwrap_or_else(|_| {
+                            complete(
+                                JobKind::Load,
+                                job_id,
+                                submitted,
+                                Some(started),
+                                vec![false; n],
+                                vec![FAIL_TRANSIENT; n],
+                                0,
+                                false,
+                                Some(Outcome::Error),
+                                0,
+                            )
                         });
                     inner2.push_completion(comp);
                     {
@@ -3341,17 +3750,23 @@ async fn dispatcher_loop(inner: Arc<EngineInner>) {
                 let submitted = job.submitted;
                 tokio::spawn(async move {
                     use futures::FutureExt;
+                    let started = Instant::now();
                     let comp = std::panic::AssertUnwindSafe(put::run_put_job(inner2.clone(), job))
                         .catch_unwind()
                         .await
-                        .unwrap_or_else(|_| CompletionData {
-                            job_id,
-                            ok: vec![false; n],
-                            failures: vec![FAIL_TRANSIENT; n],
-                            bytes: 0,
-                            seconds: submitted.elapsed().as_secs_f64(),
-                            finished_at: mono_finished_at(),
-                            release_token: 0,
+                        .unwrap_or_else(|_| {
+                            complete(
+                                JobKind::Store,
+                                job_id,
+                                submitted,
+                                Some(started),
+                                vec![false; n],
+                                vec![FAIL_TRANSIENT; n],
+                                0,
+                                false,
+                                Some(Outcome::Error),
+                                0,
+                            )
                         });
                     inner2.push_completion(comp);
                     {
@@ -3388,16 +3803,35 @@ pub struct Completion {
     pub job_id: u64,
     #[pyo3(get)]
     pub ok: Vec<bool>,
-    #[pyo3(get)]
     pub failures: Vec<u8>,
+    outcome: Outcome,
     #[pyo3(get)]
     pub bytes: u64,
     #[pyo3(get)]
     pub seconds: f64,
     #[pyo3(get)]
+    pub queue_seconds: f64,
+    #[pyo3(get)]
+    pub service_seconds: f64,
+    #[pyo3(get)]
+    pub retries: u32,
+    #[pyo3(get)]
     pub finished_at: f64,
     #[pyo3(get)]
     pub release_token: u64,
+}
+
+#[pymethods]
+impl Completion {
+    #[getter]
+    fn failures<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        PyTuple::new(py, self.failures.iter().map(|&c| u32::from(c)))
+    }
+
+    #[getter]
+    fn outcome(&self) -> &'static str {
+        self.outcome.as_str()
+    }
 }
 
 impl From<CompletionData> for Completion {
@@ -3406,8 +3840,12 @@ impl From<CompletionData> for Completion {
             job_id: c.job_id,
             ok: c.ok,
             failures: c.failures,
+            outcome: c.outcome,
             bytes: c.bytes,
             seconds: c.seconds,
+            queue_seconds: c.queue_seconds,
+            service_seconds: c.service_seconds,
+            retries: c.retries,
             finished_at: c.finished_at,
             release_token: c.release_token,
         }
@@ -3468,15 +3906,18 @@ impl Engine {
         let n = slots.len();
         let mut q = self.inner.queue.lock().unwrap();
         if q.reads.len() + q.puts.len() >= 1024 {
-            let comp = CompletionData {
-                job_id: job,
-                ok: vec![false; n],
-                failures: vec![FAIL_TRANSIENT; n],
-                bytes: 0,
-                seconds: 0.0,
-                finished_at: mono_finished_at(),
-                release_token: 0,
-            };
+            let comp = complete(
+                JobKind::Load,
+                job,
+                Instant::now(),
+                None,
+                vec![false; n],
+                vec![FAIL_LOCAL; n],
+                0,
+                false,
+                None,
+                0,
+            );
             drop(q);
             self.inner.push_completion(comp);
             return Ok(());
@@ -3524,15 +3965,20 @@ impl Engine {
             if max_pending > 0 && b.inflight_write_bytes.saturating_add(job_bytes) > max_pending {
                 drop(b);
                 // L5 pending budget rejection is a policy skip, not a layer error.
-                self.inner.push_completion(CompletionData {
-                    job_id: job,
-                    ok: vec![false; n],
-                    failures: vec![FAIL_SKIPPED; n],
-                    bytes: 0,
-                    seconds: 0.0,
-                    finished_at: mono_finished_at(),
-                    release_token: 0,
-                });
+                let comp = complete(
+                    JobKind::Store,
+                    job,
+                    Instant::now(),
+                    None,
+                    vec![false; n],
+                    vec![FAIL_SKIPPED; n],
+                    0,
+                    false,
+                    None,
+                    0,
+                );
+                self.inner.push_completion(comp);
+                self.inner.metrics.write_rows("budget", n as u64);
                 return Ok(());
             }
             b.inflight_write_bytes = b.inflight_write_bytes.saturating_add(job_bytes);
@@ -3547,15 +3993,18 @@ impl Engine {
                 let mut b = self.inner.budget.lock().unwrap();
                 b.inflight_write_bytes = b.inflight_write_bytes.saturating_sub(job_bytes);
             }
-            let comp = CompletionData {
-                job_id: job,
-                ok: vec![false; n],
-                failures: vec![FAIL_TRANSIENT; n],
-                bytes: 0,
-                seconds: 0.0,
-                finished_at: mono_finished_at(),
-                release_token: 0,
-            };
+            let comp = complete(
+                JobKind::Store,
+                job,
+                Instant::now(),
+                None,
+                vec![false; n],
+                vec![FAIL_SKIPPED; n],
+                0,
+                false,
+                None,
+                0,
+            );
             self.inner.push_completion(comp);
             return Ok(());
         }
@@ -3657,7 +4106,10 @@ impl Engine {
             breaker: Mutex::new(Breaker::new(cfg.breaker.clone(), 0.0)),
             write_breaker: Mutex::new(Breaker::new(cfg.breaker.clone(), 0.0)),
             ready: AtomicBool::new(false),
-            miss_only: AtomicBool::new(false),
+            block: AtomicU32::new(0),
+            write_block: AtomicU32::new(0),
+            frontier: FrontierState::new(),
+            boot_id: random_boot_id(),
             draining: AtomicBool::new(false),
             nh_dirty: AtomicBool::new(false),
             slot_region: RwLock::new(None),
@@ -3922,9 +4374,7 @@ impl Engine {
             .map_err(pyo3::exceptions::PyValueError::new_err)?;
         for i in 0..n {
             let seg = &blob[offsets[i] as usize..offsets[i + 1] as usize];
-            if let Some(kid) = key_id_string(seg) {
-                self.inner.queue_frontier(kid, req_tag);
-            }
+            self.inner.note_frontier_raw(seg, req_tag);
         }
         Ok(())
     }
@@ -4155,7 +4605,7 @@ impl Engine {
 
     fn verify_nonehash(&self, nh: &[u8]) {
         if nh.is_empty() {
-            self.inner.miss_only.store(true, Ordering::Relaxed);
+            self.inner.set_block_bit(BLOCK_NONE_HASH, true);
             return;
         }
         let fp = sha256_hex(nh);
@@ -4163,24 +4613,24 @@ impl Engine {
         match ns.none_hash_fp() {
             Some(existing) => {
                 if existing != fp {
-                    // R2-06: mismatch keeps miss_only, warns and exports a gauge;
-                    // the stored fingerprint is never silently overwritten.
-                    self.inner.miss_only.store(true, Ordering::Relaxed);
+                    // R2-06: mismatch keeps the NONE_HASH bit only, warns and
+                    // exports a gauge; existing fp is never overwritten.
+                    self.inner.set_block_bit(BLOCK_NONE_HASH, true);
                     let mut ctrl = self.inner.control.lock().unwrap();
                     if !ctrl.none_hash_mismatch {
                         ctrl.none_hash_mismatch = true;
                         self.inner.metrics.verify_fail("none_hash_mismatch");
                         eprintln!(
-                            "kvs3-engine: WARNING none_hash mismatch for ns {} (kept miss_only; existing fp != new fp)",
+                            "kvs3-engine: WARNING none_hash mismatch for ns {} (kept blocked; existing fp != new fp)",
                             ns.ns_id
                         );
                     }
                 } else {
-                    let mut ctrl = self.inner.control.lock().unwrap();
-                    if ctrl.none_hash_mismatch {
+                    {
+                        let mut ctrl = self.inner.control.lock().unwrap();
                         ctrl.none_hash_mismatch = false;
-                        self.inner.miss_only.store(false, Ordering::Relaxed);
                     }
+                    self.inner.set_block_bit(BLOCK_NONE_HASH, false);
                 }
             }
             None => {
@@ -4194,24 +4644,32 @@ impl Engine {
 
     fn note_frontier(&self, keys: Vec<Vec<u8>>, req_tag: &str) {
         for key in &keys {
-            let _ = with_key_id(key, |kid| {
-                self.inner.queue_frontier(kid.to_string(), req_tag);
-            });
+            self.inner.note_frontier_raw(key, req_tag);
         }
     }
 
     fn frontier_count(&self, key: &[u8]) -> u32 {
-        with_key_id(key, |kid| {
-            self.inner
-                .control
-                .lock()
-                .unwrap()
-                .frontier_counts
-                .get(kid)
-                .copied()
-                .unwrap_or(0)
-        })
-        .unwrap_or(0)
+        match frontier::raw36(key) {
+            Some(raw) => self.inner.frontier.count(&raw),
+            None => 0,
+        }
+    }
+
+    /// CS-01 / AV-01 reason bitmap setter from Python. Only the weight and
+    /// fenced names are exposed; anything else is a ValueError.
+    fn set_block(&self, name: &str, on: bool) -> PyResult<()> {
+        let bit = match name {
+            "weights_unverified" => BLOCK_WEIGHTS_UNVERIFIED,
+            "weights_mismatch" => BLOCK_WEIGHTS_MISMATCH,
+            "fenced" => BLOCK_FENCED,
+            _ => {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "unknown block name: {name}"
+                )))
+            }
+        };
+        self.inner.set_block_bit(bit, on);
+        Ok(())
     }
 
     fn drain(&self, py: Python<'_>, cancel_queued: bool) {
@@ -4364,11 +4822,17 @@ fn __build_id__() -> &'static str {
     env!("KVS3_BUILD_ID")
 }
 
+#[pyfunction]
+fn __version__() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Engine>()?;
     m.add_class::<Completion>()?;
     m.add_function(wrap_pyfunction!(__build_id__, m)?)?;
+    m.add_function(wrap_pyfunction!(__version__, m)?)?;
     Ok(())
 }
 
@@ -5016,17 +5480,8 @@ mod tests {
         engine.mark_absent(vec![k0.clone()]);
         assert!(engine.is_absent(&k0));
         engine.note_frontier(vec![k0.clone()], "req");
-        assert_eq!(
-            engine
-                .inner
-                .control
-                .lock()
-                .unwrap()
-                .report_buf
-                .frontier
-                .len(),
-            1
-        );
+        assert_eq!(engine.frontier_count(&k0), 1);
+        assert_eq!(engine.inner.frontier.len(), 1);
     }
 
     #[test]
@@ -5137,7 +5592,10 @@ mod tests {
         engine.verify_nonehash(b"seed-two");
         let ctrl = engine.inner.control.lock().unwrap();
         assert!(ctrl.none_hash_mismatch);
-        assert!(engine.inner.miss_only.load(Ordering::Relaxed));
+        assert_ne!(
+            engine.inner.block.load(Ordering::Relaxed) & BLOCK_NONE_HASH,
+            0
+        );
         drop(ctrl);
         assert_eq!(
             engine.inner.stats_map().get("none_hash_mismatch"),
@@ -5145,14 +5603,20 @@ mod tests {
         );
         // Existing fingerprint was not overwritten.
         assert_eq!(engine.inner.ns.read().unwrap().none_hash_fp().unwrap(), fp1);
-        // Empty value keeps miss_only too.
+        // Empty value keeps the NONE_HASH bit too.
         engine.verify_nonehash(b"");
-        assert!(engine.inner.miss_only.load(Ordering::Relaxed));
-        // Matching again clears only the mismatch flag.
+        assert_ne!(
+            engine.inner.block.load(Ordering::Relaxed) & BLOCK_NONE_HASH,
+            0
+        );
+        // Matching again clears only the mismatch bit.
         engine.verify_nonehash(b"seed-one");
         let ctrl = engine.inner.control.lock().unwrap();
         assert!(!ctrl.none_hash_mismatch);
-        assert!(!engine.inner.miss_only.load(Ordering::Relaxed));
+        assert_eq!(
+            engine.inner.block.load(Ordering::Relaxed) & BLOCK_NONE_HASH,
+            0
+        );
     }
 
     #[test]
@@ -5204,11 +5668,21 @@ mod tests {
             .maybe_present_for_write(&kid, 0));
         let comps: Vec<Completion> = engine.poll();
         assert_eq!(comps.len(), 2);
+        let now_abs = mono_finished_at();
         for c in &comps {
             assert!(!c.ok.iter().any(|b| *b));
             assert!(c.failures.iter().all(|f| *f == FAIL_CANCELLED));
-            // I-2: finished_at is monotonic seconds from process start.
-            assert!(c.finished_at < 10_000.0, "finished_at={}", c.finished_at);
+            // DP-01: finished_at is absolute CLOCK_MONOTONIC seconds, same
+            // domain as Python time.monotonic().
+            assert!(
+                (c.finished_at - now_abs).abs() < 5.0,
+                "finished_at={} now={}",
+                c.finished_at,
+                now_abs
+            );
+            assert_eq!(c.outcome, Outcome::QueueExpired);
+            assert_eq!(c.service_seconds, 0.0);
+            assert!((c.queue_seconds - c.seconds).abs() < 1e-6);
         }
     }
 
@@ -5327,7 +5801,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_put_job_write_not_ready_skips_and_cancel_counts_write_breaker() {
+    async fn run_put_job_write_not_ready_skips_and_cancel_not_breaker_sample() {
         let engine = make_engine();
         let inner = engine.inner.clone();
         let job = make_put_job(&inner, vec![offload_key(1)]);
@@ -5347,7 +5821,12 @@ mod tests {
         let comp2 = put::run_put_job(inner2.clone(), job2).await;
         assert_eq!(comp2.failures, vec![FAIL_CANCELLED]);
         let now_s = mono_now_ms() as f64 / 1000.0;
-        assert!(inner2.write_breaker.lock().unwrap().window_counts(now_s).1 >= 1);
+        // DP-02: cancellation is not a write-breaker sample.
+        assert_eq!(
+            inner2.write_breaker.lock().unwrap().window_counts(now_s).1,
+            0
+        );
+        assert!(inner2.metrics.write_rows_cancelled.load(Ordering::Relaxed) >= 1);
     }
 
     #[tokio::test]
@@ -5773,7 +6252,7 @@ mod tests {
         }
         let old_ns = inner.current_ns_id();
         inner.control.lock().unwrap().none_hash_mismatch = true;
-        inner.miss_only.store(true, Ordering::SeqCst);
+        inner.set_block_bit(BLOCK_NONE_HASH, true);
         // First attempt fails at register: old ns/local epoch unchanged.
         assert!(attempt_switch(&inner, 2, "g2").await.is_err());
         assert_eq!(inner.current_ns_id(), old_ns);
@@ -5795,7 +6274,7 @@ mod tests {
             assert_eq!(c.seq, 9);
             assert!(!c.none_hash_mismatch);
         }
-        assert!(!inner.miss_only.load(Ordering::SeqCst));
+        assert_eq!(inner.block.load(Ordering::SeqCst) & BLOCK_NONE_HASH, 0);
         let expected_id = {
             let mut ns = NsInfo::parse(
                 r#"{"ns_id":"ns-placeholder","fields":{"weights_epoch":"fenced","model_fp":"aa","hash_algo":"sha256_cbor"}}"#,
@@ -5806,7 +6285,10 @@ mod tests {
         assert_eq!(inner.current_ns_id(), expected_id);
         // Previous ns is gone; new ns allows re-confirming none_hash.
         engine.verify_nonehash(b"new-seed");
-        assert!(!engine.inner.miss_only.load(Ordering::Relaxed));
+        assert_eq!(
+            engine.inner.block.load(Ordering::Relaxed) & BLOCK_NONE_HASH,
+            0
+        );
     }
 
     #[test]
@@ -5828,14 +6310,15 @@ mod tests {
     async fn st1_bounds_keep_control_maps_bounded() {
         let engine = make_engine();
         let inner = engine.inner.clone();
-        // frontier_counts bounded to 4096.
-        for i in 0..(FRONTIER_COUNTS_CAP + 10) {
-            inner.enqueue_frontier_count(format!("k{i}"), 1);
+        // DP-02: frontier table is two-gen bounded (GEN_CAP each) and the
+        // report outbox is bounded to 4096 entries with dropped accounting.
+        for i in 0..(frontier::FRONTIER_OUTBOX_CAP + 10) {
+            let mut key = offload_key((i % 199) as u8);
+            key[..4].copy_from_slice(&(i as u32).to_le_bytes());
+            inner.note_frontier_raw(&key, "req");
         }
-        assert_eq!(
-            inner.control.lock().unwrap().frontier_counts.len(),
-            FRONTIER_COUNTS_CAP
-        );
+        assert_eq!(inner.metrics.frontier_dropped.load(Ordering::Relaxed), 10);
+        assert_eq!(inner.frontier.len(), frontier::FRONTIER_OUTBOX_CAP + 10);
         // pending_publishes bounded to 4096 with dropped counter.
         let objs: Vec<ObjMeta> = (0..(PENDING_PUBLISHES_CAP + 5))
             .map(|i| ObjMeta {
@@ -5867,7 +6350,6 @@ mod tests {
         for i in 0..(REPORT_BUF_CAP + 10) {
             inner.queue_absent(&format!("k{i}"), "404");
             inner.queue_corrupt(&format!("k{i}"), "len");
-            inner.queue_frontier(format!("k{i}"), "req");
         }
         assert_eq!(
             inner.metrics.report_access_dropped.load(Ordering::Relaxed),
@@ -5877,7 +6359,6 @@ mod tests {
         assert_eq!(c.report_buf.access.len(), REPORT_ACCESS_CAP);
         assert_eq!(c.report_buf.absent.len(), REPORT_BUF_CAP);
         assert_eq!(c.report_buf.corrupt.len(), REPORT_BUF_CAP);
-        assert_eq!(c.report_buf.frontier.len(), REPORT_BUF_CAP);
         drop(c);
         assert!(inner.stats_map().contains_key("report_access_dropped"));
     }
@@ -6374,7 +6855,13 @@ mod tests {
         assert_eq!(inner.presence.read().unwrap().own_write_count(), 1);
         assert!(inner.metrics.config_error_count() >= 1);
         let now_s = mono_now_ms() as f64 / 1000.0;
-        assert!(inner.write_breaker.lock().unwrap().window_counts(now_s).1 >= 2);
+        // DP-02: config errors and cancellations are not breaker samples.
+        assert_eq!(
+            inner.write_breaker.lock().unwrap().window_counts(now_s).1,
+            0
+        );
+        assert!(inner.metrics.write_rows_error.load(Ordering::Relaxed) >= 1);
+        assert!(inner.metrics.write_rows_cancelled.load(Ordering::Relaxed) >= 1);
     }
 
     #[derive(Clone)]
@@ -8283,7 +8770,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(comp.failures, vec![FAIL_OK, FAIL_OK, FAIL_SKIPPED, FAIL_OK]);
+        assert_eq!(
+            comp.failures,
+            vec![FAIL_SKIPPED, FAIL_SKIPPED, FAIL_SKIPPED, FAIL_OK]
+        );
         assert_eq!(comp.ok, vec![true, true, false, true]);
         assert_eq!(comp.bytes, 8);
         assert_eq!(
@@ -11706,5 +12196,307 @@ mod tests {
             inner.control.lock().unwrap().pending_publishes.len(),
             PENDING_PUBLISHES_CAP
         );
+    }
+
+    #[test]
+    fn dp01_classify_matches_contract_table() {
+        use Outcome::*;
+        let l = JobKind::Load;
+        let s = JobKind::Store;
+        assert_eq!(classify(l, &[], false, None), Ok);
+        assert_eq!(classify(l, &[FAIL_OK, FAIL_OK], false, None), Ok);
+        assert_eq!(
+            classify(l, &[FAIL_OK, FAIL_NOT_FOUND, FAIL_CANCELLED], true, None),
+            TransferTimeout
+        );
+        assert_eq!(
+            classify(l, &[FAIL_OK, FAIL_NOT_FOUND, FAIL_CANCELLED], false, None),
+            Partial
+        );
+        assert_eq!(
+            classify(l, &[FAIL_CANCELLED, FAIL_CANCELLED], false, None),
+            Cancelled
+        );
+        assert_eq!(
+            classify(l, &[FAIL_NOT_FOUND, FAIL_CORRUPT], false, None),
+            Error
+        );
+        assert_eq!(
+            classify(l, &[FAIL_SKIPPED, FAIL_SKIPPED], false, None),
+            Error
+        );
+        assert_eq!(
+            classify(l, &[FAIL_CANCELLED], false, Some(Outcome::Stopped)),
+            Stopped
+        );
+        assert_eq!(
+            classify(s, &[FAIL_OK, FAIL_CANCELLED], false, None),
+            Partial
+        );
+        assert_eq!(
+            classify(s, &[FAIL_NOT_FOUND, FAIL_CANCELLED], false, None),
+            Error
+        );
+        assert_eq!(
+            classify(s, &[FAIL_CANCELLED, FAIL_CANCELLED], false, None),
+            Cancelled
+        );
+        assert_eq!(
+            classify(s, &[FAIL_SKIPPED, FAIL_SKIPPED], false, None),
+            Skipped
+        );
+        assert_eq!(
+            classify(s, &[FAIL_SKIPPED, FAIL_CANCELLED], false, None),
+            Cancelled
+        );
+        for o in [
+            Ok,
+            Partial,
+            Stopped,
+            Infeasible,
+            QueueExpired,
+            NoFirstByte,
+            TransferTimeout,
+            Skipped,
+            Cancelled,
+            Error,
+        ] {
+            assert!(!o.as_str().is_empty());
+        }
+    }
+
+    #[test]
+    fn dp01_complete_fills_timing_and_outcome() {
+        let submitted = Instant::now() - Duration::from_millis(60);
+        let started = submitted + Duration::from_millis(20);
+        let c = complete(
+            JobKind::Load,
+            11,
+            submitted,
+            Some(started),
+            vec![true, false],
+            vec![FAIL_OK, FAIL_NOT_FOUND],
+            8,
+            false,
+            None,
+            7,
+        );
+        assert_eq!(c.job_id, 11);
+        assert_eq!(c.outcome, Outcome::Partial);
+        assert_eq!(c.retries, 0);
+        assert_eq!(c.release_token, 7);
+        assert!(
+            c.queue_seconds > 0.015 && c.queue_seconds < 0.08,
+            "q={}",
+            c.queue_seconds
+        );
+        assert!(c.service_seconds > 0.0);
+        assert!(c.seconds >= c.service_seconds);
+        assert!((c.finished_at - mono_finished_at()).abs() < 5.0);
+
+        let queued = complete(
+            JobKind::Store,
+            12,
+            submitted,
+            None,
+            vec![false],
+            vec![FAIL_CANCELLED],
+            0,
+            false,
+            Some(Outcome::QueueExpired),
+            0,
+        );
+        assert_eq!(queued.outcome, Outcome::QueueExpired);
+        assert_eq!(queued.service_seconds, 0.0);
+        assert!((queued.queue_seconds - queued.seconds).abs() < 1e-6);
+    }
+
+    #[test]
+    fn dp01_mono_finished_at_is_absolute_monotonic_clock() {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: valid out pointer, CLOCK_MONOTONIC always exists on Linux.
+        unsafe {
+            libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
+        }
+        let expect = ts.tv_sec as f64 + ts.tv_nsec as f64 * 1e-9;
+        let got = mono_finished_at();
+        assert!((got - expect).abs() < 1.0, "got={got} expect={expect}");
+    }
+
+    #[test]
+    fn dp01_version_is_exported() {
+        assert_eq!(__version__(), env!("CARGO_PKG_VERSION"));
+        assert!(!__version__().is_empty());
+    }
+
+    #[test]
+    fn dp02_frontier_dedups_requests_receipts_and_ignores_bad_keys() {
+        let engine = make_engine();
+        let inner = engine.inner.clone();
+        let k = offload_key(5);
+        assert_eq!(inner.note_frontier_raw(&k, "req-a"), 1);
+        assert_eq!(inner.note_frontier_raw(&k, "req-a"), 1);
+        assert_eq!(inner.note_frontier_raw(&k, "req-b"), 2);
+        assert_eq!(engine.frontier_count(&k), 2);
+
+        let k2 = offload_key(6);
+        let kid2 = key_id_string(&k2).unwrap();
+        inner.enqueue_frontier_count(kid2, 2);
+        assert_eq!(engine.frontier_count(&k2), 2);
+
+        assert_eq!(inner.note_frontier_raw(&[1, 2, 3], "req"), 0);
+        assert_eq!(engine.frontier_count(&[1, 2, 3]), 0);
+        assert!(
+            inner
+                .stats_map()
+                .get("frontier_len")
+                .copied()
+                .unwrap_or(0.0)
+                >= 2.0
+        );
+
+        inner.frontier.clear(&inner.metrics);
+        assert_eq!(engine.frontier_count(&k), 0);
+        assert_eq!(inner.frontier.len(), 0);
+    }
+
+    #[test]
+    fn dp02_note_put_breaker_sampling_and_write_rows() {
+        let engine = make_engine();
+        let inner = engine.inner.clone();
+        note_put(&inner, FAIL_SKIPPED, 3, 0.0);
+        assert_eq!(inner.metrics.write_rows_busy.load(Ordering::Relaxed), 0);
+        note_put(&inner, FAIL_CANCELLED, 2, 0.0);
+        note_put(&inner, FAIL_CONFIG, 1, 0.0);
+        let now_s = mono_now_ms() as f64 / 1000.0;
+        let (samples, errors) = inner.write_breaker.lock().unwrap().window_counts(now_s);
+        assert_eq!((samples, errors), (0, 0));
+        assert_eq!(
+            inner.metrics.write_rows_cancelled.load(Ordering::Relaxed),
+            2
+        );
+        assert_eq!(inner.metrics.write_rows_error.load(Ordering::Relaxed), 1);
+
+        note_put(&inner, FAIL_TRANSIENT, 1, 0.01);
+        note_put(&inner, FAIL_OK, 1, 0.01);
+        let (samples, errors) = inner.write_breaker.lock().unwrap().window_counts(now_s);
+        assert_eq!((samples, errors), (2, 1));
+        assert_eq!(inner.metrics.write_rows_written.load(Ordering::Relaxed), 1);
+        assert_eq!(inner.metrics.write_rows_error.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn dp02_probe_key_uses_authorized_prefix_and_inst16() {
+        let engine = make_engine();
+        let inner = engine.inner.clone();
+        let i16 = inst16("inst-1");
+        assert_eq!(i16.len(), 16);
+        assert_eq!(probe_key(&inner), format!("kv/_kvs3_probe/{i16}"));
+        assert!(probe_key(&inner).starts_with("kv/"));
+    }
+
+    #[test]
+    fn av01_register_409_sets_bits_and_200_preserves_other_reasons() {
+        let engine = make_engine();
+        let inner = engine.inner.clone();
+        inner.set_block_bit(BLOCK_NONE_HASH, true);
+        inner.set_block_bit(BLOCK_WEIGHTS_UNVERIFIED, true);
+        let ns = inner.ns.read().unwrap().clone();
+        let rej = RegisterResponse {
+            status: "mismatch".into(),
+            fields: vec!["bucket".into(), "ns_id".into()],
+            ..Default::default()
+        };
+        handle_register_409(&inner, &ns, &rej);
+        let b = inner.block.load(Ordering::Relaxed);
+        assert_ne!(b & BLOCK_BUCKET, 0);
+        assert_ne!(b & BLOCK_DESCRIPTOR, 0);
+        assert_eq!(
+            inner.metrics.register_rejected_snapshot().get("bucket"),
+            Some(&1)
+        );
+        assert_eq!(
+            inner.metrics.register_rejected_snapshot().get("ns_id"),
+            Some(&1)
+        );
+        let stats = inner.stats_map();
+        assert_eq!(stats.get("register_rejected_total:bucket"), Some(&1.0));
+
+        // 200 clears descriptor/bucket/duplicate only.
+        let ok = RegisterResponse {
+            status: "ok".into(),
+            ..Default::default()
+        };
+        handle_register_ok(&inner, &ok);
+        let b = inner.block.load(Ordering::Relaxed);
+        assert_eq!(b & (BLOCK_DESCRIPTOR | BLOCK_BUCKET | BLOCK_DUPLICATE), 0);
+        assert_ne!(b & BLOCK_NONE_HASH, 0);
+        assert_ne!(b & BLOCK_WEIGHTS_UNVERIFIED, 0);
+    }
+
+    #[test]
+    fn av01_authority_temp_bucket_sets_write_block_and_recovers() {
+        let engine = make_engine();
+        let inner = engine.inner.clone();
+        inner.ready.store(true, Ordering::SeqCst);
+        let before = inner.metrics.config_error_count();
+        let resp = RegisterResponse {
+            status: "ok".into(),
+            authority: Some(Authority {
+                bucket: "kv-test-bucket".into(),
+                temp_bucket: "other-temp".into(),
+                meta_bucket: "other-meta".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        handle_register_ok(&inner, &resp);
+        assert_ne!(
+            inner.write_block.load(Ordering::Relaxed) & WRITE_BLOCK_TEMP_BUCKET,
+            0
+        );
+        assert_eq!(inner.metrics.config_error_count(), before + 1);
+        assert!(!inner.write_gate_ready());
+        assert!(inner.is_read_ready());
+
+        // Matching authority (empty temp_bucket == main bucket) clears it.
+        let resp2 = RegisterResponse {
+            status: "ok".into(),
+            authority: Some(Authority {
+                bucket: "kv-test-bucket".into(),
+                temp_bucket: String::new(),
+                meta_bucket: "kvcat-meta".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        handle_register_ok(&inner, &resp2);
+        assert_eq!(
+            inner.write_block.load(Ordering::Relaxed) & WRITE_BLOCK_TEMP_BUCKET,
+            0
+        );
+        assert!(inner.write_gate_ready());
+    }
+
+    #[test]
+    fn cs01_none_hash_clear_preserves_other_block_bits() {
+        let engine = make_engine();
+        let inner = engine.inner.clone();
+        inner.ready.store(true, Ordering::SeqCst);
+        engine.verify_nonehash(b"seed-one");
+        engine.verify_nonehash(b"seed-two");
+        assert_ne!(inner.block.load(Ordering::Relaxed) & BLOCK_NONE_HASH, 0);
+        assert!(!inner.set_block_bit(BLOCK_WEIGHTS_MISMATCH, true));
+        assert!(!inner.is_read_ready());
+        // Matching fingerprint clears only NONE_HASH.
+        engine.verify_nonehash(b"seed-one");
+        assert_eq!(inner.block.load(Ordering::Relaxed), BLOCK_WEIGHTS_MISMATCH);
+        assert!(!inner.is_read_ready());
+        assert!(inner.set_block_bit(BLOCK_WEIGHTS_MISMATCH, false));
+        assert_eq!(inner.block.load(Ordering::Relaxed), 0);
+        assert!(inner.is_read_ready());
     }
 }

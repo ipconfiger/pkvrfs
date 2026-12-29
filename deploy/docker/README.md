@@ -10,17 +10,17 @@ every model with direct `docker exec <container> kvs3 ...` commands.
 ```bash
 # Default: builder stage runs inside the digest-pinned vLLM 0.35.0 image,
 # builds kvs3 wheel + kvcat/mocks3, validates wheel contents, builds runtime image,
-# smoke-tests it, and writes dist/kvs3-0.1.0-vllm0.35.0-linux-amd64.tar.gz + .sha256.
+# smoke-tests it, and writes dist/kvs3-<版本>-vllm0.35.0-linux-amd64.tar.gz + .sha256.
 deploy/docker/build-image.sh
 
 # Optional: prebuilt artifacts (no builder network needed)
 deploy/docker/build-image.sh --prebuilt --offline \
-  --wheel dist/kvs3-0.1.0-cp312-abi3-manylinux_2_34_x86_64.whl \
+  --wheel dist/kvs3-<版本>-cp312-abi3-manylinux_2_34_x86_64.whl \
   --kvcat target/release/kvcat --mocks3 target/release/mocks3 \
   --no-save
 
 # Optional: push to a registry instead of (or in addition to) saving tar
-deploy/docker/build-image.sh --tag registry.example/kvs3:0.1.0-vllm0.35.0 --push
+deploy/docker/build-image.sh --tag registry.example/kvs3:<版本>-vllm0.35.0 --push
 ```
 
 Requirements: x86_64 Linux build host, Docker + buildx, network access for the
@@ -61,7 +61,7 @@ sudo install -m 0600 -o root -g root kvcat.token /srv/kvs3/<model>/etc/kvcat.tok
 Load image on GPU hosts from the saved tar (air-gap friendly):
 
 ```bash
-docker load -i kvs3-0.1.0-vllm0.35.0-linux-amd64.tar.gz
+docker load -i kvs3-<版本>-vllm0.35.0-linux-amd64.tar.gz
 # or: docker pull <registry>/kvs3@sha256:<digest>
 ```
 
@@ -76,7 +76,7 @@ docker run -d --name kvs3-a --restart unless-stopped \
   -v /srv/kvs3/<model>/logs:/var/log/kvs3 \
   -e KVS3_MODEL_DIR=/models/<model> \
   -e KVS3_REVISION=local -e KVS3_QUANT=bf16 \
-  kvs3:0.1.0-vllm0.35.0 kvs3 hold
+  kvs3:<版本>-vllm0.35.0 kvs3 hold
 ```
 
 `--network host` keeps existing RustFS/kvcat/SSH-relay addresses and vLLM

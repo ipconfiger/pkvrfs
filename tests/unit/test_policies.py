@@ -92,18 +92,20 @@ def test_gamma_auto_adjust(creds_file):
     cfg = make_cfg(creds_file)
     clock = Clock()
     rp = ReadPolicy(cfg, FakeEngine(), clock)
-    assert rp.maybe_adjust_gamma() == 1.2  # too early
+    # Configured gamma is clamped to 0.95 * deadline_beta.
+    assert rp.gamma == pytest.approx(0.95)
+    assert rp.maybe_adjust_gamma() == pytest.approx(0.95)  # too early
     # Not enough samples: clears samples.
     rp.observe_load(10.0, 1.0)
     clock.t = 400.0
-    assert rp.maybe_adjust_gamma() == 1.2
+    assert rp.maybe_adjust_gamma() == pytest.approx(0.95)
     assert len(rp._samples) == 0
     # 50 samples with high per-sample ratio -> gamma * 0.9.
     for i in range(50):
         rp.observe_load(2.0 + i * 0.001, 1.0)
     clock.t = 800.0
     g = rp.maybe_adjust_gamma()
-    assert g == pytest.approx(1.08)
+    assert g == pytest.approx(0.855)
     # Floor at 0.8 after repeated adjustments.
     for _ in range(4):
         for i in range(50):
@@ -124,7 +126,7 @@ def test_gamma_auto_adjust(creds_file):
     clock.t += 400.0
     for i in range(50):
         rp.observe_load(1.0, 0.0)
-    assert rp.maybe_adjust_gamma() == pytest.approx(min(1.2, 0.84 * 1.05))
+    assert rp.maybe_adjust_gamma() == pytest.approx(min(0.95, 0.84 * 1.05))
     # Truncated samples are censored as timeout events.
     clock.t += 400.0
     for i in range(50):
@@ -360,3 +362,17 @@ def test_write_policy_sorts_unsorted_items_and_aggregates_metrics(creds_file):
     # Metrics are aggregated per (level, decision) and emitted once.
     admits = [c for c in metrics.calls if c[1].get("level") == "L5" and c[1].get("decision") == "admit"]
     assert len(admits) == 1 and admits[0][2] == 3
+
+
+def test_gamma_lower_bound_tracks_clamped_gamma(creds_file):
+    cfg = make_cfg(creds_file, read_policy={"gamma": 0.85, "deadline_beta": 0.8})
+    assert cfg.read_policy.gamma == pytest.approx(0.76)
+    clock = Clock()
+    rp = ReadPolicy(cfg, FakeEngine(), clock)
+    assert rp.gamma == pytest.approx(0.76)
+    for _ in range(3):
+        for _ in range(50):
+            rp.observe_load(5.0, 1.0)
+        clock.t += 400.0
+        rp.maybe_adjust_gamma()
+    assert rp.gamma == pytest.approx(0.76)

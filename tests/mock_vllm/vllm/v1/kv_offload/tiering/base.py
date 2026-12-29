@@ -73,16 +73,44 @@ class TransferJob:
 
 
 class Completion:
-    def __init__(self, job_id: int, ok: list, bytes: int = 0, seconds: float = 0.0,
-                 finished_at: float = 0.0, release_token: int = 0,
-                 failures: Optional[list] = None):
+    """Fake of _native.Completion per R5.0 §3.3 field contract."""
+
+    def __init__(self, job_id: int, ok: list, bytes: int = 0,
+                 seconds: Optional[float] = None, finished_at: float = 0.0,
+                 release_token: int = 0, failures: Optional[tuple] = None,
+                 outcome: Optional[str] = None, queue_seconds: float = 0.0,
+                 service_seconds: Optional[float] = None, retries: int = 0,
+                 merged: bool = False):
         self.job_id = job_id
-        self.ok = ok
+        self.ok = list(ok)
         self.bytes = bytes
-        self.seconds = seconds
+        if failures is None:
+            raw_codes = [0 if b else 3 for b in ok]
+        else:
+            raw_codes = [int(x) for x in failures]
+        self.failures = tuple(raw_codes)
+        self.queue_seconds = float(queue_seconds)
+        if service_seconds is None:
+            if seconds is None:
+                service_seconds = 0.0
+            else:
+                service_seconds = max(0.0, float(seconds) - self.queue_seconds)
+        self.service_seconds = float(service_seconds)
+        if seconds is None:
+            seconds = self.queue_seconds + self.service_seconds
+        self.seconds = float(seconds)
+        self.retries = int(retries)
         self.finished_at = finished_at
+        self.merged = bool(merged)
         self.release_token = release_token
-        self.failures = list(failures) if failures is not None else []
+        if outcome is None:
+            if all(self.ok):
+                outcome = "ok"
+            elif any(self.ok):
+                outcome = "partial"
+            else:
+                outcome = "error"
+        self.outcome = str(outcome)
 
 
 @dataclass(slots=True, init=False)

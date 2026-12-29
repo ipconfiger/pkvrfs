@@ -63,7 +63,7 @@ def tier_cfg_dict(creds_path: str, **overrides) -> dict:
         "catalog_url": "http://127.0.0.1:7070",
         "startup_probe": "warn",
         "namespace": {
-            "model_fp": "0123456789abcdef",
+            "model_fp": "a1b2c3d4e5f60718",
             "hash_algo": "sha256_cbor",
             "weights_epoch": "static",
             "tenant_partition": None,
@@ -134,6 +134,10 @@ class FakeEngine:
         self.nonehash_checked = []
         self.started = []
         self.taken_absent = []
+        self.blocks = {}
+
+    def set_block(self, reason, on):
+        self.blocks[reason] = bool(on)
 
     def start(self, addr, rows, region_len=None):
         self.started.append((addr, rows, region_len))

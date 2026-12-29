@@ -113,10 +113,8 @@ def test_primary_view_variants():
 def test_finished_at_clock_domain():
     assert compat.finished_at_to_monotonic(None) is None
     assert compat.finished_at_to_monotonic(9.5) == 9.5
-    import time
-    epoch = time.time()
-    mono = compat.finished_at_to_monotonic(epoch)
-    assert abs(mono - time.monotonic()) < 1.0
+    # Engine finished_at is already CLOCK_MONOTONIC seconds: pass through.
+    assert compat.finished_at_to_monotonic(1234567890.5) == 1234567890.5
 
 
 def test_prefix_keys_filters_unaligned_chunk_boundaries():

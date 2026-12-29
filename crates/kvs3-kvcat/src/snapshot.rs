@@ -2,17 +2,25 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
+use kvs3_common::key::deletable_meta_key;
 use kvs3_common::ns::Descriptor;
 use kvs3_common::proto::{Delta, Snapshot};
-use kvs3_common::s3::{GetObject, ListResult, ObjectStore, StoreError};
+use kvs3_common::s3::{CallOpts, GetObject, ListResult, ObjectStore, StoreError};
 use serde::{Deserialize, Serialize};
 
+use crate::deleter::{delete_checked, KeyOutcome};
 use crate::state::{real_now_ms, Claim, Frontier, KvcatState, NsState, Obj};
 
 /// Upper bounds for an incremental WAL object. Exceeding either falls back to
 /// a full state-latest persist so the WAL never grows unbounded.
 const WAL_MAX_BYTES: usize = 32 * 1024 * 1024;
 const WAL_MAX_OPS: usize = 200_000;
+
+/// CP-02 v1 state limits and stream buffer.
+pub const STATE_READ_MAX: usize = 1024 * 1024 * 1024;
+const STATE_WARN_BYTES: usize = 48 * 1024 * 1024;
+const STATE_WRITE_MAX: usize = 960 * 1024 * 1024;
+const STATE_LOG_MAX_KEYS: usize = 8_000;
 
 pub fn snap_key(bucket: &str, ns: &str) -> String {
     format!("kvcat-meta/{bucket}/{ns}/snap-latest")
@@ -81,6 +89,14 @@ pub fn legacy_state_key(ns: &str) -> String {
     format!("kvcat-meta/{ns}/state-latest.zst")
 }
 
+fn opts_for_bytes(bytes: usize, max_body: usize) -> CallOpts {
+    let secs = 10.0 + bytes as f64 / 50_000_000.0;
+    CallOpts {
+        max_body,
+        timeout: Some(Duration::from_secs_f64(secs)),
+    }
+}
+
 async fn timed_get(
     state: &KvcatState,
     store: &Arc<dyn ObjectStore>,
@@ -88,6 +104,19 @@ async fn timed_get(
     key: &str,
 ) -> Result<GetObject, StoreError> {
     state.s3_timeout(store.get(bucket, key)).await
+}
+
+async fn timed_get_state(
+    state: &KvcatState,
+    store: &Arc<dyn ObjectStore>,
+    bucket: &str,
+    key: &str,
+) -> Result<GetObject, StoreError> {
+    let opts = CallOpts {
+        max_body: STATE_READ_MAX,
+        timeout: Some(Duration::from_secs(60)),
+    };
+    state.s3_timeout(store.get_opts(bucket, key, &opts)).await
 }
 
 async fn timed_list(
@@ -129,6 +158,8 @@ struct PersistedNsState {
     read_enabled: bool,
     write_enabled: bool,
     last_active_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    truncated: Option<String>,
 }
 
 /// Incremental WAL payload: all deltas with `seq > base_seq`, where
@@ -220,28 +251,69 @@ pub fn apply_wal_to_ns(
     // The persisted snapshot/filter (if any) described the base state only.
     ns_state.snapshot = None;
     ns_state.filter = None;
-    ns_state.rebuild_indexes();
+    // Indexes are maintained incrementally by replay_add_present/replay_remove;
+    // no O(N) rebuild per WAL segment (CP-02 design 8).
     Ok(expected)
 }
 
+fn debug_verify_indexes(st: &mut NsState) {
+    #[cfg(debug_assertions)]
+    {
+        let mut copy = NsState {
+            objs: st.objs.clone(),
+            ..NsState::default()
+        };
+        copy.seq = st.seq;
+        copy.state_id = st.state_id;
+        copy.rebuild_indexes();
+        debug_assert_eq!(copy.present_count, st.present_count);
+        debug_assert_eq!(copy.tomb_count, st.tomb_count);
+        debug_assert_eq!(copy.present_keys, st.present_keys);
+        debug_assert_eq!(copy.child_count, st.child_count);
+        debug_assert_eq!(copy.seg_refs, st.seg_refs);
+        debug_assert_eq!(copy.present_bytes, st.present_bytes);
+        debug_assert_eq!(copy.tomb_bytes, st.tomb_bytes);
+    }
+    let _ = st;
+}
+
+fn recent_log(log: &VecDeque<Delta>, max_changes: usize) -> VecDeque<Delta> {
+    let mut out = VecDeque::new();
+    let mut total = 0usize;
+    for d in log.iter().rev() {
+        let c = d.adds.len() + d.removes.len();
+        if !out.is_empty() && total + c > max_changes {
+            break;
+        }
+        total = total.saturating_add(c);
+        out.push_front(d.clone());
+        if total >= max_changes {
+            break;
+        }
+    }
+    out
+}
+
 impl PersistedNsState {
+    /// Slim v1 state (CP-02 design 1): claims/frontier/child_count and
+    /// snapshot are always written empty/null (fields kept for HEAD), and
+    /// only the last 8,000 key changes are kept in the log.
     fn from_ns(st: &NsState) -> Self {
         Self {
             objs: st.objs.clone(),
-            child_count: st.child_count.clone(),
-            claims: st.claims.clone(),
-            frontier: st.frontier.clone(),
-            log: st.log.clone(),
+            child_count: HashMap::new(),
+            claims: HashMap::new(),
+            frontier: HashMap::new(),
+            log: recent_log(&st.log, STATE_LOG_MAX_KEYS),
             descriptor: st.descriptor.clone(),
-            // Lazily generated snapshots are not duplicated into state JSON;
-            // load_state can rebuild the filter from present keys when needed.
-            snapshot: st.snapshot.clone(),
+            snapshot: None,
             state_id: st.state_id,
             seq: st.seq,
-            last_snapshot_adds: st.last_snapshot_adds,
+            last_snapshot_adds: 0,
             read_enabled: st.read_enabled,
             write_enabled: st.write_enabled,
             last_active_ms: st.last_active_ms,
+            truncated: st.truncated.clone(),
         }
     }
 }
@@ -265,18 +337,28 @@ pub async fn persist_snapshot(state: &KvcatState, ns: &str, now_ms: u64) -> Resu
     if state.persisted_snapshot_seq(ns) == Some(built_seq) {
         return Ok(());
     }
-    let resp = state
-        .s3_timeout(store.put(
+    let opts = opts_for_bytes(body.len(), STATE_READ_MAX);
+    let resp = match state
+        .s3_timeout(store.put_opts(
             &state.cfg.kvcat_meta_bucket,
             &snap_key(&state.cfg.s3_bucket, ns),
             &body,
             &Default::default(),
+            &opts,
         ))
         .await
-        .map_err(|e| e.to_string())?;
+    {
+        Ok(r) => r,
+        Err(e) => {
+            state.metrics.persist_inc("snapshot", "error");
+            return Err(e.to_string());
+        }
+    };
     if resp.status != 200 {
+        state.metrics.persist_inc("snapshot", "error");
         return Err(format!("snapshot put status {}", resp.status));
     }
+    state.metrics.persist_inc("snapshot", "ok");
     state
         .metrics
         .snapshot_bytes_written_total
@@ -290,6 +372,14 @@ pub async fn persist_state(state: &KvcatState, ns: &str) -> Result<(), String> {
     persist_state_inner(state, ns).await
 }
 
+/// Build the snapshot and write both snapshot and v1 state for one namespace
+/// under the persistence lock (used by truncated boot recovery).
+pub async fn persist_ns_full(state: &KvcatState, ns: &str, now_ms: u64) -> Result<(), String> {
+    let _guard = state.persist_lock.lock().await;
+    persist_snapshot(state, ns, now_ms).await?;
+    persist_state_inner(state, ns).await
+}
+
 /// Best-effort removal of all WAL objects for a namespace: every segment under
 /// `wal/` plus the legacy `wal-latest.zst` key. Called while `persist_lock`
 /// is held after a full state-latest PUT so no new segment can be written
@@ -300,6 +390,9 @@ async fn cleanup_wal_objects(state: &KvcatState, store: &Arc<dyn ObjectStore>, n
     let meta_bucket = &state.cfg.kvcat_meta_bucket;
     let prefix = wal_prefix(&state.cfg.s3_bucket, ns);
     let timeout_ms = state.cfg.s3_timeout_ms.max(1);
+    let current_state_id = state.namespaces.read().unwrap().get(ns).map(|s| s.state_id);
+    let now = real_now_ms();
+    const OLD_WAL_RETENTION_MS: u64 = 7 * 24 * 3600 * 1000;
     let mut keys: Vec<String> = Vec::new();
     let mut token: Option<String> = None;
     loop {
@@ -307,7 +400,19 @@ async fn cleanup_wal_objects(state: &KvcatState, store: &Arc<dyn ObjectStore>, n
             Ok(res) if res.status == 200 => {
                 for e in res.keys {
                     if e.key.starts_with(&prefix) {
-                        keys.push(e.key);
+                        let keep = match parse_wal_segment_key(&state.cfg.s3_bucket, ns, &e.key) {
+                            Some((sid, _, _)) => {
+                                current_state_id != Some(sid)
+                                    && !e
+                                        .last_modified
+                                        .map(|ts| now.saturating_sub(ts) >= OLD_WAL_RETENTION_MS)
+                                        .unwrap_or(false)
+                            }
+                            None => false,
+                        };
+                        if !keep {
+                            keys.push(e.key);
+                        }
                     }
                 }
                 match res.next_token {
@@ -333,25 +438,34 @@ async fn cleanup_wal_objects(state: &KvcatState, store: &Arc<dyn ObjectStore>, n
     keys.push(wal_key(&state.cfg.s3_bucket, ns));
     keys.sort();
     keys.dedup();
+    let _ = store;
+    let _ = meta_bucket;
+    let _ = timeout_ms;
     for chunk in keys.chunks(1000) {
-        match tokio::time::timeout(
-            Duration::from_millis(timeout_ms),
-            store.delete_objects(meta_bucket, chunk),
-        )
-        .await
-        {
-            Ok(Ok(res)) if res.status == 200 && res.errors.is_empty() => {}
-            Ok(Ok(res)) => eprintln!(
-                "kvs3-kvcat warning: WAL cleanup delete for ns {ns} status {} errors {}; leaving remaining objects for retry",
-                res.status,
-                res.errors.len()
-            ),
-            Ok(Err(e)) => eprintln!(
-                "kvs3-kvcat warning: WAL cleanup delete for ns {ns} failed: {e}; leaving WAL objects for retry"
-            ),
-            Err(_) => eprintln!(
-                "kvs3-kvcat warning: WAL cleanup delete for ns {ns} timed out; leaving WAL objects for retry"
-            ),
+        let mut dkeys = Vec::new();
+        for k in chunk {
+            match deletable_meta_key(&state.cfg.s3_bucket, ns, k) {
+                Ok(dk) => dkeys.push(dk),
+                Err(_) => {
+                    state
+                        .metrics
+                        .delete_key_rejected_total
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
+        if dkeys.is_empty() {
+            continue;
+        }
+        let outcomes = delete_checked(state, meta_bucket, &dkeys).await;
+        let failed = outcomes
+            .iter()
+            .filter(|o| !matches!(o, KeyOutcome::Deleted | KeyOutcome::Missing))
+            .count();
+        if failed > 0 {
+            eprintln!(
+                "kvs3-kvcat warning: WAL cleanup delete for ns {ns} left {failed} object(s) for retry"
+            );
         }
     }
 }
@@ -374,26 +488,78 @@ async fn persist_state_inner(state: &KvcatState, ns: &str) -> Result<(), String>
         }
         (st.seq, st.meta_dirty_gen, PersistedNsState::from_ns(st))
     };
-    // Stream JSON directly into the zstd encoder to avoid a large
-    // uncompressed serde_json Vec intermediate buffer.
-    let compressed = encode_zstd_json(&view)?;
-    let resp = state
-        .s3_timeout(store.put(
+    let persist_started = std::time::Instant::now();
+    // Encode off the async executor; only the compressed buffer and the JSON
+    // view are held in that blocking task.
+    let compressed = match tokio::task::spawn_blocking(move || encode_zstd_json(&view)).await {
+        Ok(Ok(c)) => c,
+        Ok(Err(e)) => {
+            state.metrics.persist_inc("v1_state", "error");
+            return Err(e);
+        }
+        Err(e) => {
+            state.metrics.persist_inc("v1_state", "error");
+            return Err(format!("state encode task: {e}"));
+        }
+    };
+    if compressed.len() > STATE_WARN_BYTES {
+        eprintln!(
+            "v1_state_near_head_limit ns={ns} bytes={} limit={}",
+            compressed.len(),
+            STATE_WARN_BYTES
+        );
+    }
+    if compressed.len() > STATE_WRITE_MAX {
+        state.metrics.persist_inc("v1_state", "oversize");
+        state.state_oversize.lock().unwrap().insert(ns.to_string());
+        return Err(format!(
+            "state for ns {ns} is {} bytes (over {} byte write limit); keeping previous state",
+            compressed.len(),
+            STATE_WRITE_MAX
+        ));
+    }
+    let opts = opts_for_bytes(compressed.len(), STATE_READ_MAX);
+    let resp = match state
+        .s3_timeout(store.put_opts(
             &state.cfg.kvcat_meta_bucket,
             &state_key(&state.cfg.s3_bucket, ns),
             &compressed,
             &Default::default(),
+            &opts,
         ))
         .await
-        .map_err(|e| e.to_string())?;
+    {
+        Ok(r) => r,
+        Err(e) => {
+            state.metrics.persist_inc("v1_state", "error");
+            return Err(e.to_string());
+        }
+    };
     if resp.status != 200 {
+        state.metrics.persist_inc("v1_state", "error");
         return Err(format!("state put status {}", resp.status));
     }
+    state.metrics.persist_inc("v1_state", "ok");
+    state.state_oversize.lock().unwrap().remove(ns);
     state.metrics.state_bytes_written_total.fetch_add(
         compressed.len() as u64,
         std::sync::atomic::Ordering::Relaxed,
     );
+    state.ns_stat(ns).state_bytes.store(
+        compressed.len() as u64,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     state.mark_state_persisted_with_generation(ns, seq, dirty_gen);
+    let elapsed = persist_started.elapsed();
+    let current_seq = state
+        .namespaces
+        .read()
+        .unwrap()
+        .get(ns)
+        .map(|s| s.seq)
+        .unwrap_or(seq);
+    state.mark_persisted_clean(ns, seq, current_seq);
+    state.set_full_persist_elapsed(ns, elapsed.as_millis() as u64);
     cleanup_wal_objects(state, &store, ns).await;
     state.mark_wal_cleared(ns);
     Ok(())
@@ -501,6 +667,7 @@ async fn persist_incremental_ns_locked(
         } else {
             let base = state.persisted_state_seq(ns);
             let dirty_base = state.persisted_state_dirty_gen(ns);
+            let oversize = state.state_oversize.lock().unwrap().contains(ns);
             let wal_covers =
                 state.wal_is_present(ns) && state.persisted_wal_seq(ns) == Some(st.seq);
             if wal_covers && dirty_base == Some(st.meta_dirty_gen) {
@@ -553,8 +720,7 @@ async fn persist_incremental_ns_locked(
                             }
                             if !full
                                 && (expected != st.seq
-                                    || ops > WAL_MAX_OPS
-                                    || bytes > WAL_MAX_BYTES)
+                                    || (!oversize && (ops > WAL_MAX_OPS || bytes > WAL_MAX_BYTES)))
                             {
                                 full = true;
                             }
@@ -606,28 +772,80 @@ async fn persist_incremental_ns_locked(
                 base_state_id: state_id,
                 deltas,
             };
-            let compressed = encode_zstd_json(&wal)?;
+            let compressed = match tokio::task::spawn_blocking(move || encode_zstd_json(&wal)).await
+            {
+                Ok(Ok(c)) => c,
+                Ok(Err(e)) => {
+                    state.metrics.persist_inc("v1_wal", "error");
+                    return Err(e);
+                }
+                Err(e) => {
+                    state.metrics.persist_inc("v1_wal", "error");
+                    return Err(format!("wal encode task: {e}"));
+                }
+            };
             let key = wal_segment_key(&state.cfg.s3_bucket, ns, state_id, first_seq, last_seq);
-            let resp = state
-                .s3_timeout(store.put(
+            let opts = opts_for_bytes(compressed.len(), STATE_READ_MAX);
+            let resp = match state
+                .s3_timeout(store.put_opts(
                     &state.cfg.kvcat_meta_bucket,
                     &key,
                     &compressed,
                     &Default::default(),
+                    &opts,
                 ))
                 .await
-                .map_err(|e| e.to_string())?;
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    state.metrics.persist_inc("v1_wal", "error");
+                    return Err(e.to_string());
+                }
+            };
             if resp.status != 200 {
+                state.metrics.persist_inc("v1_wal", "error");
                 return Err(format!("wal put status {}", resp.status));
             }
+            state.metrics.persist_inc("v1_wal", "ok");
             state.metrics.wal_bytes_written_total.fetch_add(
                 compressed.len() as u64,
                 std::sync::atomic::Ordering::Relaxed,
             );
             state.mark_wal_persisted(ns, last_seq);
+            let current_seq = state
+                .namespaces
+                .read()
+                .unwrap()
+                .get(ns)
+                .map(|s| s.seq)
+                .unwrap_or(last_seq);
+            state.mark_persisted_clean(ns, last_seq, current_seq);
             Ok(())
         }
     }
+}
+
+/// Decode a compressed v1 state object using a streaming zstd decoder and a
+/// 1 MiB BufReader feeding serde_json::from_reader (CP-02 design 2).
+pub fn decode_state_body(body: &[u8]) -> Result<NsState, String> {
+    let dec = zstd::stream::read::Decoder::new(std::io::Cursor::new(body))
+        .map_err(|e| format!("zstd: {e}"))?;
+    let reader = std::io::BufReader::with_capacity(1024 * 1024, dec);
+    let mut ns_state: NsState =
+        serde_json::from_reader(reader).map_err(|e| format!("json: {e}"))?;
+    ns_state.ensure_filter();
+    ns_state.rebuild_indexes();
+    if !ns_state.log.is_empty() {
+        let oldest = ns_state.log.front().map(|d| d.seq).unwrap_or(0);
+        ns_state.log_floor = ns_state.log_floor.max(oldest.saturating_sub(1));
+    }
+    Ok(ns_state)
+}
+
+pub async fn decode_state_blocking(body: Vec<u8>) -> Result<NsState, String> {
+    tokio::task::spawn_blocking(move || decode_state_body(&body))
+        .await
+        .map_err(|e| format!("decode task: {e}"))?
 }
 
 pub async fn load_state_at(
@@ -635,18 +853,21 @@ pub async fn load_state_at(
     meta_bucket: &str,
     key: &str,
 ) -> Option<NsState> {
-    let resp = tokio::time::timeout(Duration::from_secs(10), store.get(meta_bucket, key))
-        .await
-        .ok()?
-        .ok()?;
+    let opts = CallOpts {
+        max_body: STATE_READ_MAX,
+        timeout: Some(Duration::from_secs(60)),
+    };
+    let resp = tokio::time::timeout(
+        Duration::from_secs(60),
+        store.get_opts(meta_bucket, key, &opts),
+    )
+    .await
+    .ok()?
+    .ok()?;
     if resp.status != 200 {
         return None;
     }
-    let raw = zstd::stream::decode_all(resp.body.as_slice()).ok()?;
-    let mut ns_state: NsState = serde_json::from_slice(&raw).ok()?;
-    ns_state.ensure_filter();
-    ns_state.rebuild_indexes();
-    Some(ns_state)
+    decode_state_blocking(resp.body).await.ok()
 }
 
 /// Fetch and decode a WAL object. Returns `(existed, parsed)` where
@@ -777,6 +998,9 @@ async fn replay_wal_for_ns(
                 Err(e) => eprintln!("kvs3-kvcat warning: ignoring WAL for ns {ns}: {e}"),
             }
         }
+        if replayed {
+            debug_verify_indexes(ns_state);
+        }
         return WalReplayOutcome {
             wal_present: existed,
             replayed,
@@ -888,6 +1112,9 @@ async fn replay_wal_for_ns(
                 }
             }
         }
+    }
+    if replayed {
+        debug_verify_indexes(ns_state);
     }
     WalReplayOutcome {
         wal_present: true,
@@ -1066,19 +1293,25 @@ pub async fn load_all_persisted_checked(state: &Arc<KvcatState>) -> Result<usize
     let mut errors = Vec::new();
     for ns in namespaces {
         let primary_key = state_key(&state.cfg.s3_bucket, &ns);
-        let primary_resp =
-            match timed_get(state, &store, &state.cfg.kvcat_meta_bucket, &primary_key).await {
-                Ok(r) => r,
-                Err(e) => {
-                    let msg = format!("state get {ns}: {e}");
-                    state.mark_ns_failed(&ns, &msg);
-                    errors.push(msg);
-                    continue;
-                }
-            };
+        let primary_resp = match timed_get_state(
+            state,
+            &store,
+            &state.cfg.kvcat_meta_bucket,
+            &primary_key,
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                let msg = format!("state get {ns}: {e}");
+                state.mark_ns_failed(&ns, &msg);
+                errors.push(msg);
+                continue;
+            }
+        };
         let legacy_resp = if primary_resp.status == 404 {
             let key = legacy_state_key(&ns);
-            match timed_get(state, &store, &state.cfg.kvcat_meta_bucket, &key).await {
+            match timed_get_state(state, &store, &state.cfg.kvcat_meta_bucket, &key).await {
                 Ok(r) => Some(r),
                 Err(e) => {
                     let msg = format!("legacy state get {ns}: {e}");
@@ -1104,19 +1337,10 @@ pub async fn load_all_persisted_checked(state: &Arc<KvcatState>) -> Result<usize
             errors.push(msg);
             continue;
         }
-        let raw = match zstd::stream::decode_all(resp.body.as_slice()) {
-            Ok(r) => r,
-            Err(e) => {
-                let msg = format!("state decode {ns}: {e}");
-                state.mark_ns_failed(&ns, &msg);
-                errors.push(msg);
-                continue;
-            }
-        };
-        let mut ns_state: NsState = match serde_json::from_slice(&raw) {
+        let mut ns_state: NsState = match decode_state_blocking(resp.body).await {
             Ok(s) => s,
             Err(e) => {
-                let msg = format!("state parse {ns}: {e}");
+                let msg = format!("state decode {ns}: {e}");
                 state.mark_ns_failed(&ns, &msg);
                 errors.push(msg);
                 continue;
@@ -1176,6 +1400,373 @@ pub async fn load_all_persisted_checked(state: &Arc<KvcatState>) -> Result<usize
     }
 }
 
+/// Errors surfaced by the boot state loader.
+#[derive(Debug, Clone)]
+pub enum BootLoadErr {
+    /// Retryable transient error (GET timeout/5xx/connection/403): keep Loading.
+    Transient(String),
+    /// Decode/parse failure: mark namespace Failed (never overwrite).
+    Failed(String),
+}
+
+/// Outcome of loading one namespace during boot (seq already rotated).
+pub struct BootLoadOutcome {
+    pub ns_state: NsState,
+    pub truncated: Option<String>,
+    pub wal_present: bool,
+    pub wal_replayed: bool,
+}
+
+pub const WAL_RETRY_BUDGET: Duration = Duration::from_secs(300);
+
+async fn sleep_backoff(ms: &mut u64) {
+    tokio::time::sleep(Duration::from_millis(*ms)).await;
+    *ms = (*ms * 2).min(30_000);
+}
+
+async fn boot_fetch_wal(
+    store: &Arc<dyn ObjectStore>,
+    meta_bucket: &str,
+    key: &str,
+    timeout_ms: u64,
+    ns: &str,
+    budget: Duration,
+) -> Result<Option<PersistedWal>, String> {
+    let started = std::time::Instant::now();
+    let mut backoff = 500u64;
+    let opts = CallOpts {
+        max_body: STATE_READ_MAX,
+        timeout: Some(Duration::from_secs(60)),
+    };
+    loop {
+        let ms = timeout_ms.max(1);
+        let res = tokio::time::timeout(
+            Duration::from_millis(ms.max(60_000)),
+            store.get_opts(meta_bucket, key, &opts),
+        )
+        .await;
+        match res {
+            Ok(Ok(r)) if r.status == 404 => return Ok(None),
+            Ok(Ok(r)) if r.status == 200 => {
+                let w = decode_wal_bytes(&r.body, ns);
+                return match w {
+                    Some(w) => Ok(Some(w)),
+                    None => Err("wal_corrupt".to_string()),
+                };
+            }
+            Ok(Ok(r)) if r.status >= 500 || r.status == 403 => {
+                if started.elapsed() >= budget {
+                    return Err(format!("wal_get_status_{}", r.status));
+                }
+            }
+            Ok(Ok(r)) if r.status == 401 => {
+                return Err("wal_get_status_401".to_string());
+            }
+            Ok(Ok(r)) => return Err(format!("wal_get_status_{}", r.status)),
+            Ok(Err(_)) | Err(_) => {
+                if started.elapsed() >= budget {
+                    return Err("wal_get_timeout".to_string());
+                }
+            }
+        }
+        sleep_backoff(&mut backoff).await;
+    }
+}
+
+async fn boot_list_wal(
+    store: &Arc<dyn ObjectStore>,
+    meta_bucket: &str,
+    prefix: &str,
+    timeout_ms: u64,
+    budget: Duration,
+) -> Result<Vec<String>, String> {
+    let started = std::time::Instant::now();
+    let mut backoff = 500u64;
+    loop {
+        let res = timed_list(store, meta_bucket, prefix, None, timeout_ms).await;
+        match res {
+            Ok(r) if r.status == 200 => {
+                let mut keys: Vec<String> = r
+                    .keys
+                    .into_iter()
+                    .map(|e| e.key)
+                    .filter(|k| k.starts_with(prefix))
+                    .collect();
+                let mut token = r.next_token;
+                let mut failed = false;
+                while let Some(t) = token {
+                    match timed_list(store, meta_bucket, prefix, Some(&t), timeout_ms).await {
+                        Ok(r2) if r2.status == 200 => {
+                            keys.extend(
+                                r2.keys
+                                    .into_iter()
+                                    .map(|e| e.key)
+                                    .filter(|k| k.starts_with(prefix)),
+                            );
+                            token = r2.next_token;
+                        }
+                        _ => {
+                            failed = true;
+                            break;
+                        }
+                    }
+                }
+                if !failed {
+                    return Ok(keys);
+                }
+            }
+            _ => {}
+        }
+        if started.elapsed() >= budget {
+            return Err("wal_list".to_string());
+        }
+        sleep_backoff(&mut backoff).await;
+    }
+}
+
+/// Boot WAL replay with retry/backoff up to `budget` and truncation on
+/// corrupt/gap/missing segments. Applied prefix is always preserved.
+#[allow(clippy::too_many_arguments)]
+async fn replay_wal_boot(
+    store: &Arc<dyn ObjectStore>,
+    meta_bucket: &str,
+    bucket: &str,
+    ns: &str,
+    ns_state: &mut NsState,
+    timeout_ms: u64,
+    now_ms: u64,
+    budget: Duration,
+) -> (bool, bool, Option<String>) {
+    let base_seq = ns_state.seq;
+    let prefix = wal_prefix(bucket, ns);
+    let keys = match boot_list_wal(store, meta_bucket, &prefix, timeout_ms, budget).await {
+        Ok(k) => k,
+        Err(reason) => return (true, false, Some(reason)),
+    };
+    if keys.is_empty() {
+        let wallet_key = wal_key(bucket, ns);
+        match boot_fetch_wal(store, meta_bucket, &wallet_key, timeout_ms, ns, budget).await {
+            Ok(None) => return (false, false, None),
+            Err(reason) => return (true, false, Some(reason)),
+            Ok(Some(wal)) => match apply_wal_to_ns(ns_state, &wal, now_ms) {
+                Ok(final_seq) => {
+                    let replayed = final_seq != base_seq;
+                    if replayed {
+                        ns_state.ensure_filter();
+                    }
+                    return (true, replayed, None);
+                }
+                Err(e) => {
+                    eprintln!("kvs3-kvcat warning: boot ignoring WAL for ns {ns}: {e}");
+                    return (true, false, Some("wal_corrupt".to_string()));
+                }
+            },
+        }
+    }
+    let mut segs: Vec<WalSegmentRef> = Vec::new();
+    for key in keys {
+        match parse_wal_segment_key(bucket, ns, &key) {
+            Some((state_id, first_seq, last_seq)) => segs.push(WalSegmentRef {
+                key,
+                state_id,
+                first_seq,
+                last_seq,
+            }),
+            None => eprintln!(
+                "kvs3-kvcat warning: ignoring malformed WAL segment key for ns {ns}: {key}"
+            ),
+        }
+    }
+    segs.sort_by(|a, b| (a.first_seq, a.last_seq, &a.key).cmp(&(b.first_seq, b.last_seq, &b.key)));
+    let mut replayed = false;
+    let mut truncated: Option<String> = None;
+    for seg in segs {
+        if seg.last_seq <= ns_state.seq {
+            continue;
+        }
+        if seg.state_id != ns_state.state_id {
+            eprintln!(
+                "kvs3-kvcat warning: ignoring WAL segment for ns {ns} with foreign state_id: {}",
+                seg.key
+            );
+            continue;
+        }
+        let maybe_wal =
+            match boot_fetch_wal(store, meta_bucket, &seg.key, timeout_ms, ns, budget).await {
+                Ok(Some(w)) => w,
+                Ok(None) => {
+                    truncated = Some("wal_missing".to_string());
+                    break;
+                }
+                Err(reason) => {
+                    truncated = Some(reason);
+                    break;
+                }
+            };
+        if maybe_wal.base_seq != seg.first_seq - 1
+            || maybe_wal.deltas.first().map(|d| d.seq) != Some(seg.first_seq)
+            || maybe_wal.deltas.last().map(|d| d.seq) != Some(seg.last_seq)
+        {
+            truncated = Some("wal_corrupt".to_string());
+            break;
+        }
+        if maybe_wal.base_state_id != 0 && maybe_wal.base_state_id != ns_state.state_id {
+            eprintln!(
+                "kvs3-kvcat warning: ignoring WAL segment for ns {ns} base_state_id mismatch: {}",
+                seg.key
+            );
+            continue;
+        }
+        if maybe_wal.base_seq > ns_state.seq {
+            truncated = Some("wal_gap".to_string());
+            break;
+        }
+        let wal = if maybe_wal.base_seq < ns_state.seq {
+            let trimmed: Vec<Delta> = maybe_wal
+                .deltas
+                .iter()
+                .filter(|d| d.seq > ns_state.seq)
+                .cloned()
+                .collect();
+            if trimmed.is_empty() {
+                continue;
+            }
+            PersistedWal {
+                base_seq: ns_state.seq,
+                base_state_id: maybe_wal.base_state_id,
+                deltas: trimmed,
+            }
+        } else {
+            maybe_wal
+        };
+        match apply_wal_to_ns(ns_state, &wal, now_ms) {
+            Ok(final_seq) => {
+                if final_seq != base_seq {
+                    replayed = true;
+                    ns_state.ensure_filter();
+                }
+            }
+            Err(e) => {
+                eprintln!("kvs3-kvcat warning: boot WAL apply for ns {ns}: {e}");
+                truncated = Some("wal_corrupt".to_string());
+                break;
+            }
+        }
+    }
+    if replayed {
+        debug_verify_indexes(ns_state);
+    }
+    (true, replayed, truncated)
+}
+
+/// One boot load attempt for a namespace: state GET (single attempt; caller
+/// retries Transient with backoff), streaming decode, WAL replay with bounded
+/// retries, then seq rotation and log reset.
+pub async fn load_ns_boot_once(
+    state: &Arc<KvcatState>,
+    ns: &str,
+    now_ms: u64,
+    wal_budget: Duration,
+) -> Result<BootLoadOutcome, BootLoadErr> {
+    let store = state
+        .store
+        .clone()
+        .ok_or_else(|| BootLoadErr::Failed("no object store".into()))?;
+    let meta_bucket = &state.cfg.kvcat_meta_bucket;
+    let opts = CallOpts {
+        max_body: STATE_READ_MAX,
+        timeout: Some(Duration::from_secs(60)),
+    };
+    let primary_key = state_key(&state.cfg.s3_bucket, ns);
+    let primary = match state
+        .s3_timeout(store.get_opts(meta_bucket, &primary_key, &opts))
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return Err(BootLoadErr::Transient(format!("state get {ns}: {e}"))),
+    };
+    let resp: Option<GetObject> = if primary.status == 404 {
+        let legacy_key = legacy_state_key(ns);
+        let legacy = match state
+            .s3_timeout(store.get_opts(meta_bucket, &legacy_key, &opts))
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                return Err(BootLoadErr::Transient(format!(
+                    "legacy state get {ns}: {e}"
+                )))
+            }
+        };
+        if legacy.status == 404 {
+            None
+        } else {
+            Some(legacy)
+        }
+    } else {
+        Some(primary)
+    };
+    let mut ns_state = match resp {
+        None => NsState::default(),
+        Some(resp) if resp.status == 200 => match decode_state_blocking(resp.body).await {
+            Ok(s) => s,
+            Err(e) => return Err(BootLoadErr::Failed(format!("state decode {ns}: {e}"))),
+        },
+        Some(resp) if resp.status == 401 || resp.status == 403 || resp.status >= 500 => {
+            return Err(BootLoadErr::Transient(format!(
+                "state get {ns} status {}",
+                resp.status
+            )));
+        }
+        Some(resp) => {
+            return Err(BootLoadErr::Failed(format!(
+                "state get {ns} status {}",
+                resp.status
+            )));
+        }
+    };
+    ns_state.set_log_capacity(state.cfg.delta_log_capacity);
+    ns_state.ensure_filter();
+    ns_state.rebuild_indexes();
+    if ns_state.last_active_ms == 0 {
+        ns_state.last_active_ms = now_ms;
+    }
+    let (wal_present, wal_replayed, truncated) = replay_wal_boot(
+        &store,
+        meta_bucket,
+        &state.cfg.s3_bucket,
+        ns,
+        &mut ns_state,
+        state.cfg.s3_timeout_ms,
+        now_ms,
+        wal_budget,
+    )
+    .await;
+    if let Some(reason) = &truncated {
+        eprintln!(
+            "ns_truncated{{ns={ns},reason={reason},last_seq={}}}",
+            ns_state.seq
+        );
+        ns_state.truncated = Some(reason.clone());
+        ns_state.state_id = crate::state::fresh_state_id();
+    }
+    // Seq rotation (CP-02 design 6): old engines get one 410 and reload.
+    let new_seq = ns_state
+        .seq
+        .saturating_add(1_000_000_000)
+        .max(now_ms.saturating_mul(1000));
+    ns_state.seq = new_seq;
+    ns_state.reset_log(new_seq);
+    ns_state.snapshot = None;
+    ns_state.filter = None;
+    Ok(BootLoadOutcome {
+        ns_state,
+        truncated,
+        wal_present,
+        wal_replayed,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1188,12 +1779,14 @@ mod tests {
     use crate::state::{Durability, ObjState};
 
     fn cfg() -> Config {
-        Config {
+        let mut cfg = Config {
             s3_endpoint: "http://127.0.0.1:9100".into(),
             s3_bucket: "kv".into(),
             kvcat_meta_bucket: "meta".into(),
             ..Default::default()
-        }
+        };
+        cfg.parsed_features.segment_v1_unsafe = true;
+        cfg
     }
 
     fn meta(key: &str) -> ObjMeta {
@@ -2957,6 +3550,42 @@ mod tests {
             assert_eq!(ns.present_count(), 2);
             assert!(ns.objs.contains_key("k2"));
         }
+    }
+
+    #[tokio::test]
+    async fn slim_state_writes_empty_fields_and_bounded_log() {
+        let store = Arc::new(MemoryStore::new());
+        let state = Arc::new(KvcatState::new(cfg(), Some(store)));
+        state.ensure_ns("ns1");
+        state.claim("ns1", "i", 60, &["k1".into()], 0);
+        state.publish("ns1", "i", &[meta("k1")], 100);
+        {
+            let mut map = state.namespaces.write().unwrap();
+            let st = map.get_mut("ns1").unwrap();
+            for i in 0..8100 {
+                st.append_delta(vec![], vec![format!("x{i}")]);
+            }
+        }
+        let map = state.namespaces.read().unwrap();
+        let st = map.get("ns1").unwrap();
+        let view = PersistedNsState::from_ns(st);
+        assert!(view.claims.is_empty());
+        assert!(view.frontier.is_empty());
+        assert!(view.child_count.is_empty());
+        assert!(view.snapshot.is_none());
+        let changes: usize = view
+            .log
+            .iter()
+            .map(|d| d.adds.len() + d.removes.len())
+            .sum();
+        assert!(changes <= 8000, "changes={changes}");
+        assert!(!view.objs.is_empty());
+        // Fields are still present and serializable for HEAD readers.
+        let j = serde_json::to_value(&view).unwrap();
+        assert_eq!(j["claims"], serde_json::json!({}));
+        assert_eq!(j["frontier"], serde_json::json!({}));
+        assert_eq!(j["child_count"], serde_json::json!({}));
+        assert!(j["snapshot"].is_null());
     }
 
     #[tokio::test]

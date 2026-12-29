@@ -201,6 +201,44 @@ CreateMultipartUpload(HTTP) → UploadPart(RDMA，空体，校验 `x-amz-rdma-re
 不回退避免重复写，返回 FAIL_TRANSIENT。RDMA GET 被拒绝/忽略自动回退 HTTP；不确定 GET 通过
 `release_token`/`deferred_release` 延迟槽位释放。
 
+### 2.9 features
+
+特性开关容器；未知键告警并计数，已知枚举键的未知取值回落默认值并计入 `config_clamped_total`。
+
+<!-- BEGIN FEATURES -->
+| 键 | 类型 | 默认值 | 取值 | 消费方 |
+|---|---|---|---|---|
+| `segment_v1_unsafe` | bool | `false` |  | tier |
+| `rdma_unsafe` | bool | `false` |  | tier |
+| `prefetch_unsafe` | bool | `false` |  | tier |
+| `fenced_unversioned_unsafe` | bool | `false` |  | tier |
+| `weights_dir` | str | `""` | string | tier |
+| `fp_extras` | object | `{}` | object | tier |
+| `fp_verify` | enum | `"on"` | `off`、`on`、`strict` | tier |
+| `read_exec` | enum | `"v1"` | `v1`、`v2` | both |
+| `read_stop` | bool | `false` |  | both |
+| `admission_bw` | enum | `"v1"` | `v1`、`v2` | both |
+| `endpoint_health` | enum | `"observe"` | `off`、`observe`、`on` | engine |
+| `get_retries` | int | `0` | 0–3 | engine |
+| `tentative_wait_ms` | int | `300` | 0–2000 | tier |
+| `rcv_lowat` | bool | `false` |  | engine |
+| `prefault` | bool | `false` |  | engine |
+| `cpu_auto_numa` | bool | `false` |  | engine |
+| `write_partial_grant` | bool | `false` |  | both |
+| `hot_ready` | bool | `false` |  | engine |
+| `catalog_urls` | str_list | `[]` | [string] | engine |
+| `control_tls` | enum | `"off"` | `off`、`on` | engine |
+| `control_tls_ca` | str | `""` | string | engine |
+| `log_level` | enum | `"info"` | `debug`、`info`、`warn`、`error` | both |
+| `seg2_read` | bool | `false` |  | engine |
+| `seg2_write` | bool | `false` |  | engine |
+| `rdma` | enum | `"off"` | `off`、`on` | engine |
+| `rdma_capi_path` | str | `""` | string | engine |
+| `rdma_server_timeout_s` | int | `10` | 1–60 | engine |
+| `mac_v2` | enum | `"off"` | `off`、`write`、`require` | engine |
+| `mac_key_prev_file` | str | `""` | string | engine |
+<!-- END FEATURES -->
+
 ## 3. 完整最小配置示例（请替换尖括号占位）
 
 ~~~json

@@ -41,7 +41,7 @@ def _prefetch_tier(monkeypatch, creds_file, engine_cls, window):
             "mode": "throughput",
             "ttft_budget_s": 100.0,
             "prefetch_window": window,
-        }},
+        }, "features": {"prefetch_unsafe": True}},
     )
 
 

@@ -254,7 +254,16 @@ impl HttpClient {
         body: Option<&[u8]>,
     ) -> Result<RawResponse, HttpError> {
         let parsed = self
-            .request_parts_inner(method, authority, path, query, headers, body, true)
+            .request_parts_inner(
+                method,
+                authority,
+                path,
+                query,
+                headers,
+                body,
+                true,
+                MAX_RESPONSE_BODY,
+            )
             .await?;
         Ok(RawResponse {
             status: parsed.status,
@@ -273,6 +282,7 @@ impl HttpClient {
         headers: &BTreeMap<String, String>,
         body: Option<&[u8]>,
         want_headers: bool,
+        max_body: usize,
     ) -> Result<ParsedResponse, HttpError> {
         let head = build_head(method, path, query, authority, headers, body);
         let mut last_err: Option<HttpError> = None;
@@ -287,6 +297,7 @@ impl HttpClient {
                     method == "HEAD",
                     self.config.read_timeout,
                     want_headers,
+                    max_body,
                 )
                 .await
             }
@@ -1227,6 +1238,7 @@ async fn read_response(
     is_head: bool,
     timeout: Duration,
     want_headers: bool,
+    max_body: usize,
 ) -> Result<ParsedResponse, HttpError> {
     let mut buf: Vec<u8> = Vec::with_capacity(8192);
     let mut tmp = [0u8; 8192];
@@ -1297,7 +1309,7 @@ async fn read_response(
     let Some(expected) = content_length else {
         return Err(HttpError::MissingContentLength);
     };
-    if expected > MAX_RESPONSE_BODY {
+    if expected > max_body {
         return Err(HttpError::TooLarge(expected));
     }
     let body_start = header_len;
@@ -1482,6 +1494,51 @@ struct XmlContent {
     size: Option<u64>,
     #[serde(rename = "ETag", default)]
     etag: Option<String>,
+    #[serde(rename = "LastModified", default)]
+    last_modified: Option<String>,
+}
+
+/// Parse an ISO-8601 UTC timestamp such as `2024-01-02T03:04:05.000Z` into
+/// milliseconds since the Unix epoch.
+fn parse_last_modified_ms(s: &str) -> Option<u64> {
+    let s = s.trim();
+    let (date, rest) = s.split_once('T')?;
+    let mut dp = date.split('-');
+    let y: i64 = dp.next()?.parse().ok()?;
+    let mo: i64 = dp.next()?.parse().ok()?;
+    let d: i64 = dp.next()?.parse().ok()?;
+    let rest = rest.trim_end_matches('Z');
+    let (hms, frac) = match rest.split_once('.') {
+        Some((a, b)) => (a, b),
+        None => (rest, ""),
+    };
+    let mut tp = hms.split(':');
+    let h: i64 = tp.next()?.parse().ok()?;
+    let mi: i64 = tp.next()?.parse().ok()?;
+    let se: i64 = tp.next()?.parse().ok()?;
+    let millis: i64 = if frac.is_empty() {
+        0
+    } else {
+        let mut f = frac.as_bytes().to_vec();
+        f.truncate(3);
+        while f.len() < 3 {
+            f.push(b'0');
+        }
+        std::str::from_utf8(&f).ok()?.parse().ok()?
+    };
+    // Days from civil algorithm (Howard Hinnant).
+    let y = if mo <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (mo + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    let secs = days * 86400 + h * 3600 + mi * 60 + se;
+    if secs < 0 {
+        return None;
+    }
+    Some(secs as u64 * 1000 + millis as u64)
 }
 
 /// S3 client over the minimal HTTP/1.1 transport with SigV4 signing.
@@ -1588,6 +1645,31 @@ impl S3Store {
         body: Option<&[u8]>,
         want_headers: bool,
     ) -> Result<ParsedResponse, StoreError> {
+        self.send_raw_opts(
+            method,
+            raw_path,
+            query,
+            extra,
+            body,
+            want_headers,
+            MAX_RESPONSE_BODY,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_raw_opts(
+        &self,
+        method: &str,
+        raw_path: &str,
+        query: &str,
+        extra: BTreeMap<String, String>,
+        body: Option<&[u8]>,
+        want_headers: bool,
+        max_body: usize,
+        timeout: Option<Duration>,
+    ) -> Result<ParsedResponse, StoreError> {
         let encoded = sigv4::canonical_uri(raw_path);
         let mut last_err = None;
         let attempts = self.endpoints.len();
@@ -1609,8 +1691,9 @@ impl S3Store {
                 &headers,
                 body,
                 want_headers,
+                max_body,
             );
-            let res = await_http(self.request_timeout, fut).await;
+            let res = await_http(timeout.or(self.request_timeout), fut).await;
             match res {
                 Ok(resp) => return Ok(resp),
                 Err(e) => last_err = Some(e),
@@ -1924,6 +2007,7 @@ impl S3Store {
             &headers,
             Some(&[]),
             true,
+            MAX_RESPONSE_BODY,
         );
         let resp = match await_http(self.request_timeout, fut).await {
             Ok(r) => r,
@@ -2024,13 +2108,33 @@ impl S3Store {
 #[async_trait]
 impl ObjectStore for S3Store {
     async fn get(&self, bucket: &str, key: &str) -> Result<GetObject, StoreError> {
-        let resp = self
-            .call("GET", bucket, key, "", BTreeMap::new(), None)
+        self.get_opts(bucket, key, &super::CallOpts::default())
+            .await
+    }
+
+    async fn get_opts(
+        &self,
+        bucket: &str,
+        key: &str,
+        opts: &super::CallOpts,
+    ) -> Result<GetObject, StoreError> {
+        let raw_path = format!("/{bucket}/{key}");
+        let parsed = self
+            .send_raw_opts(
+                "GET",
+                &raw_path,
+                "",
+                BTreeMap::new(),
+                None,
+                true,
+                opts.max_body,
+                opts.timeout,
+            )
             .await?;
         Ok(GetObject {
-            status: resp.status,
-            headers: resp.headers,
-            body: resp.body,
+            status: parsed.status,
+            headers: parsed.headers,
+            body: parsed.body,
             chunked: false,
         })
     }
@@ -2042,6 +2146,21 @@ impl ObjectStore for S3Store {
         body: &[u8],
         meta: &BTreeMap<String, String>,
     ) -> Result<PutObjectResult, StoreError> {
+        self.put_opts(bucket, key, body, meta, &super::CallOpts::default())
+            .await
+    }
+
+    async fn put_opts(
+        &self,
+        bucket: &str,
+        key: &str,
+        body: &[u8],
+        meta: &BTreeMap<String, String>,
+        opts: &super::CallOpts,
+    ) -> Result<PutObjectResult, StoreError> {
+        if body.len() > opts.max_body {
+            return Err(StoreError::TooLarge(body.len()));
+        }
         let mut extra = BTreeMap::new();
         for (k, v) in meta {
             let name = if k.starts_with("x-amz-meta-") {
@@ -2052,12 +2171,22 @@ impl ObjectStore for S3Store {
             extra.insert(name, v.clone());
         }
         extra.insert("content-type".into(), "application/octet-stream".into());
-        let resp = self
-            .call_fast("PUT", bucket, key, "", extra, Some(body))
+        let raw_path = format!("/{bucket}/{key}");
+        let parsed = self
+            .send_raw_opts(
+                "PUT",
+                &raw_path,
+                "",
+                extra,
+                Some(body),
+                false,
+                opts.max_body,
+                opts.timeout,
+            )
             .await?;
         Ok(PutObjectResult {
-            status: resp.status,
-            etag: resp.etag,
+            status: parsed.status,
+            etag: parsed.etag,
         })
     }
 
@@ -2177,6 +2306,7 @@ impl ObjectStore for S3Store {
                 key: c.key,
                 size: c.size.unwrap_or(0),
                 etag: c.etag.unwrap_or_default().trim_matches('"').to_string(),
+                last_modified: c.last_modified.as_deref().and_then(parse_last_modified_ms),
             })
             .collect();
         Ok(ListResult {

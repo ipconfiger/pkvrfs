@@ -244,7 +244,10 @@ def test_en20_claim_results_and_degradation(harness):
     assert h.put(k2, 1).ok == [False]
     h.fake.claim_results = "tombstoned"
     assert h.put(k3, 2).ok == [False]
-    assert h.s3.admin_get("/_mock/objects?bucket=kv-engine")["objects"] == []
+    assert [
+        o for o in h.s3.admin_get("/_mock/objects?bucket=kv-engine")["objects"]
+        if not o["key"].startswith("kv/_kvs3_probe/")
+    ] == []
     assert h.fake.publish_calls == []
     assert [c["keys"][0] for c in h.fake.claim_calls][-3:] == [key_to_kid(k1), key_to_kid(k2), key_to_kid(k3)]
     # Normal granted claim writes the object.
@@ -253,14 +256,20 @@ def test_en20_claim_results_and_degradation(harness):
     h.fill(3, 4)
     res = h.put(k4, 3)
     assert res.ok == [True] and res.bytes == ROW_BYTES
-    assert len(h.s3.admin_get("/_mock/objects?bucket=kv-engine")["objects"]) == 1
+    assert len([
+        o for o in h.s3.admin_get("/_mock/objects?bucket=kv-engine")["objects"]
+        if not o["key"].startswith("kv/_kvs3_probe/")
+    ]) == 1
     # kvcat claim outage: default refuses unclaimed writes (no concurrent lockless PUT).
     h.fake.claim_status = 500
     k5 = make_key(35)
     h.fill(4, 5)
     res = h.put(k5, 4)
     assert res.ok == [False] and res.bytes == 0
-    assert len(h.s3.admin_get("/_mock/objects?bucket=kv-engine")["objects"]) == 1
+    assert len([
+        o for o in h.s3.admin_get("/_mock/objects?bucket=kv-engine")["objects"]
+        if not o["key"].startswith("kv/_kvs3_probe/")
+    ]) == 1
 
 
 def test_en11_410_snapshot_reload_and_en22_bandwidth_fallback(harness):
@@ -289,7 +298,8 @@ def test_en11_410_snapshot_reload_and_en22_bandwidth_fallback(harness):
 
 
 def test_en21_fence_and_epoch_recovery(harness):
-    h = harness(overrides={"namespace": {"weights_epoch": "fenced"}})
+    h = harness(overrides={"namespace": {"weights_epoch": "fenced"},
+                           "features": {"fenced_unversioned_unsafe": True}})
     old_ns = h.eng.current_ns_id()
     assert h.eng.read_ready() and h.eng.write_ready()
     h.fake.heartbeat_epoch_ok_override = True
@@ -318,7 +328,8 @@ def test_en21_fence_and_epoch_recovery(harness):
 
 
 def test_en21b_fenced_switch_failure_retries(harness):
-    h = harness(overrides={"namespace": {"weights_epoch": "fenced"}})
+    h = harness(overrides={"namespace": {"weights_epoch": "fenced"},
+                           "features": {"fenced_unversioned_unsafe": True}})
     old_ns = h.eng.current_ns_id()
     assert h.eng.read_ready()
     h.fake.heartbeat_epoch_ok_override = True
@@ -515,7 +526,7 @@ def test_rdma_fail_open_http_and_require_start_error(harness, tmp_path):
     lib_present = ctypes.util.find_library("nixl_capi") is not None
     # enabled=true with require=false must keep working over HTTP when NIXL is
     # unavailable (fail-open default).
-    h = harness(overrides={"rdma": {
+    h = harness(overrides={"features": {"rdma_unsafe": True}, "rdma": {
         "enabled": True, "require": False,
         "transfer_timeout_ms": 100, "release_margin_ms": 10,
     }})
@@ -538,6 +549,7 @@ def test_rdma_fail_open_http_and_require_start_error(harness, tmp_path):
             read_policy={"min_load_tokens": 4,
                          "prefill_cost": {"a_s_per_tok": 0.02, "b_s_per_tok2": 1e-8}},
             write_policy={"min_store_prompt_tokens": 8},
+            features={"rdma_unsafe": True},
             rdma={"enabled": True, "require": True},
         )
         cfg = TierConfig.parse(d)

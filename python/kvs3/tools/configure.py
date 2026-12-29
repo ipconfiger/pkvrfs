@@ -15,9 +15,10 @@ import re
 import statistics
 import sys
 import tempfile
+import tomllib
 from typing import Any, Optional
 
-from ..config import ConfigError, TierConfig
+from ..config import PLACEHOLDER_FPS, ConfigError, TierConfig
 from . import fingerprint
 from .lint import check_fleet, lint_config
 
@@ -71,6 +72,133 @@ def _nonneg_int(value: Any, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise ConfigureError(f"{name}: expected non-negative integer")
     return value
+
+
+N_RELOAD = 516_000
+DEFAULT_KVCAT_W_AVG = 996_000_000
+KVCAT_TEMP_GRACE_S = 60
+
+
+def interim_temp_ttl_s(row_bytes: int, w_avg: float, grace_s: int = 60) -> int:
+    if row_bytes <= 0:
+        raise ConfigureError("row_bytes must be > 0")
+    if not math.isfinite(w_avg) or w_avg <= 0:
+        raise ConfigureError("w_avg must be finite and > 0")
+    rows_per_s = w_avg / row_bytes
+    return max(60, min(3600, int(0.5 * N_RELOAD / rows_per_s) - grace_s))
+
+
+def _toml_value(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    return json.dumps(str(value), ensure_ascii=False)
+
+
+def _update_kvcat_text(text: str, values: dict[str, Any]) -> str:
+    lines = text.splitlines(keepends=True)
+    first_table = len(lines)
+    for i, line in enumerate(lines):
+        if line.lstrip().startswith("["):
+            first_table = i
+            break
+    remaining = dict(values)
+    for i in range(first_table):
+        raw_line = lines[i]
+        stripped = raw_line.lstrip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        for key in list(remaining):
+            if re.match(rf"^{re.escape(key)}\s*=", stripped):
+                indent = raw_line[: len(raw_line) - len(stripped)]
+                nl = "\n" if raw_line.endswith("\n") else ""
+                lines[i] = f"{indent}{key} = {_toml_value(remaining.pop(key))}{nl}"
+                break
+    missing = [f"{key} = {_toml_value(value)}\n" for key, value in remaining.items()]
+    if missing:
+        if first_table > 0 and not lines[first_table - 1].endswith("\n"):
+            lines[first_table - 1] += "\n"
+        if first_table == len(lines) and lines and not lines[-1].endswith("\n"):
+            lines[-1] += "\n"
+        lines[first_table:first_table] = missing
+    return "".join(lines)
+
+
+def _read_kvcat_base(path: str) -> tuple[str, dict]:
+    text = read_text_file(path)
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigureError(f"{path}: invalid TOML: {exc}") from exc
+    return text, data
+
+
+def _fp_extras_from_ns(ns: argparse.Namespace) -> dict:
+    extras: dict[str, Any] = {}
+    quant = getattr(ns, "quant", None)
+    if quant is not None:
+        extras["quant"] = quant
+    hf_raw = getattr(ns, "hf_overrides", None)
+    if hf_raw is not None:
+        if isinstance(hf_raw, str):
+            try:
+                hf = json.loads(hf_raw)
+            except json.JSONDecodeError as exc:
+                raise ConfigureError(f"--hf-overrides: invalid JSON: {exc}") from exc
+        else:
+            hf = hf_raw
+        if not isinstance(hf, dict):
+            raise ConfigureError("--hf-overrides: expected JSON object")
+        extras["hf_overrides"] = hf
+    attn = getattr(ns, "attn_backend", None)
+    if attn is not None:
+        extras["attn_backend"] = attn
+    return extras
+
+
+def _plan_kvcat_update(ns: argparse.Namespace, result: dict, out_cfg: dict) -> tuple[Optional[str], list[dict]]:
+    warnings: list[dict] = []
+    row_bytes = int(result["layout"]["row_bytes"])
+    base_path = getattr(ns, "kvcat_base", None)
+    out_path = getattr(ns, "kvcat_out", None)
+    base_text = ""
+    w_avg = float(DEFAULT_KVCAT_W_AVG)
+    if base_path:
+        base_text, base_data = _read_kvcat_base(base_path)
+        if "w_avg_bytes_per_s" in base_data:
+            w_avg = _number(base_data["w_avg_bytes_per_s"], "kvcat.w_avg_bytes_per_s", strictly_positive=True)
+    rows_per_s = w_avg / row_bytes if row_bytes > 0 else 0.0
+    if rows_per_s > 120.0:
+        _warn(
+            warnings, "TTL_DELETE_RATE", "kvcat.temp_ttl_s",
+            f"row rate {rows_per_s:.1f}/s exceeds measured delete rate; "
+            f"reduce write budget to {int(119 * row_bytes)}..{int(237 * row_bytes)} B/s",
+        )
+    if not out_path:
+        return None, warnings
+    ttl = interim_temp_ttl_s(row_bytes, w_avg, KVCAT_TEMP_GRACE_S)
+    out_tier = _find_tier(out_cfg)
+    io = out_tier.get("io") if isinstance(out_tier.get("io"), dict) else {}
+    values = {
+        "s3_bucket": out_tier.get("bucket"),
+        "temp_ttl_s": ttl,
+        "temp_grace_s": KVCAT_TEMP_GRACE_S,
+        "link_bytes_per_s": io.get("link_bytes_per_s", DEFAULT_LINK),
+    }
+    text = _update_kvcat_text(base_text, values)
+    try:
+        parsed = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigureError(f"kvcat output invalid TOML: {exc}") from exc
+    for key, expected in values.items():
+        if key not in parsed or parsed[key] != expected:
+            raise ConfigureError(f"kvcat output missing top-level {key}={expected!r}")
+    if base_path:
+        _, base_data = _read_kvcat_base(base_path)
+        if "features" in base_data and parsed.get("features") != base_data["features"]:
+            raise ConfigureError("kvcat output altered [features] table")
+    return text, warnings
 
 
 def load_json_file(path: str) -> Any:
@@ -557,8 +685,6 @@ def resolve_topology(base_tier: Optional[dict], cli_link: Optional[int], cli_fle
     fleet = _positive_int(fleet, "fleet_size")
     if assumed:
         _warn(warnings, "TOPOLOGY_ASSUMED", "io", "link_bytes_per_s/fleet_size missing; assumed defaults")
-    if fleet > 28:
-        raise ConfigureError("io.fleet_size > 28 leaves no valid io.max_inflight_puts")
     return link, fleet
 
 
@@ -601,9 +727,14 @@ def derive_policy(layout: dict, fit: Optional[dict], *, calibration: Optional[di
     else:
         t_fixed = _number(rp.get("t_fixed_s", 0.05), "read_policy.t_fixed_s", minimum=0.0)
         _warn(warnings, "T_FIXED_ASSUMED", "read_policy.t_fixed_s", "t_fixed_s not calibrated")
-    gamma_raw = ns.gamma if ns.gamma is not None else rp.get("gamma", 1.2)
+    gamma_raw = ns.gamma if ns.gamma is not None else rp.get("gamma", 0.85)
     gamma = _number(gamma_raw, "read_policy.gamma", strictly_positive=True)
     beta = _number(rp.get("deadline_beta", 1.0), "read_policy.deadline_beta", strictly_positive=True)
+    gamma_cap = 0.95 * beta
+    if gamma > gamma_cap:
+        _warn(warnings, "GAMMA_CLAMPED", "read_policy.gamma",
+              f"gamma clamped {gamma} -> {gamma_cap} (0.95 * deadline_beta)")
+        gamma = gamma_cap
     if ns.ttft_budget_s is not None:
         ttft_budget = _number(ns.ttft_budget_s, "--ttft-budget-s", strictly_positive=True)
     elif benchmark_reset:
@@ -646,8 +777,8 @@ def derive_policy(layout: dict, fit: Optional[dict], *, calibration: Optional[di
         _warn(warnings, "MAX_PENDING_BELOW_ROW", "write_policy.max_pending_bytes",
               "max_pending_bytes is smaller than one row")
     base_puts = _positive_int(io.get("max_inflight_puts", 3), "io.max_inflight_puts")
-    puts_limit = min(base_puts, 28 // fleet)
-    if puts_limit < base_puts:
+    puts_limit = max(1, min(base_puts, 28 // fleet))
+    if puts_limit != base_puts:
         _warn(warnings, "MAX_INFLIGHT_PUTS_REDUCED", "io.max_inflight_puts",
               f"clamped {base_puts} -> {puts_limit} for fleet_size={fleet}")
 
@@ -839,17 +970,26 @@ def build_plan_core(ns: argparse.Namespace, base_cfg: Optional[dict], base_tier:
         status = "assumed"
     else:
         status = "ok"
+    fp_extras = _fp_extras_from_ns(ns)
     if ns.model_fp:
         if not re.fullmatch(r"[0-9a-fA-F]{16}", ns.model_fp):
             raise ConfigureError("--model-fp must be 16 hex characters")
+        if ns.model_fp.lower() in PLACEHOLDER_FPS:
+            raise ConfigureError("--model-fp must not be a placeholder value")
         model_fp = ns.model_fp
         fp_source = "cli"
+        _warn(warnings, "FP_UNVERIFIED", "namespace.model_fp",
+              "explicit --model-fp is not verified against the weights on disk")
     else:
         if not has_weight_evidence(ns.model_dir):
             raise ConfigureError("model directory has no safetensors/index evidence; pass --model-fp explicitly")
-        model_fp = fingerprint.compute_fingerprint(
-            ns.model_dir, ns.revision, ns.quant, ns.hf_overrides, ns.attn_backend, ns.full_hash
-        )
+        try:
+            model_fp = fingerprint.compute_fingerprint(
+                ns.model_dir, extras=fp_extras,
+                full_hash=getattr(ns, "full_hash", False),
+            )
+        except fingerprint.FingerprintError as exc:
+            raise ConfigureError(str(exc)) from exc
         fp_source = "computed"
     report = {
         "schema_version": 1,
@@ -857,7 +997,7 @@ def build_plan_core(ns: argparse.Namespace, base_cfg: Optional[dict], base_tier:
         "model": {"arch": b_info["arch"], "b_tok_bytes": layout["b_tok_bytes"],
                   "source": layout["b_tok_source"], "fields_used": b_info["fields_used"],
                   "kv_dtype": ns.kv_cache_dtype, "tp_size": tp_size, "mla_single_copy": mla_single_copy},
-        "fingerprint": {"value": model_fp, "source": fp_source},
+        "fingerprint": {"value": model_fp, "source": fp_source, "extras": fp_extras},
         "layout": {"tokens_per_chunk": layout["tokens_per_chunk"], "block_size": layout["block_size"],
                    "row_bytes": layout["row_bytes"], "target_range": [LAYOUT_ROW_LOW, LAYOUT_ROW_HIGH],
                    "source": layout["tpc_source"], "runtime_checked": layout["runtime_checked"]},
@@ -871,7 +1011,8 @@ def build_plan_core(ns: argparse.Namespace, base_cfg: Optional[dict], base_tier:
         "model_max_context": max_context,
         "target_context": target_context,
     }
-    return {"report": report, "layout": layout, "fit": fit, "fingerprint": model_fp, "blockers": blockers}
+    return {"report": report, "layout": layout, "fit": fit, "fingerprint": model_fp,
+            "extras": fp_extras, "blockers": blockers}
 
 
 def apply_plan_to_config(cfg: dict, tier: dict, result: dict) -> dict:
@@ -881,6 +1022,10 @@ def apply_plan_to_config(cfg: dict, tier: dict, result: dict) -> dict:
     extra["block_size"] = result["layout"]["block_size"]
     ns_obj = out_tier.setdefault("namespace", {})
     ns_obj["model_fp"] = result["fingerprint"]
+    if "extras" in result:
+        features_obj = out_tier.setdefault("features", {})
+        if isinstance(features_obj, dict):
+            features_obj["fp_extras"] = dict(result["extras"])
     rp = out_tier.setdefault("read_policy", {})
     fit = result["fit"]
     policy = result["report"]["policy"]
@@ -959,9 +1104,12 @@ def validate_config_for_tool(cfg: dict, tier: Optional[dict] = None) -> dict:
         errors.append({"code": "E_HTTP_SCHEME", "field": "catalog_url",
                        "message": "minimal HTTP client only supports http://"})
     ns_obj = tier.get("namespace")
-    if isinstance(ns_obj, dict) and ns_obj.get("model_fp") == PLACEHOLDER_FP:
-        errors.append({"code": "E_PLACEHOLDER_MODEL_FP", "field": "namespace.model_fp",
-                       "message": "placeholder model_fp must be replaced"})
+    if isinstance(ns_obj, dict):
+        fp_val = ns_obj.get("model_fp")
+        if (isinstance(fp_val, str) and (fp_val.lower() in PLACEHOLDER_FPS
+                                         or fp_val.startswith("REPLACE_WITH"))):
+            errors.append({"code": "E_PLACEHOLDER_MODEL_FP", "field": "namespace.model_fp",
+                           "message": "placeholder model_fp must be replaced"})
     for key in RUNTIME_KEYS:
         if key in tier:
             errors.append({"code": "E_RUNTIME_KEY", "field": key,
@@ -1061,6 +1209,8 @@ def cmd_generate(ns: argparse.Namespace) -> int:
         sys.stderr.write(render_human(report))
         return 1
     out_cfg = apply_plan_to_config(cfg_copy, tier_copy, result)
+    kvcat_text, kvcat_warnings = _plan_kvcat_update(ns, result, out_cfg)
+    report["warnings"].extend(kvcat_warnings)
     validation = validate_config_for_tool(out_cfg)
     report["validation"] = {"lint_errors": validation["lint_errors"],
                             "structural_only": validation["structural_only"],
@@ -1074,12 +1224,16 @@ def cmd_generate(ns: argparse.Namespace) -> int:
     text = json.dumps(out_cfg, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
     if ns.out == "-":
         sys.stdout.write(text)
-        sys.stderr.write(render_human(report))
     else:
         if os.path.exists(ns.out) and not ns.force:
             raise ConfigureError(f"output exists (use --force): {ns.out}")
         atomic_write_text(ns.out, text)
-        sys.stderr.write(render_human(report))
+    if kvcat_text is not None and getattr(ns, "kvcat_out", None):
+        if ns.kvcat_out == "-":
+            sys.stdout.write(kvcat_text)
+        else:
+            atomic_write_text(ns.kvcat_out, kvcat_text)
+    sys.stderr.write(render_human(report))
     _write_report(ns.report, report)
     return 3 if report["status"] == "draft" else 0
 
@@ -1123,13 +1277,21 @@ def cmd_check(ns: argparse.Namespace) -> int:
     if ns.model_fp:
         if not re.fullmatch(r"[0-9a-fA-F]{16}", ns.model_fp):
             raise ConfigureError("--model-fp must be 16 hex characters")
+        if ns.model_fp.lower() in PLACEHOLDER_FPS:
+            raise ConfigureError("--model-fp must not be a placeholder value")
         expected_fp = ns.model_fp
+        _warn(warnings, "FP_UNVERIFIED", "namespace.model_fp",
+              "explicit --model-fp is not verified against the weights on disk")
     else:
         if not has_weight_evidence(ns.model_dir):
             raise ConfigureError("model directory has no safetensors/index evidence; pass --model-fp explicitly")
-        expected_fp = fingerprint.compute_fingerprint(
-            ns.model_dir, ns.revision, ns.quant, ns.hf_overrides, ns.attn_backend, ns.full_hash
-        )
+        try:
+            expected_fp = fingerprint.compute_fingerprint(
+                ns.model_dir, extras=_fp_extras_from_ns(ns),
+                full_hash=getattr(ns, "full_hash", False),
+            )
+        except fingerprint.FingerprintError as exc:
+            raise ConfigureError(str(exc)) from exc
     ns_obj = tier.get("namespace")
     actual_fp = ns_obj.get("model_fp") if isinstance(ns_obj, dict) else None
     if actual_fp != expected_fp:
@@ -1271,6 +1433,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_gen.add_argument("--report", default=None)
     p_gen.add_argument("--force", action="store_true")
     p_gen.add_argument("--allow-draft", action="store_true")
+    p_gen.add_argument("--kvcat-base", default=None)
+    p_gen.add_argument("--kvcat-out", default=None)
 
     p_chk = sub.add_parser("check")
     add_model(p_chk)

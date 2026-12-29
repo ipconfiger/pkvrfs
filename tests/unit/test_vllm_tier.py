@@ -546,7 +546,8 @@ def test_drain_shutdown_pending_and_metadata(monkeypatch, creds_file):
     assert eng.fenced is False
     # Fenced config calls engine.fence.
     tier_f, eng_f, _ = build_tier(monkeypatch, creds_file,
-                                  cfg_overrides={"namespace": {"weights_epoch": "fenced"}})
+                                  cfg_overrides={"namespace": {"weights_epoch": "fenced"},
+                                                 "features": {"fenced_unversioned_unsafe": True}})
     tier_f.drain_jobs()
     assert eng_f.fenced is True
     # Detached event still set by drain.

@@ -197,17 +197,47 @@ pub struct ReportResponse {
     pub frontier_counts: Vec<FrontierCount>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+/// Authoritative configuration sent back by kvcat on register (§3.4, AV-01).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct Authority {
+    pub bucket: String,
+    pub temp_bucket: String,
+    pub meta_bucket: String,
+    pub temp_ttl_s: u64,
+    pub grace_s: u64,
+    pub temp_grace_s: u64,
+    pub row_bytes: u64,
+    pub state_format: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
 pub struct RegisterRequest {
     pub instance: String,
     pub descriptor: Value,
+    pub caps: Vec<String>,
+    pub build_id: String,
+    pub boot_id: String,
+    pub row_bytes: u64,
+    pub deadline_cap_ms: u64,
+    pub timeline: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
 pub struct RegisterResponse {
     pub status: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub fields: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub caps: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authority: Option<Authority>,
+    pub timeline: u64,
+    pub fork_seq: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub none_hash_fp: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -294,7 +324,7 @@ mod tests {
         assert!(req.frontier.is_empty());
         let resp = RegisterResponse {
             status: "ok".into(),
-            fields: vec![],
+            ..Default::default()
         };
         assert!(!serde_json::to_string(&resp).unwrap().contains("fields"));
         let err = ErrorBody::new("bad", "x");
@@ -403,6 +433,7 @@ mod tests {
         let _ = RegisterRequest {
             instance: "i".into(),
             descriptor: json!({}),
+            ..Default::default()
         };
         let _ = ClaimResponse { results: vec![] };
         let _ = ReportResponse::default();

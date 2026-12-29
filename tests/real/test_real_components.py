@@ -72,7 +72,7 @@ def _real_cfg_dict():
         "startup_probe": "warn",
         "trust_client_hints": "all",
         "namespace": {
-            "model_fp": os.environ.get("KVS3_REAL_MODEL_FP", "0123456789abcdef"),
+            "model_fp": os.environ.get("KVS3_REAL_MODEL_FP", "a1b2c3d4e5f60718"),
             "hash_algo": "sha256_cbor",
             "weights_epoch": "static",
             "weights_version_file": None,

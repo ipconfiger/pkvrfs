@@ -2,16 +2,21 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import stat
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
+from .errors import ConfigError
+from .features import Features, Note, evaluate_dependencies, parse_features
+
 _BUCKET_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$")
 _ENDPOINT_RE = re.compile(r"^http://[^/\s]+$")
 _CATALOG_RE = re.compile(r"^http://[^/\s]+:\d+$")
 _HEX16_RE = re.compile(r"^[0-9a-fA-F]{16}$")
+PLACEHOLDER_FPS = {"0123456789abcdef"}
 
 _TOP_KEYS = {
     "type", "module_path", "locality", "access_mode", "enable_kv_events",
@@ -19,7 +24,7 @@ _TOP_KEYS = {
     "catalog_url", "startup_probe", "namespace", "io", "breaker",
     "read_policy", "write_policy", "catalog_token_file", "catalog_meta_bucket",
     "instance_id", "trust_client_hints", "gateway_hmac_key_file",
-    "allow_hybrid", "mac_key_file", "rdma",
+    "allow_hybrid", "mac_key_file", "rdma", "features",
 }
 _BP_REQUIRED_KEYS = {"backpressure_cls", "policy_cls", "high_water_s", "low_water_s"}
 _BP_KEYS = _BP_REQUIRED_KEYS | {"failure_threshold"}
@@ -41,7 +46,7 @@ _WRITE_KEYS = {
     "session_decode_blocks", "prefix_closed", "static_rate_bytes_s",
     "max_pending_bytes", "allow_unclaimed_writes",
     "enforce_write_budget", "claim_mode",
-    "durability", "durability_by_class", "temp_bucket",
+    "durability", "durability_by_class", "temp_bucket", "write_burst_bytes",
 }
 _DURABILITY_CLASSES = ("auto", "session", "shared")
 _DURABILITY_VALUES = ("durable", "temp")
@@ -51,10 +56,6 @@ _RDMA_KEYS = {
     "release_margin_ms", "require", "adaptive_fallback", "decline_threshold",
     "fallback_cooldown_ms",
 }
-
-
-class ConfigError(ValueError):
-    """Raised when TierConfig validation fails."""
 
 
 def _fail(key: str, msg: str, value: Any = None) -> None:
@@ -89,6 +90,8 @@ def _get_float(obj: dict, key: str, default: float, lo: float, hi: Optional[floa
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         _fail(full, "expected number", val)
     val = float(val)
+    if not math.isfinite(val):
+        _fail(full, "must be finite", val)
     if val < lo or (hi is not None and val > hi):
         rng = f"[{lo}, {hi}]" if hi is not None else f">= {lo}"
         _fail(full, f"out of range {rng}", val)
@@ -200,7 +203,7 @@ class PrefillCost:
 @dataclass
 class ReadPolicyConfig:
     mode: str = "ttft"
-    gamma: float = 1.2
+    gamma: float = 0.85
     min_load_tokens: int = 2048
     deadline_beta: float = 1.0
     deadline_floor_ms: int = 300
@@ -229,6 +232,7 @@ class WritePolicyConfig:
         default_factory=lambda: dict(_DEFAULT_DURABILITY_BY_CLASS)
     )
     temp_bucket: Optional[str] = None
+    write_burst_bytes: int = 0
 
 
 @dataclass
@@ -297,6 +301,8 @@ class TierConfig:
     row_bytes: int = 0
     mla_single_copy: bool = False
     sliding_groups: tuple[int, ...] = ()
+    features: Features = field(default_factory=lambda: parse_features(None, []))
+    notes: list[Note] = field(default_factory=list)
 
     @property
     def deadline_cap_s(self) -> float:
@@ -374,6 +380,7 @@ class TierConfig:
                 "durability": self.write_policy.durability,
                 "durability_by_class": dict(self.write_policy.durability_by_class),
                 "temp_bucket": self.write_policy.temp_bucket,
+                "write_burst_bytes": self.write_policy.write_burst_bytes,
             },
             "mac_key_file": self.mac_key_file,
             "rdma": {
@@ -393,8 +400,9 @@ class TierConfig:
             "instance_id": self.instance_id,
             "row_bytes": self.row_bytes,
             "mla_single_copy": self.mla_single_copy,
+            "features": self.features.engine_values(),
         }
-        return json.dumps(data, sort_keys=True)
+        return json.dumps(data, sort_keys=True, allow_nan=False)
 
     @staticmethod
     def parse(cfg: dict, *, require_credentials_file: bool = True,
@@ -403,6 +411,8 @@ class TierConfig:
             _fail("config", "expected object", cfg)
         # 1. Unknown keys first.
         _check_unknown(cfg, _TOP_KEYS, "")
+        notes: list[Note] = []
+        features = parse_features(cfg.get("features"), notes)
 
         ctype = cfg.get("type", "RustFSKVTier")
         if ctype != "RustFSKVTier":
@@ -481,6 +491,11 @@ class TierConfig:
         model_fp = ns_raw["model_fp"]
         if not isinstance(model_fp, str) or not _HEX16_RE.match(model_fp):
             _fail("namespace.model_fp", "must be 16 hex characters", model_fp)
+        if model_fp.lower() in PLACEHOLDER_FPS:
+            raise ConfigError(
+                "namespace.model_fp: placeholder fingerprint must be replaced "
+                "(compute with: kvs3-fingerprint --model <model-dir> --extras '<json>')"
+            )
         hash_algo = ns_raw.get("hash_algo")
         if hash_algo != "sha256_cbor":
             _fail("namespace.hash_algo", "must be sha256_cbor", hash_algo)
@@ -503,7 +518,7 @@ class TierConfig:
             cpu_list=_get_str(io_raw, "cpu_list", None, "io"),
             connections=_get_int(io_raw, "connections", 48, 1, 4096, "io"),
             max_inflight_reads=_get_int(io_raw, "max_inflight_reads", 32, 1, 256, "io"),
-            max_inflight_puts=_get_int(io_raw, "max_inflight_puts", 3, 1, 28, "io"),
+            max_inflight_puts=_get_int(io_raw, "max_inflight_puts", 3, 1, None, "io"),
             get_timeout_ms=_get_int(io_raw, "get_timeout_ms", 5000, 100, 60000, "io"),
             put_timeout_ms=_get_int(io_raw, "put_timeout_ms", 20000, 100, 120000, "io"),
             link_bytes_per_s=_get_int(io_raw, "link_bytes_per_s", 11500000000, 1, None, "io"),
@@ -512,8 +527,14 @@ class TierConfig:
             segment_max_bytes=_get_int(io_raw, "segment_max_bytes", 268435456, 0, None, "io"),
             segment_gap_max_rows=_get_int(io_raw, "segment_gap_max_rows", 4, 0, None, "io"),
         )
-        if io.max_inflight_puts > 28 // io.fleet_size:
-            _fail("io.max_inflight_puts", "must be <= floor(28 / io.fleet_size)", io.max_inflight_puts)
+        puts_limit = max(1, min(io.max_inflight_puts, 28 // io.fleet_size))
+        if puts_limit != io.max_inflight_puts:
+            notes.append(Note(
+                "clamped",
+                "io.max_inflight_puts",
+                f"{io.max_inflight_puts} -> {puts_limit} (fleet_size={io.fleet_size})",
+            ))
+            io.max_inflight_puts = puts_limit
 
         # breaker
         br_raw = _check_unknown(cfg.get("breaker", {}), _BREAKER_KEYS, "breaker")
@@ -530,11 +551,15 @@ class TierConfig:
         mode = rp_raw.get("mode", "ttft")
         if mode not in ("ttft", "throughput"):
             _fail("read_policy.mode", "must be ttft or throughput", mode)
-        gamma = _get_float(rp_raw, "gamma", 1.2, 0.8, None, "read_policy")
+        gamma = _get_float(rp_raw, "gamma", 0.85, 0.8, None, "read_policy")
         min_load = _get_int(rp_raw, "min_load_tokens", 2048, 0, None, "read_policy")
         beta = _get_float(rp_raw, "deadline_beta", 1.0, 0.0, None, "read_policy")
         if beta <= 0:
             _fail("read_policy.deadline_beta", "must be > 0", beta)
+        gamma_cap = 0.95 * beta
+        if gamma > gamma_cap:
+            notes.append(Note("clamped", "read_policy.gamma", f"{gamma} -> {gamma_cap}"))
+            gamma = gamma_cap
         floor_ms = _get_int(rp_raw, "deadline_floor_ms", 300, 0, None, "read_policy")
         cap_ms = _get_int(rp_raw, "deadline_cap_ms", 20000, 1, None, "read_policy")
         if cap_ms > 50000:
@@ -621,6 +646,7 @@ class TierConfig:
             durability=durability,
             durability_by_class=durability_by_class,
             temp_bucket=temp_bucket,
+            write_burst_bytes=_get_int(wp_raw, "write_burst_bytes", 0, 0, None, "write_policy"),
         )
 
         # rdma (optional; disabled by default so existing configs keep HTTP)
@@ -704,6 +730,39 @@ class TierConfig:
             if len(cpus) < io.threads:
                 _fail("io.cpu_list", "must contain at least io.threads cores", io.cpu_list)
 
+        # Feature dependency evaluation and four danger interlocks.
+        has_mac_key = bool(mac_key_file or os.environ.get("KVS3_MAC_KEY"))
+        features = evaluate_dependencies(
+            features, notes,
+            rdma_mode=rdma.mode,
+            segment_max_chunks=io.segment_max_chunks,
+            has_mac_key=has_mac_key,
+        )
+        if io.segment_max_chunks >= 2 and not features.segment_v1_unsafe:
+            raise ConfigError(
+                "features.segment_v1_unsafe: segment_max_chunks >= 2 can delete healthy segments "
+                "when directory state is lost or switches differ (RC-67/RC-68/RC-69); "
+                "set features.segment_v1_unsafe=true to acknowledge"
+            )
+        if rdma.mode != "http" and not features.rdma_unsafe:
+            raise ConfigError(
+                "features.rdma_unsafe: rdma transport is not verified on real hardware and "
+                "the isolation window is insufficient (RC-17); "
+                "set features.rdma_unsafe=true to acknowledge"
+            )
+        if read_policy.prefetch_window > 0 and not features.prefetch_unsafe:
+            raise ConfigError(
+                "features.prefetch_unsafe: prefetch duplicates downloads and bypasses budget "
+                "(RC-21); set features.prefetch_unsafe=true to acknowledge"
+            )
+        if (ns.weights_epoch == "fenced" and not ns.weights_version_file
+                and not features.fenced_unversioned_unsafe):
+            raise ConfigError(
+                "features.fenced_unversioned_unsafe: fenced mode without weights_version_file "
+                "allows any drain to release old weights (RC-65); "
+                "set features.fenced_unversioned_unsafe=true to acknowledge"
+            )
+
         return TierConfig(
             type=ctype, module_path=module_path, locality=locality,
             access_mode=access_mode, enable_kv_events=enable_kv_events,
@@ -717,6 +776,7 @@ class TierConfig:
             mac_key_file=mac_key_file, trust_client_hints=trust_client_hints,
             gateway_hmac_key_file=gateway_hmac_key_file, allow_hybrid=allow_hybrid,
             rdma=rdma, instance_id=instance_id_cfg,
+            features=features, notes=notes,
         )
 
 

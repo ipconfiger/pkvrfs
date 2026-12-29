@@ -10,10 +10,26 @@ use kvs3_common::xxh3::{kv_mac_hex_with_key, kv_mac_key_from_secret, xxh3_hex};
 
 use crate::kvcat_client::ClaimStatus;
 use crate::{
-    get_kvcat, get_s3, key_id_string, mono_finished_at, mono_now_ms, refresh_s3_credentials,
-    CompletionData, EngineInner, PutJob, CLAIM_TTL_S, FAIL_CANCELLED, FAIL_CONFIG, FAIL_LOCAL,
-    FAIL_OK, FAIL_SKIPPED, FAIL_TRANSIENT,
+    complete, get_kvcat, get_s3, key_id_string, mono_now_ms, note_put, refresh_s3_credentials,
+    CompletionData, EngineInner, JobKind, PutJob, CLAIM_TTL_S, FAIL_CANCELLED, FAIL_CONFIG,
+    FAIL_LOCAL, FAIL_OK, FAIL_SKIPPED, FAIL_TRANSIENT,
 };
+
+fn note_result_codes(inner: &EngineInner, codes: &[u8], elapsed_s: f64) {
+    for code in [
+        FAIL_OK,
+        FAIL_CANCELLED,
+        FAIL_TRANSIENT,
+        FAIL_LOCAL,
+        FAIL_CONFIG,
+        FAIL_SKIPPED,
+    ] {
+        let rows = codes.iter().filter(|&&c| c == code).count() as u64;
+        if rows > 0 {
+            note_put(inner, code, rows, elapsed_s);
+        }
+    }
+}
 
 struct WriteBytesGuard {
     inner: Arc<EngineInner>,
@@ -297,8 +313,7 @@ async fn upload_segment_group(task: SegmentTask) -> Vec<KeyResult> {
         || inner.draining.load(std::sync::atomic::Ordering::Relaxed)
         || Instant::now() >= job_deadline
     {
-        let now_s = mono_now_ms() as f64 / 1000.0;
-        inner.write_breaker.lock().unwrap().record_error(now_s, 0.0);
+        note_put(&inner, FAIL_CANCELLED, key_count as u64, 0.0);
         return fail_results(&members, FAIL_CANCELLED);
     }
     if !inner.is_write_ready() {
@@ -322,13 +337,12 @@ async fn upload_segment_group(task: SegmentTask) -> Vec<KeyResult> {
     let permit = match tokio::time::timeout_at(job_deadline.into(), inner.put_sem.acquire()).await {
         Ok(Ok(p)) => p,
         _ => {
-            let now_s = mono_now_ms() as f64 / 1000.0;
-            inner.write_breaker.lock().unwrap().record_error(now_s, 0.0);
             let code = if Instant::now() >= job_deadline {
                 FAIL_CANCELLED
             } else {
                 FAIL_TRANSIENT
             };
+            note_put(&inner, code, key_count as u64, 0.0);
             return fail_results(&members, code);
         }
     };
@@ -477,18 +491,13 @@ async fn upload_segment_group(task: SegmentTask) -> Vec<KeyResult> {
         }
     }
     drop(permit);
-    let now_s = mono_now_ms() as f64 / 1000.0;
     if success {
         inner.metrics.add_put_segment(chunks);
         inner.metrics.add_put_bytes(total_bytes);
         inner
             .metrics
             .add_put_objects_for_durability(&durability, chunks);
-        inner
-            .write_breaker
-            .lock()
-            .unwrap()
-            .record_success(now_s, last_elapsed);
+        note_put(&inner, FAIL_OK, chunks, last_elapsed);
         return members
             .into_iter()
             .zip(publishes)
@@ -501,11 +510,7 @@ async fn upload_segment_group(task: SegmentTask) -> Vec<KeyResult> {
             .collect();
     }
     if cancelled {
-        inner
-            .write_breaker
-            .lock()
-            .unwrap()
-            .record_error(now_s, last_elapsed);
+        note_put(&inner, FAIL_CANCELLED, key_count as u64, last_elapsed);
         return fail_results(&members, FAIL_CANCELLED);
     }
     eprintln!(
@@ -783,8 +788,7 @@ async fn upload_one(task: UploadTask) -> KeyResult {
         || inner.draining.load(std::sync::atomic::Ordering::Relaxed)
         || Instant::now() >= job_deadline
     {
-        let now_s = mono_now_ms() as f64 / 1000.0;
-        inner.write_breaker.lock().unwrap().record_error(now_s, 0.0);
+        note_put(&inner, FAIL_CANCELLED, 1, 0.0);
         return KeyResult {
             idx,
             code: FAIL_CANCELLED,
@@ -805,26 +809,27 @@ async fn upload_one(task: UploadTask) -> KeyResult {
     let body = match region.slot_slice(slot) {
         Ok(b) => b,
         Err(_) => {
+            note_put(&inner, FAIL_LOCAL, 1, 0.0);
             return KeyResult {
                 idx,
                 code: FAIL_LOCAL,
                 success: false,
                 publish: None,
-            }
+            };
         }
     };
     let permit = match tokio::time::timeout_at(job_deadline.into(), inner.put_sem.acquire()).await {
         Ok(Ok(p)) => p,
         _ => {
-            let now_s = mono_now_ms() as f64 / 1000.0;
-            inner.write_breaker.lock().unwrap().record_error(now_s, 0.0);
+            let code = if Instant::now() >= job_deadline {
+                FAIL_CANCELLED
+            } else {
+                FAIL_TRANSIENT
+            };
+            note_put(&inner, code, 1, 0.0);
             return KeyResult {
                 idx,
-                code: if Instant::now() >= job_deadline {
-                    FAIL_CANCELLED
-                } else {
-                    FAIL_TRANSIENT
-                },
+                code,
                 success: false,
                 publish: None,
             };
@@ -1015,15 +1020,10 @@ async fn upload_one(task: UploadTask) -> KeyResult {
         }
     }
     drop(permit);
-    let now_s = mono_now_ms() as f64 / 1000.0;
     if success {
         inner.metrics.add_put_bytes(body.len() as u64);
         inner.metrics.add_put_objects_for_durability(&durability, 1);
-        inner
-            .write_breaker
-            .lock()
-            .unwrap()
-            .record_success(now_s, last_elapsed);
+        note_put(&inner, FAIL_OK, 1, last_elapsed);
         KeyResult {
             idx,
             code: FAIL_OK,
@@ -1052,11 +1052,7 @@ async fn upload_one(task: UploadTask) -> KeyResult {
         } else {
             FAIL_TRANSIENT
         };
-        inner
-            .write_breaker
-            .lock()
-            .unwrap()
-            .record_error(now_s, last_elapsed);
+        note_put(&inner, code, 1, last_elapsed);
         KeyResult {
             idx,
             code,
@@ -1208,6 +1204,7 @@ async fn perform_uploads(
 }
 
 pub(crate) async fn run_put_job(inner: Arc<EngineInner>, job: PutJob) -> CompletionData {
+    let started = Instant::now();
     let job = Arc::new(job);
     let n = job.keys.len();
     let mut outcomes = vec![FAIL_SKIPPED; n];
@@ -1250,25 +1247,21 @@ pub(crate) async fn run_put_job(inner: Arc<EngineInner>, job: PutJob) -> Complet
                 out[i] = FAIL_LOCAL;
             }
         }
-        if code == FAIL_CANCELLED {
-            let now_s = mono_now_ms() as f64 / 1000.0;
-            inner
-                .write_breaker
-                .lock()
-                .unwrap()
-                .record_error(now_s, start.elapsed().as_secs_f64());
-        }
+        note_result_codes(&inner, &out, start.elapsed().as_secs_f64());
         remove_pending(&inner, &job.keys);
         drop(write_guard.take());
-        let comp = CompletionData {
-            job_id: job.job_id,
-            ok: vec![false; n],
-            failures: out,
-            bytes: 0,
-            seconds: start.elapsed().as_secs_f64(),
-            finished_at: mono_finished_at(),
-            release_token: 0,
-        };
+        let comp = complete(
+            JobKind::Store,
+            job.job_id,
+            start,
+            Some(started),
+            vec![false; n],
+            out,
+            0,
+            false,
+            None,
+            0,
+        );
 
         return comp;
     }
@@ -1287,17 +1280,24 @@ pub(crate) async fn run_put_job(inner: Arc<EngineInner>, job: PutJob) -> Complet
                 }
             }
             inner.metrics.inc_write_budget_denied();
+            inner.metrics.write_rows(
+                "budget",
+                out.iter().filter(|&&c| c == FAIL_SKIPPED).count() as u64,
+            );
             remove_pending(&inner, &job.keys);
             drop(write_guard.take());
-            let comp = CompletionData {
-                job_id: job.job_id,
-                ok: vec![false; n],
-                failures: out,
-                bytes: 0,
-                seconds: start.elapsed().as_secs_f64(),
-                finished_at: mono_finished_at(),
-                release_token: 0,
-            };
+            let comp = complete(
+                JobKind::Store,
+                job.job_id,
+                start,
+                Some(started),
+                vec![false; n],
+                out,
+                0,
+                false,
+                None,
+                0,
+            );
             return comp;
         }
         budget_guard = Some(WriteBudgetGuard::new(inner.clone(), job_bytes));
@@ -1341,8 +1341,9 @@ pub(crate) async fn run_put_job(inner: Arc<EngineInner>, job: PutJob) -> Complet
                 .unwrap()
                 .maybe_present_raw(&job.keys[i], mono_now_ms());
             if present {
-                outcomes[i] = FAIL_OK;
+                outcomes[i] = FAIL_SKIPPED;
                 ok[i] = true;
+                inner.metrics.write_rows("exists", 1);
                 continue;
             }
             upload_indices.push(i);
@@ -1422,8 +1423,9 @@ pub(crate) async fn run_put_job(inner: Arc<EngineInner>, job: PutJob) -> Complet
                             }
                         }
                         Some(ClaimStatus::Exists) => {
-                            outcomes[i] = FAIL_OK;
+                            outcomes[i] = FAIL_SKIPPED;
                             ok[i] = true;
+                            inner.metrics.write_rows("exists", 1);
                         }
                         Some(ClaimStatus::Busy)
                         | Some(ClaimStatus::Tombstoned)
@@ -1460,15 +1462,18 @@ pub(crate) async fn run_put_job(inner: Arc<EngineInner>, job: PutJob) -> Complet
                 p.remove_pending_write_raw(key);
             }
         }
-        let comp = CompletionData {
-            job_id: job.job_id,
+        let comp = complete(
+            JobKind::Store,
+            job.job_id,
+            start,
+            Some(started),
             ok,
-            failures: outcomes,
+            outcomes,
             bytes,
-            seconds: start.elapsed().as_secs_f64(),
-            finished_at: mono_finished_at(),
-            release_token: 0,
-        };
+            false,
+            None,
+            0,
+        );
         drop(write_guard.take());
         if let Some(g) = budget_guard.as_mut() {
             g.settle(bytes);
@@ -1528,17 +1533,21 @@ pub(crate) async fn run_put_job(inner: Arc<EngineInner>, job: PutJob) -> Complet
                 outcomes[i] = FAIL_SKIPPED;
             }
         }
+        note_result_codes(&inner, &outcomes, start.elapsed().as_secs_f64());
         remove_pending(&inner, &job.keys);
         drop(write_guard.take());
-        let comp = CompletionData {
-            job_id: job.job_id,
+        let comp = complete(
+            JobKind::Store,
+            job.job_id,
+            start,
+            Some(started),
             ok,
-            failures: outcomes,
-            bytes: 0,
-            seconds: start.elapsed().as_secs_f64(),
-            finished_at: mono_finished_at(),
-            release_token: 0,
-        };
+            outcomes,
+            0,
+            false,
+            None,
+            0,
+        );
 
         // Best-effort async release: a timed-out/length-mismatched claim may
         // still have granted keys on kvcat (R2-08).
@@ -1575,8 +1584,9 @@ pub(crate) async fn run_put_job(inner: Arc<EngineInner>, job: PutJob) -> Complet
         if claim_ok {
             match claimed_by_idx[i] {
                 Some(ClaimStatus::Exists) => {
-                    outcomes[i] = FAIL_OK;
+                    outcomes[i] = FAIL_SKIPPED;
                     ok[i] = true;
+                    inner.metrics.write_rows("exists", 1);
                     continue;
                 }
                 Some(ClaimStatus::Busy)
@@ -1602,8 +1612,9 @@ pub(crate) async fn run_put_job(inner: Arc<EngineInner>, job: PutJob) -> Complet
                 .unwrap()
                 .maybe_present_raw(&job.keys[i], mono_now_ms());
             if present {
-                outcomes[i] = FAIL_OK;
+                outcomes[i] = FAIL_SKIPPED;
                 ok[i] = true;
+                inner.metrics.write_rows("exists", 1);
                 continue;
             }
         }
@@ -1632,15 +1643,18 @@ pub(crate) async fn run_put_job(inner: Arc<EngineInner>, job: PutJob) -> Complet
         let written_count = success_indices.len() as u64;
         let bytes = written_count * inner.row_bytes as u64;
         let release_keys: Vec<String> = release_ids.into_iter().flatten().collect();
-        let comp = CompletionData {
-            job_id: job.job_id,
+        let comp = complete(
+            JobKind::Store,
+            job.job_id,
+            start,
+            Some(started),
             ok,
-            failures: outcomes,
+            outcomes,
             bytes,
-            seconds: start.elapsed().as_secs_f64(),
-            finished_at: mono_finished_at(),
-            release_token: 0,
-        };
+            false,
+            None,
+            0,
+        );
         drop(write_guard.take());
         if let Some(g) = budget_guard.as_mut() {
             g.settle(bytes);
@@ -1674,17 +1688,21 @@ pub(crate) async fn run_put_job(inner: Arc<EngineInner>, job: PutJob) -> Complet
 
     remove_pending(&inner, &job.keys);
     let release_keys: Vec<String> = release_ids.into_iter().flatten().collect();
+    note_result_codes(&inner, &outcomes, start.elapsed().as_secs_f64());
     // No upload path reached the success branch, so no bytes were written by
     // this job (exists/dedup keys count as ok but transfer 0 bytes).
-    let comp = CompletionData {
-        job_id: job.job_id,
+    let comp = complete(
+        JobKind::Store,
+        job.job_id,
+        start,
+        Some(started),
         ok,
-        failures: outcomes,
-        bytes: 0,
-        seconds: start.elapsed().as_secs_f64(),
-        finished_at: mono_finished_at(),
-        release_token: 0,
-    };
+        outcomes,
+        0,
+        false,
+        None,
+        0,
+    );
     drop(write_guard.take());
     if !release_keys.is_empty() {
         inner.enqueue_releases(&ns_id, release_keys);

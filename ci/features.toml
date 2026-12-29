@@ -1,0 +1,350 @@
+# Feature registry (GP-04). Generated to match kvs3.features.REGISTRY.
+current = "R5.0"
+
+[[feature]]
+name = "segment_v1_unsafe"
+side = "tier"
+kind = "bool"
+default = false
+introduced = "R5.0"
+flip = ""
+flip_gate = ""
+remove_in = "never"
+owner = "Python"
+work_item = "EN-04"
+
+[[feature]]
+name = "rdma_unsafe"
+side = "tier"
+kind = "bool"
+default = false
+introduced = "R5.0"
+flip = ""
+flip_gate = ""
+remove_in = "never"
+owner = "Python"
+work_item = "EN-04"
+
+[[feature]]
+name = "prefetch_unsafe"
+side = "tier"
+kind = "bool"
+default = false
+introduced = "R5.0"
+flip = ""
+flip_gate = ""
+remove_in = "never"
+owner = "Python"
+work_item = "EN-04"
+
+[[feature]]
+name = "fenced_unversioned_unsafe"
+side = "tier"
+kind = "bool"
+default = false
+introduced = "R5.0"
+flip = ""
+flip_gate = ""
+remove_in = "never"
+owner = "Python"
+work_item = "EN-04"
+
+[[feature]]
+name = "weights_dir"
+side = "tier"
+kind = "str"
+default = ""
+introduced = "R5.0"
+flip = ""
+flip_gate = ""
+remove_in = "never"
+owner = "Python"
+work_item = "CS-01"
+
+[[feature]]
+name = "fp_extras"
+side = "tier"
+kind = "object"
+default = {}
+introduced = "R5.0"
+flip = ""
+flip_gate = ""
+remove_in = "never"
+owner = "Python"
+work_item = "CS-01"
+
+[[feature]]
+name = "fp_verify"
+side = "tier"
+kind = "enum"
+default = "on"
+introduced = "R5.0"
+flip = ""
+flip_gate = ""
+remove_in = "never"
+owner = "Python"
+work_item = "CS-01"
+
+[[feature]]
+name = "read_exec"
+side = "tier"
+kind = "enum"
+default = "v1"
+introduced = "R5.0"
+flip = "R5.1"
+flip_gate = "KPI-01,EN-18"
+remove_in = "R5.3"
+owner = "Python"
+work_item = "DP-03"
+
+[[feature]]
+name = "read_stop"
+side = "tier"
+kind = "bool"
+default = false
+introduced = "R5.0"
+flip = "R5.1"
+flip_gate = "KPI-08"
+remove_in = "R5.3"
+owner = "Python"
+work_item = "DP-04"
+
+[[feature]]
+name = "admission_bw"
+side = "tier"
+kind = "enum"
+default = "v1"
+introduced = "R5.0"
+flip = "R5.1"
+flip_gate = "KPI-07"
+remove_in = "R5.3"
+owner = "Python"
+work_item = "DP-09"
+
+[[feature]]
+name = "endpoint_health"
+side = "tier"
+kind = "enum"
+default = "observe"
+introduced = "R5.0"
+flip = "R5.1"
+flip_gate = "KPI-43..KPI-45"
+remove_in = "R5.3"
+owner = "Python"
+work_item = "DP-06"
+
+[[feature]]
+name = "get_retries"
+side = "tier"
+kind = "int"
+default = 0
+introduced = "R5.0"
+flip = "R5.1"
+flip_gate = "截断率<1%"
+remove_in = "never"
+owner = "Python"
+work_item = "DP-05"
+
+[[feature]]
+name = "tentative_wait_ms"
+side = "tier"
+kind = "int"
+default = 300
+introduced = "R5.0"
+flip = ""
+flip_gate = ""
+remove_in = "never"
+owner = "Python"
+work_item = "DP-10"
+
+[[feature]]
+name = "rcv_lowat"
+side = "tier"
+kind = "bool"
+default = false
+introduced = "R5.0"
+flip = "R5.1"
+flip_gate = "KPI-03,KPI-04"
+remove_in = "R5.3"
+owner = "Python"
+work_item = "DP-12"
+
+[[feature]]
+name = "prefault"
+side = "tier"
+kind = "bool"
+default = false
+introduced = "R5.0"
+flip = "R5.1"
+flip_gate = "KPI-03,KPI-04"
+remove_in = "R5.3"
+owner = "Python"
+work_item = "DP-12"
+
+[[feature]]
+name = "cpu_auto_numa"
+side = "tier"
+kind = "bool"
+default = false
+introduced = "R5.0"
+flip = "R5.1"
+flip_gate = "KPI-03,KPI-04"
+remove_in = "R5.3"
+owner = "Python"
+work_item = "DP-12"
+
+[[feature]]
+name = "write_partial_grant"
+side = "tier"
+kind = "bool"
+default = false
+introduced = "R5.0"
+flip = "R5.2"
+flip_gate = "KPI-11"
+remove_in = "R5.3"
+owner = "Python"
+work_item = "DP-14"
+
+[[feature]]
+name = "hot_ready"
+side = "tier"
+kind = "bool"
+default = false
+introduced = "R5.0"
+flip = "R5.2"
+flip_gate = "KPI-09"
+remove_in = "R5.3"
+owner = "Python"
+work_item = "DP-15"
+
+[[feature]]
+name = "catalog_urls"
+side = "tier"
+kind = "str_list"
+default = []
+introduced = "R5.0"
+flip = ""
+flip_gate = ""
+remove_in = "never"
+owner = "Python"
+work_item = "AV-07"
+
+[[feature]]
+name = "control_tls"
+side = "tier"
+kind = "enum"
+default = "off"
+introduced = "R5.0"
+flip = ""
+flip_gate = ""
+remove_in = "never"
+owner = "Python"
+work_item = "SE-03"
+
+[[feature]]
+name = "control_tls_ca"
+side = "tier"
+kind = "str"
+default = ""
+introduced = "R5.0"
+flip = ""
+flip_gate = ""
+remove_in = "never"
+owner = "Python"
+work_item = "SE-03"
+
+[[feature]]
+name = "log_level"
+side = "tier"
+kind = "enum"
+default = "info"
+introduced = "R5.0"
+flip = ""
+flip_gate = ""
+remove_in = "never"
+owner = "Python"
+work_item = "EN-22"
+
+[[feature]]
+name = "seg2_read"
+side = "tier"
+kind = "bool"
+default = false
+introduced = "R5.0"
+flip = ""
+flip_gate = ""
+remove_in = "never"
+owner = "Python"
+work_item = "CS-06"
+
+[[feature]]
+name = "seg2_write"
+side = "tier"
+kind = "bool"
+default = false
+introduced = "R5.0"
+flip = ""
+flip_gate = ""
+remove_in = "never"
+owner = "Python"
+work_item = "CS-08"
+
+[[feature]]
+name = "rdma"
+side = "tier"
+kind = "enum"
+default = "off"
+introduced = "R5.0"
+flip = ""
+flip_gate = ""
+remove_in = "never"
+owner = "Python"
+work_item = "DP-20"
+
+[[feature]]
+name = "rdma_capi_path"
+side = "tier"
+kind = "str"
+default = ""
+introduced = "R5.0"
+flip = ""
+flip_gate = ""
+remove_in = "never"
+owner = "Python"
+work_item = "DP-19"
+
+[[feature]]
+name = "rdma_server_timeout_s"
+side = "tier"
+kind = "int"
+default = 10
+introduced = "R5.0"
+flip = ""
+flip_gate = ""
+remove_in = "never"
+owner = "Python"
+work_item = "DP-20"
+
+[[feature]]
+name = "mac_v2"
+side = "tier"
+kind = "enum"
+default = "off"
+introduced = "R5.0"
+flip = ""
+flip_gate = ""
+remove_in = "never"
+owner = "Python"
+work_item = "SE-06"
+
+[[feature]]
+name = "mac_key_prev_file"
+side = "tier"
+kind = "str"
+default = ""
+introduced = "R5.0"
+flip = ""
+flip_gate = ""
+remove_in = "never"
+owner = "Python"
+work_item = "SE-06"

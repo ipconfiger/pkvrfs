@@ -47,7 +47,7 @@ def native_build_status() -> dict:
     expected = os.environ.get("KVS3_BUILD_ID")
     if not expected:
         try:
-            out = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"],
+            out = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"],
                                           stderr=subprocess.DEVNULL)
             expected = out.decode().strip()
         except Exception:  # noqa: BLE001
@@ -67,9 +67,9 @@ def native_build_status() -> dict:
     source_newer = newest > NATIVE_SO.stat().st_mtime
     if status["build_id"]:
         bid = str(status["build_id"])
-        if expected and not (bid == expected or bid.startswith(expected)):
+        if expected and not (bid == expected or bid == f"{expected}-dirty"):
             status["stale"] = True
-            status["reason"] = f"__build_id__={bid} does not match expected {expected}"
+            status["reason"] = f"__build_id__={bid} does not match expected 40-char {expected}"
         elif source_newer:
             status["stale"] = True
             status["reason"] = (

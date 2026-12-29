@@ -79,6 +79,10 @@ pub struct Descriptor {
     pub created_at: String,
     #[serde(default)]
     pub fields: Value,
+    /// Data bucket this namespace belongs to. Top-level field, never part of
+    /// fields/ns_id; empty on older descriptors.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub bucket: String,
 }
 
 impl Descriptor {
@@ -97,6 +101,7 @@ impl Descriptor {
             created_by: created_by.into(),
             created_at: created_at.into(),
             fields,
+            bucket: String::new(),
         })
     }
 
@@ -227,6 +232,7 @@ mod tests {
             created_by: "i".into(),
             created_at: "t".into(),
             fields: json!(3),
+            bucket: String::new(),
         };
         assert_eq!(bad.fields_map().unwrap_err(), NsError::NotObject);
         let d2 = Descriptor::new("ns", "i", "t", json!({"x": 1})).unwrap();
@@ -272,6 +278,7 @@ mod tests {
             created_by: "i".into(),
             created_at: "t".into(),
             fields: json!([]),
+            bucket: String::new(),
         };
         let mut bad = bad;
         assert!(!bad.fill_none_hash("x"));

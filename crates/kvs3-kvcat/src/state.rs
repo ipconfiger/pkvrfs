@@ -1,7 +1,7 @@
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use bytes::Bytes;
@@ -12,8 +12,11 @@ use kvs3_common::s3::{ObjectStore, PutObjectResult, StoreError};
 use kvs3_common::snapfmt::{decode_snapshot_bytes, encode_snapshot_binary_parts};
 use serde::{Deserialize, Serialize};
 
+use crate::boot::Boot;
 use crate::config::Config;
 use crate::dwpd::{DwpdTracker, TokenBucket};
+use crate::frontier::FrontierCounts;
+use crate::metrics::{Histogram, HttpStats, LoopBeats, TimedRwLock};
 use crate::shares::{jain, read_demand_shares, weighted_max_min};
 
 pub const SHARE_TTL_MS: u64 = 5000;
@@ -174,6 +177,8 @@ pub struct Frontier {
 #[derive(Debug, Clone)]
 pub struct SnapshotCache {
     pub seq: u64,
+    /// Build wall-clock time (ms) for the post-restart relaxed hit window.
+    pub built_ms: u64,
     /// Lazy decoded JSON view: built only when the legacy ?format=json
     /// endpoint needs it; binary is the canonical cached form.
     pub snapshot: Option<Arc<Snapshot>>,
@@ -186,7 +191,7 @@ pub type LeafKey = (u8, u64, String);
 /// state and in WAL objects so a stale WAL left behind by a reclaimed
 /// namespace can never be replayed into a re-created namespace that happens
 /// to reuse the same sequence number.
-fn fresh_state_id() -> u64 {
+pub fn fresh_state_id() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let now = real_now_ms();
@@ -201,8 +206,14 @@ pub struct NsState {
     pub objs: HashMap<String, Obj>,
     pub child_count: HashMap<String, u32>,
     pub claims: HashMap<String, Claim>,
-    pub frontier: HashMap<String, Frontier>,
     pub log: VecDeque<Delta>,
+    /// All existence changes with seq <= log_floor are no longer in `log`.
+    #[serde(skip)]
+    pub log_floor: u64,
+    /// Set when the namespace loaded with truncated WAL history; persisted
+    /// until a reconcile round adopts the namespace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<String>,
     pub descriptor: Option<Descriptor>,
     pub snapshot: Option<Snapshot>,
     #[serde(skip)]
@@ -273,8 +284,9 @@ impl Default for NsState {
             objs: HashMap::new(),
             child_count: HashMap::new(),
             claims: HashMap::new(),
-            frontier: HashMap::new(),
             log: VecDeque::new(),
+            log_floor: 0,
+            truncated: None,
             descriptor: None,
             snapshot: None,
             filter: None,
@@ -493,9 +505,19 @@ impl NsState {
         });
         let cap = self.log_capacity.max(1);
         while self.log.len() > cap {
-            self.log.pop_front();
+            if let Some(old) = self.log.pop_front() {
+                self.log_floor = self.log_floor.max(old.seq);
+            }
         }
         self.last_snapshot_adds = self.last_snapshot_adds.saturating_add(added);
+    }
+
+    /// Clear the change log and mark `seq` as the new floor (seq rotation /
+    /// retire / truncated recovery).
+    pub fn reset_log(&mut self, seq: u64) {
+        self.log.clear();
+        self.log_floor = seq;
+        self.last_snapshot_adds = 0;
     }
 
     fn add_obj_meta(o: &Obj, key: &str) -> ObjMeta {
@@ -799,7 +821,9 @@ impl NsState {
         self.log.push_back(delta);
         let cap = self.log_capacity.max(1);
         while self.log.len() > cap {
-            self.log.pop_front();
+            if let Some(old) = self.log.pop_front() {
+                self.log_floor = self.log_floor.max(old.seq);
+            }
         }
         self.last_snapshot_adds = self.last_snapshot_adds.saturating_add(added);
     }
@@ -993,7 +1017,6 @@ impl Instance {
     }
 }
 
-#[derive(Default)]
 pub struct Metrics {
     pub objects: AtomicU64,
     pub usage_ratio: Mutex<f64>,
@@ -1006,8 +1029,8 @@ pub struct Metrics {
     pub jain_fairness: Mutex<f64>,
     pub claim_conflicts_total: AtomicU64,
     pub instances_active: AtomicU64,
-    pub snapshot_build_seconds: Mutex<Vec<f64>>,
-    pub reconcile_seconds: Mutex<Vec<f64>>,
+    pub snapshot_build_seconds: Histogram,
+    pub reconcile_seconds: Histogram,
     pub verify_confirmed_total: AtomicU64,
     pub verify_rejected_total: AtomicU64,
     pub verify_errors_total: AtomicU64,
@@ -1027,16 +1050,78 @@ pub struct Metrics {
     pub gc_delete_errors_total: AtomicU64,
     pub gc_purged_total: AtomicU64,
     pub gc_poisoned_total: AtomicU64,
-    pub gc_delete_seconds: Mutex<Vec<f64>>,
+    pub gc_delete_seconds: Histogram,
+    pub config_unknown_total: AtomicU64,
+    pub delete_key_rejected_total: AtomicU64,
+    pub publish_rejected_segment_v1_total: AtomicU64,
+    pub http: HttpStats,
+    pub persist_counts: Mutex<BTreeMap<(String, String), u64>>,
+    pub register_rejected_counts: Mutex<BTreeMap<String, u64>>,
+}
+
+impl Default for Metrics {
+    fn default() -> Self {
+        Self {
+            objects: AtomicU64::new(0),
+            usage_ratio: Mutex::new(0.0),
+            tombstones: AtomicU64::new(0),
+            delete_objects_total: AtomicU64::new(0),
+            orphans: AtomicU64::new(0),
+            grace_violation_total: AtomicU64::new(0),
+            write_bytes_total: AtomicU64::new(0),
+            dwpd_24h: Mutex::new(0.0),
+            jain_fairness: Mutex::new(0.0),
+            claim_conflicts_total: AtomicU64::new(0),
+            instances_active: AtomicU64::new(0),
+            snapshot_build_seconds: Histogram::new(),
+            reconcile_seconds: Histogram::new(),
+            verify_confirmed_total: AtomicU64::new(0),
+            verify_rejected_total: AtomicU64::new(0),
+            verify_errors_total: AtomicU64::new(0),
+            verify_queue_dropped_total: AtomicU64::new(0),
+            persisted_load_errors_total: AtomicU64::new(0),
+            wal_bytes_written_total: AtomicU64::new(0),
+            state_bytes_written_total: AtomicU64::new(0),
+            snapshot_bytes_written_total: AtomicU64::new(0),
+            namespaces_reclaimed_total: AtomicU64::new(0),
+            namespaces: AtomicU64::new(0),
+            foreign_partitions_detected: AtomicU64::new(0),
+            usage_drop_stall_total: AtomicU64::new(0),
+            gc_due_backlog: AtomicU64::new(0),
+            gc_delete_batches_total: AtomicU64::new(0),
+            gc_delete_batch_errors_total: AtomicU64::new(0),
+            gc_delete_key_errors_total: AtomicU64::new(0),
+            gc_delete_errors_total: AtomicU64::new(0),
+            gc_purged_total: AtomicU64::new(0),
+            gc_poisoned_total: AtomicU64::new(0),
+            gc_delete_seconds: Histogram::new(),
+            config_unknown_total: AtomicU64::new(0),
+            delete_key_rejected_total: AtomicU64::new(0),
+            publish_rejected_segment_v1_total: AtomicU64::new(0),
+            http: HttpStats::new(),
+            persist_counts: Mutex::new(BTreeMap::new()),
+            register_rejected_counts: Mutex::new(BTreeMap::new()),
+        }
+    }
 }
 
 impl Metrics {
-    pub fn record_window(v: &mut Vec<f64>, val: f64) {
-        v.push(val);
-        if v.len() > 1024 {
-            let excess = v.len() - 1024;
-            v.drain(0..excess);
-        }
+    pub fn register_rejected(&self, reason: &str) {
+        *self
+            .register_rejected_counts
+            .lock()
+            .unwrap()
+            .entry(reason.to_string())
+            .or_insert(0) += 1;
+    }
+
+    pub fn persist_inc(&self, kind: &str, result: &str) {
+        *self
+            .persist_counts
+            .lock()
+            .unwrap()
+            .entry((kind.to_string(), result.to_string()))
+            .or_insert(0) += 1;
     }
 
     pub fn prometheus(&self) -> String {
@@ -1225,35 +1310,69 @@ impl Metrics {
             "counter",
             self.gc_poisoned_total.load(Ordering::Relaxed) as f64,
         );
+        add(
+            &mut out,
+            "config_unknown_total",
+            "counter",
+            self.config_unknown_total.load(Ordering::Relaxed) as f64,
+        );
+        add(
+            &mut out,
+            "delete_key_rejected_total",
+            "counter",
+            self.delete_key_rejected_total.load(Ordering::Relaxed) as f64,
+        );
+        out.push_str("# TYPE kvs3_kvcat_publish_rejected_total counter\n");
+        out.push_str(&format!(
+            "kvs3_kvcat_publish_rejected_total{{reason=\"segment_v1\"}} {}\n",
+            self.publish_rejected_segment_v1_total
+                .load(Ordering::Relaxed)
+        ));
+        out.push_str("# TYPE kvs3_kvcat_register_rejected_total counter\n");
         {
-            let v = self.snapshot_build_seconds.lock().unwrap();
-            out.push_str("# TYPE kvs3_kvcat_snapshot_build_seconds histogram\n");
-            out.push_str(&format!(
-                "kvs3_kvcat_snapshot_build_seconds_count {}\n",
-                v.len()
-            ));
-            out.push_str(&format!(
-                "kvs3_kvcat_snapshot_build_seconds_sum {}\n",
-                v.iter().sum::<f64>()
-            ));
+            let p = self.register_rejected_counts.lock().unwrap();
+            for (reason, count) in p.iter() {
+                out.push_str(&format!(
+                    "kvs3_kvcat_register_rejected_total{{reason=\"{reason}\"}} {count}\n"
+                ));
+            }
         }
+        out.push_str("# TYPE kvs3_kvcat_persist_total counter\n");
         {
-            let v = self.reconcile_seconds.lock().unwrap();
-            out.push_str("# TYPE kvs3_kvcat_reconcile_seconds histogram\n");
-            out.push_str(&format!("kvs3_kvcat_reconcile_seconds_count {}\n", v.len()));
-            out.push_str(&format!(
-                "kvs3_kvcat_reconcile_seconds_sum {}\n",
-                v.iter().sum::<f64>()
-            ));
+            let p = self.persist_counts.lock().unwrap();
+            for ((kind, result), count) in p.iter() {
+                out.push_str(&format!(
+                    "kvs3_kvcat_persist_total{{kind=\"{kind}\",result=\"{result}\"}} {count}\n"
+                ));
+            }
         }
-        {
-            let v = self.gc_delete_seconds.lock().unwrap();
-            out.push_str("# TYPE kvs3_kvcat_gc_delete_seconds histogram\n");
-            out.push_str(&format!("kvs3_kvcat_gc_delete_seconds_count {}\n", v.len()));
-            out.push_str(&format!(
-                "kvs3_kvcat_gc_delete_seconds_sum {}\n",
-                v.iter().sum::<f64>()
-            ));
+        self.snapshot_build_seconds
+            .render(&mut out, "kvs3_kvcat_snapshot_build_seconds", "");
+        self.reconcile_seconds
+            .render(&mut out, "kvs3_kvcat_reconcile_seconds", "");
+        self.gc_delete_seconds
+            .render(&mut out, "kvs3_kvcat_gc_delete_seconds", "");
+        self.http.render(&mut out);
+        out.push_str("# TYPE kvs3_kvcat_build_info gauge\n");
+        out.push_str(&format!(
+            "kvs3_kvcat_build_info{{build_id=\"{}\",version=\"{}\"}} 1\n",
+            option_env!("KVS3_BUILD_ID").unwrap_or(""),
+            env!("CARGO_PKG_VERSION")
+        ));
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            if let Some(line) = status.lines().find(|l| l.starts_with("VmRSS:")) {
+                if let Some(kb) = line
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|v| v.parse::<u64>().ok())
+                {
+                    out.push_str("# TYPE kvs3_kvcat_process_resident_bytes gauge\n");
+                    out.push_str(&format!(
+                        "kvs3_kvcat_process_resident_bytes {}\n",
+                        kb * 1024
+                    ));
+                }
+            }
         }
         out
     }
@@ -1276,10 +1395,48 @@ pub struct TrashEntry {
     pub phys_bytes: f64,
 }
 
+/// Per-namespace metrics updated atomically on change so /metrics never takes
+/// the directory lock (CP-03).
+pub struct NsStats {
+    pub ns_objects: AtomicU64,
+    pub state_bytes: AtomicU64,
+    pub ns_load_state: AtomicU64,
+    pub snapshot_lag_seq: AtomicU64,
+    pub wal_unflushed_records: AtomicU64,
+    pub persist_lag_ms: AtomicU64,
+}
+
+impl Default for NsStats {
+    fn default() -> Self {
+        Self {
+            ns_objects: AtomicU64::new(0),
+            state_bytes: AtomicU64::new(0),
+            ns_load_state: AtomicU64::new(1),
+            snapshot_lag_seq: AtomicU64::new(0),
+            wal_unflushed_records: AtomicU64::new(0),
+            persist_lag_ms: AtomicU64::new(0),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PersistTrack {
+    /// Oldest unpersisted mutation time (0 = clean).
+    pub oldest_dirty_ms: u64,
+    /// Duration of the last full state persist for this namespace.
+    pub full_elapsed_ms: u64,
+}
+
 pub struct KvcatState {
     pub cfg: Config,
-    pub namespaces: RwLock<HashMap<String, NsState>>,
-    pub instances: RwLock<HashMap<String, Instance>>,
+    pub namespaces: TimedRwLock<HashMap<String, NsState>>,
+    pub instances: TimedRwLock<HashMap<String, Instance>>,
+    pub frontier: Mutex<FrontierCounts>,
+    pub boot: Boot,
+    pub ns_stats: Mutex<HashMap<String, Arc<NsStats>>>,
+    pub persist_track: Mutex<HashMap<String, PersistTrack>>,
+    pub ttl_warn_last: Mutex<HashMap<String, u64>>,
+    pub loops: LoopBeats,
     pub epoch: AtomicU64,
     pub epoch_generation: Mutex<String>,
     pub epoch_bump_lock: tokio::sync::Mutex<()>,
@@ -1309,6 +1466,12 @@ pub struct KvcatState {
     pub persist_lock: tokio::sync::Mutex<()>,
     /// Namespaces whose WAL object currently exists on disk (possibly empty).
     pub wal_present: Mutex<HashSet<String>>,
+    /// Namespaces whose full v1 state write was refused as oversize; the WAL
+    /// must keep growing for them until a full write succeeds.
+    pub state_oversize: Mutex<HashSet<String>>,
+    /// Per-namespace deadline until which /snapshot may serve a cached
+    /// snapshot at seq >= log_floor after a restart (CP-02 design 6).
+    pub relaxed_snapshot_until: Mutex<HashMap<String, u64>>,
     /// Highest seq durably covered by the WAL on disk for the current state
     /// base (base_seq of state-latest).
     pub persisted_wal_seq: Mutex<HashMap<String, u64>>,
@@ -1330,15 +1493,33 @@ impl KvcatState {
             now ^ ((std::process::id() as u64) << 32) ^ (&cfg as *const _ as u64),
             (now as u32).rotate_left(7)
         );
+        let unknown = cfg.unknown_feature_warnings() as u64;
+        let loops = LoopBeats::new(
+            now,
+            cfg.verify_interval_ms,
+            cfg.snapshot_build_interval_ms,
+            cfg.persist_interval_secs(),
+            3_600_000,
+        );
+        let metrics = Metrics::default();
+        metrics
+            .config_unknown_total
+            .store(unknown, Ordering::Relaxed);
         Self {
             cfg,
-            namespaces: RwLock::new(HashMap::new()),
-            instances: RwLock::new(HashMap::new()),
+            namespaces: TimedRwLock::split("ns_read", "ns_write", HashMap::new()),
+            instances: TimedRwLock::new_with(HashMap::new(), "instances"),
+            frontier: Mutex::new(FrontierCounts::new()),
+            boot: Boot::default_ready(),
+            ns_stats: Mutex::new(HashMap::new()),
+            persist_track: Mutex::new(HashMap::new()),
+            ttl_warn_last: Mutex::new(HashMap::new()),
+            loops,
             epoch: AtomicU64::new(0),
             epoch_generation: Mutex::new(gen),
             epoch_bump_lock: tokio::sync::Mutex::new(()),
             pending_verify: Mutex::new(HashMap::new()),
-            metrics: Metrics::default(),
+            metrics,
             store,
             dwpd_tracker: Mutex::new(DwpdTracker::new()),
             write_bucket: Mutex::new(bucket),
@@ -1356,12 +1537,15 @@ impl KvcatState {
             persisted_snapshot_seq: Mutex::new(HashMap::new()),
             persist_lock: tokio::sync::Mutex::new(()),
             wal_present: Mutex::new(HashSet::new()),
+            state_oversize: Mutex::new(HashSet::new()),
+            relaxed_snapshot_until: Mutex::new(HashMap::new()),
             persisted_wal_seq: Mutex::new(HashMap::new()),
         }
     }
 
     pub fn ensure_ns(&self, ns: &str) {
         if self.namespaces.read().unwrap().contains_key(ns) {
+            let _ = self.ns_stat(ns);
             return;
         }
         let mut map = self.namespaces.write().unwrap();
@@ -1374,6 +1558,197 @@ impl KvcatState {
         self.metrics
             .namespaces
             .store(map.len() as u64, Ordering::Relaxed);
+        drop(map);
+        let _ = self.ns_stat(ns);
+    }
+
+    /// Create a namespace if absent, starting its seq at `now_ms * 1000`
+    /// (API-created namespaces must not reuse ids used by a removed one).
+    pub fn ensure_ns_rotated(&self, ns: &str, now_ms: u64) {
+        if self.namespaces.read().unwrap().contains_key(ns) {
+            let _ = self.ns_stat(ns);
+            return;
+        }
+        let mut map = self.namespaces.write().unwrap();
+        if !map.contains_key(ns) {
+            let cap = self.cfg.delta_log_capacity.max(1);
+            let mut st = NsState::default();
+            st.set_log_capacity(cap);
+            let seq = now_ms.saturating_mul(1000);
+            st.seq = seq;
+            st.log_floor = seq;
+            st.last_active_ms = now_ms;
+            map.insert(ns.to_string(), st);
+        }
+        self.metrics
+            .namespaces
+            .store(map.len() as u64, Ordering::Relaxed);
+        drop(map);
+        let _ = self.ns_stat(ns);
+    }
+
+    pub fn ns_stat(&self, ns: &str) -> Arc<NsStats> {
+        let mut map = self.ns_stats.lock().unwrap();
+        map.entry(ns.to_string())
+            .or_insert_with(|| Arc::new(NsStats::default()))
+            .clone()
+    }
+
+    /// Record that `ns` has an unpersisted change at `now_ms`.
+    pub fn mark_dirty(&self, ns: &str, now_ms: u64) {
+        let mut map = self.persist_track.lock().unwrap();
+        let e = map.entry(ns.to_string()).or_default();
+        if e.oldest_dirty_ms == 0 {
+            e.oldest_dirty_ms = now_ms.max(1);
+        }
+        drop(map);
+        let stat = self.ns_stat(ns);
+        let age = self
+            .persist_track
+            .lock()
+            .unwrap()
+            .get(ns)
+            .map(|e| {
+                if e.oldest_dirty_ms == 0 {
+                    0
+                } else {
+                    now_ms.saturating_sub(e.oldest_dirty_ms)
+                }
+            })
+            .unwrap_or(0);
+        stat.persist_lag_ms.store(age, Ordering::Relaxed);
+    }
+
+    pub fn mark_persisted_clean(&self, ns: &str, persisted_seq: u64, current_seq: u64) {
+        let mut map = self.persist_track.lock().unwrap();
+        let e = map.entry(ns.to_string()).or_default();
+        if current_seq <= persisted_seq {
+            e.oldest_dirty_ms = 0;
+            let stat = self.ns_stat(ns);
+            stat.persist_lag_ms.store(0, Ordering::Relaxed);
+        }
+    }
+
+    pub fn set_full_persist_elapsed(&self, ns: &str, elapsed_ms: u64) {
+        let mut map = self.persist_track.lock().unwrap();
+        map.entry(ns.to_string()).or_default().full_elapsed_ms = elapsed_ms;
+    }
+
+    pub fn persist_track_snapshot(&self, ns: &str) -> PersistTrack {
+        self.persist_track
+            .lock()
+            .unwrap()
+            .get(ns)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Update per-namespace atomic gauges after a change (called outside the
+    /// directory lock or with it held; never takes namespaces).
+    pub fn update_ns_stats(
+        &self,
+        ns: &str,
+        objects: u64,
+        seq: u64,
+        snapshot_seq: u64,
+        persisted_seq: u64,
+    ) {
+        let stat = self.ns_stat(ns);
+        stat.ns_objects.store(objects, Ordering::Relaxed);
+        stat.snapshot_lag_seq
+            .store(seq.saturating_sub(snapshot_seq), Ordering::Relaxed);
+        stat.wal_unflushed_records
+            .store(seq.saturating_sub(persisted_seq), Ordering::Relaxed);
+    }
+
+    /// Full /metrics text including ns gauges, loop ages and lock histograms.
+    /// Does not take the namespace directory lock (CP-03-T4).
+    pub fn prometheus_metrics(&self) -> String {
+        let mut out = self.metrics.prometheus();
+        let now = real_now_ms();
+        let entries: Vec<(String, Arc<NsStats>)> = {
+            let map = self.ns_stats.lock().unwrap();
+            let mut v: Vec<_> = map.iter().map(|(k, s)| (k.clone(), s.clone())).collect();
+            v.sort_by(|a, b| a.0.cmp(&b.0));
+            v
+        };
+        let mut rest: Vec<(String, Arc<NsStats>)> = Vec::new();
+        let mut shown: Vec<(String, Arc<NsStats>)> = Vec::new();
+        for e in entries {
+            if shown.len() < 64 {
+                shown.push(e);
+            } else {
+                rest.push(e);
+            }
+        }
+        if !rest.is_empty() {
+            let other = Arc::new(NsStats::default());
+            for (_, s) in &rest {
+                other
+                    .ns_objects
+                    .fetch_add(s.ns_objects.load(Ordering::Relaxed), Ordering::Relaxed);
+                other
+                    .state_bytes
+                    .fetch_add(s.state_bytes.load(Ordering::Relaxed), Ordering::Relaxed);
+                other.snapshot_lag_seq.fetch_add(
+                    s.snapshot_lag_seq.load(Ordering::Relaxed),
+                    Ordering::Relaxed,
+                );
+                other.wal_unflushed_records.fetch_add(
+                    s.wal_unflushed_records.load(Ordering::Relaxed),
+                    Ordering::Relaxed,
+                );
+                other
+                    .persist_lag_ms
+                    .fetch_max(s.persist_lag_ms.load(Ordering::Relaxed), Ordering::Relaxed);
+            }
+            shown.push(("other".to_string(), other));
+        }
+        if !shown.is_empty() {
+            out.push_str("# TYPE kvs3_kvcat_ns_objects gauge\n");
+            for (ns, s) in &shown {
+                out.push_str(&format!(
+                    "kvs3_kvcat_ns_objects{{ns=\"{ns}\"}} {}\n",
+                    s.ns_objects.load(Ordering::Relaxed)
+                ));
+            }
+            out.push_str("# TYPE kvs3_kvcat_state_bytes gauge\n");
+            for (ns, s) in &shown {
+                out.push_str(&format!(
+                    "kvs3_kvcat_state_bytes{{ns=\"{ns}\",kind=\"v1_state\"}} {}\n",
+                    s.state_bytes.load(Ordering::Relaxed)
+                ));
+            }
+            out.push_str("# TYPE kvs3_kvcat_ns_load_state gauge\n");
+            for (ns, s) in &shown {
+                out.push_str(&format!(
+                    "kvs3_kvcat_ns_load_state{{ns=\"{ns}\"}} {}\n",
+                    s.ns_load_state.load(Ordering::Relaxed)
+                ));
+            }
+            out.push_str("# TYPE kvs3_kvcat_snapshot_lag_seq gauge\n");
+            for (ns, s) in &shown {
+                out.push_str(&format!(
+                    "kvs3_kvcat_snapshot_lag_seq{{ns=\"{ns}\"}} {}\n",
+                    s.snapshot_lag_seq.load(Ordering::Relaxed)
+                ));
+            }
+            out.push_str("# TYPE kvs3_kvcat_wal_unflushed_records gauge\n");
+            for (ns, s) in &shown {
+                out.push_str(&format!(
+                    "kvs3_kvcat_wal_unflushed_records{{ns=\"{ns}\"}} {}\n",
+                    s.wal_unflushed_records.load(Ordering::Relaxed)
+                ));
+            }
+            out.push_str("# TYPE kvs3_kvcat_persist_lag_ms gauge\n");
+            for (ns, s) in &shown {
+                let lag = s.persist_lag_ms.load(Ordering::Relaxed);
+                out.push_str(&format!("kvs3_kvcat_persist_lag_ms{{ns=\"{ns}\"}} {lag}\n"));
+            }
+        }
+        self.loops.render(&mut out, now);
+        crate::metrics::render_lock_hists(&mut out);
+        out
     }
 
     pub async fn s3_timeout<F, T>(&self, fut: F) -> Result<T, StoreError>
@@ -1416,6 +1791,44 @@ impl KvcatState {
         let caches = self.snapshot_caches.lock().unwrap();
         let c = caches.get(ns)?;
         if c.seq == seq {
+            Some(c.clone())
+        } else {
+            None
+        }
+    }
+
+    pub fn allow_relaxed_snapshot(&self, ns: &str, until_ms: u64) {
+        self.relaxed_snapshot_until
+            .lock()
+            .unwrap()
+            .insert(ns.to_string(), until_ms);
+    }
+
+    /// Relaxed cache hit used by read requests for 10 s after a restart:
+    /// a cached snapshot at seq >= log_floor can be followed by deltas.
+    fn snapshot_cache_hit_relaxed(&self, ns: &str, now_ms: u64) -> Option<SnapshotCache> {
+        let until = self
+            .relaxed_snapshot_until
+            .lock()
+            .unwrap()
+            .get(ns)
+            .copied()
+            .unwrap_or(0);
+        if now_ms > until {
+            return None;
+        }
+        let (seq, floor) = {
+            let map = self.namespaces.read().unwrap();
+            let st = map.get(ns)?;
+            (st.seq, st.log_floor)
+        };
+        let caches = self.snapshot_caches.lock().unwrap();
+        let c = caches.get(ns)?;
+        if floor > 0
+            && c.seq >= floor
+            && c.seq <= seq
+            && now_ms.saturating_sub(c.built_ms) <= 10_000
+        {
             Some(c.clone())
         } else {
             None
@@ -1526,6 +1939,7 @@ impl KvcatState {
             }
             let cache = SnapshotCache {
                 seq,
+                built_ms: now_ms,
                 snapshot: None,
                 binary,
             };
@@ -1551,8 +1965,9 @@ impl KvcatState {
     }
 
     fn record_snapshot_metric(metrics: &Metrics, secs: f64) {
-        let mut v = metrics.snapshot_build_seconds.lock().unwrap();
-        Metrics::record_window(&mut v, secs);
+        metrics
+            .snapshot_build_seconds
+            .observe(std::time::Duration::from_secs_f64(secs.max(0.0)));
     }
 
     pub async fn refresh_snapshot_cache(&self, ns: &str, now_ms: u64) -> Result<u64, String> {
@@ -1564,7 +1979,10 @@ impl KvcatState {
 
     pub async fn snapshot_binary(&self, ns: &str, now_ms: u64) -> Result<Bytes, String> {
         self.ensure_ns(ns);
-        if let Some(c) = self.snapshot_cache_hit(ns) {
+        if let Some(c) = self
+            .snapshot_cache_hit(ns)
+            .or_else(|| self.snapshot_cache_hit_relaxed(ns, now_ms))
+        {
             return Ok(c.binary);
         }
         Ok(self.build_snapshot_cached(ns, now_ms).await?.binary)
@@ -1615,7 +2033,10 @@ impl KvcatState {
 
     pub async fn snapshot_json(&self, ns: &str, now_ms: u64) -> Result<Vec<u8>, String> {
         self.ensure_ns(ns);
-        let cache = if let Some(c) = self.snapshot_cache_hit(ns) {
+        let cache = if let Some(c) = self
+            .snapshot_cache_hit(ns)
+            .or_else(|| self.snapshot_cache_hit_relaxed(ns, now_ms))
+        {
             c
         } else {
             self.build_snapshot_cached(ns, now_ms).await?
@@ -1724,11 +2145,15 @@ impl KvcatState {
         self.ensure_ns(ns);
         let map = self.namespaces.read().unwrap();
         let st = map.get(ns).unwrap();
-        let oldest = st.log.front().map(|d| d.seq).unwrap_or(st.seq);
-        if !st.log.is_empty() && since < oldest.saturating_sub(1) {
+        let oldest = st
+            .log
+            .front()
+            .map(|d| d.seq)
+            .unwrap_or(st.seq.max(st.log_floor));
+        if since < st.log_floor || since > st.seq {
             return Err(TooFarBehind {
                 error: "too_far_behind".to_string(),
-                oldest_seq: oldest,
+                oldest_seq: oldest.max(st.log_floor),
             });
         }
         let max_keys = self.cfg.delta_resync_max_keys;
@@ -1874,39 +2299,80 @@ impl KvcatState {
 
     pub fn publish(&self, ns: &str, owner: &str, objs: &[ObjMeta], now_ms: u64) -> (u64, u64) {
         self.ensure_ns(ns);
-        let mut map = self.namespaces.write().unwrap();
-        let st = map.get_mut(ns).unwrap();
-        let mut published = 0u64;
-        let mut skipped = 0u64;
-        for meta in objs {
-            match st.claims.get(&meta.key) {
-                Some(c) if c.exp_ms > now_ms && c.owner != owner => {
+        let seg_v1_unsafe = self.cfg.parsed_features.segment_v1_unsafe;
+        let (published, skipped, present, seq) = {
+            let mut map = self.namespaces.write().unwrap();
+            let st = map.get_mut(ns).unwrap();
+            let mut published = 0u64;
+            let mut skipped = 0u64;
+            for meta in objs {
+                if !meta.seg.is_empty() && !seg_v1_unsafe {
+                    self.metrics
+                        .publish_rejected_segment_v1_total
+                        .fetch_add(1, Ordering::Relaxed);
                     skipped += 1;
                     continue;
                 }
-                _ => {}
+                match st.claims.get(&meta.key) {
+                    Some(c) if c.exp_ms > now_ms && c.owner != owner => {
+                        skipped += 1;
+                        continue;
+                    }
+                    _ => {}
+                }
+                let inserted = st.insert_present(&meta.key, meta, now_ms, now_ms);
+                st.claims.remove(&meta.key);
+                if inserted {
+                    published += 1;
+                } else {
+                    skipped += 1;
+                }
             }
-            let inserted = st.insert_present(&meta.key, meta, now_ms, now_ms);
-            st.claims.remove(&meta.key);
-            if inserted {
-                published += 1;
-            } else {
-                skipped += 1;
-            }
-        }
-        st.touch(now_ms);
+            st.touch(now_ms);
+            (published, skipped, st.present_count, st.seq)
+        };
         if published > 0 {
+            self.mark_dirty(ns, now_ms);
             self.snapshot_notify.notify_waiters();
+            self.update_ns_stats(
+                ns,
+                present,
+                seq,
+                self.persisted_snapshot_seq(ns).unwrap_or(0),
+                self.persisted_state_seq(ns).unwrap_or(0),
+            );
         }
         (published, skipped)
     }
 
     pub fn report(&self, ns: &str, req: &ReportRequest, now_ms: u64) -> ReportResponse {
+        let now_min = (now_ms / 60_000) as u32;
+        let mut counts = Vec::with_capacity(req.frontier.len());
+        if !req.frontier.is_empty() {
+            let mut fc = self.frontier.lock().unwrap();
+            for f in &req.frontier {
+                let c = fc.note(ns, &f.key, &f.req, now_min);
+                counts.push(FrontierCount {
+                    key: f.key.clone(),
+                    count: c,
+                });
+            }
+        }
+        if !req.instance.is_empty() {
+            if let Some(inst) = self.instances.write().unwrap().get_mut(&req.instance) {
+                inst.applied_seq = req.applied_seq;
+            }
+        }
+        // Fast path: a frontier-only report never touches the directory lock.
+        if req.access.is_empty() && req.absent.is_empty() && req.corrupt.is_empty() {
+            return ReportResponse {
+                frontier_counts: counts,
+            };
+        }
         self.ensure_ns(ns);
         let verify = self.cfg.verify_enabled && self.store.is_some();
         let mut to_verify: Vec<(String, bool, String)> = Vec::new();
-        let mut counts = Vec::new();
-        let seq_changed = {
+        let (seq_changed, present, seq) = {
             let mut map = self.namespaces.write().unwrap();
             let st = map.get_mut(ns).unwrap();
             let seq_before = st.seq;
@@ -1972,28 +2438,20 @@ impl KvcatState {
                 st.tombstone(&k, now_ms);
             }
             st.touch(now_ms);
-            // Expiry is handled lazily for reported keys here; the full
-            // frontier prune runs in the GC loop instead of on every report.
-            for f in &req.frontier {
-                let entry = st.frontier.entry(f.key.clone()).or_default();
-                if now_ms.saturating_sub(entry.last_ms) > FRONTIER_TTL_MS {
-                    entry.reqs.clear();
-                }
-                entry.last_ms = now_ms;
-                if entry.reqs.len() < 2 || entry.reqs.contains(&f.req) {
-                    entry.reqs.insert(f.req.clone());
-                }
-                counts.push(FrontierCount {
-                    key: f.key.clone(),
-                    count: entry.reqs.len() as u32,
-                });
-            }
-            st.seq != seq_before
+            (st.seq != seq_before, st.present_count, st.seq)
         };
         // Only wake snapshot builders when a delta was actually appended.
         if seq_changed {
+            self.mark_dirty(ns, now_ms);
             self.snapshot_notify.notify_waiters();
         }
+        self.update_ns_stats(
+            ns,
+            present,
+            seq,
+            self.persisted_snapshot_seq(ns).unwrap_or(0),
+            self.persisted_state_seq(ns).unwrap_or(0),
+        );
         if verify && !to_verify.is_empty() {
             let mut q = self.pending_verify.lock().unwrap();
             for (key, corrupt, reason) in to_verify {
@@ -2015,56 +2473,87 @@ impl KvcatState {
                 });
             }
         }
-        if !req.instance.is_empty() {
-            if let Some(inst) = self.instances.write().unwrap().get_mut(&req.instance) {
-                inst.applied_seq = req.applied_seq;
-            }
-        }
         ReportResponse {
             frontier_counts: counts,
         }
     }
 
     pub fn frontier_count(&self, ns: &str, key: &str) -> u32 {
-        let map = self.namespaces.read().unwrap();
-        map.get(ns)
-            .and_then(|st| st.frontier.get(key))
-            .map(|f| f.reqs.len() as u32)
-            .unwrap_or(0)
+        self.frontier.lock().unwrap().count_ignoring_ttl(ns, key)
+    }
+
+    pub fn authority(&self) -> Authority {
+        Authority {
+            bucket: self.cfg.s3_bucket.clone(),
+            temp_bucket: self.cfg.temp_bucket.clone().unwrap_or_default(),
+            meta_bucket: self.cfg.kvcat_meta_bucket.clone(),
+            temp_ttl_s: self.cfg.temp_ttl_s,
+            grace_s: self.cfg.grace_s,
+            temp_grace_s: self.cfg.temp_grace_s,
+            row_bytes: 0,
+            state_format: "v1".to_string(),
+        }
     }
 
     pub fn register(&self, ns: &str, _instance: &str, descriptor: &Descriptor) -> RegisterResponse {
-        self.ensure_ns(ns);
+        let auth = self.authority();
+        let caps = vec![
+            "read_offer".to_string(),
+            "permits".to_string(),
+            "timeline".to_string(),
+            "long_poll".to_string(),
+        ];
+        let reject = |f: &str| {
+            let reason = match f {
+                "bucket" => "bucket",
+                "ns_id" => "ns_id",
+                _ => "descriptor",
+            };
+            self.metrics.register_rejected(reason);
+            eprintln!(
+                "register_rejected ns={ns} fields=[{f}] want_bucket={} got_bucket={:?}",
+                self.cfg.s3_bucket, descriptor.bucket
+            );
+            RegisterResponse {
+                status: "mismatch".into(),
+                fields: vec![f.into()],
+                caps: caps.clone(),
+                authority: Some(auth.clone()),
+                timeline: 0,
+                fork_seq: 0,
+                none_hash_fp: None,
+            }
+        };
+        if descriptor.ns_id != ns {
+            return reject("ns_id");
+        }
+        // Validate bucket before creating the namespace so a rejected
+        // registration leaves no directory entry (AV-01).
+        let declared = if !descriptor.bucket.is_empty() {
+            descriptor.bucket.as_str()
+        } else {
+            descriptor
+                .fields
+                .get("bucket")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+        };
+        if !declared.is_empty() && declared != self.cfg.s3_bucket {
+            eprintln!(
+                "kvs3-kvcat warning: register_rejected ns={ns} fields=[bucket] want_bucket={} got_bucket={declared}",
+                self.cfg.s3_bucket
+            );
+            return reject("bucket");
+        }
+        self.ensure_ns_rotated(ns, real_now_ms());
         let mut map = self.namespaces.write().unwrap();
         let st = map.get_mut(ns).unwrap();
-        if descriptor.ns_id != ns {
-            return RegisterResponse {
-                status: "mismatch".into(),
-                fields: vec!["ns_id".into()],
-            };
-        }
-        if let Some(bucket) = descriptor
-            .fields
-            .get("bucket")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-        {
-            if bucket != self.cfg.s3_bucket {
-                return RegisterResponse {
-                    status: "mismatch".into(),
-                    fields: vec!["bucket".into()],
-                };
-            }
-        }
         let mut descriptor_dirty = false;
-        let resp = match &mut st.descriptor {
+        let (status, fields): (&str, Vec<String>) = match &mut st.descriptor {
             None => {
                 st.descriptor = Some(descriptor.clone());
                 descriptor_dirty = true;
-                RegisterResponse {
-                    status: "ok".into(),
-                    fields: vec![],
-                }
+                ("ok", Vec::new())
             }
             Some(existing) => {
                 let diff = existing.diff_fields(descriptor);
@@ -2074,30 +2563,41 @@ impl KvcatState {
                             "kvs3-kvcat warning: none_hash_fp mismatch for ns {ns} (instance {_instance}); rejecting registration and marking unexpected miss_only"
                         );
                     }
-                    return RegisterResponse {
-                        status: "mismatch".into(),
-                        fields: diff,
-                    };
-                }
-                if let Some(new_map) = descriptor.fields.as_object() {
-                    if let Some(v) = new_map.get("none_hash_fp") {
-                        if let Some(s) = v.as_str() {
-                            if !s.is_empty() && existing.fill_none_hash(s) {
-                                descriptor_dirty = true;
+                    self.metrics.register_rejected("descriptor");
+                    ("mismatch", diff)
+                } else {
+                    if let Some(new_map) = descriptor.fields.as_object() {
+                        if let Some(v) = new_map.get("none_hash_fp") {
+                            if let Some(s) = v.as_str() {
+                                if !s.is_empty() && existing.fill_none_hash(s) {
+                                    descriptor_dirty = true;
+                                }
                             }
                         }
                     }
-                }
-                RegisterResponse {
-                    status: "ok".into(),
-                    fields: vec![],
+                    ("ok", Vec::new())
                 }
             }
         };
         if descriptor_dirty {
             st.meta_dirty_gen = st.meta_dirty_gen.saturating_add(1);
         }
-        resp
+        let none_hash_fp = st
+            .descriptor
+            .as_ref()
+            .and_then(|d| d.fields.get("none_hash_fp"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        RegisterResponse {
+            status: status.into(),
+            fields,
+            caps,
+            authority: Some(auth),
+            timeline: 0,
+            fork_seq: 0,
+            none_hash_fp,
+        }
     }
 
     pub fn heartbeat(&self, id: &str, req: &HeartbeatRequest, now_ms: u64) -> HeartbeatResponse {
@@ -2305,6 +2805,9 @@ impl KvcatState {
             .await
             .map_err(|e| e.to_string())?;
         let (resp, used_legacy) = if resp.status == 404 {
+            if !self.cfg.parsed_features.legacy_epoch_import {
+                return Ok((None, None, false));
+            }
             let legacy = self
                 .s3_timeout(store.get(&self.cfg.kvcat_meta_bucket, "_epoch.json"))
                 .await
@@ -2313,6 +2816,9 @@ impl KvcatState {
                 (legacy, true)
             } else if legacy.status == 404 {
                 (legacy, false)
+            } else if legacy.status == 403 {
+                eprintln!("epoch_legacy_denied: legacy _epoch.json returned 403; treating epoch as absent");
+                return Ok((None, None, false));
             } else {
                 return Err(format!("epoch load status {}", legacy.status));
             }
@@ -2385,6 +2891,38 @@ impl KvcatState {
             return Err(format!("epoch persist status {}", put.status));
         }
         Err("epoch persist conditional conflict".into())
+    }
+
+    /// Adopt an existing partition epoch file without creating one. Returns
+    /// None when the file does not exist (caller decides first-create rules).
+    pub async fn try_load_epoch_if_present(&self) -> Result<Option<u64>, String> {
+        let Some(store) = self.store.clone() else {
+            return Ok(Some(self.epoch.load(Ordering::SeqCst)));
+        };
+        for _ in 0..3 {
+            let (file, _, used_legacy) = self.read_epoch_doc().await?;
+            let Some((file_epoch, etag)) = file else {
+                return Ok(None);
+            };
+            let descriptor_max = self.descriptor_max_epoch();
+            let current = self.epoch.load(Ordering::SeqCst);
+            let epoch = file_epoch.max(descriptor_max).max(current);
+            self.epoch.store(epoch, Ordering::SeqCst);
+            if used_legacy || file_epoch < epoch {
+                let if_match = if used_legacy { None } else { etag.clone() };
+                let put = self
+                    .conditional_put_epoch(&store, epoch, if_match.as_deref())
+                    .await?;
+                if put.status == 412 {
+                    continue;
+                }
+                if put.status != 200 {
+                    return Err(format!("epoch init put status {}", put.status));
+                }
+            }
+            return Ok(Some(epoch));
+        }
+        Err("epoch load conditional conflict".into())
     }
 
     pub async fn load_epoch(&self) -> Result<u64, String> {
@@ -2461,15 +2999,25 @@ impl KvcatState {
     }
 
     pub fn retire(&self, ns: &str, now_ms: u64) -> u64 {
-        let mut map = self.namespaces.write().unwrap();
-        let Some(st) = map.get_mut(ns) else {
-            return 0;
+        let (n, present, seq) = {
+            let mut map = self.namespaces.write().unwrap();
+            let Some(st) = map.get_mut(ns) else {
+                return 0;
+            };
+            let keys = st.present_keys();
+            let n = st.tombstone_batch(&keys, now_ms).len() as u64;
+            (n, st.present_count, st.seq)
         };
-        let keys = st.present_keys();
-        let n = st.tombstone_batch(&keys, now_ms).len() as u64;
-        drop(map);
         if n > 0 {
+            self.mark_dirty(ns, now_ms);
             self.snapshot_notify.notify_waiters();
+            self.update_ns_stats(
+                ns,
+                present,
+                seq,
+                self.persisted_snapshot_seq(ns).unwrap_or(0),
+                self.persisted_state_seq(ns).unwrap_or(0),
+            );
         }
         n
     }
@@ -2482,12 +3030,13 @@ mod tests {
     use serde_json::json;
 
     fn state() -> KvcatState {
-        let cfg = Config {
+        let mut cfg = Config {
             s3_endpoint: "http://127.0.0.1:9100".into(),
             s3_bucket: "kv".into(),
             kvcat_meta_bucket: "meta".into(),
             ..Default::default()
         };
+        cfg.parsed_features.segment_v1_unsafe = true;
         KvcatState::new(cfg, None)
     }
 
@@ -3170,8 +3719,10 @@ mod tests {
     fn metrics_text_contains_all_names() {
         let s = state();
         let m = s.metrics;
-        m.snapshot_build_seconds.lock().unwrap().push(0.1);
-        m.reconcile_seconds.lock().unwrap().push(0.2);
+        m.snapshot_build_seconds
+            .observe(std::time::Duration::from_millis(100));
+        m.reconcile_seconds
+            .observe(std::time::Duration::from_millis(200));
         let text = m.prometheus();
         for name in [
             "objects",
@@ -3280,7 +3831,10 @@ mod tests {
         let last = store.get_sync("meta", "_epoch/kv.json").unwrap().body;
         let lv: serde_json::Value = serde_json::from_slice(&last).unwrap();
         assert_eq!(lv["epoch"], json!(10));
-        // Old root _epoch.json is read once and migrated to the partition key.
+        // Old root _epoch.json is read once and migrated to the partition key
+        // only when legacy_epoch_import is enabled.
+        let mut legacy_cfg = cfg.clone();
+        legacy_cfg.parsed_features.legacy_epoch_import = true;
         let store2 = Arc::new(MemoryStore::new());
         store2.put_sync(
             "meta",
@@ -3288,7 +3842,7 @@ mod tests {
             serde_json::to_vec(&json!({"epoch":7})).unwrap(),
             Default::default(),
         );
-        let s3 = KvcatState::new(cfg.clone(), Some(store2.clone()));
+        let s3 = KvcatState::new(legacy_cfg.clone(), Some(store2.clone()));
         assert_eq!(s3.load_epoch().await.unwrap(), 7);
         let migrated = store2.get_sync("meta", "_epoch/kv.json").unwrap().body;
         let mv: serde_json::Value = serde_json::from_slice(&migrated).unwrap();
@@ -3301,12 +3855,94 @@ mod tests {
             serde_json::to_vec(&json!({"epoch":8,"bucket":"other"})).unwrap(),
             Default::default(),
         );
-        let s4 = KvcatState::new(cfg, Some(store2));
+        let s4 = KvcatState::new(legacy_cfg, Some(store2));
         assert!(s4
             .load_epoch()
             .await
             .unwrap_err()
             .contains("belongs to bucket"));
+    }
+
+    #[test]
+    fn register_top_level_bucket_and_authority() {
+        let s = state();
+        let mut d = Descriptor::new("n", "i1", "t1", json!({"model_fp":"a"})).unwrap();
+        d.bucket = "other".into();
+        let r = s.register("n", "i1", &d);
+        assert_eq!(r.status, "mismatch");
+        assert_eq!(r.fields, vec!["bucket".to_string()]);
+        assert!(s.namespaces.read().unwrap().get("n").is_none());
+        let auth = r.authority.clone().unwrap();
+        assert_eq!(auth.bucket, "kv");
+        assert_eq!(auth.meta_bucket, "meta");
+        assert_eq!(auth.state_format, "v1");
+        assert!(!r.caps.is_empty());
+        let mut ok = Descriptor::new("n", "i1", "t1", json!({"model_fp":"a"})).unwrap();
+        ok.bucket = "kv".into();
+        let r = s.register("n", "i1", &ok);
+        assert_eq!(r.status, "ok");
+        assert!(r.authority.is_some());
+        assert_eq!(r.timeline, 0);
+        assert_eq!(r.fork_seq, 0);
+        assert!(s.namespaces.read().unwrap().contains_key("n"));
+    }
+
+    #[tokio::test]
+    async fn frontier_only_report_does_not_take_directory_lock() {
+        let s = Arc::new(state());
+        s.ensure_ns("n");
+        let s2 = s.clone();
+        let handle = std::thread::spawn(move || {
+            let _g = s2.namespaces.write().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let t0 = std::time::Instant::now();
+        let resp = s.report(
+            "n",
+            &ReportRequest {
+                frontier: vec![FrontierReport {
+                    key: "fk".into(),
+                    req: "r1".into(),
+                }],
+                ..Default::default()
+            },
+            1000,
+        );
+        assert!(t0.elapsed() < std::time::Duration::from_millis(150));
+        assert_eq!(resp.frontier_counts[0].count, 1);
+        handle.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn readyz_loop_and_persist_stall_reasons() {
+        let s = state();
+        s.ensure_ns("n");
+        s.loops
+            .gc
+            .last_done_ms
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        let body = s.boot.ready_status(&s);
+        assert!(!body.ready);
+        assert!(body.reasons.iter().any(|r| r == "loop_stalled:gc"));
+        s.loops
+            .gc
+            .last_done_ms
+            .store(real_now_ms(), std::sync::atomic::Ordering::Relaxed);
+        let now = real_now_ms();
+        {
+            let mut t = s.persist_track.lock().unwrap();
+            t.insert(
+                "n".into(),
+                PersistTrack {
+                    oldest_dirty_ms: now.saturating_sub(100_000).max(1),
+                    full_elapsed_ms: 0,
+                },
+            );
+        }
+        let body = s.boot.ready_status(&s);
+        assert!(!body.ready);
+        assert!(body.reasons.iter().any(|r| r == "persist_stalled:n"));
     }
 
     #[test]

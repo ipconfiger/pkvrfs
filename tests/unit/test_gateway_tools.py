@@ -112,41 +112,46 @@ def test_choose_instance():
 
 
 def test_fingerprint(tmp_path, capsys):
+    import struct
     model = tmp_path / "model"
     model.mkdir()
-    (model / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"w1": "shard1.safetensors", "w2": "shard1.safetensors", "w3": "shard2.safetensors"}}))
-    (model / "shard1.safetensors").write_bytes(b"12345")
-    (model / "shard2.safetensors").write_bytes(b"123456")
     (model / "config.json").write_text(json.dumps({"rope_theta": 500000, "rope_scaling": {"type": "yarn"}, "kv_cache_dtype": "fp8"}))
+    (model / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"w1": "shard1.safetensors", "w2": "shard1.safetensors"}}))
+    header = b'{"t":{"dtype":"U8","shape":[1],"data_offsets":[0,1]}}'
+    (model / "shard1.safetensors").write_bytes(struct.pack("<Q", len(header)) + header + b"\x01")
     fp1 = fingerprint.compute_fingerprint(str(model), "rev1", "bf16", '{"a":1}', "FLASH_ATTN")
     fp2 = fingerprint.compute_fingerprint(str(model), "rev1", "bf16", {"a": 1}, "FLASH_ATTN")
     assert fp1 == fp2 and len(fp1) == 16
-    assert fingerprint.compute_fingerprint(str(model), "rev2", "bf16", {"a": 1}, "FLASH_ATTN") != fp1
+    # revision is accepted but ignored; content and extras determine the fingerprint.
+    assert fingerprint.compute_fingerprint(str(model), "rev2", "bf16", {"a": 1}, "FLASH_ATTN") == fp1
     assert fingerprint.compute_fingerprint(str(model), "rev1", "fp8", {"a": 1}, "FLASH_ATTN") != fp1
     assert fingerprint.compute_fingerprint(str(model), "rev1", "bf16", {"a": 2}, "FLASH_ATTN") != fp1
     assert fingerprint.compute_fingerprint(str(model), "rev1", "bf16", {"a": 1}, "XFORMERS") != fp1
-    assert fingerprint.compute_fingerprint(str(model), "rev1", "bf16", "not-json", "FLASH_ATTN") != fp1
+    with pytest.raises(fingerprint.FingerprintError):
+        fingerprint.compute_fingerprint(str(model), "rev1", "bf16", "not-json", "FLASH_ATTN")
     fp_full = fingerprint.compute_fingerprint(str(model), "rev1", "bf16", {"a": 1}, "FLASH_ATTN", full_hash=True)
-    assert fp_full != fp1
-    # Missing shard file size 0 branch.
-    (model / "shard2.safetensors").unlink()
-    fp_missing = fingerprint.compute_fingerprint(str(model), "rev1", "bf16", {"a": 1}, "FLASH_ATTN", full_hash=True)
-    assert fp_missing != fp_full
+    assert fp_full == fp1
+    # Missing shard referenced by index is an error.
+    (model / "shard1.safetensors").unlink()
+    with pytest.raises(fingerprint.FingerprintError):
+        fingerprint.compute_fingerprint(str(model), "rev1", "bf16", {"a": 1}, "FLASH_ATTN")
     # No index fallback lists safetensors.
     model2 = tmp_path / "model2"
     model2.mkdir()
-    (model2 / "a.safetensors").write_bytes(b"abc")
-    assert len(fingerprint.compute_fingerprint(str(model2), "r", "q", {}, "b")) == 16
-    # Invalid config JSON falls back to empty dict.
+    header2 = b'{"t":{"dtype":"U8","shape":[1],"data_offsets":[0,1]}}'
+    (model2 / "a.safetensors").write_bytes(struct.pack("<Q", len(header2)) + header2 + b"\x02")
+    assert len(fingerprint.compute_fingerprint(str(model2), extras={"quant": "q"})) == 16
+    # config.json full text participates; invalid JSON is still hashed.
     (model2 / "config.json").write_text("not json")
-    assert len(fingerprint.compute_fingerprint(str(model2), "r", "q", {}, "b")) == 16
-    # Missing model dir returns fingerprint with empty shards.
-    assert len(fingerprint.compute_fingerprint(str(tmp_path / "nope"), "r", "q", {}, "b")) == 16
+    fp_badcfg = fingerprint.compute_fingerprint(str(model2), extras={"quant": "q"})
+    assert len(fp_badcfg) == 16
+    # Missing model dir raises.
+    with pytest.raises(fingerprint.FingerprintError):
+        fingerprint.compute_fingerprint(str(tmp_path / "nope"), extras={"quant": "q"})
     # CLI main.
     assert fingerprint.main(["--model", str(model2), "--revision", "r", "--quant", "q"]) == 0
     out = capsys.readouterr().out.strip()
     assert len(out) == 16
-
 
 def full_kv_config(creds_file):
     return {

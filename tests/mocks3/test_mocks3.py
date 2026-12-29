@@ -1,115 +1,40 @@
 """mocks3 IAM / SigV4 contract tests (TS-3) loaded from deploy/iam/*.json."""
 from __future__ import annotations
 
-import fnmatch
 import hashlib
 import hmac
-import json
-import re
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from pathlib import Path
 
 import pytest
 
 from support.harness import TEST_AK, TEST_SK, MockS3
-
-ROOT = Path(__file__).resolve().parents[2]
-IAM_DIR = ROOT / "deploy" / "iam"
-
-
-def _load_policy(name: str) -> dict:
-    return json.loads((IAM_DIR / name).read_text(encoding="utf-8"))
-
-
-def _as_list(v):
-    return v if isinstance(v, list) else [v]
-
-
-def _match(pattern: str, value: str) -> bool:
-    # ARN/IAM wildcard: * matches any sequence, ? matches one character.
-    regex = "^" + re.escape(pattern).replace(r"\*", ".*").replace(r"\?", ".") + "$"
-    return re.match(regex, value) is not None
-
-
-def _condition_allows(stmt: dict, action: str, context: dict) -> bool:
-    cond = stmt.get("Condition")
-    if not cond:
-        return True
-    for op, clauses in cond.items():
-        for key, expected in clauses.items():
-            actual = context.get(key)
-            if actual is None:
-                return False
-            if op == "StringLike":
-                if not any(fnmatch.fnmatch(str(actual), pat) for pat in _as_list(expected)):
-                    return False
-            elif op == "StringEquals":
-                if str(actual) not in [str(x) for x in _as_list(expected)]:
-                    return False
-            else:
-                return False
-    return True
-
-
-def policy_allows(policy: dict, action: str, resource: str, context: dict | None = None) -> bool:
-    ctx = context or {}
-    allowed = False
-    for stmt in policy.get("Statement", []):
-        effect = stmt.get("Effect")
-        actions = _as_list(stmt.get("Action", []))
-        resources = _as_list(stmt.get("Resource", []))
-        if not any(_match(a, action) for a in actions):
-            continue
-        if not any(_match(r, resource) for r in resources):
-            continue
-        if not _condition_allows(stmt, action, ctx):
-            continue
-        if effect == "Deny":
-            return False
-        if effect == "Allow":
-            allowed = True
-    return allowed
-
-
-def _arn(bucket: str, key: str | None = None) -> str:
-    return f"arn:aws:s3:::{bucket}" if key is None else f"arn:aws:s3:::{bucket}/{key}"
-
-
-def _has_list_bucket_prefix_condition(policy: dict) -> bool:
-    for stmt in policy.get("Statement", []):
-        actions = _as_list(stmt.get("Action", []))
-        if not any(_match(a, "s3:ListBucket") for a in actions):
-            continue
-        cond = stmt.get("Condition") or {}
-        for clauses in cond.values():
-            if any(k.lower() == "s3:prefix" for k in clauses):
-                return True
-    return False
+from support.iam_eval import arn, has_list_bucket_prefix_condition, load_policy, policy_allows
 
 
 def test_iam_policies_least_privilege_matrix():
-    inst = _load_policy("instance-policy.json")
-    kvcat = _load_policy("kvcat-policy.json")
+    inst = load_policy("instance-policy.json")
+    kvcat = load_policy("kvcat-policy.json")
     assert inst["Version"] == "2012-10-17" and kvcat["Version"] == "2012-10-17"
     # R2-12: ListBucket must not carry an s3:prefix condition (missing -> 404).
-    assert not _has_list_bucket_prefix_condition(inst)
-    assert not _has_list_bucket_prefix_condition(kvcat)
+    assert not has_list_bucket_prefix_condition(inst)
+    assert not has_list_bucket_prefix_condition(kvcat)
 
-    # Instance account: read/write its kv data + namespace descriptor, read only meta.
-    assert policy_allows(inst, "s3:GetObject", _arn("kv-tier1", "kv/ns/aa/bb/ab-g0.kv"))
-    assert policy_allows(inst, "s3:PutObject", _arn("kv-tier1", "kv/ns/aa/bb/ab-g0.kv"))
-    assert policy_allows(inst, "s3:GetObject", _arn("kv-tier1", "_ns/ns.json"))
-    assert policy_allows(inst, "s3:PutObject", _arn("kv-tier1", "_ns/ns.json"))
-    assert not policy_allows(inst, "s3:DeleteObject", _arn("kv-tier1", "kv/x"))
-    assert not policy_allows(inst, "s3:PutObject", _arn("kvcat-meta", "_epoch/kv-tier1.json"))
-    assert policy_allows(inst, "s3:ListBucket", _arn("kv-tier1"))
+    # Instance account: read/write its kv data + namespace descriptor, read only meta snapshots.
+    assert policy_allows(inst, "s3:GetObject", arn("kv-tier1", "kv/ns/aa/bb/ab-g0.kv"))
+    assert policy_allows(inst, "s3:PutObject", arn("kv-tier1", "kv/ns/aa/bb/ab-g0.kv"))
+    assert policy_allows(inst, "s3:GetObject", arn("kv-tier1", "_ns/ns.json"))
+    assert policy_allows(inst, "s3:PutObject", arn("kv-tier1", "_ns/ns.json"))
+    assert not policy_allows(inst, "s3:DeleteObject", arn("kv-tier1", "kv/x"))
+    assert not policy_allows(inst, "s3:PutObject", arn("kvcat-meta", "_epoch/kv-tier1.json"))
+    assert not policy_allows(inst, "s3:GetObject", arn("kvcat-meta", "_epoch/kv-tier1.json"))
+    assert policy_allows(inst, "s3:ListBucket", arn("kv-tier1"))
     # Missing object semantics: with ListBucket granted -> 404, without -> 403.
     def missing_status(policy):
-        can_list = policy_allows(policy, "s3:ListBucket", _arn("kv-tier1"))
-        can_get = policy_allows(policy, "s3:GetObject", _arn("kv-tier1", "kv/missing"))
+        can_list = policy_allows(policy, "s3:ListBucket", arn("kv-tier1"))
+        can_get = policy_allows(policy, "s3:GetObject", arn("kv-tier1", "kv/missing"))
         if not can_get:
             return 403
         return 404 if can_list else 403
@@ -117,21 +42,27 @@ def test_iam_policies_least_privilege_matrix():
     assert missing_status(kvcat) == 404
     # Simulated policy without ListBucket yields 403 on missing object.
     no_list = {"Statement": [s for s in inst["Statement"]
-                             if "s3:ListBucket" not in _as_list(s.get("Action", []))]}
+                             if not any("ListBucket" in a for a in (
+                                 s.get("Action") if isinstance(s.get("Action"), list) else [s.get("Action", "")]))]}
     assert missing_status(no_list) == 403
 
-    # kvcat account: read/write/delete data objects, read/write epoch + meta state.
-    assert policy_allows(kvcat, "s3:GetObject", _arn("kv-tier1", "kv/x"))
-    assert policy_allows(kvcat, "s3:PutObject", _arn("kv-tier1", "kv/x"))
-    assert policy_allows(kvcat, "s3:DeleteObject", _arn("kv-tier1", "kv/x"))
-    assert policy_allows(kvcat, "s3:ListBucket", _arn("kv-tier1"))
-    assert policy_allows(kvcat, "s3:ListBucket", _arn("kvcat-meta"))
-    assert policy_allows(kvcat, "s3:GetObject", _arn("kvcat-meta", "_epoch/kv-tier1.json"))
-    assert policy_allows(kvcat, "s3:PutObject", _arn("kvcat-meta", "_epoch/kv-tier1.json"))
-    assert policy_allows(kvcat, "s3:GetObject", _arn("kvcat-meta", "kv-tier1/ns-1/state-latest.zst"))
-    assert policy_allows(kvcat, "s3:PutObject", _arn("kvcat-meta", "kv-tier1/ns-1/state-latest.zst"))
+    # kvcat account: read/delete data rows, read namespace descriptors, read/write epoch + meta state.
+    assert policy_allows(kvcat, "s3:GetObject", arn("kv-tier1", "kv/ns/aa/bb/ab-g0.kv"))
+    assert not policy_allows(kvcat, "s3:PutObject", arn("kv-tier1", "kv/ns/aa/bb/ab-g0.kv"))
+    assert policy_allows(kvcat, "s3:DeleteObject", arn("kv-tier1", "kv/ns/aa/bb/ab-g0.kv"))
+    assert policy_allows(kvcat, "s3:GetObject", arn("kv-tier1", "_ns/ns.json"))
+    assert not policy_allows(kvcat, "s3:PutObject", arn("kv-tier1", "_ns/ns.json"))
+    assert policy_allows(kvcat, "s3:ListBucket", arn("kv-tier1"))
+    assert policy_allows(kvcat, "s3:ListBucket", arn("kvcat-meta"))
+    assert policy_allows(kvcat, "s3:GetObject", arn("kvcat-meta", "_epoch/kv-tier1.json"))
+    assert policy_allows(kvcat, "s3:PutObject", arn("kvcat-meta", "_epoch/kv-tier1.json"))
+    assert policy_allows(kvcat, "s3:GetObject", arn("kvcat-meta", "kvcat-meta/kv-tier1/ns-1/state-latest.zst"))
+    assert policy_allows(kvcat, "s3:PutObject", arn("kvcat-meta", "kvcat-meta/kv-tier1/ns-1/state-latest.zst"))
+    assert policy_allows(kvcat, "s3:DeleteObject", arn("kvcat-meta", "kvcat-meta/kv-tier1/ns-1/state-latest.zst"))
+    # LEASE/RULES remain immutable to delete via explicit Deny.
+    assert not policy_allows(kvcat, "s3:DeleteObject", arn("kvcat-meta", "kvcat-meta/kv-tier1/LEASE"))
     # Instance account must not be able to mutate shared meta state.
-    assert not policy_allows(inst, "s3:DeleteObject", _arn("kvcat-meta", "kv-tier1/ns-1/state-latest.zst"))
+    assert not policy_allows(inst, "s3:DeleteObject", arn("kvcat-meta", "kvcat-meta/kv-tier1/ns-1/state-latest.zst"))
 
 
 def _uri_encode(s: str, slash: bool = True) -> str:

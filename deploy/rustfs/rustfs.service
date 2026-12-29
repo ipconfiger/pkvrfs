@@ -5,6 +5,9 @@ Wants=network-online.target
 
 [Service]
 EnvironmentFile=/etc/default/rustfs
+LoadCredential=rustfs-access-key:/etc/rustfs/credentials/access-key
+LoadCredential=rustfs-secret-key:/etc/rustfs/credentials/secret-key
+ExecStartPre=+/usr/local/lib/kvs3/check-credentials.sh files /etc/rustfs/credentials/access-key /etc/rustfs/credentials/secret-key
 ExecStart=/usr/local/bin/rustfs server
 LimitNOFILE=1048576
 Restart=on-failure

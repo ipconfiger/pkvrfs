@@ -1,3 +1,4 @@
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -16,6 +17,13 @@ pub enum KeyError {
     NamingRule(String),
     #[error("output buffer too small: need {0} bytes")]
     BufferTooSmall(usize),
+}
+
+/// First 16 hex chars of SHA-256(instance_id): the short instance id used in
+/// probe keys, segment keys, and trace headers (§3.5).
+pub fn inst16(instance_id: &str) -> String {
+    let d = Sha256::digest(instance_id.as_bytes());
+    hex::encode(&d[..8])
 }
 
 /// OffloadKey is a block hash followed by a big-endian u32 group index.
@@ -255,6 +263,86 @@ pub fn parse_object_key(object: &str) -> Result<(String, Vec<u8>, u32), KeyError
         return Err(KeyError::InvalidObjectKey(object.to_string()));
     }
     Ok((ns_id, ok.block_hash, ok.group_idx))
+}
+
+/// A key approved for physical deletion. Fields are private and the only
+/// constructors are the functions below, so kvcat can never delete a key that
+/// does not match the canonical layout (§3.1, CP-01).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeletableKey(String);
+
+impl DeletableKey {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for DeletableKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Only canonical row keys of the given namespace: kv/{ns}/{h0h1}/{h2h3}/{hash}-g{group}.kv
+pub fn deletable_row_key(ns: &str, object: &str) -> Result<DeletableKey, KeyError> {
+    if ns.is_empty() || ns.starts_with('_') {
+        return Err(KeyError::InvalidObjectKey(object.to_string()));
+    }
+    let (got, hash, group) = parse_object_key(object)?;
+    if got != ns || hash.len() != 32 {
+        return Err(KeyError::InvalidObjectKey(object.to_string()));
+    }
+    let canon = object_key(ns, &hash, group)?;
+    if canon != object {
+        return Err(KeyError::InvalidObjectKey(object.to_string()));
+    }
+    Ok(DeletableKey(canon))
+}
+
+/// Metadata keys kvcat owns: state/snapshot/WAL objects under the namespace
+/// (plus v2/* and v1-frozen/{ns}/* for later formats).
+pub fn deletable_meta_key(bucket: &str, ns: &str, key: &str) -> Result<DeletableKey, KeyError> {
+    if bucket.is_empty() || ns.is_empty() || ns.contains('/') || ns.starts_with('_') {
+        return Err(KeyError::InvalidObjectKey(key.to_string()));
+    }
+    let ns_prefix = format!("kvcat-meta/{bucket}/{ns}/");
+    let ok = if let Some(rest) = key.strip_prefix(&ns_prefix) {
+        rest == "snap-latest"
+            || rest == "state-latest.zst"
+            || rest == "wal-latest.zst"
+            || (rest.starts_with("wal/")
+                && rest.len() > 4
+                && !rest[4..].contains('/')
+                && rest.ends_with(".zst"))
+            || (rest.starts_with("v2/") && rest.len() > 3 && !rest.contains(".."))
+    } else {
+        let frozen = format!("kvcat-meta/{bucket}/v1-frozen/{ns}/");
+        key.strip_prefix(&frozen)
+            .map(|rest| !rest.is_empty() && !rest.contains(".."))
+            .unwrap_or(false)
+    };
+    if !ok || key.contains("..") || key.contains("//") {
+        return Err(KeyError::InvalidObjectKey(key.to_string()));
+    }
+    Ok(DeletableKey(key.to_string()))
+}
+
+/// Canonical packed segment object of the given namespace. Only valid when
+/// the legacy segment path is explicitly enabled (segment_v1_unsafe).
+pub fn deletable_seg_key(ns: &str, key: &str) -> Result<DeletableKey, KeyError> {
+    if ns.is_empty() || ns.starts_with('_') {
+        return Err(KeyError::InvalidObjectKey(key.to_string()));
+    }
+    let p = parse_segment_object_key(key)?;
+    if p.ns != ns {
+        return Err(KeyError::InvalidObjectKey(key.to_string()));
+    }
+    Ok(DeletableKey(key.to_string()))
+}
+
+/// Self-check probe object: kvcat-meta/{bucket}/_probe/{nonce:016x}.
+pub fn deletable_probe_key(bucket: &str, nonce: u64) -> DeletableKey {
+    DeletableKey(format!("kvcat-meta/{bucket}/_probe/{nonce:016x}"))
 }
 
 /// Prefix for all packed segment objects of a namespace.

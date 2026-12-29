@@ -1,6 +1,9 @@
 ARG BASE_IMAGE=vllm/vllm-openai:v0.35.0@sha256:626d4b152473e627bf5e90e91e4e37a654e9e3701c27926e89acec55a6cc3c56
 ARG RUST_VERSION=1.98.0
-ARG KVS3_VERSION=0.1.0
+ARG KVS3_VERSION
+ARG KVS3_BUILD_ID
+ARG KVS3_SOURCE=https://github.com/ipconfiger/pkvrfs
+ARG VLLM_COMMIT=unknown
 ARG APT_MIRROR=
 ARG RUSTUP_DIST_SERVER=https://static.rust-lang.org
 ARG RUSTUP_UPDATE_ROOT=https://static.rust-lang.org/rustup
@@ -10,6 +13,9 @@ FROM ${BASE_IMAGE} AS builder
 ARG BASE_IMAGE
 ARG RUST_VERSION
 ARG KVS3_VERSION
+ARG KVS3_BUILD_ID
+ARG KVS3_SOURCE
+ARG VLLM_COMMIT
 ARG PIP_INDEX_URL=https://pypi.org/simple
 ARG APT_MIRROR
 ARG RUSTUP_DIST_SERVER
@@ -46,11 +52,17 @@ WORKDIR /src
 COPY scripts/ /tmp/scripts/
 COPY src/ ./
 RUN set -eux; \
+    [ -n "${KVS3_BUILD_ID}" ] || { echo "KVS3_BUILD_ID is required" >&2; exit 1; }; \
+    export KVS3_BUILD_ID; \
+    if [ -z "${KVS3_VERSION}" ]; then \
+      KVS3_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"; \
+    fi; \
+    [ -n "${KVS3_VERSION}" ] || { echo "KVS3_VERSION is required" >&2; exit 1; }; \
     if [ -n "${CARGO_REGISTRIES_CRATES_IO_INDEX}" ]; then export CARGO_REGISTRIES_CRATES_IO_INDEX; fi; \
     cargo build --release --locked -p kvs3-kvcat -p kvs3-mocks3; \
     mkdir -p /out/wheels; \
     /opt/build-venv/bin/maturin build --release --manifest-path crates/kvs3-engine/Cargo.toml --out /out/wheels; \
-    python3 /tmp/scripts/verify_wheel.py /out/wheels/kvs3-*.whl "${KVS3_VERSION}"; \
+    python3 /tmp/scripts/verify_wheel.py /out/wheels/kvs3-*.whl --version "${KVS3_VERSION}" --build-id "${KVS3_BUILD_ID}"; \
     install -m 0755 target/release/kvcat /out/kvcat; \
     install -m 0755 target/release/mocks3 /out/mocks3; \
     sha256sum /out/wheels/kvs3-*.whl /out/kvcat /out/mocks3 > /out/SHA256SUMS
@@ -67,6 +79,9 @@ FROM ${BASE_IMAGE} AS runtime
 ARG BASE_IMAGE
 ARG TARGETARCH=amd64
 ARG KVS3_VERSION
+ARG KVS3_BUILD_ID
+ARG KVS3_SOURCE
+ARG VLLM_COMMIT
 ARG WHEEL_SHA256=unknown
 ARG KVCAT_SHA256=unknown
 ARG MOCKS3_SHA256=unknown
@@ -81,6 +96,9 @@ COPY rootfs/opt/kvs3/README.md /opt/kvs3/README.md
 COPY rootfs/opt/kvs3/fixtures/ /opt/kvs3/fixtures/
 LABEL org.opencontainers.image.title="kvs3-vllm" \
       org.opencontainers.image.version="${KVS3_VERSION}" \
+      org.opencontainers.image.revision="${KVS3_BUILD_ID}" \
+      org.opencontainers.image.source="${KVS3_SOURCE}" \
+      ai.vllm.build.commit="${VLLM_COMMIT}" \
       com.kvs3.vllm.version="0.35.0" \
       com.kvs3.kvs3.version="${KVS3_VERSION}" \
       com.kvs3.base.image="${BASE_IMAGE}" \
@@ -89,6 +107,7 @@ LABEL org.opencontainers.image.title="kvs3-vllm" \
       com.kvs3.mocks3.sha256="${MOCKS3_SHA256}"
 RUN set -eux; \
     [ "${TARGETARCH}" = "amd64" ] || { echo "kvs3 image supports linux/amd64 only (got ${TARGETARCH})" >&2; exit 1; }; \
+    [ -n "${KVS3_BUILD_ID}" ] || { echo "KVS3_BUILD_ID is required" >&2; exit 1; }; \
     mkdir -p /opt/kvs3/bin /opt/kvs3/site /opt/kvs3/wheel /opt/kvs3/provenance /opt/kvs3/templates /etc/kvs3 /models /var/log/kvs3 /run/kvs3; \
     install -m 0755 /tmp/kvs3-artifacts/kvcat /opt/kvs3/bin/kvcat; \
     install -m 0755 /tmp/kvs3-artifacts/mocks3 /opt/kvs3/bin/mocks3; \
@@ -96,6 +115,9 @@ RUN set -eux; \
     if [ -d /tmp/kvs3-artifacts/provenance ]; then cp -a /tmp/kvs3-artifacts/provenance/. /opt/kvs3/provenance/; fi; \
     python3 -c 'import glob,zipfile; zipfile.ZipFile(glob.glob("/opt/kvs3/wheel/kvs3-*.whl")[0]).extractall("/opt/kvs3/site")'; \
     chmod 0755 /usr/local/bin/kvs3 /usr/local/bin/kvs3-entrypoint /opt/kvs3/bin/kvs3-serve /opt/kvs3/bin/kvcat /opt/kvs3/bin/mocks3; \
+    test "$(/opt/kvs3/bin/kvcat --build-id)" = "${KVS3_BUILD_ID}" || { echo "kvcat build id mismatch" >&2; exit 1; }; \
+    test "$(/opt/kvs3/bin/mocks3 --build-id)" = "${KVS3_BUILD_ID}" || { echo "mocks3 build id mismatch" >&2; exit 1; }; \
+    test "$(PYTHONPATH=/opt/kvs3/site python3 -c 'import kvs3._native as n; print(n.__build_id__())')" = "${KVS3_BUILD_ID}" || { echo "wheel build id mismatch" >&2; exit 1; }; \
     rm -rf /tmp/kvs3-artifacts /root/.cache/pip; \
     python3 --version; \
     PYTHONPATH=/opt/kvs3/site python3 -c 'import kvs3, kvs3._native, kvs3.tools.configure, kvs3.tools.lint, kvs3.tools.fingerprint; print("kvs3", kvs3.__version__)'; \

@@ -121,7 +121,8 @@ class ReadPolicy:
         p = _p99([s[1] for s in self._samples])
         self._samples.clear()
         if p > 1.1:
-            self.gamma = max(0.8, self.gamma * 0.9)
+            floor = min(0.8, float(self.cfg.read_policy.gamma))
+            self.gamma = max(floor, self.gamma * 0.9)
         elif p <= 1.0:
             configured = float(self.cfg.read_policy.gamma)
             self.gamma = min(configured, self.gamma * 1.05)

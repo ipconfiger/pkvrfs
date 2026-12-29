@@ -2,10 +2,14 @@ use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use kvs3_common::key::{key_id, parse_object_key, parse_segment_object_key, seg_prefix};
+use kvs3_common::key::{
+    deletable_row_key, deletable_seg_key, key_id, parse_object_key, parse_segment_object_key,
+    seg_prefix, DeletableKey,
+};
 use kvs3_common::proto::ObjMeta;
 use kvs3_common::s3::GetObject;
 
+use crate::deleter::{delete_checked, KeyOutcome};
 use crate::state::{KvcatState, ObjState};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -85,6 +89,13 @@ pub async fn reconcile_ns(
     use futures::StreamExt;
     const HEAD_CONCURRENCY: usize = 8;
     let t0 = Instant::now();
+    let was_truncated = state
+        .namespaces
+        .read()
+        .unwrap()
+        .get(ns)
+        .map(|s| s.truncated.is_some())
+        .unwrap_or(false);
     let store = state
         .store
         .clone()
@@ -92,7 +103,7 @@ pub async fn reconcile_ns(
     let main_bucket = state.cfg.s3_bucket.clone();
     let prefix = format!("kv/{ns}/");
     let mut report = ReconcileReport::default();
-    let mut invalid_keys: Vec<(String, String)> = Vec::new();
+    let mut invalid_keys: Vec<(String, DeletableKey)> = Vec::new();
     // Reconcile both the main bucket and (when configured and distinct) the
     // temp bucket. Temp-bucket objects are only adopted into state; orphan
     // isolation/deletion remains main-bucket only.
@@ -122,6 +133,18 @@ pub async fn reconcile_ns(
                 let mut unknown = Vec::new();
                 for entry in &res.keys {
                     let obj_key = &entry.key;
+                    let Ok((got_ns, _, _)) = parse_object_key(obj_key) else {
+                        report.isolated += 1;
+                        continue;
+                    };
+                    if got_ns != ns || got_ns.starts_with('_') {
+                        report.isolated += 1;
+                        continue;
+                    }
+                    if deletable_row_key(ns, obj_key).is_err() {
+                        report.isolated += 1;
+                        continue;
+                    }
                     let k_id = key_id_from_object_key(obj_key).unwrap_or_else(|| obj_key.clone());
                     let already_known = st
                         .and_then(|st| st.objs.get(&k_id))
@@ -169,16 +192,24 @@ pub async fn reconcile_ns(
                         HeadOutcome::Error(e) => return Err(e),
                         HeadOutcome::Missing => {
                             if !is_temp_bucket {
-                                invalid_keys.push((k_id, obj_key));
+                                if was_truncated {
+                                    report.isolated += 1;
+                                } else if let Ok(dk) = deletable_row_key(ns, &obj_key) {
+                                    invalid_keys.push((k_id, dk));
+                                } else {
+                                    report.isolated += 1;
+                                }
                             }
                         }
                         HeadOutcome::Transient => report.isolated += 1,
                         HeadOutcome::Invalid => {
-                            if is_temp_bucket {
+                            if is_temp_bucket || was_truncated {
                                 report.isolated += 1;
-                            } else {
+                            } else if let Ok(dk) = deletable_row_key(ns, &obj_key) {
                                 orphan_keys.push(k_id.clone());
-                                invalid_keys.push((k_id, obj_key));
+                                invalid_keys.push((k_id, dk));
+                            } else {
+                                report.isolated += 1;
                             }
                         }
                         HeadOutcome::Adopt(meta) => adopt_candidates.push(meta),
@@ -214,61 +245,63 @@ pub async fn reconcile_ns(
         }
     }
 
-    for chunk in invalid_keys.chunks(1000) {
-        let obj_keys: Vec<String> = chunk.iter().map(|(_, ok)| ok.clone()).collect();
-        match state
-            .s3_timeout(store.delete_objects(&main_bucket, &obj_keys))
-            .await
+    if was_truncated {
+        report.isolated += invalid_keys.len() as u64;
+    }
+    for chunk in if was_truncated {
+        &[][..]
+    } else {
+        invalid_keys.as_slice()
+    }
+    .chunks(1000)
+    {
+        let keys: Vec<DeletableKey> = chunk.iter().map(|(_, k)| k.clone()).collect();
+        let outcomes = delete_checked(state, &main_bucket, &keys).await;
+        let mut removed = 0u64;
         {
-            Ok(r) if r.status == 200 => {
-                let deleted: std::collections::HashSet<&str> =
-                    r.deleted.iter().map(|s| s.as_str()).collect();
-                let no_such: std::collections::HashSet<&str> = r
-                    .errors
-                    .iter()
-                    .filter(|e| {
-                        e.code.eq_ignore_ascii_case("NoSuchKey")
-                            || e.code.eq_ignore_ascii_case("NoSuchVersion")
-                    })
-                    .map(|e| e.key.as_str())
-                    .collect();
-                let mut removed = 0u64;
-                let mut map = state.namespaces.write().unwrap();
-                if let Some(st) = map.get_mut(ns) {
-                    for ((k, ok), _) in chunk.iter().zip(obj_keys.iter()) {
-                        if (deleted.contains(ok.as_str()) || no_such.contains(ok.as_str()))
-                            && st
-                                .objs
-                                .get(k)
-                                .map(|o| matches!(o.state, ObjState::Tomb { .. }))
-                                .unwrap_or(false)
-                            && st.purge(k)
-                        {
-                            removed += 1;
-                        }
+            let mut map = state.namespaces.write().unwrap();
+            if let Some(st) = map.get_mut(ns) {
+                for ((k, _), outcome) in chunk.iter().zip(outcomes.iter()) {
+                    if matches!(outcome, KeyOutcome::Deleted | KeyOutcome::Missing)
+                        && st
+                            .objs
+                            .get(k)
+                            .map(|o| matches!(o.state, ObjState::Tomb { .. }))
+                            .unwrap_or(false)
+                        && st.purge(k)
+                    {
+                        removed += 1;
                     }
                 }
-                report.isolated += chunk.len() as u64;
-                report.deleted += removed;
-                state
-                    .metrics
-                    .delete_objects_total
-                    .fetch_add(removed, Ordering::Relaxed);
-                state.metrics.orphans.fetch_add(removed, Ordering::Relaxed);
             }
-            _ => {}
         }
+        report.isolated += chunk.len() as u64;
+        report.deleted += removed;
+        state
+            .metrics
+            .delete_objects_total
+            .fetch_add(removed, Ordering::Relaxed);
+        state.metrics.orphans.fetch_add(removed, Ordering::Relaxed);
     }
-    sweep_segments(state, ns, now_ms, &mut report).await?;
+    if state.cfg.parsed_features.segment_v1_unsafe && !was_truncated {
+        sweep_segments(state, ns, now_ms, &mut report).await?;
+    }
     {
         let map = state.namespaces.read().unwrap();
         let p: u64 = map.values().map(|s| s.present_count()).sum();
         state.metrics.objects.store(p, Ordering::Relaxed);
     }
-    {
-        let mut v = state.metrics.reconcile_seconds.lock().unwrap();
-        crate::state::Metrics::record_window(&mut v, t0.elapsed().as_secs_f64());
+    if was_truncated {
+        // One successful reconcile round adopts the namespace and clears the
+        // truncated marker so normal deletion may resume.
+        let mut map = state.namespaces.write().unwrap();
+        if let Some(st) = map.get_mut(ns) {
+            st.truncated = None;
+        }
+        drop(map);
+        state.mark_dirty(ns, now_ms);
     }
+    state.metrics.reconcile_seconds.observe(t0.elapsed());
     Ok(report)
 }
 
@@ -359,37 +392,31 @@ async fn sweep_segments(
             if keys.is_empty() {
                 continue;
             }
-            match state.s3_timeout(store.delete_objects(&bucket, &keys)).await {
-                Ok(r) if r.status == 200 => {
-                    let deleted: std::collections::HashSet<&str> =
-                        r.deleted.iter().map(|s| s.as_str()).collect();
-                    let no_such: std::collections::HashSet<&str> = r
-                        .errors
-                        .iter()
-                        .filter(|e| {
-                            e.code.eq_ignore_ascii_case("NoSuchKey")
-                                || e.code.eq_ignore_ascii_case("NoSuchVersion")
-                        })
-                        .map(|e| e.key.as_str())
-                        .collect();
-                    let n = keys
-                        .iter()
-                        .filter(|k| deleted.contains(k.as_str()) || no_such.contains(k.as_str()))
-                        .count() as u64;
-                    report.seg_deleted += n;
-                    state
-                        .metrics
-                        .delete_objects_total
-                        .fetch_add(n, Ordering::Relaxed);
+            let mut delegatable = Vec::new();
+            for k in &keys {
+                match deletable_seg_key(ns, k) {
+                    Ok(dk) => delegatable.push(dk),
+                    Err(_) => {
+                        state
+                            .metrics
+                            .delete_key_rejected_total
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                 }
-                Ok(r) => eprintln!(
-                    "kvs3-kvcat warning: seg sweep delete ns {ns} bucket {bucket} status {}",
-                    r.status
-                ),
-                Err(e) => eprintln!(
-                    "kvs3-kvcat warning: seg sweep delete ns {ns} bucket {bucket} failed: {e}"
-                ),
             }
+            if delegatable.is_empty() {
+                continue;
+            }
+            let outcomes = delete_checked(state, &bucket, &delegatable).await;
+            let n = outcomes
+                .iter()
+                .filter(|o| matches!(o, KeyOutcome::Deleted | KeyOutcome::Missing))
+                .count() as u64;
+            report.seg_deleted += n;
+            state
+                .metrics
+                .delete_objects_total
+                .fetch_add(n, Ordering::Relaxed);
         }
     }
     Ok(())
@@ -422,7 +449,7 @@ pub async fn discover_namespaces(state: &KvcatState) -> Vec<String> {
             };
             for e in &res.keys {
                 if let Ok((ns, _, _)) = parse_object_key(&e.key) {
-                    if !ns.is_empty() && !out.contains(&ns) {
+                    if !ns.is_empty() && !ns.starts_with('_') && !out.contains(&ns) {
                         out.push(ns);
                     }
                 }
@@ -432,26 +459,29 @@ pub async fn discover_namespaces(state: &KvcatState) -> Vec<String> {
                 None => break,
             }
         }
-        // Also discover namespaces that only have packed segment objects.
-        let mut token: Option<String> = None;
-        loop {
-            let res = match state
-                .s3_timeout(store.list(&bucket, Some("seg/"), Some(1000), token.as_deref()))
-                .await
-            {
-                Ok(r) if r.status == 200 => r,
-                _ => break,
-            };
-            for e in &res.keys {
-                if let Ok(p) = parse_segment_object_key(&e.key) {
-                    if !p.ns.is_empty() && !out.contains(&p.ns) {
-                        out.push(p.ns);
+        // Also discover namespaces that only have packed segment objects,
+        // unless the legacy segment path is disabled by the interlock.
+        if state.cfg.parsed_features.segment_v1_unsafe {
+            let mut token: Option<String> = None;
+            loop {
+                let res = match state
+                    .s3_timeout(store.list(&bucket, Some("seg/"), Some(1000), token.as_deref()))
+                    .await
+                {
+                    Ok(r) if r.status == 200 => r,
+                    _ => break,
+                };
+                for e in &res.keys {
+                    if let Ok(p) = parse_segment_object_key(&e.key) {
+                        if !p.ns.is_empty() && !out.contains(&p.ns) {
+                            out.push(p.ns);
+                        }
                     }
                 }
-            }
-            match res.next_token {
-                Some(t) => token = Some(t),
-                None => break,
+                match res.next_token {
+                    Some(t) => token = Some(t),
+                    None => break,
+                }
             }
         }
     }
@@ -490,6 +520,13 @@ pub async fn reconcile_all(
             }
         }
     }
+    // Background loops act per namespace as soon as it leaves Loading.
+    namespaces.retain(|ns| {
+        !matches!(
+            state.boot.gate_for(ns),
+            crate::boot::Gate::Loading | crate::boot::Gate::Failed
+        )
+    });
     namespaces.sort();
     let mut out = Vec::new();
     for ns in namespaces {
@@ -519,12 +556,14 @@ mod tests {
     use crate::config::Config;
 
     fn cfg() -> Config {
-        Config {
+        let mut c = Config {
             s3_endpoint: "http://127.0.0.1:9100".into(),
             s3_bucket: "kv".into(),
             kvcat_meta_bucket: "meta".into(),
             ..Default::default()
-        }
+        };
+        c.parsed_features.segment_v1_unsafe = true;
+        c
     }
 
     fn object_key_for(ns: &str, n: u8) -> (String, String) {
@@ -590,7 +629,7 @@ mod tests {
         let r2 = reconcile_ns(&state, "ns", 2000).await.unwrap();
         assert_eq!(r2.scanned, 1);
         assert_eq!(r2.adopted, 0);
-        assert_eq!(state.metrics.reconcile_seconds.lock().unwrap().len(), 2);
+        assert_eq!(state.metrics.reconcile_seconds.count(), 2);
     }
 
     #[tokio::test]
@@ -836,13 +875,15 @@ mod durability_tests {
     use crate::state::Durability;
 
     fn cfg() -> Config {
-        Config {
+        let mut c = Config {
             s3_endpoint: "http://127.0.0.1:9100".into(),
             s3_bucket: "kv".into(),
             temp_bucket: Some("kv-temp".into()),
             kvcat_meta_bucket: "meta".into(),
             ..Default::default()
-        }
+        };
+        c.parsed_features.segment_v1_unsafe = true;
+        c
     }
 
     fn valid_meta(ns: &str, k: &str, durab: Option<&str>) -> BTreeMap<String, String> {

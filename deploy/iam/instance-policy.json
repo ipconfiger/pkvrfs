@@ -2,6 +2,17 @@
   "Version": "2012-10-17",
   "Statement": [
     {
+      "Sid": "DataList",
+      "Effect": "Allow",
+      "Action": [
+        "s3:ListBucket"
+      ],
+      "Resource": [
+        "arn:aws:s3:::kv-*"
+      ]
+    },
+    {
+      "Sid": "Rows",
       "Effect": "Allow",
       "Action": [
         "s3:GetObject",
@@ -12,15 +23,7 @@
       ]
     },
     {
-      "Effect": "Allow",
-      "Action": [
-        "s3:ListBucket"
-      ],
-      "Resource": [
-        "arn:aws:s3:::kv-*"
-      ]
-    },
-    {
+      "Sid": "NsDescriptor",
       "Effect": "Allow",
       "Action": [
         "s3:GetObject",
@@ -31,14 +34,13 @@
       ]
     },
     {
+      "Sid": "MetaRead",
       "Effect": "Allow",
       "Action": [
         "s3:GetObject"
       ],
       "Resource": [
-        "arn:aws:s3:::kvcat-meta/_epoch/*",
-        "arn:aws:s3:::kvcat-meta/kvcat-meta/*/snap-latest",
-        "arn:aws:s3:::kvcat-meta/????????????????/snap-latest"
+        "arn:aws:s3:::kvcat-meta/kvcat-meta/*/snap-latest"
       ]
     }
   ]

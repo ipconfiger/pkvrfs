@@ -64,6 +64,7 @@ def test_io_segment_config_fields(creds_file):
     cfg2 = TierConfig.parse(tier_cfg_dict(
         creds_file,
         io={"segment_max_chunks": 8, "segment_max_bytes": 1048576, "segment_gap_max_rows": 0},
+        features={"segment_v1_unsafe": True},
     ))
     assert cfg2.io.segment_max_chunks == 8
     assert cfg2.io.segment_max_bytes == 1048576
@@ -85,12 +86,17 @@ def test_io_segment_config_fields(creds_file):
 
 
 def test_read_policy_prefetch_window(creds_file):
-    d = tier_cfg_dict(creds_file, read_policy={"prefetch_window": 4})
+    d = tier_cfg_dict(creds_file, read_policy={"prefetch_window": 4},
+                      features={"prefetch_unsafe": True})
     c = TierConfig.parse(d)
     assert c.read_policy.prefetch_window == 4
     assert json.loads(c.to_json())["read_policy"]["prefetch_window"] == 4
+    with pytest.raises(ConfigError) as ei:
+        TierConfig.parse(tier_cfg_dict(creds_file, read_policy={"prefetch_window": 4}))
+    assert "prefetch_unsafe" in str(ei.value)
     for bad in (-1, True, "4", 1.5, None):
-        d = tier_cfg_dict(creds_file, read_policy={"prefetch_window": bad})
+        d = tier_cfg_dict(creds_file, read_policy={"prefetch_window": bad},
+                          features={"prefetch_unsafe": True})
         with pytest.raises(ConfigError) as ei:
             TierConfig.parse(d)
         assert "prefetch_window" in str(ei.value)
@@ -232,7 +238,7 @@ def test_required_sections_and_enums(creds_file):
         ("io", "threads", 0), ("io", "threads", 65), ("io", "threads", True), ("io", "threads", "x"),
         ("io", "cpu_list", 5), ("io", "connections", 0), ("io", "connections", 5000),
         ("io", "max_inflight_reads", 0), ("io", "max_inflight_reads", 257),
-        ("io", "max_inflight_puts", 0), ("io", "max_inflight_puts", 29),
+        ("io", "max_inflight_puts", 0),
         ("io", "get_timeout_ms", 99), ("io", "put_timeout_ms", 120001),
         ("io", "link_bytes_per_s", 0), ("io", "fleet_size", 0),
         ("breaker", "error_rate", 1.1), ("breaker", "error_rate", "x"),
@@ -269,12 +275,25 @@ def test_inflight_puts_fleet_rule_and_deadline_floor_cap(creds_file):
     d = tier_cfg_dict(creds_file)
     d["io"]["fleet_size"] = 10
     d["io"]["max_inflight_puts"] = 3
-    # floor(28/10)=2 < 3
-    with pytest.raises(ConfigError) as ei:
-        TierConfig.parse(d)
-    assert "max_inflight_puts" in str(ei.value)
+    c = TierConfig.parse(d)
+    assert c.io.max_inflight_puts == 2
+    assert any(n.kind == "clamped" and n.path == "io.max_inflight_puts" for n in c.notes)
+    d = tier_cfg_dict(creds_file)
+    d["io"]["fleet_size"] = 10
     d["io"]["max_inflight_puts"] = 2
-    TierConfig.parse(d)
+    c2 = TierConfig.parse(d)
+    assert c2.io.max_inflight_puts == 2
+    d = tier_cfg_dict(creds_file)
+    d["io"]["fleet_size"] = 100
+    d["io"]["max_inflight_puts"] = 3
+    c3 = TierConfig.parse(d)
+    assert c3.io.max_inflight_puts == 1
+    assert any(n.path == "io.max_inflight_puts" for n in c3.notes)
+    d = tier_cfg_dict(creds_file)
+    d["io"]["fleet_size"] = 1
+    d["io"]["max_inflight_puts"] = 29
+    c4 = TierConfig.parse(d)
+    assert c4.io.max_inflight_puts == 28
     d = tier_cfg_dict(creds_file)
     d["read_policy"]["deadline_cap_ms"] = 50000
     d["read_policy"]["deadline_floor_ms"] = 400
@@ -305,6 +324,7 @@ def test_cpu_list_parsing_and_validation(creds_file):
                       read_policy={"mode": "throughput"},
                       write_policy={"admission": "always", "session_decode_blocks": True,
                                     "prefix_closed": False},
+                      features={"fenced_unversioned_unsafe": True},
                       namespace={"weights_epoch": "fenced", "tenant_partition": "tenant-a"})
     c = TierConfig.parse(d)
     assert c.access_mode == "read"
@@ -400,7 +420,7 @@ def test_rdma_config_defaults_to_json_and_overrides(creds_file):
         "decline_threshold": 5,
         "fallback_cooldown_ms": 30000,
     }
-    d = tier_cfg_dict(creds_file, rdma={
+    d = tier_cfg_dict(creds_file, features={"rdma_unsafe": True}, rdma={
         "enabled": True,
         "put_enabled": True,
         "mode": "ALL",
@@ -436,7 +456,7 @@ def test_rdma_config_defaults_to_json_and_overrides(creds_file):
         "fallback_cooldown_ms": 0,
     }
     # Explicit put_enabled false serializes and resolves legacy mode=get.
-    d_put_off = tier_cfg_dict(creds_file, rdma={
+    d_put_off = tier_cfg_dict(creds_file, features={"rdma_unsafe": True}, rdma={
         "enabled": True,
         "put_enabled": False,
     })
@@ -445,7 +465,7 @@ def test_rdma_config_defaults_to_json_and_overrides(creds_file):
     assert cfg_put_off.rdma.mode == "get"
     assert json.loads(cfg_put_off.to_json())["rdma"]["put_enabled"] is False
     # Only enabled given: nested keys keep defaults.
-    d3 = tier_cfg_dict(creds_file)
+    d3 = tier_cfg_dict(creds_file, features={"rdma_unsafe": True})
     d3["rdma"] = {"enabled": True}
     cfg3 = TierConfig.parse(d3)
     assert cfg3.rdma.enabled is True
@@ -484,7 +504,7 @@ def test_transport_mode_resolution_and_env_override(creds_file, monkeypatch):
     monkeypatch.delenv("KVS3_TRANSPORT_MODE", raising=False)
 
     def parse_mode(rdma):
-        d = tier_cfg_dict(creds_file, rdma=rdma)
+        d = tier_cfg_dict(creds_file, rdma=rdma, features={"rdma_unsafe": True})
         return TierConfig.parse(d).rdma.mode
 
     # Legacy enabled/put_enabled mapping when mode is absent.
@@ -512,7 +532,8 @@ def test_transport_mode_resolution_and_env_override(creds_file, monkeypatch):
         (" RDMA ", "rdma"),
     ]:
         monkeypatch.setenv("KVS3_TRANSPORT_MODE", env_val)
-        d = tier_cfg_dict(creds_file, rdma={"mode": "http", "enabled": True})
+        d = tier_cfg_dict(creds_file, rdma={"mode": "http", "enabled": True},
+                          features={"rdma_unsafe": True})
         cfg = TierConfig.parse(d)
         assert cfg.rdma.mode == expected, env_val
         assert json.loads(cfg.to_json())["rdma"]["mode"] == expected
@@ -526,7 +547,8 @@ def test_transport_mode_resolution_and_env_override(creds_file, monkeypatch):
     # Invalid environment values fail explicitly even with valid config mode.
     for bad in ["bogus", "", "enable"]:
         monkeypatch.setenv("KVS3_TRANSPORT_MODE", bad)
-        d = tier_cfg_dict(creds_file, rdma={"mode": "http"})
+        d = tier_cfg_dict(creds_file, rdma={"mode": "http"},
+                          features={"rdma_unsafe": True})
         with pytest.raises(ConfigError) as ei:
             TierConfig.parse(d)
         assert "KVS3_TRANSPORT_MODE" in str(ei.value)

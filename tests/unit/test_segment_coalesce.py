@@ -28,9 +28,11 @@ def _ctx(req_id, keys, cls="shared", num_prompt_tokens=100):
 
 def _seg_tier(monkeypatch, creds_file, max_chunks=4, mode="http", engine_cls=FakeTypedEngine,
               enable_events=False):
-    overrides = {"io": {"segment_max_chunks": max_chunks}}
+    overrides = {"io": {"segment_max_chunks": max_chunks},
+                 "features": {"segment_v1_unsafe": True}}
     if mode != "http":
         overrides["rdma"] = {"mode": mode}
+        overrides["features"]["rdma_unsafe"] = True
     spec = make_spec(enable_kv_cache_events=True) if enable_events else None
     return build_tier(
         monkeypatch, creds_file, cfg_overrides=overrides, spec=spec,
@@ -72,7 +74,7 @@ def test_coalesce_window_parts_results_metrics_and_events(monkeypatch, creds_fil
     eng.puts_typed.clear()
     eng.polled.append(Completion(
         call.job_id, [True, False, False], bytes=ROW_BYTES, seconds=0.3,
-        finished_at=7.0, failures=[0, 7, 2],
+        finished_at=7.0, failures=(0, 7, 2),
     ))
     done = tier.get_finished_jobs()
     assert [r.job_id for r in done] == [101, 102, 103]

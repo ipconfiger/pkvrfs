@@ -5,7 +5,6 @@ import dataclasses
 import logging
 import os
 import socket
-import time
 from typing import Any, Optional
 
 from vllm.v1.kv_offload.base import OffloadingEvent
@@ -34,18 +33,10 @@ def materialize(job) -> bool:
 
 
 def finished_at_to_monotonic(value: Optional[float]) -> Optional[float]:
-    """Convert an engine completion timestamp to the monotonic clock domain.
-
-    vLLM main compares finished_at against time.monotonic()-based submit_time.
-    Older engines reported UNIX epoch seconds; newer ones report monotonic
-    seconds.  Values > 1e9 are treated as epoch seconds and converted.
-    """
+    """Engine finished_at is already CLOCK_MONOTONIC absolute seconds; pass through."""
     if value is None:
         return None
-    value = float(value)
-    if value > 1e9:
-        return time.monotonic() - (time.time() - value)
-    return value
+    return float(value)
 
 
 def job_result(**kw) -> JobResult:

@@ -21,8 +21,7 @@
           "backpressure_cls": "EMABackpressureDetector",
           "policy_cls": "ThrottledDropPolicy",
           "high_water_s": 0.05,
-          "low_water_s": 0.025,
-          "failure_threshold": 3
+          "low_water_s": 0.025
         },
         "endpoints": [
           "http://10.10.0.10:9000"
@@ -32,7 +31,7 @@
         "catalog_url": "http://10.10.0.10:7070",
         "startup_probe": "warn",
         "namespace": {
-          "model_fp": "0123456789abcdef",
+          "model_fp": "REPLACE_WITH_KVS3_FINGERPRINT",
           "hash_algo": "sha256_cbor",
           "weights_epoch": "static",
           "tenant_partition": null
@@ -55,7 +54,7 @@
         },
         "read_policy": {
           "mode": "ttft",
-          "gamma": 1.2,
+          "gamma": 0.85,
           "min_load_tokens": 2048,
           "deadline_beta": 1,
           "deadline_floor_ms": 300,

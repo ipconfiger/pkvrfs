@@ -13,8 +13,8 @@ use kvs3_common::xxh3::kv_mac_hex_with_key;
 
 use crate::config::{TransportMode, K_WAY};
 use crate::{
-    get_kvcat, get_s3, mono_finished_at, mono_now_ms, refresh_s3_credentials, CompletionData,
-    EngineInner, GetJob, FAIL_CANCELLED, FAIL_CONFIG, FAIL_CORRUPT, FAIL_LOCAL, FAIL_NOT_FOUND,
+    complete, get_kvcat, get_s3, mono_now_ms, refresh_s3_credentials, CompletionData, EngineInner,
+    GetJob, JobKind, FAIL_CANCELLED, FAIL_CONFIG, FAIL_CORRUPT, FAIL_LOCAL, FAIL_NOT_FOUND,
     FAIL_OK, FAIL_TRANSIENT, KEY_COOLDOWN_DEFAULT_MS,
 };
 
@@ -781,6 +781,7 @@ fn build_segment_get_completion(
     inner: &Arc<EngineInner>,
     job: &Arc<GetJob>,
     outcomes: Vec<u8>,
+    started: Instant,
 ) -> CompletionData {
     let mut ok = Vec::with_capacity(outcomes.len());
     let mut ok_count = 0u64;
@@ -791,15 +792,19 @@ fn build_segment_get_completion(
             ok_count += 1;
         }
     }
-    CompletionData {
-        job_id: job.job_id,
+    let deadline_hit = Instant::now() >= job.deadline;
+    complete(
+        JobKind::Load,
+        job.job_id,
+        job.submitted,
+        Some(started),
         ok,
-        failures: outcomes,
-        bytes: ok_count * inner.row_bytes as u64,
-        seconds: job.submitted.elapsed().as_secs_f64(),
-        finished_at: mono_finished_at(),
-        release_token: 0,
-    }
+        outcomes,
+        ok_count * inner.row_bytes as u64,
+        deadline_hit,
+        None,
+        0,
+    )
 }
 
 fn emit_seg_span(
@@ -1120,17 +1125,18 @@ async fn run_get_group_task(
 }
 
 async fn run_get_job_segment(inner: Arc<EngineInner>, job: GetJob) -> CompletionData {
+    let started = Instant::now();
     let job = Arc::new(job);
     let n = job.len();
     if n == 0 {
-        return build_segment_get_completion(&inner, &job, Vec::new());
+        return build_segment_get_completion(&inner, &job, Vec::new(), started);
     }
     if inner.closed.load(std::sync::atomic::Ordering::Relaxed)
         || inner.draining.load(std::sync::atomic::Ordering::Relaxed)
         || !inner.read_breaker_closed()
         || Instant::now() >= job.deadline
     {
-        return build_segment_get_completion(&inner, &job, vec![FAIL_CANCELLED; n]);
+        return build_segment_get_completion(&inner, &job, vec![FAIL_CANCELLED; n], started);
     }
     let mut outcomes = vec![FAIL_CANCELLED; n];
     let mut valid: Vec<(usize, String)> = Vec::new();
@@ -1146,7 +1152,7 @@ async fn run_get_job_segment(inner: Arc<EngineInner>, job: GetJob) -> Completion
         }
     }
     if valid.is_empty() {
-        return build_segment_get_completion(&inner, &job, outcomes);
+        return build_segment_get_completion(&inner, &job, outcomes, started);
     }
     let ns_id = inner.current_ns_id();
     let mut segmap_failed = false;
@@ -1174,7 +1180,7 @@ async fn run_get_job_segment(inner: Arc<EngineInner>, job: GetJob) -> Completion
         for &(idx, _) in &valid {
             outcomes[idx] = FAIL_TRANSIENT;
         }
-        return build_segment_get_completion(&inner, &job, outcomes);
+        return build_segment_get_completion(&inner, &job, outcomes, started);
     }
     let requested: HashSet<&str> = valid.iter().map(|(_, k)| k.as_str()).collect();
     let mut seg_by_kid: HashMap<String, SegMapEntry> = HashMap::new();
@@ -1410,15 +1416,19 @@ async fn run_get_job_segment(inner: Arc<EngineInner>, job: GetJob) -> Completion
             ok_count += 1;
         }
     }
-    CompletionData {
-        job_id: job.job_id,
+    let deadline_hit = Instant::now() >= job.deadline;
+    complete(
+        JobKind::Load,
+        job.job_id,
+        job.submitted,
+        Some(started),
         ok,
-        failures: outcomes,
-        bytes: ok_count * inner.row_bytes as u64,
-        seconds: job.submitted.elapsed().as_secs_f64(),
-        finished_at: mono_finished_at(),
+        outcomes,
+        ok_count * inner.row_bytes as u64,
+        deadline_hit,
+        None,
         release_token,
-    }
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1447,6 +1457,7 @@ pub(crate) async fn run_get_job(inner: Arc<EngineInner>, job: GetJob) -> Complet
     if segment_reads_enabled(&inner) {
         return run_get_job_segment(inner, job).await;
     }
+    let started = Instant::now();
     let job = Arc::new(job);
     let n = job.len();
     let mut outcomes = vec![FAIL_CANCELLED; n];
@@ -1518,15 +1529,19 @@ pub(crate) async fn run_get_job(inner: Arc<EngineInner>, job: GetJob) -> Complet
     } else {
         0
     };
-    CompletionData {
-        job_id: job.job_id,
+    let deadline_hit = Instant::now() >= job.deadline;
+    complete(
+        JobKind::Load,
+        job.job_id,
+        job.submitted,
+        Some(started),
         ok,
-        failures: outcomes,
-        bytes: ok_count * inner.row_bytes as u64,
-        seconds: job.submitted.elapsed().as_secs_f64(),
-        finished_at: mono_finished_at(),
+        outcomes,
+        ok_count * inner.row_bytes as u64,
+        deadline_hit,
+        None,
         release_token,
-    }
+    )
 }
 
 #[cfg(test)]

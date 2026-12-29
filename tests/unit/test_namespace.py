@@ -24,7 +24,7 @@ def test_namespace_build_deterministic_and_sensitive(creds_file):
     assert ns1.ns_id == ns2.ns_id
     assert len(ns1.ns_id) == 16
     f = ns1.fields
-    assert f["model_fp"] == "0123456789abcdef"
+    assert f["model_fp"] == "a1b2c3d4e5f60718"
     assert f["hash_algo"] == "sha256_cbor"
     assert f["worker_kv_bytes_per_block"] == 64
     assert f["vllm_minor"] == "0.35"
@@ -42,7 +42,8 @@ def test_namespace_build_deterministic_and_sensitive(creds_file):
     spec3 = make_spec(kv_cache_layout="canonical")
     assert Namespace.build(spec3, cfg).fields["kv_cache_layout"] == "canonical"
     # Fenced epoch changes weights_epoch and ns_id.
-    cfgf = make_cfg(creds_file, namespace={"weights_epoch": "fenced"})
+    cfgf = make_cfg(creds_file, namespace={"weights_epoch": "fenced"},
+                    features={"fenced_unversioned_unsafe": True})
     nsf0 = Namespace.build(spec, cfgf)
     nsf1 = Namespace.build(spec, cfgf, epoch=2)
     assert nsf0.fields["weights_epoch"] == "fenced"

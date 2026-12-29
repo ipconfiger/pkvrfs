@@ -63,7 +63,7 @@ rm -rf dist && mkdir -p dist
 python3 -m venv .venv && . .venv/bin/activate
 pip install maturin
 maturin build --release --manifest-path crates/kvs3-engine/Cargo.toml --out dist
-# 产物示例：dist/kvs3-0.1.0-cp312-abi3-manylinux_2_34_x86_64.whl
+# 产物示例：dist/kvs3-<版本>-cp312-abi3-manylinux_2_34_x86_64.whl
 # 建议：release wheel 使用 RUSTFLAGS="-C target-cpu=x86-64-v3"（构建机 Ultra5 235 与部署机 Xeon 8380
 # 不同，不要用 -C target-cpu=native）；若目标机不支持 v3 则退回 x86-64-v2/不指定。
 # 可选：crates/kvs3-engine 的 jemalloc feature 默认 off（已验证 --features jemalloc 可编译/测试）；
@@ -97,7 +97,7 @@ pytest tests/contract tests/engine tests/e2e
 
 ~~~bash
 # 默认：在 digest 固定的 vllm/vllm-openai:v0.35.0 镜像内构建 kvs3 wheel/kvcat/mocks3，
-# 生成 runtime 镜像并输出 dist/kvs3-0.1.0-vllm0.35.0-linux-amd64.tar.gz + .sha256
+# 生成 runtime 镜像并输出 dist/kvs3-<版本>-vllm0.35.0-linux-amd64.tar.gz + .sha256
 deploy/docker/build-image.sh
 ~~~
 
@@ -242,25 +242,53 @@ tier2_check.py 会检查 TCP 连通、拒绝 kv//bad 与 /kv/leading-bad、20 Mi
 
 仓库模板：deploy/rustfs/（基线 RustFS 1.1.0；RustFS 1.0.7 可用兼容模式运行同一脚本）：
 
-- rustfs.env -> /etc/default/rustfs：卷路径、erasure、durability、线程、lockless 桶列表等
-- rustfs.service -> /etc/systemd/system/rustfs.service
+- rustfs.env -> /etc/default/rustfs：卷路径、erasure、durability、线程、lockless 桶列表；凭据只经 `RUSTFS_ACCESS_KEY_FILE` / `RUSTFS_SECRET_KEY_FILE`（`/run/credentials/rustfs.service/...`）提供，`RUSTFS_ADDRESS` 只绑定存储网卡，`RUSTFS_CONSOLE_ENABLE=false`
+- rustfs.service -> /etc/systemd/system/rustfs.service：`LoadCredential` 下发两个源文件，`ExecStartPre=+/usr/local/lib/kvs3/check-credentials.sh files ...` 在启动前检查源文件（只读源文件，不读 `/run/credentials/`，兼容 systemd 247–251）
+- check-credentials.sh：`files` 检查缺失/默认值/占位值/长度/明文变量冲突；`probe` 用公开默认凭据请求端点并要求 403；均以 78 退出且不打印密钥
+- iam-init.sh：创建/更新两个最小权限账号与策略，把 `kv-*` 替换为具体数据桶与 temp 桶，生成/复用密钥并以 0600 写入文件且不回显；支持 `--rotate`、`--migrate-epoch`、`--policy-dir`（404 时打印等价手工步骤并以 78 退出）
 - sysctl.conf、limits.conf、irq.sh：网络/句柄/NUMA IRQ（irq.sh 按 /sys/class/net/<nic>/device/msi_irqs 枚举中断并分配到 NUMA 节点 cpulist 中的 CPU；注意 irqbalance 会覆盖绑定）
-- bucket-init.sh：创建 kvcat-meta（在循环之前、保持 strict）与数据桶，设置 bucket durability/etag（RustFS 1.1.0 admin API）与 lifecycle（仅 AbortIncompleteMultipartUpload，覆盖移除旧 30 天 Expiration）；需要 aws CLI、curl>=8、python3（或 jq）与管理员账号；环境变量：
+- bucket-init.sh：首先执行默认凭据 `probe`；创建 kvcat-meta（在循环之前、保持 strict）与数据桶，设置 bucket durability/etag（RustFS 1.1.0 admin API）与 lifecycle（仅 AbortIncompleteMultipartUpload，覆盖移除旧 30 天 Expiration）；凭据只经 curl `-K -` 标准输入与 aws 子 shell 环境变量提供；需要 aws CLI、curl>=8、python3（或 jq）与管理员账号；环境变量：
   RUSTFS_ENDPOINT、RUSTFS_ADMIN_AK、RUSTFS_ADMIN_SK、KVS3_BUCKETS、KVS3_DURABILITY_MODE（默认 file-sync）、KVS3_RUSTFS_COMPAT_1_0（1.0.7 兼容模式）
 
+按以下五步完成初始化；`RUSTFS_ADDRESS` 只绑单一地址后，用 `127.0.0.1` 访问的旧脚本会失败，请统一使用存储网卡地址：
+
 ~~~bash
+# 第 1 步：生成 root 凭据文件（root:root 0400；不要写明文环境变量）
+sudo install -d -m 0700 -o root -g root /etc/rustfs/credentials
+sudo sh -c 'umask 077; openssl rand -hex 16 > /etc/rustfs/credentials/access-key; \
+  openssl rand -hex 32 > /etc/rustfs/credentials/secret-key; \
+  chmod 0400 /etc/rustfs/credentials/access-key /etc/rustfs/credentials/secret-key'
+sudo install -D -m 0755 deploy/rustfs/check-credentials.sh /usr/local/lib/kvs3/check-credentials.sh
 sudo cp deploy/rustfs/rustfs.env /etc/default/rustfs
 sudo cp deploy/rustfs/rustfs.service /etc/systemd/system/rustfs.service
+# 按实际环境修改 /etc/default/rustfs 的 RUSTFS_VOLUMES（主机名须解析到 RUSTFS_ADDRESS）与 RUSTFS_ADDRESS（存储网卡地址）
+
+# 第 2 步：启动 RustFS，并确认公开默认凭据已被拒绝
 sudo systemctl daemon-reload && sudo systemctl enable --now rustfs
-# 桶初始化（管理员凭据）：
-RUSTFS_ENDPOINT=http://<rustfs-host>:9000 RUSTFS_ADMIN_AK=... RUSTFS_ADMIN_SK=... \
-  KVS3_BUCKETS="kv-llama31-70b" deploy/rustfs/bucket-init.sh
+sudo systemctl status rustfs --no-pager
+/usr/local/lib/kvs3/check-credentials.sh probe http://<rustfs-host>:9000   # 必须返回 403
+
+# 第 3 步：初始化桶（管理员凭据只从 0400 文件读入，勿留在命令历史上）
+export RUSTFS_ENDPOINT=http://<rustfs-host>:9000
+export RUSTFS_ADMIN_AK="$(sudo cat /etc/rustfs/credentials/access-key)"
+export RUSTFS_ADMIN_SK="$(sudo cat /etc/rustfs/credentials/secret-key)"
+KVS3_BUCKETS="kv-llama31-70b" deploy/rustfs/bucket-init.sh
 # RustFS 1.0.7 兼容模式（探测/跳过不支持的 durability/etag admin 路由，打印 WARN，仍建桶和配置生命周期）：
-KVS3_RUSTFS_COMPAT_1_0=1 RUSTFS_ENDPOINT=... RUSTFS_ADMIN_AK=... RUSTFS_ADMIN_SK=... \
-  deploy/rustfs/bucket-init.sh
+KVS3_RUSTFS_COMPAT_1_0=1 KVS3_BUCKETS="kv-llama31-70b" deploy/rustfs/bucket-init.sh
+
+# 第 4 步：创建最小权限账号与策略（写入 /etc/kvs3/creds.json 与 /etc/kvs3/kvcat.env，均 0600）
+KVS3_BUCKETS="kv-llama31-70b" deploy/rustfs/iam-init.sh
+# 可选：KVS3_TEMP_BUCKET=kv-temp-<model> 同时纳入 kv-* 模板；重复执行只更新策略不换密钥；
+# --rotate 才更换密钥；迁移期读旧 _epoch.json 用 --migrate-epoch（完成后去掉该选项重跑）；
+# 收紧后出现 403 可用 --policy-dir deploy/iam/archive 恢复旧策略；管理接口 404 时脚本打印手工步骤并退出 78。
+
+# 第 5 步：把 root 凭据备份到离线保管，此后不再用于日常操作
+unset RUSTFS_ADMIN_AK RUSTFS_ADMIN_SK
+# 将第 1 步的两个文件另存到离线密码库；主机上的 /etc/rustfs/credentials/ 0400 文件保留给
+# systemd LoadCredential 重启使用，日常桶操作/引擎/kvcat 只用第 4 步生成的最小权限账号。
 ~~~
 
-IAM：deploy/iam/instance-policy.json（实例账号：kv/* GET/PUT、_ns/* GET/PUT、kv-* 桶级无条件 ListBucket、kvcat-meta 下 epoch 与 snap-latest 只读），deploy/iam/kvcat-policy.json（kvcat 账号：kv/* GET/PUT/Delete、_ns/* GET/PUT、kv-* 桶级无条件 ListBucket、meta 桶 ListBucket 及 _epoch/*、kvcat-meta/*、kv-*/* 读写；参数化说明见 deploy/iam/README.md）。ListBucket 不加 s3:prefix 条件，使缺失对象返回 404 而不是 403。请用真实 IAM 管理工具创建对应账号，不要把密钥写入仓库。
+IAM：deploy/iam/instance-policy.json（实例账号：`kv/*` Get/Put、`_ns/*` Get/Put、数据桶无条件 ListBucket、元数据桶仅 `snap-latest` Get），deploy/iam/kvcat-policy.json（kvcat 账号：`kv/*` Get/Delete、`_ns/*` Get、数据桶与 meta 桶无条件 ListBucket、`_epoch/*` Get/Put、`kvcat-meta/kvcat-meta/kv-*/*` Get/Put/Delete，并用显式 Deny 禁止删除 `LEASE` 与 `RULES`；不授权 `seg/*`、`seg2/*`；参数化说明见 deploy/iam/README.md）。ListBucket 不加 s3:prefix 条件，使缺失对象返回 404 而不是 403。请用 `iam-init.sh` 或真实 IAM 管理工具创建对应账号，不要把密钥写入仓库；旧策略保留在 `deploy/iam/archive/`。
 
 ### 6.3 kvcat 节点
 

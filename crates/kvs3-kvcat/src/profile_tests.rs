@@ -1,7 +1,6 @@
 //! Opt-in profiling tests (run with --ignored --nocapture). They build
 //! synthetic state to measure hot paths without running in normal cargo test.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -11,7 +10,7 @@ use kvs3_common::s3::memory::MemoryStore;
 use crate::config::Config;
 use crate::gc::gc_tick;
 use crate::snapshot::persist_state;
-use crate::state::{Class, Durability, Frontier, KvcatState, NsState, Obj, ObjState};
+use crate::state::{Class, Durability, KvcatState, NsState, Obj, ObjState};
 
 fn profile_n() -> usize {
     std::env::var("KVS3_PROFILE_N")
@@ -126,16 +125,13 @@ async fn profile_report_frontier_path() {
     let n = profile_n();
     let state = profile_state(n, None);
     let frontier_n = n;
-    {
-        let mut map = state.namespaces.write().unwrap();
-        let st = map.get_mut("profile").unwrap();
-        st.frontier.reserve(frontier_n);
-        for i in 0..frontier_n {
-            let mut reqs = HashSet::new();
-            reqs.insert(format!("r{}", i % 4));
-            st.frontier
-                .insert(format!("f-{i:08}"), Frontier { reqs, last_ms: 100 });
-        }
+    for i in 0..frontier_n {
+        let _ = state.frontier.lock().unwrap().note(
+            "profile",
+            &format!("f-{i:08}"),
+            &format!("r{}", i % 4),
+            0,
+        );
     }
     let req = ReportRequest {
         instance: String::new(),

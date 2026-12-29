@@ -48,12 +48,6 @@ struct PublishBody<'a> {
     objs: &'a [ObjMeta],
 }
 
-#[derive(Serialize)]
-struct RegisterBody<'a> {
-    instance: &'a str,
-    descriptor: &'a Value,
-}
-
 pub enum DeltaResult {
     Delta(Delta),
     TooFarBehind(TooFarBehind),
@@ -334,11 +328,20 @@ impl KvcatClient {
         instance: &str,
         descriptor: &Value,
     ) -> Result<(u16, RegisterResponse), String> {
-        let body = serde_json::to_vec(&RegisterBody {
-            instance,
-            descriptor,
-        })
-        .map_err(|e| e.to_string())?;
+        let req = RegisterRequest {
+            instance: instance.to_string(),
+            descriptor: descriptor.clone(),
+            ..Default::default()
+        };
+        self.register_req(ns, &req).await
+    }
+
+    pub async fn register_req(
+        &self,
+        ns: &str,
+        req: &RegisterRequest,
+    ) -> Result<(u16, RegisterResponse), String> {
+        let body = serde_json::to_vec(req).map_err(|e| e.to_string())?;
         self.request_json_bytes_timeout(
             "POST",
             &format!("/v1/ns/{ns}/register"),

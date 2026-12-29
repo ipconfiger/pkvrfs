@@ -4,7 +4,26 @@ pub mod sigv4;
 pub mod sigv4_verify;
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 use thiserror::Error;
+
+/// Per-call options for object store operations (CP-02).
+#[derive(Clone, Copy, Debug)]
+pub struct CallOpts {
+    /// Maximum response body bytes (for GET) or request body bytes (for PUT).
+    pub max_body: usize,
+    /// Override the store's total timeout for this call.
+    pub timeout: Option<Duration>,
+}
+
+impl Default for CallOpts {
+    fn default() -> Self {
+        Self {
+            max_body: http1::MAX_RESPONSE_BODY,
+            timeout: None,
+        }
+    }
+}
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum StoreError {
@@ -178,6 +197,9 @@ pub struct ListEntry {
     pub key: String,
     pub size: u64,
     pub etag: String,
+    /// Last-Modified time in milliseconds since the Unix epoch, when the
+    /// store reports it. Missing values are treated as "recent" by callers.
+    pub last_modified: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -190,6 +212,17 @@ pub struct ListResult {
 #[async_trait::async_trait]
 pub trait ObjectStore: Send + Sync {
     async fn get(&self, bucket: &str, key: &str) -> Result<GetObject, StoreError>;
+    /// GET with per-call body limit / timeout. Default delegates to `get` so
+    /// existing stores and tests keep compiling.
+    async fn get_opts(
+        &self,
+        bucket: &str,
+        key: &str,
+        opts: &CallOpts,
+    ) -> Result<GetObject, StoreError> {
+        let _ = opts;
+        self.get(bucket, key).await
+    }
     async fn put(
         &self,
         bucket: &str,
@@ -197,6 +230,18 @@ pub trait ObjectStore: Send + Sync {
         body: &[u8],
         meta: &BTreeMap<String, String>,
     ) -> Result<PutObjectResult, StoreError>;
+    /// PUT with per-call body limit / timeout. Default delegates to `put`.
+    async fn put_opts(
+        &self,
+        bucket: &str,
+        key: &str,
+        body: &[u8],
+        meta: &BTreeMap<String, String>,
+        opts: &CallOpts,
+    ) -> Result<PutObjectResult, StoreError> {
+        let _ = opts;
+        self.put(bucket, key, body, meta).await
+    }
     /// Conditional PUT (If-Match semantics). `if_match` is the quoted ETag to
     /// match, or None for an unconditional write. Stores that do not support
     /// preconditions fall back to an unconditional PUT (status 200).

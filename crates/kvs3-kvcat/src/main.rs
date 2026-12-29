@@ -22,6 +22,9 @@ fn main() {
 
 async fn async_main() {
     let mut config_path = "/etc/kvs3/kvcat.toml".to_string();
+    let mut check_config = false;
+    let mut strict = false;
+    let mut print_features = false;
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
@@ -32,8 +35,23 @@ async fn async_main() {
                     config_path = v.clone();
                 }
             }
+            "--check-config" => check_config = true,
+            "--strict" => strict = true,
+            "--print-features" => print_features = true,
+            "--version" => {
+                println!(
+                    "kvcat {} {}",
+                    env!("CARGO_PKG_VERSION"),
+                    env!("KVS3_BUILD_ID")
+                );
+                return;
+            }
+            "--build-id" => {
+                println!("{}", env!("KVS3_BUILD_ID"));
+                return;
+            }
             "--help" | "-h" => {
-                println!("kvcat [--config /etc/kvs3/kvcat.toml]");
+                println!("kvcat [--config /etc/kvs3/kvcat.toml] [--check-config [--strict]] [--print-features] [--version] [--build-id]");
                 return;
             }
             other => {
@@ -43,21 +61,42 @@ async fn async_main() {
         }
         i += 1;
     }
-    let text = std::fs::read_to_string(&config_path).unwrap_or_else(|e| {
-        eprintln!("cannot read config {config_path}: {e}");
-        std::process::exit(2);
-    });
-    let mut cfg = Config::from_toml_str(&text).unwrap_or_else(|e| {
-        eprintln!("invalid config: {e}");
-        std::process::exit(2);
-    });
+    if print_features {
+        println!("{}", kvs3_kvcat::features::specs_json());
+        return;
+    }
+    let text = match std::fs::read_to_string(&config_path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("cannot read config {config_path}: {e}");
+            std::process::exit(if check_config { 78 } else { 2 });
+        }
+    };
+    let mut cfg = match Config::from_toml_str(&text) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("invalid config: {e}");
+            std::process::exit(if check_config { 78 } else { 2 });
+        }
+    };
+    for w in &cfg.feature_warnings {
+        eprintln!("kvs3-kvcat warning: {w}");
+    }
     if let Err(e) = cfg.load_token_files() {
         eprintln!("invalid token file: {e}");
-        std::process::exit(2);
+        std::process::exit(if check_config { 78 } else { 2 });
     }
     if let Err(e) = cfg.validate() {
         eprintln!("invalid config: {e}");
-        std::process::exit(2);
+        std::process::exit(if check_config { 78 } else { 2 });
+    }
+    if check_config {
+        if strict && !cfg.feature_warnings.is_empty() {
+            eprintln!("config has warnings (strict mode)");
+            std::process::exit(78);
+        }
+        println!("config ok");
+        return;
     }
     let access_key = cfg
         .access_key
@@ -103,74 +142,52 @@ async fn async_main() {
         http_cfg,
     ));
     let state = Arc::new(KvcatState::new(cfg.clone(), Some(s3)));
-    let mut loaded = 0usize;
-    let mut load_err = String::new();
-    let mut backoff = 1u64;
-    for attempt in 0..12 {
-        match snapshot::load_all_persisted_checked(&state).await {
-            Ok(n) => {
-                loaded = n;
-                load_err.clear();
-                break;
-            }
-            Err(e) => {
-                eprintln!("kvcat state load attempt {} failed: {e}", attempt + 1);
-                load_err = e;
-                if load_err.contains("403") || attempt == 11 {
-                    eprintln!("kvcat state load failed permanently: {load_err}");
-                    std::process::exit(2);
-                }
-                tokio::time::sleep(Duration::from_secs(backoff)).await;
-                backoff = (backoff * 2).min(30);
-            }
-        }
+    // Listen first: state loads and epoch init happen in the background
+    // (CP-02 design 4). Data routes are gated per namespace via kvcat::boot.
+    let listener = tokio::net::TcpListener::bind(&cfg.listen)
+        .await
+        .unwrap_or_else(|e| {
+            eprintln!("cannot bind {}: {e}", cfg.listen);
+            std::process::exit(2);
+        });
+    println!("kvcat listening on {}", cfg.listen);
+    {
+        let st = state.clone();
+        tokio::spawn(async move {
+            kvs3_kvcat::boot::run_boot(st).await;
+        });
     }
-    println!("kvcat loaded {loaded} persisted namespace(s)");
-    let mut epoch_backoff = 1u64;
-    for attempt in 0..12 {
-        match state.load_epoch().await {
-            Ok(e) => {
-                let (_, gen) = state.epoch_info();
-                println!("kvcat epoch {e} generation {gen}");
-                break;
-            }
-            Err(e) => {
-                eprintln!("epoch load attempt {} failed: {e}", attempt + 1);
-                if e.contains("403") || e.contains("belongs to bucket") || attempt == 11 {
-                    eprintln!("epoch load failed: {e}");
-                    std::process::exit(2);
-                }
-                tokio::time::sleep(Duration::from_secs(epoch_backoff)).await;
-                epoch_backoff = (epoch_backoff * 2).min(30);
-            }
-        }
-    }
-
     // Isolate any foreign bucket partitions found in a shared meta bucket.
     if let Some(store) = state.store.clone() {
-        match snapshot::foreign_partition_buckets(
-            &store,
-            &cfg.kvcat_meta_bucket,
-            &cfg.s3_bucket,
-            cfg.s3_timeout_ms,
-        )
-        .await
-        {
-            Ok(foreign) if !foreign.is_empty() => {
-                eprintln!(
-                    "kvs3-kvcat warning: isolating {} foreign bucket namespace partition(s) in {}: {:?}",
-                    foreign.len(),
-                    cfg.kvcat_meta_bucket,
-                    foreign
-                );
-                state
-                    .metrics
-                    .foreign_partitions_detected
-                    .store(foreign.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        let st = state.clone();
+        let meta_bucket = cfg.kvcat_meta_bucket.clone();
+        let bucket = cfg.s3_bucket.clone();
+        let timeout_ms = cfg.s3_timeout_ms;
+        tokio::spawn(async move {
+            loop {
+                if st.boot.listed.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
             }
-            Ok(_) => {}
-            Err(e) => eprintln!("kvs3-kvcat warning: foreign partition scan failed: {e}"),
-        }
+            match snapshot::foreign_partition_buckets(&store, &meta_bucket, &bucket, timeout_ms)
+                .await
+            {
+                Ok(foreign) if !foreign.is_empty() => {
+                    eprintln!(
+                        "kvs3-kvcat warning: isolating {} foreign bucket namespace partition(s) in {}: {:?}",
+                        foreign.len(),
+                        meta_bucket,
+                        foreign
+                    );
+                    st.metrics
+                        .foreign_partitions_detected
+                        .store(foreign.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                }
+                Ok(_) => {}
+                Err(e) => eprintln!("kvs3-kvcat warning: foreign partition scan failed: {e}"),
+            }
+        });
     }
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
@@ -199,6 +216,7 @@ async fn async_main() {
                     }
                 }
                 let report = gc::gc_tick(&st, real_now_ms()).await;
+                st.loops.done("gc", real_now_ms());
                 if report.delete_errors > 0 || report.poisoned > 0 {
                     eprintln!(
                         "kvs3-kvcat gc: usage={:.3} backlog={} tombstoned={} purged={} batches={} delete_errors={} poisoned={}",
@@ -240,6 +258,7 @@ async fn async_main() {
                     }
                 }
                 let _ = gc::verify_pending_tombstones(&st, real_now_ms()).await;
+                st.loops.done("verify", real_now_ms());
             }
         });
     }
@@ -292,6 +311,7 @@ async fn async_main() {
                         eprintln!("snapshot build error for {ns}: {e}");
                     }
                 }
+                st.loops.done("snapshot", real_now_ms());
             }
         });
     }
@@ -336,6 +356,7 @@ async fn async_main() {
                         eprintln!("persist error: {e}");
                     }
                 }
+                st.loops.done("persist", real_now_ms());
             }
         });
     }
@@ -383,6 +404,7 @@ async fn async_main() {
                     }
                     Err(e) => eprintln!("write meter read failed: {e}"),
                 }
+                st.loops.done("dwpd", real_now_ms());
             }
         });
     }
@@ -405,6 +427,7 @@ async fn async_main() {
                     }
                 }
                 let _ = reconcile::reconcile_all(&st, real_now_ms(), false).await;
+                st.loops.done("reconcile", real_now_ms());
             }
         });
     }
@@ -412,16 +435,15 @@ async fn async_main() {
     let app = router(Arc::new(AppState {
         state: state.clone(),
     }));
-    let listener = tokio::net::TcpListener::bind(&cfg.listen)
-        .await
-        .unwrap_or_else(|e| {
-            eprintln!("cannot bind {}: {e}", cfg.listen);
-            std::process::exit(2);
-        });
-    println!("kvcat listening on {}", cfg.listen);
     {
         let st = state.clone();
         tokio::spawn(async move {
+            loop {
+                if st.boot.listed.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
             let reconciled = reconcile::reconcile_all(&st, real_now_ms(), true).await;
             println!("kvcat startup reconcile: {} namespace(s)", reconciled.len());
         });

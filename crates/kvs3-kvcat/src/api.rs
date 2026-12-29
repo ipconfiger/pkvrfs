@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::{MatchedPath, Path, Query, Request, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -22,6 +23,7 @@ pub fn router(state: Shared) -> Router {
     Router::new()
         .route("/v1/healthz", get(healthz))
         .route("/metrics", get(metrics))
+        .route("/v1/readyz", get(readyz))
         .route("/v1/ns/{ns}/snapshot", get(snapshot))
         .route("/v1/ns/{ns}/delta", get(delta))
         .route("/v1/ns/{ns}/claim", post(claim))
@@ -35,7 +37,31 @@ pub fn router(state: Shared) -> Router {
         .route("/v1/admin/instances/{id}/flags", post(set_flags))
         .route("/v1/admin/epoch/bump", post(bump_epoch))
         .route("/v1/admin/ns/{ns}/retire", post(retire))
-        .with_state(state)
+        .with_state(state.clone())
+        .layer(middleware::from_fn_with_state(state, metrics_mw))
+}
+
+async fn metrics_mw(State(st): State<Shared>, req: Request, next: Next) -> Response {
+    let route = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map(|p| p.as_str().to_string())
+        .unwrap_or_else(|| "other".to_string());
+    let start = std::time::Instant::now();
+    let resp = next.run(req).await;
+    let status = resp.status().as_u16();
+    st.state
+        .metrics
+        .http
+        .observe(&route, status, start.elapsed());
+    resp
+}
+
+fn gate_error(e: (u16, &'static str)) -> Response {
+    let mut resp = json_error(e.0, e.1, e.1);
+    resp.headers_mut()
+        .insert("retry-after", HeaderValue::from_static("1"));
+    resp
 }
 
 fn json_error(status: u16, code: &str, message: &str) -> Response {
@@ -89,8 +115,18 @@ async fn healthz() -> Json<Value> {
     Json(json!({"status": "ok"}))
 }
 
+async fn readyz(State(st): State<Shared>) -> Response {
+    let body = st.state.boot.ready_status(&st.state);
+    let status = if body.ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (status, Json(body)).into_response()
+}
+
 async fn metrics(State(st): State<Shared>) -> Response {
-    let text = st.state.metrics.prometheus();
+    let text = st.state.prometheus_metrics();
     let mut resp = Response::new(axum::body::Body::from(text));
     resp.headers_mut()
         .insert("content-type", "text/plain; version=0.0.4".parse().unwrap());
@@ -106,7 +142,11 @@ async fn snapshot(
     if let Err(r) = check_auth(&st, &headers) {
         return r;
     }
+    if let Err(e) = st.state.boot.check_read(&ns) {
+        return gate_error(e);
+    }
     let now = real_now_ms();
+    st.state.ensure_ns_rotated(&ns, now);
     if q.get("format").map(|s| s.as_str()) == Some("json") {
         match st.state.snapshot_json(&ns, now).await {
             Ok(bytes) => {
@@ -140,6 +180,10 @@ async fn delta(
     if let Err(r) = check_auth(&st, &headers) {
         return r;
     }
+    if let Err(e) = st.state.boot.check_read(&ns) {
+        return gate_error(e);
+    }
+    st.state.ensure_ns_rotated(&ns, real_now_ms());
     let since = match q.get("since") {
         Some(v) => match v.parse::<u64>() {
             Ok(n) => n,
@@ -162,6 +206,10 @@ async fn claim(
     if let Err(r) = check_auth(&st, &headers) {
         return r;
     }
+    if let Err(e) = st.state.boot.check_write(&ns) {
+        return gate_error(e);
+    }
+    st.state.ensure_ns_rotated(&ns, real_now_ms());
     let results = st
         .state
         .claim(&ns, &req.owner, req.ttl_s, &req.keys, real_now_ms());
@@ -177,6 +225,10 @@ async fn release_claim(
     if let Err(r) = check_auth(&st, &headers) {
         return r;
     }
+    if let Err(e) = st.state.boot.check_write(&ns) {
+        return gate_error(e);
+    }
+    st.state.ensure_ns_rotated(&ns, real_now_ms());
     let released = st.state.release_claims(&ns, &req.owner, &req.keys);
     Json(ReleaseResponse { released }).into_response()
 }
@@ -184,6 +236,9 @@ async fn release_claim(
 async fn epoch_info(State(st): State<Shared>, headers: HeaderMap) -> Response {
     if let Err(r) = check_auth(&st, &headers) {
         return r;
+    }
+    if let Err(e) = st.state.boot.check_epoch() {
+        return gate_error(e);
     }
     let (epoch, generation) = st.state.epoch_info();
     Json(EpochResponse { epoch, generation }).into_response()
@@ -198,6 +253,10 @@ async fn publish(
     if let Err(r) = check_auth(&st, &headers) {
         return r;
     }
+    if let Err(e) = st.state.boot.check_write(&ns) {
+        return gate_error(e);
+    }
+    st.state.ensure_ns_rotated(&ns, real_now_ms());
     let (published, skipped) = st.state.publish(&ns, &req.owner, &req.objs, real_now_ms());
     Json(PublishResponse { published, skipped }).into_response()
 }
@@ -211,6 +270,9 @@ async fn segmap(
     if let Err(r) = check_auth(&st, &headers) {
         return r;
     }
+    if let Err(e) = st.state.boot.check_read(&ns) {
+        return gate_error(e);
+    }
     let entries = st.state.segmap(&ns, &req.keys);
     Json(SegMapResponse { entries }).into_response()
 }
@@ -223,6 +285,9 @@ async fn report(
 ) -> Response {
     if let Err(r) = check_auth(&st, &headers) {
         return r;
+    }
+    if let Err(e) = st.state.boot.check_read(&ns) {
+        return gate_error(e);
     }
     Json(st.state.report(&ns, &req, real_now_ms())).into_response()
 }
@@ -240,6 +305,9 @@ async fn register(
         Ok(d) => d,
         Err(e) => return json_error(400, "invalid_descriptor", &e.to_string()),
     };
+    if let Err(e) = st.state.boot.check_write(&ns) {
+        return gate_error(e);
+    }
     let resp = st.state.register(&ns, &req.instance, &desc);
     if resp.status == "mismatch" {
         (StatusCode::CONFLICT, Json(resp)).into_response()
@@ -257,7 +325,25 @@ async fn heartbeat(
     if let Err(r) = check_auth(&st, &headers) {
         return r;
     }
-    Json(st.state.heartbeat(&id, &req, real_now_ms())).into_response()
+    if let Err(e) = st.state.boot.check_epoch() {
+        return gate_error(e);
+    }
+    let ns = if req.ns.is_empty() {
+        "default"
+    } else {
+        &req.ns
+    };
+    if matches!(st.state.boot.gate_for(ns), crate::boot::Gate::Loading) {
+        return gate_error((503, "loading"));
+    }
+    let mut resp = st.state.heartbeat(&id, &req, real_now_ms());
+    if matches!(
+        st.state.boot.gate_for(ns),
+        crate::boot::Gate::Failed | crate::boot::Gate::ReadOnly(_)
+    ) {
+        resp.write_enabled = false;
+    }
+    Json(resp).into_response()
 }
 
 async fn set_flags(
@@ -310,13 +396,14 @@ mod tests {
     use crate::config::Config;
 
     fn app(token: Option<&str>) -> (Router, Arc<KvcatState>) {
-        let cfg = Config {
+        let mut cfg = Config {
             s3_endpoint: "http://127.0.0.1:9100".into(),
             s3_bucket: "kv".into(),
             kvcat_meta_bucket: "meta".into(),
             auth_token: token.map(|s| s.to_string()),
             ..Default::default()
         };
+        cfg.parsed_features.segment_v1_unsafe = true;
         let state = Arc::new(KvcatState::new(cfg, None));
         (
             router(Arc::new(AppState {
@@ -426,10 +513,23 @@ mod tests {
         assert_eq!(s, 200);
         assert_eq!(v["published"], 1);
         assert_eq!(v["skipped"], 0);
-        let (s, v) = send(&app, "GET", "/v1/ns/ns1/delta?since=0", None, None).await;
+        let (s, sv) = send(&app, "GET", "/v1/ns/ns1/snapshot?format=json", None, None).await;
         assert_eq!(s, 200);
-        let seq = v["seq"].as_u64().unwrap();
+        let seq = sv["seq"].as_u64().unwrap();
+        assert!(seq >= 1_000_000);
+        let (s, v) = send(
+            &app,
+            "GET",
+            &format!("/v1/ns/ns1/delta?since={}", seq - 1),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(s, 200);
+        assert_eq!(v["seq"].as_u64().unwrap(), seq);
         assert_eq!(v["adds"].as_array().unwrap().len(), 1);
+        let (s, _) = send(&app, "GET", "/v1/ns/ns1/delta?since=0", None, None).await;
+        assert_eq!(s, 410);
         let (s, v) = send(&app, "GET", "/v1/ns/ns1/delta?since=abc", None, None).await;
         assert_eq!(s, 400);
         assert_eq!(v["error"], "invalid_since");
@@ -578,6 +678,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn http_metrics_readyz_and_gates() {
+        let (app, state) = app(Some("tok"));
+        let (s, _) = send(&app, "GET", "/v1/healthz", None, None).await;
+        assert_eq!(s, 200);
+        let (s, _) = send(&app, "GET", "/v1/ns/ns1/snapshot", None, None).await;
+        assert_eq!(s, 401);
+        let (s, _) = send(&app, "GET", "/v1/ns/ns1/snapshot", Some("tok"), None).await;
+        assert_eq!(s, 200);
+        let (s, _) = send(&app, "GET", "/v1/no-such-route", Some("tok"), None).await;
+        assert_eq!(s, 404);
+        let text = state.prometheus_metrics();
+        assert!(
+            text.contains("kvs3_kvcat_http_requests_total{route=\"/v1/healthz\",status=\"200\"} 1")
+        );
+        assert!(text.contains(
+            "kvs3_kvcat_http_requests_total{route=\"/v1/ns/{ns}/snapshot\",status=\"401\"} 1"
+        ));
+        assert!(text.contains("kvs3_kvcat_http_requests_total{route=\"other\",status=\"404\"} 1"));
+        assert!(text.contains("kvs3_kvcat_http_request_seconds_bucket"));
+
+        // readyz is open and ready by default.
+        let (s, v) = send(&app, "GET", "/v1/readyz", None, None).await;
+        assert_eq!(s, 200);
+        assert_eq!(v["ready"], true);
+
+        // One failed namespace is degraded (200), not global unready.
+        state.boot.put_ns(
+            "ns1",
+            crate::boot::NsLoad {
+                gate: crate::boot::Gate::Failed,
+                truncated: None,
+                attempts: 1,
+                next_at_ms: 0,
+                first_at_ms: real_now_ms(),
+            },
+            None,
+        );
+        state.boot.put_ns(
+            "ns2",
+            crate::boot::NsLoad {
+                gate: crate::boot::Gate::Ready,
+                truncated: None,
+                attempts: 1,
+                next_at_ms: 0,
+                first_at_ms: real_now_ms(),
+            },
+            None,
+        );
+        let (s, v) = send(&app, "GET", "/v1/readyz", None, None).await;
+        assert_eq!(s, 200);
+        assert!(v["degraded"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x == "ns_failed:ns1"));
+        let (s, _) = send(&app, "GET", "/v1/ns/ns1/snapshot", Some("tok"), None).await;
+        assert_eq!(s, 503);
+        let (s, _) = send(&app, "GET", "/v1/ns/ns2/snapshot", Some("tok"), None).await;
+        assert_eq!(s, 200);
+
+        // epoch_ready gating.
+        state.boot.set_epoch_ready(false);
+        let (s, _) = send(&app, "GET", "/v1/epoch", Some("tok"), None).await;
+        assert_eq!(s, 503);
+    }
+
+    #[tokio::test]
     async fn auth_token_enforced() {
         let (app, _) = app(Some("secret"));
         let (s, v) = send(&app, "GET", "/v1/ns/n/snapshot", None, None).await;
@@ -690,8 +857,9 @@ mod tests {
         assert!(bytes.starts_with(b"KVS3SNP2"));
         let d = kvs3_common::snapfmt::decode_snapshot_bytes(&bytes).unwrap();
         assert_eq!(d.ns, "ns1");
-        assert_eq!(d.seq, 1);
+        assert!(d.seq >= 1_000_000);
         assert_eq!(d.keys, 1);
+        let first_seq = d.seq;
         // Same seq returns the cached Arc content unchanged.
         let (_, _, bytes2) = send_raw(&app, "GET", "/v1/ns/ns1/snapshot", None, None).await;
         assert_eq!(bytes, bytes2);
@@ -699,7 +867,7 @@ mod tests {
         let (s, v) = send(&app, "GET", "/v1/ns/ns1/snapshot?format=json", None, None).await;
         assert_eq!(s, 200);
         assert_eq!(v["keys"], 1);
-        assert_eq!(v["seq"], 1);
+        assert_eq!(v["seq"].as_u64().unwrap(), first_seq);
         // New seq invalidates and returns a rebuilt snapshot.
         let (s, _) = send(
             &app,
@@ -712,7 +880,7 @@ mod tests {
         assert_eq!(s, 200);
         let (_, _, bytes3) = send_raw(&app, "GET", "/v1/ns/ns1/snapshot", None, None).await;
         let d3 = kvs3_common::snapfmt::decode_snapshot_bytes(&bytes3).unwrap();
-        assert_eq!(d3.seq, 2);
+        assert_eq!(d3.seq, first_seq + 1);
         assert_eq!(d3.keys, 2);
     }
 }

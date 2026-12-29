@@ -71,8 +71,20 @@ async fn async_main() {
                     region = v.clone();
                 }
             }
+            "--version" => {
+                println!(
+                    "mocks3 {} {}",
+                    env!("CARGO_PKG_VERSION"),
+                    env!("KVS3_BUILD_ID")
+                );
+                return;
+            }
+            "--build-id" => {
+                println!("{}", env!("KVS3_BUILD_ID"));
+                return;
+            }
             "--help" | "-h" => {
-                println!("mocks3 [--listen 127.0.0.1:9100] [--data-dir DIR] [--no-sigv4] [--access-key K] [--secret-key S] [--region R]");
+                println!("mocks3 [--listen 127.0.0.1:9100] [--data-dir DIR] [--no-sigv4] [--access-key K] [--secret-key S] [--region R] [--version] [--build-id]");
                 return;
             }
             other => {

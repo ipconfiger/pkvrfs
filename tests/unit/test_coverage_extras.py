@@ -1,5 +1,6 @@
 import json
 import runpy
+import struct
 import sys
 from types import SimpleNamespace
 
@@ -63,9 +64,12 @@ def test_write_policy_l3_break_and_frontier_window(creds_file):
 def test_fingerprint_full_hash_fallback_and_cli(tmp_path, monkeypatch, capsys):
     model = tmp_path / "m"
     model.mkdir()
-    (model / "a.safetensors").write_bytes(b"abc")
-    fp = fingerprint.compute_fingerprint(str(model), "r", "q", {}, "b", full_hash=True)
+    (model / "a.safetensors").write_bytes(struct.pack("<Q", 2) + b"{}")
+    fp = fingerprint.compute_fingerprint(str(model), extras={"quant": "q"}, full_hash=True)
     assert len(fp) == 16
+    rep = fingerprint.fingerprint_report(str(model), {"quant": "q"}, full_hash=True)
+    assert rep["full_hash"]["a.safetensors"] == fingerprint._file_sha(
+        str(model / "a.safetensors")).hex()
     monkeypatch.setattr(sys, "argv", ["kvs3-fingerprint", "--model", str(model), "--revision", "r", "--quant", "q"])
     with pytest.raises(SystemExit) as ei:
         runpy.run_module("kvs3.tools.fingerprint", run_name="__main__")
@@ -77,7 +81,8 @@ def test_lint_weights_epoch_branches_and_cli(creds_file, tmp_path, monkeypatch, 
     c = {
         "kv_load_failure_policy": "recompute",
         "kv_connector_extra_config": {"secondary_tiers": [
-            tier_cfg_dict(creds_file, namespace={"weights_epoch": "fenced"})
+            tier_cfg_dict(creds_file, namespace={"weights_epoch": "fenced",
+                                                  "weights_version_file": "/run/kvs3/weights-version"})
         ]},
     }
     assert any("allow-fenced" in e for e in lint.lint_config(c))
@@ -127,7 +132,7 @@ def test_tier_extra_branches(monkeypatch, creds_file, engine_factory):
     spec = make_spec(tokens_per_chunk=8)
     tier, eng, _ = build_tier(monkeypatch, creds_file, spec=spec,
                               extra_cfg={"backpressure": bp, "namespace": {
-                                  "model_fp": "0123456789abcdef", "hash_algo": "sha256_cbor"}})
+                                  "model_fp": "a1b2c3d4e5f60718", "hash_algo": "sha256_cbor"}})
     assert tier._cfg.tokens_per_chunk == 8
 
     # Released token with no matching event (ev None) and successful load completion branch.

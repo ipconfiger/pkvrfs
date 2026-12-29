@@ -29,6 +29,7 @@ from .metrics import Metrics, make_connector_stats, vllm_metric_definitions
 from .namespace import Namespace, key_to_kid
 from .policies import ReadPolicy, WritePolicy
 from .request_state import ReqState
+from .weights import WeightsVerifier, model_name_from_spec
 
 logger = logging.getLogger("kvs3.tier")
 
@@ -40,7 +41,6 @@ FAIL_CANCELLED = 4
 FAIL_LOCAL = 5
 FAIL_CONFIG = 6
 FAIL_SKIPPED = 7
-_BAD_LAYER = (FAIL_CORRUPT, FAIL_TRANSIENT, FAIL_CONFIG)
 _FAILURE_REASON = {
     FAIL_OK: "ok",
     FAIL_NOT_FOUND: "not_found",
@@ -51,18 +51,7 @@ _FAILURE_REASON = {
     FAIL_CONFIG: "config",
     FAIL_SKIPPED: "skipped",
 }
-_FLAG_REASON = {
-    "ok": FAIL_OK,
-    "not_found": FAIL_NOT_FOUND,
-    "corrupt": FAIL_CORRUPT,
-    "transient": FAIL_TRANSIENT,
-    "cancelled": FAIL_CANCELLED,
-    "local": FAIL_LOCAL,
-    "config": FAIL_CONFIG,
-    "skipped": FAIL_SKIPPED,
-}
-
-
+_FAILURE_CODE = {name: code for code, name in _FAILURE_REASON.items()}
 SEGMENT_COALESCE_S = 0.05
 
 
@@ -100,32 +89,19 @@ def _norm_failure(value: Any) -> int:
     if isinstance(value, int):
         return value
     if isinstance(value, str):
-        return _FLAG_REASON.get(value.strip().lower(), FAIL_TRANSIENT)
+        return _FAILURE_CODE.get(value.strip().lower(), FAIL_TRANSIENT)
     return FAIL_TRANSIENT
 
 
-def _completion_failures(c: Any, keys: list[bytes], ok: list[bool]) -> list[int]:
-    raw = getattr(c, "failures", None)
-    if isinstance(raw, (list, tuple)) and len(raw) == len(keys):
-        return [_norm_failure(x) for x in raw]
-    return [FAIL_OK if x else FAIL_TRANSIENT for x in ok]
+_STORE_FAIL = frozenset({
+    FAIL_NOT_FOUND, FAIL_CORRUPT, FAIL_TRANSIENT, FAIL_LOCAL, FAIL_CONFIG,
+})
+_STORE_CLEAN = frozenset({"ok", "skipped", "cancelled", "queue_expired"})
+_CONTRACT_BROKEN_REPORTED = False
 
 
-def _latency_parts(c: Any) -> tuple[float, float, float]:
-    service = getattr(c, "service_seconds", None)
-    if service is None:
-        total = float(c.seconds)
-        return total, total, 0.0
-    total = float(c.seconds)
-    queue = float(getattr(c, "queue_seconds", 0.0) or 0.0)
-    return total, float(service), queue
-
-
-def _deadline_outcome(c: Any) -> bool:
-    outcome = getattr(c, "outcome", None)
-    if isinstance(outcome, str):
-        return outcome.strip().lower() in ("timeout", "queue_expired", "transfer_timeout")
-    return bool(getattr(c, "deadline_exceeded", False))
+def _store_success(outcome: str, codes: tuple[int, ...] | list[int]) -> bool:
+    return outcome in _STORE_CLEAN or not any(x in _STORE_FAIL for x in codes)
 
 
 _TRUE_ENV_VALUES = frozenset({"1", "true", "on"})
@@ -215,8 +191,36 @@ class RustFSKVTier(SecondaryTierManager):
         )
         self._ns = Namespace.build(offloading_spec, self._cfg)
         self._metrics = Metrics()
+        for note in self._cfg.notes:
+            if note.kind == "unknown":
+                self._metrics.inc("config_unknown_total")
+            elif note.kind == "clamped":
+                self._metrics.inc("config_clamped_total")
+            logger.info(
+                "event=config_note kind=%s path=%s detail=%s",
+                note.kind, note.path, note.detail,
+            )
+        for unsafe in ("segment_v1_unsafe", "rdma_unsafe", "prefetch_unsafe",
+                       "fenced_unversioned_unsafe"):
+            if getattr(self._cfg.features, unsafe):
+                logger.warning("event=unsafe_feature_enabled feature=%s", unsafe)
         self._verify_fail_reported: dict[str, float] = {}
         self._eng = _native.Engine(self._cfg.to_json(), self._ns.to_json(), row_bytes)
+        self._weights: Optional[WeightsVerifier] = None
+        fp_mode = self._cfg.features.fp_verify
+        if fp_mode == "off":
+            self._metrics.set_gauge("weights_state", None, 4.0)
+        else:
+            self._weights = WeightsVerifier(
+                self._eng,
+                self._cfg.namespace.model_fp,
+                model_name_from_spec(offloading_spec),
+                extras=self._cfg.features.fp_extras,
+                mode=fp_mode,
+                weights_dir=self._cfg.features.weights_dir,
+                metrics=self._metrics,
+            )
+            self._weights.start()
         self._req: dict[str, ReqState] = {}
         self._prefetched: dict[str, set[bytes]] = {}
         self._jobs: dict[int, _Job] = {}
@@ -482,17 +486,35 @@ class RustFSKVTier(SecondaryTierManager):
                 })
         return json.dumps(items)
 
-    def _record_store_result(self, out, job_id, ok, codes, ctx, total_s,
+    def _note_contract_break(self, type_name: str) -> None:
+        global _CONTRACT_BROKEN_REPORTED
+        if not _CONTRACT_BROKEN_REPORTED:
+            _CONTRACT_BROKEN_REPORTED = True
+            logger.warning("event=ffi_contract_broken type=%s", type_name)
+
+    def _codes(self, c: Any) -> tuple[int, ...]:
+        raw = getattr(c, "failures", ())
+        if type(raw) is not tuple or any(type(x) is not int for x in raw):
+            self._note_contract_break(type(raw).__name__)
+            try:
+                raw = tuple(int(x) for x in raw)
+            except (TypeError, ValueError):
+                ok = getattr(c, "ok", ()) or ()
+                raw = tuple(FAIL_OK if b else FAIL_TRANSIENT for b in ok)
+        return raw
+
+    def _record_store_result(self, out, job_id, ok, codes, ctx, outcome, total_s,
                              service_s, queue_s, finished_at, transfer_bytes) -> None:
-        bad_layer = any(code in _BAD_LAYER for code in codes)
-        skipped = any(code in (FAIL_SKIPPED, FAIL_CANCELLED) for code in codes)
-        result = "failed" if bad_layer else ("skipped" if skipped else "ok")
+        success = _store_success(outcome, codes)
+        skipped = (any(code in (FAIL_SKIPPED, FAIL_CANCELLED) for code in codes)
+                   or outcome in ("skipped", "cancelled", "queue_expired"))
+        result = "failed" if not success else ("skipped" if skipped else "ok")
         self._metrics.inc("store_jobs_total", {"result": result})
         if ok and self._events is not None:
             self._events.append(compat.stored_event(ok, self.medium, self.locality, ctx))
         out.append(compat.job_result(
             job_id=job_id,
-            success=not bad_layer,
+            success=success,
             transfer_time=service_s,
             transfer_bytes=transfer_bytes,
             finished_at=finished_at,
@@ -525,8 +547,8 @@ class RustFSKVTier(SecondaryTierManager):
             self._jobs.pop(job_id, None)
             for part in parts:
                 self._record_store_result(
-                    self._done, part.job_id, [], [FAIL_TRANSIENT], part.ctx,
-                    0.0, 0.0, 0.0, None, 0,
+                    self._done, part.job_id, [], (FAIL_TRANSIENT,), part.ctx,
+                    "error", 0.0, 0.0, 0.0, None, 0,
                 )
         self._metrics.set_gauge("inflight", {"op": "put"}, self._count_inflight(False))
 
@@ -602,50 +624,65 @@ class RustFSKVTier(SecondaryTierManager):
                 logger.warning("kvs3 tier: ignoring completion for unknown/duplicate job %s", c.job_id)
                 continue
             c_ok = c.ok
-            ok = [k for k, b in zip(j.keys, c_ok) if b]
-            bad = [k for k, b in zip(j.keys, c_ok) if not b]
-            codes = _completion_failures(c, j.keys, c_ok)
-            total_s, service_s, queue_s = _latency_parts(c)
-            deadline_hit = _deadline_outcome(c)
-            if (not deadline_hit and j.load and bad and j.ctx is not None
-                    and all(code == FAIL_CANCELLED for code in codes)):
-                st_req = self._req.get(j.ctx.req_id)
-                if st_req is not None and st_req.deadline_s > 0 and total_s >= st_req.deadline_s - 0.1:
-                    deadline_hit = True
+            outcome = str(getattr(c, "outcome", "") or "").strip().lower()
+            if not outcome:
+                outcome = "ok" if all(c_ok) else ("partial" if any(c_ok) else "error")
+            total_s = float(c.seconds)
+            service_raw = getattr(c, "service_seconds", None)
+            service_s = float(service_raw) if service_raw is not None else total_s
+            queue_s = float(getattr(c, "queue_seconds", 0.0) or 0.0)
+            finished_at = getattr(c, "finished_at", None)
             op = "get" if j.load else "put"
             if j.load:
+                self._metrics.inc("load_outcome_total", {"outcome": outcome})
+                deadline_hit = outcome in ("queue_expired", "transfer_timeout")
                 if deadline_hit:
                     self._metrics.inc("load_deadline_total")
+                if outcome == "ok":
+                    codes: tuple[int, ...] = ()
+                    good: tuple[bytes, ...] = ()
+                    bad: list[bytes] = []
+                    rel = None
+                else:
+                    codes = self._codes(c)
+                    if len(codes) < len(j.keys):
+                        codes = codes + (FAIL_TRANSIENT,) * (len(j.keys) - len(codes))
+                    good = tuple(k for k, x in zip(j.keys, codes) if x == FAIL_OK)
+                    bad = [k for k, x in zip(j.keys, codes) if x != FAIL_OK]
+                    if bad:
+                        self._on_load_failed(j.ctx, bad)
+                        if good:
+                            self._metrics.inc("partial_keys_total")
+                    rel = self._release_event(c) if bad else None
                 for code in codes:
                     if code != FAIL_OK:
                         self._metrics.inc(
                             "load_failure_total",
                             {"reason": _FAILURE_REASON.get(code, "unknown")},
                         )
-                if bad:
-                    self._on_load_failed(j.ctx, bad)
-                    if ok:
-                        self._metrics.inc("partial_keys_total")
-                rel = self._release_event(c) if bad else None
                 out.append(compat.job_result(
                     job_id=c.job_id,
-                    success=not bad,
-                    successful_keys=tuple(ok) if (bad and ok) else None,
+                    success=outcome == "ok",
+                    successful_keys=good if (outcome != "ok" and good) else None,
                     transfer_time=service_s,
                     transfer_bytes=c.bytes,
-                    finished_at=c.finished_at,
+                    finished_at=finished_at,
                     deferred_release=rel,
                 ))
                 tpc = self._cfg.tokens_per_chunk
                 L = len(j.keys) * tpc
                 cpos = max(0, j.first_pos - tpc)
-                self._read.observe_load(total_s, self._read.t_rec(L, cpos), truncated=deadline_hit)
-                self._metrics.set_gauge("gamma", None, self._read.maybe_adjust_gamma(time.monotonic()))
+                self._read.observe_load(total_s, self._read.t_rec(L, cpos),
+                                        truncated=deadline_hit)
+                self._metrics.set_gauge(
+                    "gamma", None, self._read.maybe_adjust_gamma(time.monotonic())
+                )
                 self._metrics.inc("bytes_total", {"op": "get"}, c.bytes)
                 self._metrics.observe("request_seconds", {"op": "get"}, total_s)
                 self._metrics.observe("queue_seconds", {"op": "get"}, queue_s)
                 self._metrics.observe("service_seconds", {"op": "get"}, service_s)
             elif j.store_parts is not None:
+                codes = self._codes(c)
                 off = 0
                 for part in j.store_parts:
                     end = off + part.n_keys
@@ -653,14 +690,19 @@ class RustFSKVTier(SecondaryTierManager):
                     part_codes = codes[off:end]
                     self._record_store_result(
                         out, part.job_id, part_ok, part_codes, part.ctx,
-                        total_s, service_s, queue_s, c.finished_at,
+                        outcome, total_s, service_s, queue_s, finished_at,
                         len(part_ok) * self._cfg.row_bytes,
                     )
                     off = end
             else:
+                codes = self._codes(c)
+                bad_now = [k for k, x in zip(j.keys, codes) if x != FAIL_OK]
+                ok = [k for k, x in zip(j.keys, codes) if x == FAIL_OK]
+                if not bad_now and not ok:
+                    ok = [k for k, b in zip(j.keys, c_ok) if b]
                 self._record_store_result(
-                    out, c.job_id, ok, codes, j.ctx, total_s, service_s,
-                    queue_s, c.finished_at, c.bytes,
+                    out, c.job_id, ok, codes, j.ctx, outcome, total_s, service_s,
+                    queue_s, finished_at, c.bytes,
                 )
             self._metrics.set_gauge("inflight", {"op": op}, self._count_inflight(j.load))
         return out
@@ -690,6 +732,8 @@ class RustFSKVTier(SecondaryTierManager):
         self._rel.clear()
         if self._cfg.namespace.weights_epoch == "fenced":
             self._eng.fence()
+        elif self._weights is not None:
+            self._weights.on_drain()
 
     def on_request_finished(self, ctx):
         self._req.pop(ctx.req_id, None)
@@ -712,6 +756,8 @@ class RustFSKVTier(SecondaryTierManager):
             self.drain_jobs()
         except Exception:  # noqa: BLE001
             pass
+        if self._weights is not None:
+            self._weights.stop()
         try:
             self._eng.close()
         except BaseException:  # noqa: BLE001 - native close must not crash process teardown

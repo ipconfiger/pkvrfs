@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "kvs3"
-version = "0.1.0"
+dynamic = ["version"]
 description = "RustFS(S3) cold KV tier for vLLM multi-instance deployments"
 requires-python = ">=3.12"
 

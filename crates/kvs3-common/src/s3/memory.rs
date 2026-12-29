@@ -6,7 +6,8 @@ use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    DeleteResult, GetObject, ListEntry, ListResult, ObjectStore, PutObjectResult, StoreError,
+    CallOpts, DeleteResult, GetObject, ListEntry, ListResult, ObjectStore, PutObjectResult,
+    StoreError,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -225,13 +226,27 @@ fn headers_from_obj(obj: &StoredObject) -> BTreeMap<String, String> {
 #[async_trait]
 impl ObjectStore for MemoryStore {
     async fn get(&self, bucket: &str, key: &str) -> Result<GetObject, StoreError> {
+        self.get_opts(bucket, key, &CallOpts::default()).await
+    }
+
+    async fn get_opts(
+        &self,
+        bucket: &str,
+        key: &str,
+        opts: &CallOpts,
+    ) -> Result<GetObject, StoreError> {
         match self.get_sync(bucket, key) {
-            Some(obj) => Ok(GetObject {
-                status: 200,
-                headers: headers_from_obj(&obj),
-                body: obj.body,
-                chunked: false,
-            }),
+            Some(obj) => {
+                if obj.body.len() > opts.max_body {
+                    return Err(StoreError::TooLarge(obj.body.len()));
+                }
+                Ok(GetObject {
+                    status: 200,
+                    headers: headers_from_obj(&obj),
+                    body: obj.body,
+                    chunked: false,
+                })
+            }
             None => Ok(GetObject {
                 status: 404,
                 headers: BTreeMap::new(),
@@ -248,6 +263,21 @@ impl ObjectStore for MemoryStore {
         body: &[u8],
         meta: &BTreeMap<String, String>,
     ) -> Result<PutObjectResult, StoreError> {
+        self.put_opts(bucket, key, body, meta, &CallOpts::default())
+            .await
+    }
+
+    async fn put_opts(
+        &self,
+        bucket: &str,
+        key: &str,
+        body: &[u8],
+        meta: &BTreeMap<String, String>,
+        opts: &CallOpts,
+    ) -> Result<PutObjectResult, StoreError> {
+        if body.len() > opts.max_body {
+            return Err(StoreError::TooLarge(body.len()));
+        }
         let obj = self.put_sync(bucket, key, body.to_vec(), meta.clone());
         Ok(PutObjectResult {
             status: 200,
@@ -299,10 +329,12 @@ impl ObjectStore for MemoryStore {
         bucket: &str,
         keys: &[String],
     ) -> Result<DeleteResult, StoreError> {
-        let deleted = self.delete_sync(bucket, keys);
+        // S3 reports every requested key in Deleted even when it was absent,
+        // so retries of a delete can always be judged as completed (CP-01).
+        let _ = self.delete_sync(bucket, keys);
         Ok(DeleteResult {
             status: 200,
-            deleted,
+            deleted: keys.to_vec(),
             errors: vec![],
         })
     }
@@ -324,6 +356,7 @@ impl ObjectStore for MemoryStore {
                     key,
                     size: o.body.len() as u64,
                     etag: o.etag,
+                    last_modified: None,
                 })
                 .collect(),
             next_token: next,
@@ -367,7 +400,8 @@ mod tests {
             .delete_objects("b", &["kv/x".into(), "kv/none".into()])
             .await
             .unwrap();
-        assert_eq!(d.deleted, vec!["kv/x".to_string()]);
+        // S3-compatible: every requested key is reported as Deleted.
+        assert_eq!(d.deleted, vec!["kv/x".to_string(), "kv/none".to_string()]);
         assert_eq!(s.get_sync("b", "kv/x"), None);
     }
 

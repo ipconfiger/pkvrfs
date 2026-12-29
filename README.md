@@ -72,12 +72,12 @@ tests/env/tier1.sh down
 ## Quick start: Docker image (vLLM 0.35.0 + kvs3)
 
 ~~~bash
-# One-command image build/pack (default writes dist/kvs3-0.1.0-vllm0.35.0-linux-amd64.tar.gz + .sha256)
+# One-command image build/pack (default writes dist/kvs3-<版本>-vllm0.35.0-linux-amd64.tar.gz + .sha256)
 deploy/docker/build-image.sh
 
 # Or use prebuilt artifacts (offline, no builder stage)
 deploy/docker/build-image.sh --prebuilt --offline \
-  --wheel dist/kvs3-0.1.0-cp312-abi3-manylinux_2_34_x86_64.whl \
+  --wheel dist/kvs3-<版本>-cp312-abi3-manylinux_2_34_x86_64.whl \
   --kvcat target/release/kvcat --mocks3 target/release/mocks3 --no-save
 ~~~
 
