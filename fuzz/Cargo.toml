@@ -1,0 +1,47 @@
+[package]
+name = "kvs3-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+arbitrary = { version = "1", features = ["derive"] }
+kvs3-common = { path = "../crates/kvs3-common" }
+kvs3-kvcat = { path = "../crates/kvs3-kvcat" }
+tokio = { version = "1", features = ["rt", "time", "io-util"] }
+
+[[bin]]
+name = "http1_response"
+path = "fuzz_targets/http1_response.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sigv4"
+path = "fuzz_targets/sigv4.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "snapfmt"
+path = "fuzz_targets/snapfmt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "state_v1"
+path = "fuzz_targets/state_v1.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = ["."]
+resolver = "2"

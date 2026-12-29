@@ -29,3 +29,20 @@ session finish.  To let LP-04/LP-05 fail on their own gaps instead of stopping a
 LP-01, run a second pass with `KVS3_HEAD_PRESEED_EPOCH=1` (the fixture seeds
 `_epoch/{bucket}.json`).  `proof/red/index.toml` is owned by EN-05; do not
 edit it from this suite.
+
+## Verified image provenance (2026-12-29)
+
+`versions.env` pins the verified local image digest built from the official
+RustFS 1.1.0 release binary `rustfs-linux-x86_64-musl-v1.1.0.zip`
+(SHA-256 `13774255d281bd54e0b8d44c63dc9e6923b64fe347eedfd23a2177733a108018`):
+
+```sh
+docker import --change 'ENTRYPOINT ["/bin/rustfs"]' --change 'USER 10001:10001' \
+  <rootfs.tar> rustfs/rustfs:1.1.0
+```
+
+If the image is rebuilt on another host its image ID differs; override with
+`KVS3_RUSTFS_IMAGE` / `KVS3_RUSTFS_IMAGE_DIGEST` or rebuild and update
+`versions.env`. RustFS 1.0.7 (host245) remains supported by the R5 data plane:
+verified 2026-12-29 with the same kvcat/engine build (model_fp v2, temp bucket,
+persistence, 403-free least-privilege IAM and dual-host cold read).

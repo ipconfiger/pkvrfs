@@ -1,0 +1,4 @@
+{"account": "kvcat", "action": "ListBucket", "bucket": "kvcat-meta", "code": "", "family": "bucket-list-meta", "key": "", "phase": "lp-01", "request_id": "d167bb02-a8dc-4260-a155-05f572bbdc7f", "status": 200, "t": 1798512674.2745898}
+{"account": "kvcat", "action": "ListBucket", "bucket": "kvcat-meta", "code": "", "family": "bucket-list-meta", "key": "", "phase": "lp-01", "request_id": "dbce5b45-143f-41ee-9aba-67d8f17a5456", "status": 200, "t": 1798512674.2779443}
+{"account": "kvcat", "action": "GetObject", "bucket": "kvcat-meta", "code": "NoSuchKey", "family": "epoch", "key": "_epoch/kv-lp.json", "phase": "lp-01", "request_id": "af879f82-3622-4f22-bf32-babb65410e27", "status": 404, "t": 1798512674.281084}
+{"account": "kvcat", "action": "GetObject", "bucket": "kvcat-meta", "code": "AccessDenied", "family": "epoch-legacy", "key": "_epoch.json", "phase": "lp-01", "request_id": "a2813df5-ca0a-415e-ba23-5ca2aa05b788", "status": 403, "t": 1798512674.3079448}

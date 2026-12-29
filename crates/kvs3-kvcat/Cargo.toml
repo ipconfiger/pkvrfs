@@ -30,3 +30,6 @@ async-trait.workspace = true
 [dev-dependencies]
 tower.workspace = true
 http-body-util.workspace = true
+
+[lints]
+workspace = true

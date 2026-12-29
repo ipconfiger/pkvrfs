@@ -1,0 +1,8 @@
+# GP-02: run every test deterministically; failures never stop the run early so
+# the JUnit report contains the complete executed test set for gate.py.
+[profile.ci]
+retries = 0
+fail-fast = false
+
+[profile.ci.junit]
+path = "junit.xml"

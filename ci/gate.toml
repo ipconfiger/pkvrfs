@@ -1,0 +1,36 @@
+# Required PR jobs and the reports each job must upload.
+# The set of jobs here MUST equal gate.needs in .github/workflows/ci.yml;
+# `python3 ci/gate.py --check-config` validates this.
+#
+# Each report is { xml = "<file in result-<job> artifact>", manifest = "<ci/test-manifest file>" }.
+# `rust_listings` are `cargo nextest list --message-format json` outputs used
+# to verify that every #[ignore] test is covered by ci/skip-allowlist.toml.
+
+[jobs.lint]
+
+[jobs.rust-test]
+reports = [
+  { xml = "rust-debug.xml", manifest = "rust-test.txt" },
+  { xml = "rust-release.xml", manifest = "rust-test.txt" },
+]
+rust_listings = ["rust-debug-list.json", "rust-release-list.json"]
+
+[jobs.artifacts]
+
+[jobs.py-unit]
+reports = [
+  { xml = "unit-py312.xml", manifest = "py-unit.txt" },
+  { xml = "unit-py314.xml", manifest = "py-unit.txt" },
+]
+
+[jobs.py-integration]
+reports = [
+  { xml = "py-integration.xml", manifest = "py-integration.txt" },
+]
+
+[jobs.e2e-smoke]
+reports = [
+  { xml = "e2e-smoke.xml", manifest = "e2e-smoke.txt" },
+]
+
+[jobs.fuzz-smoke]

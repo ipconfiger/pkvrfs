@@ -1,0 +1,23 @@
+# Authorized skipped/ignored tests (EN-01).
+# Every entry needs node, reason, owner and expires; expired entries fail lint.
+# Initial whitelist = existing Rust #[ignore] tests. profile_tests.rs ignores
+# were removed by EN-07; pytest conditional skips are intentionally not
+# whitelisted unless they are permanent (they indicate missing FFI/build).
+
+[[allow]]
+node = "kvs3-common::xxh3::tests::profile_xxh3_and_mac_throughput"
+reason = "manual xxh3/MAC throughput profile; replaced by GN-05/EN-10"
+owner = "EN-10"
+expires = "2028-06-30"
+
+[[allow]]
+node = "kvs3-engine::config::tests::transport_mode_env_child_helper"
+reason = "child-process helper invoked by parent test with --ignored"
+owner = "EN-01"
+expires = "2028-06-30"
+
+[[allow]]
+node = "kvs3-engine::config::tests::transport_mode_env_child_invalid_helper"
+reason = "child-process helper invoked by parent test with --ignored"
+owner = "EN-01"
+expires = "2028-06-30"

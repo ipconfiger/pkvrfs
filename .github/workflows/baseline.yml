@@ -1,0 +1,83 @@
+name: baseline
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 40-char commit to build baseline artifacts for
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: baseline-${{ inputs.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    container: quay.io/pypa/manylinux_2_34_x86_64@sha256:648de44f9eb166d6289cc411c16a8a23d7d138ddafac71c1e265cd6ac6459156
+    timeout-minutes: 30
+    steps:
+      - name: Validate ref
+        env:
+          REF: "${{ inputs.ref }}"
+        run: |
+          set -euo pipefail
+          [[ "$REF" =~ ^[0-9a-f]{40}$ ]] || { echo "ref must be a 40-char lowercase commit" >&2; exit 1; }
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+          ref: "${{ inputs.ref }}"
+          path: src
+      - uses: ./.github/actions/setup
+        with:
+          no_cache: "true"
+          nextest: "false"
+      - name: Build historical artifact bundle
+        env:
+          KVS3_BUILD_ID: "${{ inputs.ref }}"
+        run: ci/build_artifacts.sh src dist/kvs3-artifacts.tar
+      - name: Upload baseline artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: kvs3-baseline
+          path: dist/kvs3-artifacts.tar
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      REF: "${{ inputs.ref }}"
+      GH_TOKEN: "${{ github.token }}"
+      GH_REPO: "${{ github.repository }}"
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: kvs3-baseline
+          path: dist
+      - name: Publish prerelease baseline-<first12>
+        run: |
+          set -euo pipefail
+          [[ "$REF" =~ ^[0-9a-f]{40}$ ]]
+          tag="baseline-${REF:0:12}"
+          tar_sha="$(sha256sum dist/kvs3-artifacts.tar | awk '{print $1}')"
+          manifest_build="$(tar -xOf dist/kvs3-artifacts.tar MANIFEST.json | python3 -c 'import json, sys; print(json.load(sys.stdin)["build_id"])')"
+          [[ "$manifest_build" == "$REF" ]] || { echo "MANIFEST build_id $manifest_build != $REF" >&2; exit 1; }
+          cat > dist/ARTIFACTS.toml <<EOF
+          # Baseline artifacts for commit $REF (built by .github/workflows/baseline.yml)
+          build_id = "$REF"
+          asset = "kvs3-artifacts.tar"
+          tarball_sha256 = "$tar_sha"
+          EOF
+          gh release create "$tag" dist/kvs3-artifacts.tar dist/ARTIFACTS.toml \
+            --prerelease --title "baseline ${REF:0:12}" \
+            --notes "提交 $REF 的对照制品，不用于部署"

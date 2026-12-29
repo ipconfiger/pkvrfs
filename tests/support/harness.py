@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import ctypes
+import importlib
+import importlib.util
 import json
 import os
 import secrets
@@ -35,16 +37,52 @@ def _newest_rust_source_mtime() -> float:
 
 
 def native_build_status() -> dict:
-    """Check that the loaded native extension exists and matches current sources."""
+    """Check that the native extension actually imported exists and matches.
+
+    In CI the wheel is built in the artifacts job and installed into another
+    job, so source mtimes are meaningless.  When KVS3_BUILD_ID is set we only
+    compare the read-back build id (strict); when KVS3_BIN_DIR/KVS3_ARTIFACTS_DIR
+    marks an artifact install we never compare mtimes; local development still
+    warns if Rust sources are newer than the extension.
+    """
     status = {
-        "exists": NATIVE_SO.exists(), "path": str(NATIVE_SO), "build_id": None,
-        "expected": None, "stale": False, "reason": "",
+        "exists": False, "path": str(NATIVE_SO), "build_id": None,
+        "expected": None, "stale": False, "strict": False, "reason": "",
     }
-    if not status["exists"]:
+    try:
+        spec = importlib.util.find_spec("kvs3._native")
+    except ModuleNotFoundError:
+        spec = None
+    if spec is None:
+        path = str(NATIVE_SO) if NATIVE_SO.exists() else "kvs3._native"
+        exists = NATIVE_SO.exists()
+    else:
+        path = str(spec.origin) if spec.origin else "kvs3._native"
+        exists = bool(spec.origin) and Path(spec.origin).is_file()
+    status["path"] = path
+    status["exists"] = exists
+    if not exists:
         status["stale"] = True
-        status["reason"] = f"missing {NATIVE_SO}"
+        status["reason"] = f"missing {path}"
         return status
-    expected = os.environ.get("KVS3_BUILD_ID")
+    try:
+        native_mod = importlib.import_module("kvs3._native")
+        bid = getattr(native_mod, "__build_id__", None)
+        if callable(bid):
+            bid = bid()
+        status["build_id"] = str(bid) if bid is not None else None
+    except Exception as exc:  # noqa: BLE001
+        status["stale"] = True
+        status["reason"] = f"cannot import kvs3._native: {exc}"
+        return status
+
+    want = (os.environ.get("KVS3_BUILD_ID") or "").strip()
+    artifact_install = bool(
+        os.environ.get("KVS3_BIN_DIR")
+        or os.environ.get("KVS3_ARTIFACTS_DIR")
+        or os.environ.get("KVS3_USE_INSTALLED")
+    )
+    expected = want
     if not expected:
         try:
             out = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"],
@@ -52,36 +90,33 @@ def native_build_status() -> dict:
             expected = out.decode().strip()
         except Exception:  # noqa: BLE001
             expected = None
-    status["expected"] = expected
-    try:
-        import kvs3._native as native_mod
-        bid = getattr(native_mod, "__build_id__", None)
-        if callable(bid):
-            bid = bid()
-        status["build_id"] = bid
-    except Exception as exc:  # noqa: BLE001
-        status["stale"] = True
-        status["reason"] = f"cannot import kvs3._native: {exc}"
+    status["expected"] = expected or None
+    bid = status["build_id"]
+    if want:
+        status["strict"] = True
+        ok = bool(bid) and "-dirty" not in bid and (
+            bid == want or (7 <= len(bid) < 40 and want.startswith(bid))
+        )
+        status["stale"] = not ok
+        status["reason"] = f"build id {bid} does not match expected {want}"
         return status
-    newest = _newest_rust_source_mtime()
-    source_newer = newest > NATIVE_SO.stat().st_mtime
-    if status["build_id"]:
-        bid = str(status["build_id"])
-        if expected and not (bid == expected or bid == f"{expected}-dirty"):
-            status["stale"] = True
-            status["reason"] = f"__build_id__={bid} does not match expected 40-char {expected}"
-        elif source_newer:
-            status["stale"] = True
+    if artifact_install:
+        # CI artifact install: the wheel was built in another job, so source
+        # mtimes cannot be compared.  Build-id parity is enforced via
+        # KVS3_BUILD_ID above; without it there is nothing reliable to compare.
+        return status
+    source_newer = _newest_rust_source_mtime() > Path(path).stat().st_mtime
+    if source_newer:
+        status["stale"] = True
+        if bid:
             status["reason"] = (
-                "__build_id__ matches git commit but Rust sources are newer than the extension; "
+                "Rust sources are newer than the extension; rebuild with maturin develop/build"
+            )
+        else:
+            status["reason"] = (
+                "native extension has no __build_id__ and is older than Rust sources; "
                 "rebuild with maturin develop/build"
             )
-    elif source_newer:
-        status["stale"] = True
-        status["reason"] = (
-            "native extension has no __build_id__ and is older than Rust sources; "
-            "rebuild with maturin develop/build"
-        )
     return status
 
 

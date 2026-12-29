@@ -8,7 +8,20 @@ from types import SimpleNamespace
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-for p in [ROOT / "python", ROOT / "tests" / "mock_vllm", ROOT / "tests"]:
+# Local development uses the source tree's python/ (with a maturin-built
+# _native.abi3.so).  CI installs the wheel produced by the artifacts job and
+# sets KVS3_USE_INSTALLED=1 so the installed package must be tested instead of
+# silently shadowing it with source files.  When the source .so is absent we
+# also prefer the installed package (design verification.md EN-01 §4).
+_USE_INSTALLED = os.environ.get("KVS3_USE_INSTALLED", "").strip().lower() in (
+    "1", "true", "yes", "on",
+)
+_SOURCE_NATIVE = ROOT / "python" / "kvs3" / "_native.abi3.so"
+_PREFER_INSTALLED = _USE_INSTALLED or not _SOURCE_NATIVE.exists()
+_PATH_ENTRIES = [ROOT / "tests" / "mock_vllm", ROOT / "tests"]
+if not _PREFER_INSTALLED:
+    _PATH_ENTRIES.insert(0, ROOT / "python")
+for p in _PATH_ENTRIES:
     s = str(p)
     if s not in sys.path:
         sys.path.insert(0, s)
@@ -32,6 +45,8 @@ def pytest_sessionstart(session):
             f"kvs3 native extension missing at {status['path']}; build it with maturin develop --release"
         )
     if status["stale"]:
+        if status.get("strict"):
+            raise RuntimeError(f"kvs3 native extension is stale: {status['reason']}")
         warnings.warn(f"kvs3 native extension freshness warning: {status['reason']}")
 
 from vllm.v1.kv_offload.tiering.base import (  # noqa: E402

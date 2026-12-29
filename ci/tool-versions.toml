@@ -1,0 +1,22 @@
+# Pinned tool versions for CI and local verification (EN-01, GP-01/GP-03).
+# Keep ci/versions.env in sync; ci/gate.py --check-config enforces it together
+# with rust-toolchain.toml and the Rust version in deploy/docker/Dockerfile.
+rust = "1.98.0"
+python = "3.14"              # vLLM 0.35.0 runtime interpreter (main CI tests)
+python_artifacts = "3.12"    # manylinux container CPython used to build the wheel
+maturin = "1.17.1"
+nextest = "0.9.154"
+shellcheck = "0.10.0"
+actionlint = "1.7.7"
+ruff = "0.17.8"
+mypy = "2.5.0"
+pytest = "9.2.0"
+pytest-cov = "7.1.0"
+numpy = "2.5.5"
+nightly = "nightly-2026-12-01"
+cargo_fuzz = "0.13.2"
+
+# Artifacts are built in the manylinux_2_34 image so the wheel loads in the
+# vLLM 0.35.0 runtime (glibc 2.34). Pin the resolved manifest digest, not the tag.
+manylinux_image = "quay.io/pypa/manylinux_2_34_x86_64"
+manylinux_digest = "sha256:648de44f9eb166d6289cc411c16a8a23d7d138ddafac71c1e265cd6ac6459156"

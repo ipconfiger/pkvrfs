@@ -1,0 +1,1 @@
+{"ns": "ns1", "seq": 7, "keys": 3, "built_at_ms": 99, "filter": {"kind": "fuse16", "seed": 5, "segment_length": 4, "fingerprints": "AAABAAIAAwAEAAUABgAHAAgACQAKAAsADAANAA4ADwAQABEAEgATAA=="}}

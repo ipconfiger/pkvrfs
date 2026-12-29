@@ -1,48 +1,379 @@
 name: ci
 
 on:
+  pull_request:
+  merge_group:
   push:
     branches: [main]
-  pull_request:
+  workflow_dispatch:
+    inputs:
+      no_cache:
+        description: Disable the Rust build cache
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  rust-and-python:
+  lint:
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
-          components: rustfmt, clippy
-      - uses: actions/setup-python@v5
+          persist-credentials: false
+      - id: setup
+        uses: ./.github/actions/setup
+        with:
+          no_cache: "${{ inputs.no_cache || false }}"
+          nextest: "false"
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.14"
+      - name: Install lint tools
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install "ruff==$KVS3_RUFF_VERSION" "mypy==$KVS3_MYPY_VERSION"
+      - name: Install shellcheck
+        uses: taiki-e/install-action@7623a79cdfecb99d681017af368ca353d9f49bb5
+        with:
+          tool: shellcheck@${{ steps.setup.outputs.shellcheck }}
+      - name: Install actionlint
+        uses: taiki-e/install-action@7623a79cdfecb99d681017af368ca353d9f49bb5
+        with:
+          tool: actionlint@${{ steps.setup.outputs.actionlint }}
+      - name: Python byte-compile CI scripts
+        run: python -m py_compile ci/*.py
+      - name: Ruff
+        run: ruff check python/kvs3 ci
+      - name: Mypy
+        run: mypy python/kvs3
+      - name: Rust format
+        run: cargo fmt --all -- --check
+      - name: Rust clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Shellcheck
+        run: |
+          set -euo pipefail
+          git ls-files -z -- '*.sh' | xargs -0 -r shellcheck --severity=error --shell=bash
+      - name: Actionlint
+        run: actionlint -shellcheck= .github/workflows/*.yml
+      - name: Check documentation links and path:line references
+        run: python ci/check_docs.py
+      - name: Gate config and version consistency
+        run: python ci/gate.py --check-config
+      - name: Gate self-test
+        run: python ci/gate.py --self-test
+
+  rust-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+      - id: setup
+        uses: ./.github/actions/setup
+        with:
+          no_cache: "${{ inputs.no_cache || false }}"
+          nextest: "true"
+      - name: Run nextest debug and capture reports
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          status=0
+          cargo nextest run --workspace --profile ci --locked || status=$?
+          if [ -f target/nextest/ci/junit.xml ]; then
+            cp target/nextest/ci/junit.xml out/rust-debug.xml
+          fi
+          cargo nextest list --workspace --message-format json > out/rust-debug-list.json || true
+          exit "$status"
+      - name: Run nextest release and capture reports
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          status=0
+          cargo nextest run --workspace --profile ci --release --locked || status=$?
+          if [ -f target/nextest/ci/junit.xml ]; then
+            cp target/nextest/ci/junit.xml out/rust-release.xml
+          fi
+          cargo nextest list --workspace --message-format json > out/rust-release-list.json || true
+          exit "$status"
+      - name: Run doctests
+        run: cargo test --workspace --doc --locked
+      - name: Upload Rust reports
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: result-rust-test
+          path: out
+          if-no-files-found: ignore
+
+  artifacts:
+    runs-on: ubuntu-24.04
+    container: quay.io/pypa/manylinux_2_34_x86_64@sha256:648de44f9eb166d6289cc411c16a8a23d7d138ddafac71c1e265cd6ac6459156
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+      - id: setup
+        uses: ./.github/actions/setup
+        with:
+          no_cache: "${{ inputs.no_cache || false }}"
+          nextest: "false"
+      - name: Build release wheel, kvcat, mocks3 and artifact tar
+        env:
+          KVS3_BUILD_ID: "${{ github.sha }}"
+        run: ci/build_artifacts.sh . dist/kvs3-artifacts.tar
+      - name: Upload shared artifact bundle
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: kvs3-artifacts
+          path: dist/kvs3-artifacts.tar
+          if-no-files-found: error
+          retention-days: 14
+
+  py-unit:
+    needs: artifacts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      KVS3_BIN_DIR: "${{ github.workspace }}/dist/bin"
+      KVS3_BUILD_ID: "${{ github.sha }}"
+      KVS3_USE_INSTALLED: "1"
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+      - name: Load tool versions
+        run: grep -E '^KVS3_[A-Z0-9_]+=' ci/versions.env >> "$GITHUB_ENV"
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        id: py312
         with:
           python-version: "3.12"
-      - name: Rust format
-        run: cargo fmt --check
-      - name: Rust clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Rust tests
-        run: cargo test --workspace
-      - name: Build extension wheel
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        id: py314
+        with:
+          python-version: "3.14"
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: kvs3-artifacts
+          path: dist
+      - name: Extract and verify shared artifacts
         run: |
-          pip install 'maturin>=1,<2' pytest pytest-cov
-          maturin build --release --manifest-path crates/kvs3-engine/Cargo.toml --out target/wheels
-          python - <<'PY'
-          import glob, zipfile
-          w = glob.glob('target/wheels/kvs3-*.whl')[0]
-          with zipfile.ZipFile(w) as zf:
-              data = zf.read('kvs3/_native.abi3.so')
-          with open('python/kvs3/_native.abi3.so', 'wb') as f:
-              f.write(data)
+          set -euo pipefail
+          tar -xf dist/kvs3-artifacts.tar -C dist
+          "${{ steps.py314.outputs.python-path }}" - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          dist = Path("dist")
+          doc = json.loads((dist / "MANIFEST.json").read_text(encoding="utf-8"))
+          assert doc["build_id"] == os.environ["KVS3_BUILD_ID"], (doc["build_id"], os.environ["KVS3_BUILD_ID"])
+          for rel, meta in doc["files"].items():
+              p = dist / rel
+              assert p.is_file(), f"missing {rel}"
+              assert hashlib.sha256(p.read_bytes()).hexdigest() == meta["sha256"], rel
+          for rel in ("bin/kvcat", "bin/mocks3"):
+              assert os.access(dist / rel, os.X_OK), f"missing executable {rel}"
           PY
-      - name: Python unit coverage
-        env:
-          PYTHONPATH: python
-        run: pytest tests/unit --cov=kvs3 --cov-branch --cov-fail-under=100
-      - name: Python contract/engine/e2e/mocks3
-        env:
-          PYTHONPATH: python
-        run: pytest tests/contract tests/engine tests/e2e tests/mocks3
-      - name: Wheel import smoke
+      - name: Install test dependencies and wheel for CPython 3.12
         run: |
-          pip install target/wheels/kvs3-*.whl
-          python -c "import kvs3, kvs3._native; print(getattr(kvs3._native, '__build_id__', lambda: 'unknown')())"
+          set -euo pipefail
+          PY="${{ steps.py312.outputs.python-path }}"
+          "$PY" -m pip install --upgrade pip
+          "$PY" -m pip install "pytest==$KVS3_PYTEST_VERSION" "pytest-cov==$KVS3_PYTEST_COV_VERSION" "numpy==$KVS3_NUMPY_VERSION"
+          WHEEL="$(find dist/wheel -maxdepth 1 -name 'kvs3-*.whl' | head -1)"
+          "$PY" -m pip install --no-deps "$WHEEL"
+      - name: Install test dependencies and wheel for CPython 3.14
+        run: |
+          set -euo pipefail
+          PY="${{ steps.py314.outputs.python-path }}"
+          "$PY" -m pip install --upgrade pip
+          "$PY" -m pip install "pytest==$KVS3_PYTEST_VERSION" "pytest-cov==$KVS3_PYTEST_COV_VERSION" "numpy==$KVS3_NUMPY_VERSION"
+          WHEEL="$(find dist/wheel -maxdepth 1 -name 'kvs3-*.whl' | head -1)"
+          "$PY" -m pip install --no-deps "$WHEEL"
+      - name: Run unit tests on CPython 3.12
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          "${{ steps.py312.outputs.python-path }}" -m pytest tests/unit \
+            --junitxml=out/unit-py312.xml
+      - name: Run unit tests and coverage on CPython 3.14
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          "${{ steps.py314.outputs.python-path }}" -m pytest tests/unit \
+            --junitxml=out/unit-py314.xml \
+            --cov=kvs3 --cov-branch --cov-report=xml:out/coverage.xml
+      - name: Upload unit reports
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: result-py-unit
+          path: out
+          if-no-files-found: ignore
+
+  py-integration:
+    needs: artifacts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      KVS3_BIN_DIR: "${{ github.workspace }}/dist/bin"
+      KVS3_BUILD_ID: "${{ github.sha }}"
+      KVS3_USE_INSTALLED: "1"
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+      - name: Load tool versions
+        run: grep -E '^KVS3_[A-Z0-9_]+=' ci/versions.env >> "$GITHUB_ENV"
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        id: py
+        with:
+          python-version: "3.14"
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: kvs3-artifacts
+          path: dist
+      - name: Extract, verify and install artifacts
+        run: |
+          set -euo pipefail
+          tar -xf dist/kvs3-artifacts.tar -C dist
+          PY="${{ steps.py.outputs.python-path }}"
+          "$PY" - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          dist = Path("dist")
+          doc = json.loads((dist / "MANIFEST.json").read_text(encoding="utf-8"))
+          assert doc["build_id"] == os.environ["KVS3_BUILD_ID"], (doc["build_id"], os.environ["KVS3_BUILD_ID"])
+          for rel, meta in doc["files"].items():
+              p = dist / rel
+              assert p.is_file(), f"missing {rel}"
+              assert hashlib.sha256(p.read_bytes()).hexdigest() == meta["sha256"], rel
+          for rel in ("bin/kvcat", "bin/mocks3"):
+              assert os.access(dist / rel, os.X_OK), f"missing executable {rel}"
+          PY
+          "$PY" -m pip install --upgrade pip
+          "$PY" -m pip install "pytest==$KVS3_PYTEST_VERSION" "pytest-cov==$KVS3_PYTEST_COV_VERSION" "numpy==$KVS3_NUMPY_VERSION"
+          WHEEL="$(find dist/wheel -maxdepth 1 -name 'kvs3-*.whl' | head -1)"
+          "$PY" -m pip install --no-deps "$WHEEL"
+      - name: Run integration tests
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          "${{ steps.py.outputs.python-path }}" -m pytest \
+            tests/contract tests/engine tests/mocks3 \
+            --junitxml=out/py-integration.xml
+      - name: Upload integration report
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: result-py-integration
+          path: out
+          if-no-files-found: ignore
+
+  e2e-smoke:
+    needs: artifacts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      KVS3_BIN_DIR: "${{ github.workspace }}/dist/bin"
+      KVS3_BUILD_ID: "${{ github.sha }}"
+      KVS3_USE_INSTALLED: "1"
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+      - name: Load tool versions
+        run: grep -E '^KVS3_[A-Z0-9_]+=' ci/versions.env >> "$GITHUB_ENV"
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        id: py
+        with:
+          python-version: "3.14"
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: kvs3-artifacts
+          path: dist
+      - name: Extract, verify and install artifacts
+        run: |
+          set -euo pipefail
+          tar -xf dist/kvs3-artifacts.tar -C dist
+          PY="${{ steps.py.outputs.python-path }}"
+          "$PY" - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          dist = Path("dist")
+          doc = json.loads((dist / "MANIFEST.json").read_text(encoding="utf-8"))
+          assert doc["build_id"] == os.environ["KVS3_BUILD_ID"], (doc["build_id"], os.environ["KVS3_BUILD_ID"])
+          for rel, meta in doc["files"].items():
+              p = dist / rel
+              assert p.is_file(), f"missing {rel}"
+              assert hashlib.sha256(p.read_bytes()).hexdigest() == meta["sha256"], rel
+          for rel in ("bin/kvcat", "bin/mocks3"):
+              assert os.access(dist / rel, os.X_OK), f"missing executable {rel}"
+          PY
+          "$PY" -m pip install --upgrade pip
+          "$PY" -m pip install "pytest==$KVS3_PYTEST_VERSION" "pytest-cov==$KVS3_PYTEST_COV_VERSION" "numpy==$KVS3_NUMPY_VERSION"
+          WHEEL="$(find dist/wheel -maxdepth 1 -name 'kvs3-*.whl' | head -1)"
+          "$PY" -m pip install --no-deps "$WHEEL"
+      - name: Run e2e smoke tests
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          "${{ steps.py.outputs.python-path }}" -m pytest tests/e2e \
+            --junitxml=out/e2e-smoke.xml
+      - name: Upload e2e report
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: result-e2e-smoke
+          path: out
+          if-no-files-found: ignore
+
+  fuzz-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [http1_response, sigv4, snapfmt, state_v1]
+    env:
+      KVS3_FUZZ_TARGET: "${{ matrix.target }}"
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+      - name: Load tool versions
+        run: grep -E '^KVS3_[A-Z0-9_]+=' ci/versions.env >> "$GITHUB_ENV"
+      - name: Install pinned nightly and cargo-fuzz
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$KVS3_NIGHTLY_VERSION" --profile minimal
+          cargo +"$KVS3_NIGHTLY_VERSION" install cargo-fuzz --version "$KVS3_CARGO_FUZZ_VERSION" --locked
+      - name: Fuzz smoke
+        run: cargo +"$KVS3_NIGHTLY_VERSION" fuzz run "$KVS3_FUZZ_TARGET" -- -max_total_time=60 -timeout=10
+
+  gate:
+    if: always()
+    needs: [lint, rust-test, artifacts, py-unit, py-integration, e2e-smoke, fuzz-smoke]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        continue-on-error: true
+        with:
+          pattern: "result-*"
+          path: out
+      - env:
+          NEEDS: "${{ toJSON(needs) }}"
+        run: python3 ci/gate.py --needs-env NEEDS --results out

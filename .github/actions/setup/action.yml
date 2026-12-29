@@ -1,0 +1,78 @@
+name: setup
+description: Install the pinned Rust toolchain, optional cargo-nextest and cache
+
+inputs:
+  no_cache:
+    description: Disable Rust cache reads and writes
+    required: false
+    default: "false"
+  nextest:
+    description: Install cargo-nextest pinned in ci/versions.env
+    required: false
+    default: "true"
+
+outputs:
+  rust-version:
+    description: Rust channel from rust-toolchain.toml
+    value: ${{ steps.versions.outputs.rust }}
+  python-version:
+    description: Python version used by CI test jobs
+    value: ${{ steps.versions.outputs.python }}
+  python-artifacts:
+    description: CPython version used to build artifacts
+    value: ${{ steps.versions.outputs.python-artifacts }}
+  nextest-version:
+    value: ${{ steps.versions.outputs.nextest }}
+  shellcheck-version:
+    value: ${{ steps.versions.outputs.shellcheck }}
+  actionlint-version:
+    value: ${{ steps.versions.outputs.actionlint }}
+
+runs:
+  using: composite
+  steps:
+    - name: Read pinned tool versions
+      id: versions
+      shell: bash
+      run: |
+        set -euo pipefail
+        rust="$(sed -n 's/^channel[[:space:]]*=[[:space:]]*"\([^"]*\)"/\1/p' rust-toolchain.toml | head -1)"
+        if [ -z "$rust" ]; then
+          echo "rust-toolchain.toml is missing [toolchain].channel" >&2
+          exit 1
+        fi
+        set -a
+        . ci/versions.env
+        set +a
+        if [ "$rust" != "$KVS3_RUST_VERSION" ]; then
+          echo "rust-toolchain.toml channel=$rust != ci/versions.env KVS3_RUST_VERSION=$KVS3_RUST_VERSION" >&2
+          exit 1
+        fi
+        {
+          echo "rust=$rust"
+          echo "python=$KVS3_PYTHON_VERSION"
+          echo "python-artifacts=$KVS3_PYTHON_ARTIFACTS"
+          echo "nextest=$KVS3_NEXTEST_VERSION"
+          echo "shellcheck=$KVS3_SHELLCHECK_VERSION"
+          echo "actionlint=$KVS3_ACTIONLINT_VERSION"
+          echo "maturin=$KVS3_MATURIN_VERSION"
+        } >> "$GITHUB_OUTPUT"
+        grep -E '^KVS3_[A-Z0-9_]+=' ci/versions.env >> "$GITHUB_ENV"
+
+    - name: Install pinned Rust toolchain
+      uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+      with:
+        toolchain: ${{ steps.versions.outputs.rust }}
+        components: rustfmt, clippy
+
+    - name: Rust cache
+      if: inputs.no_cache != 'true'
+      uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+      with:
+        save-if: ${{ github.ref == 'refs/heads/main' }}
+
+    - name: Install cargo-nextest
+      if: inputs.nextest == 'true'
+      uses: taiki-e/install-action@7623a79cdfecb99d681017af368ca353d9f49bb5
+      with:
+        tool: nextest@${{ steps.versions.outputs.nextest }}

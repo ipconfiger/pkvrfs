@@ -1,0 +1,34 @@
+{
+  "artifact_sha256": "c80c4d5b1917665a1b1d9ca031cd70cfeb3043db9a429208c6b3ab2b311352c6",
+  "asserts": [
+    {
+      "expected": "failed",
+      "id": "RC-41-LP-01",
+      "observed": "failed",
+      "pass": true
+    }
+  ],
+  "build_id": "7cf9893e36a8e91114b0949108fe37e312d32fae",
+  "build_id_raw": "7cf9893",
+  "calls_jsonl": "proof/red/RC-41-calls.jsonl",
+  "env": "021d4933232d91c0",
+  "gate": "GN-02",
+  "head_preseed_epoch": false,
+  "invalid": [],
+  "measure_s": 0.0,
+  "metrics": {},
+  "path": "loopback",
+  "scenario": "least-privilege-head-control",
+  "schema": "kvs3-result/1",
+  "started_at": "2026-12-29T02:51:12Z",
+  "tests": [
+    {
+      "longrepr": "gate = <least_privilege.test_least_privilege.GateCtx object at 0x74112532a600>\n\n    def test_lp_01_empty_buckets_startup_and_epoch(gate):\n        env = gate.env\n>       kv = make_kvcat(env, env.bucket_lp, log_name=\"lp01-kvcat.log\")\n             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n\ntests/real/least_privilege/test_least_privilege.py:330: \n_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ \ntests/real/least_privilege/test_least_privilege.py:131: in make_kvcat\n    return KVCat(s3_url=env.tap.url, bucket=bucket, meta_bucket=env.meta_bucket,\ntests/support/harness.py:247: in __init__\n    self.start()\ntests/support/harness.py:265: in start\n    wait_http(self.url + \"/v1/healthz\",\n_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ \n\nurl = 'http://127.0.0.1:33255/v1/healthz', timeout = 10.0, headers = None\n\n    def wait_http(url: str, timeout: float = 10.0, headers: dict | None = None):\n        deadline = time.time() + timeout\n        last = None\n        while time.time() < deadline:\n            try:\n                return http_get_json(url, timeout=0.5, headers=headers)\n            except Exception as exc:  # noqa: BLE001\n                last = exc\n                time.sleep(0.05)\n>       raise RuntimeError(f\"service at {url} not ready: {last}\")\nE       RuntimeError: service at http://127.0.0.1:33255/v1/healthz not ready: <urlopen error [Errno 111] Connection refused>\n\ntests/support/harness.py:138: RuntimeError",
+      "nodeid": "tests/real/least_privilege/test_least_privilege.py::test_lp_01_empty_buckets_startup_and_epoch",
+      "outcome": "failed",
+      "when": "call"
+    }
+  ],
+  "valid": true,
+  "warmup_s": 0.0
+}

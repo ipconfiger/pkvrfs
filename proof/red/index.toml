@@ -52,3 +52,12 @@ gate = "GN-04"
 fixed_by = "CP-04"
 archive = "proof/red/RC-26.json"
 state = "red"
+
+[[red]]
+rc = "RC-41"
+suite = "gn02"
+test = "test_lp_01_empty_buckets_startup_and_epoch"
+gate = "GN-02"
+fixed_by = "SE-01、CP-01"
+archive = "proof/red/RC-41.json"
+state = "green"

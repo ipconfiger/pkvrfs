@@ -1,5 +1,5 @@
 {
-  "artifact_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "artifact_sha256": "84d872c12483d78b4e34b54aeff4900d50ba7dfc1921322e6584be0ceb4c2571",
   "asserts": [
     {
       "actual": 384,
@@ -11,9 +11,10 @@
     }
   ],
   "build_id": "7cf9893e36a8e91114b0949108fe37e312d32fae",
-  "env": "0000000000000000",
-  "fixed_by": "DP-10、DP-11",
+  "env": "8b40a6912c5c5ebe",
+  "fixed_by": "DP-10\u3001DP-11",
   "gate": "GN-05",
+  "host": "vm-000000000006m",
   "invalid": [],
   "measure_s": 0.0,
   "metrics": {

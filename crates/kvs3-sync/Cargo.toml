@@ -1,0 +1,11 @@
+[package]
+name = "kvs3-sync"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[target.'cfg(loom)'.dependencies]
+loom = "0.7"
+
+[lints]
+workspace = true

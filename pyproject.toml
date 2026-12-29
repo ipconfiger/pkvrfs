@@ -15,8 +15,69 @@ bench = [
   "blake3==1.0.12",
   "xxhash==4.1.0",
 ]
+# CI test/lint extras (EN-01). Versions used by the PR workflow are pinned in
+# ci/tool-versions.toml / ci/versions.env; these extras describe the same
+# dependency sets for local development.
+test = [
+  "pytest",
+  "pytest-cov",
+  "numpy",
+]
+lint = [
+  "ruff",
+  "mypy",
+]
 
 [tool.maturin]
 python-source = "python"
 module-name = "kvs3._native"
 features = ["extension-module"]
+
+# EN-01 static checks. GP-01 starts with E4/E7/E9/F/B. Existing debt that
+# cannot be fixed inside EN-01 is listed below with rationale so the gate is
+# green from day one; EN-24 clears these exemptions.
+[tool.ruff]
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "B"]
+# B009: python/kvs3/compat.py intentionally uses getattr with constant names
+#       to probe multiple vLLM shapes; rewriting it changes semantics.
+# B905: pre-python-3.10 zip() calls in existing modules; behavioural change
+#       under strict=True is deferred to EN-24 rather than hidden in a lint PR.
+ignore = ["B009", "B905"]
+
+[tool.ruff.lint.per-file-ignores]
+# Existing unused imports tracked for EN-24 (not modified in EN-01).
+"python/kvs3/tools/configure.py" = ["F401"]
+"python/kvs3/vllm_tier.py" = ["F401"]
+"python/kvs3/weights.py" = ["F401"]
+
+# Non-strict mypy baseline. vLLM is absent in PR CI; follow_imports=skip keeps
+# the vllm.* imports opaque instead of reporting missing stubs.
+[tool.mypy]
+python_version = "3.12"
+ignore_missing_imports = true
+warn_unused_ignores = false
+warn_redundant_casts = false
+check_untyped_defs = false
+disallow_untyped_defs = false
+files = ["python/kvs3"]
+
+[[tool.mypy.overrides]]
+module = ["vllm.*", "vllm"]
+ignore_missing_imports = true
+follow_imports = "skip"
+
+# EN-01 baseline exemptions for pre-existing typing debt (17 errors at the
+# baseline commit). Remove modules from this list as EN-24 clears them; new
+# modules are checked strictly by the non-strict rules above.
+[[tool.mypy.overrides]]
+module = [
+  "kvs3",
+  "kvs3.config",
+  "kvs3.vllm_tier",
+  "kvs3.tools.configure",
+  "kvs3.tools.lint",
+]
+ignore_errors = true

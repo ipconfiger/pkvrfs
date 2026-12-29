@@ -1,0 +1,10 @@
+# Mechanical commits to ignore when running `git blame`.
+#
+# Enable locally with:
+#   git config blame.ignoreRevsFile .git-blame-ignore-revs
+#
+# EN-02 moves embedded #[cfg(test)] modules into src/tests/ without changing
+# their contents. Add the full 40-character commit hash of that change after
+# it is committed (one hash per line, no trailing comments), for example:
+#
+# <EN-02-move-commit-hash>

@@ -1,0 +1,101 @@
+name: nightly-robust
+on:
+  schedule:
+    - cron: "43 3 * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  loom:
+    runs-on: kvs3-cpu
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+      - name: Load tool versions
+        run: grep -E '^KVS3_[A-Z0-9_]+=' ci/versions.env >> "$GITHUB_ENV"
+      - name: SlotLease model (normal)
+        run: RUSTFLAGS="--cfg loom" cargo test -p kvs3-sync --release --lib --locked
+      - name: SlotLease planted defect must be reported
+        run: |
+          set +e
+          RUSTFLAGS="--cfg loom --cfg planted_early_release" cargo test -p kvs3-sync --release --lib --locked
+          rc=$?
+          set -e
+          if [ "$rc" -eq 0 ]; then echo "planted_early_release was not detected"; exit 1; fi
+
+  miri:
+    runs-on: kvs3-cpu
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+      - name: Load tool versions
+        run: grep -E '^KVS3_[A-Z0-9_]+=' ci/versions.env >> "$GITHUB_ENV"
+      - run: rustup toolchain install "$KVS3_NIGHTLY_VERSION" --profile minimal --component miri,rust-src
+      - name: Miri kvs3-sync
+        run: cargo +"$KVS3_NIGHTLY_VERSION" miri test -p kvs3-sync --lib
+      - name: Miri kvs3-common modules (require at least 1 pass each)
+        run: |
+          set -euo pipefail
+          for m in key ns fuse16 snapfmt proto xxh3; do
+            cargo +"$KVS3_NIGHTLY_VERSION" miri test -p kvs3-common --lib "$m::" 2>&1 | tee "/tmp/miri-$m.log"
+            grep -Eq 'test result: ok\. [1-9]' "/tmp/miri-$m.log"
+          done
+      - name: Miri engine slots/presence (trial)
+        continue-on-error: true
+        run: 'cargo +"$KVS3_NIGHTLY_VERSION" miri test -p kvs3-engine --lib slots::'
+
+  asan:
+    runs-on: kvs3-cpu
+    timeout-minutes: 20
+    env:
+      ASAN_OPTIONS: detect_leaks=0:abort_on_error=1:halt_on_error=1
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+      - name: Load tool versions
+        run: grep -E '^KVS3_[A-Z0-9_]+=' ci/versions.env >> "$GITHUB_ENV"
+      - run: rustup toolchain install "$KVS3_NIGHTLY_VERSION" --profile minimal --component rust-src
+      - name: ASan unit tests
+        run: |
+          set -euo pipefail
+          RUSTFLAGS="-Zsanitizer=address" cargo +"$KVS3_NIGHTLY_VERSION" test \
+            --locked -Zbuild-std --target x86_64-unknown-linux-gnu --lib \
+            -p kvs3-engine -p kvs3-common -p kvs3-kvcat 2>&1 | tee /tmp/asan.log
+          grep -Eq 'test result: ok\. [1-9]' /tmp/asan.log
+
+  tsan:
+    runs-on: kvs3-cpu
+    timeout-minutes: 20
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+      - name: Load tool versions
+        run: grep -E '^KVS3_[A-Z0-9_]+=' ci/versions.env >> "$GITHUB_ENV"
+      - run: rustup toolchain install "$KVS3_NIGHTLY_VERSION" --profile minimal --component rust-src
+      - run: |
+          RUSTFLAGS="-Zsanitizer=thread" cargo +"$KVS3_NIGHTLY_VERSION" test \
+            --locked -Zbuild-std --target x86_64-unknown-linux-gnu --lib \
+            -p kvs3-common -p kvs3-kvcat
+
+  fuzz:
+    runs-on: kvs3-cpu
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [http1_response, sigv4, snapfmt, state_v1]
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+      - name: Load tool versions
+        run: grep -E '^KVS3_[A-Z0-9_]+=' ci/versions.env >> "$GITHUB_ENV"
+      - run: |
+          rustup toolchain install "$KVS3_NIGHTLY_VERSION" --profile minimal
+          cargo +"$KVS3_NIGHTLY_VERSION" install cargo-fuzz --version "$KVS3_CARGO_FUZZ_VERSION" --locked
+      - name: Fuzz target (10 CPU min)
+        run: cargo +"$KVS3_NIGHTLY_VERSION" fuzz run "${{ matrix.target }}" -- -max_total_time=600 -timeout=10
+      - if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: fuzz-artifacts-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}
+          if-no-files-found: ignore
