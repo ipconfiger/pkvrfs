@@ -43,11 +43,11 @@ jobs:
       - name: Install shellcheck
         uses: taiki-e/install-action@7623a79cdfecb99d681017af368ca353d9f49bb5
         with:
-          tool: shellcheck@${{ steps.setup.outputs.shellcheck }}
+          tool: shellcheck@${{ steps.setup.outputs.shellcheck-version }}
       - name: Install actionlint
         uses: taiki-e/install-action@7623a79cdfecb99d681017af368ca353d9f49bb5
         with:
-          tool: actionlint@${{ steps.setup.outputs.actionlint }}
+          tool: actionlint@${{ steps.setup.outputs.actionlint-version }}
       - name: Python byte-compile CI scripts
         run: python -m py_compile ci/*.py
       - name: Ruff
