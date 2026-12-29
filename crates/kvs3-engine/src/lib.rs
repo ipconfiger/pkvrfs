@@ -3616,19 +3616,20 @@ fn spawn_loops(inner: &Arc<EngineInner>) {
         );
     }
     {
+        // One-shot DP-02 probe PUT; wrapping it in supervise() would repeat the
+        // PUT forever and race with normal store writes.
         let i = inner.clone();
-        let g = give(inner);
-        kvs3_common::supervise::supervise(
-            &handle,
-            "background_probe_put",
-            8,
-            stop.clone(),
-            g,
-            move || {
-                let i = i.clone();
-                async move { background_probe_put(i).await }
-            },
-        );
+        handle.spawn(async move {
+            use futures::FutureExt;
+            let res = std::panic::AssertUnwindSafe(kvs3_common::supervise::Contain::new(
+                background_probe_put(i),
+            ))
+            .catch_unwind()
+            .await;
+            if res.is_err() {
+                kvs3_common::supervise::note_panic("background_probe_put");
+            }
+        });
     }
 }
 

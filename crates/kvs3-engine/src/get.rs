@@ -576,6 +576,11 @@ async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize
         Ok(d) => d,
         Err(_) => return (FAIL_LOCAL, false),
     };
+    let mut slot_guard = SlotClearOnFailure {
+        buf: dst,
+        keep: false,
+    };
+    let dst: &mut [u8] = &mut *slot_guard.buf;
     let per_timeout = Instant::now() + Duration::from_millis(inner.cfg.io.get_timeout_ms);
     let fetch_deadline = job.deadline.min(per_timeout);
     let main_bucket = inner.cfg.bucket.as_str();
@@ -878,7 +883,23 @@ async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize
     // Zero-allocation access report: store the compact raw key; kid strings
     // are formatted by the 1 Hz report loop.
     inner.queue_access_raw(key);
+    slot_guard.keep = true;
     (FAIL_OK, uncertain)
+}
+
+/// Clears a destination slot whenever a GET row exits without success,
+/// including partial-body failures, cancellation, or panic unwinding.
+pub(crate) struct SlotClearOnFailure<'a> {
+    pub(crate) buf: &'a mut [u8],
+    pub(crate) keep: bool,
+}
+
+impl Drop for SlotClearOnFailure<'_> {
+    fn drop(&mut self) {
+        if !self.keep {
+            self.buf.fill(0);
+        }
+    }
 }
 
 fn segment_reads_enabled(inner: &EngineInner) -> bool {

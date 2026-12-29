@@ -1391,11 +1391,19 @@ async fn fetch_row(inner: &Arc<EngineInner>, j: &Arc<ReadJob>, row: usize) -> Ro
         Ok(d) => d,
         Err(_) => return RowOut::local(),
     };
-    tokio::select! {
+    let mut slot_guard = crate::get::SlotClearOnFailure {
+        buf: dst,
+        keep: false,
+    };
+    let out = tokio::select! {
         biased;
-        r = get_object(inner, j, row, dst) => r,
+        r = get_object(inner, j, row, &mut *slot_guard.buf) => r,
         _ = j.abort.wait() => RowOut::cancelled(),
+    };
+    if out.code == FAIL_OK {
+        slot_guard.keep = true;
     }
+    out
 }
 
 pub(crate) async fn lane(inner: Arc<EngineInner>) {
