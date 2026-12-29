@@ -8,6 +8,14 @@ dynamic = ["version"]
 description = "RustFS(S3) cold KV tier for vLLM multi-instance deployments"
 requires-python = ">=3.12"
 
+[project.optional-dependencies]
+# Engine benchmark driver uses these hashes; keep versions in sync with
+# ci/requirements-bench.txt (hash-locked wheels).
+bench = [
+  "blake3==1.0.12",
+  "xxhash==4.1.0",
+]
+
 [tool.maturin]
 python-source = "python"
 module-name = "kvs3._native"

@@ -1,0 +1,54 @@
+# Registered red assertions (design/verification.md §2.3).
+[[red]]
+rc = "RC-64"
+suite = "gn01"
+test = "test_store_semantics::test_policy_skip_is_success[native]"
+gate = "GN-01"
+fixed_by = "DP-01"
+archive = "proof/red/RC-64.json"
+state = "green"
+
+[[red]]
+rc = "RC-03"
+suite = "gn01"
+test = "test_lookup_counts::test_tentative_step_probe_count"
+gate = "GN-05"
+fixed_by = "DP-10、DP-11"
+archive = "proof/red/RC-03.json"
+state = "red"
+
+[[red]]
+rc = "RC-04"
+suite = "gn03"
+test = "get-512x20m-1job-steady"
+gate = "GN-03"
+fixed_by = "DP-03"
+archive = "proof/red/RC-04.json"
+state = "red"
+
+[[red]]
+rc = "RC-79"
+suite = "gn03"
+test = "blackhole-1ep"
+gate = "GN-03"
+fixed_by = "DP-06"
+archive = "proof/red/RC-79.json"
+state = "red"
+
+[[red]]
+rc = "RC-25"
+suite = "gn04"
+test = "rc25-restart-1m"
+gate = "GN-04"
+fixed_by = "CP-02"
+archive = "proof/red/RC-25.json"
+state = "green"
+
+[[red]]
+rc = "RC-26"
+suite = "gn04"
+test = "rc26-snapshot-under-writes"
+gate = "GN-04"
+fixed_by = "CP-04"
+archive = "proof/red/RC-26.json"
+state = "red"

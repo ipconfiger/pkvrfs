@@ -1,0 +1,48 @@
+{
+  "schema": "kvs3-result/1",
+  "scenario": "rc26-snapshot-under-writes-scaled",
+  "gate": "GN-04",
+  "path": "loopback",
+  "build_id": "4533f842c8d1813f2e0aa644b9ba9bcb72a6bd03",
+  "artifact_sha256": "8144d1a2b0c03546cd4b72df1fa1d7d6d9e153dd2b80bbf8240e02b691b6579f",
+  "env": "93314f00459e0b12",
+  "started_at": "2026-12-29T01:49:02Z",
+  "warmup_s": 0.0,
+  "measure_s": 30.0,
+  "valid": true,
+  "invalid": [],
+  "metrics": {
+    "snapshot_success_ratio": {
+      "value": 0.13333333333333333,
+      "unit": "ratio",
+      "better": "higher",
+      "n": 30
+    },
+    "snapshot_ms_p99": {
+      "value": 2040.217399597168,
+      "unit": "ms",
+      "better": "lower",
+      "n": 30
+    },
+    "publish_success_ratio": {
+      "value": 1.0,
+      "unit": "ratio",
+      "better": "higher",
+      "n": 389
+    },
+    "keys": {
+      "value": 1000000,
+      "unit": "keys",
+      "better": "higher",
+      "n": 1
+    }
+  },
+  "asserts": [
+    {
+      "id": "RC-26",
+      "op": ">=",
+      "limit": 0.999,
+      "pass": false
+    }
+  ]
+}

@@ -5,6 +5,8 @@ members = [
   "crates/kvs3-engine",
   "crates/kvs3-kvcat",
   "crates/kvs3-mocks3",
+  "crates/kvs3-bench",
+  "crates/kvs3-loadgen",
 ]
 
 [workspace.package]

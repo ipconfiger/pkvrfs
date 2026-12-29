@@ -1,0 +1,37 @@
+{
+  "artifact_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "asserts": [
+    {
+      "actual": 384,
+      "id": "RC-03",
+      "limit": 2,
+      "op": "<=",
+      "pass": false,
+      "test": "test_lookup_counts::test_tentative_step_probe_count"
+    }
+  ],
+  "build_id": "7cf9893e36a8e91114b0949108fe37e312d32fae",
+  "env": "0000000000000000",
+  "fixed_by": "DP-10、DP-11",
+  "gate": "GN-05",
+  "invalid": [],
+  "measure_s": 0.0,
+  "metrics": {
+    "tentative_step_probe_calls": {
+      "better": "lower",
+      "cv": 0.0,
+      "n": 1,
+      "unit": "",
+      "value": 384
+    }
+  },
+  "note": "HEAD (7cf9893e36) artifact: >=384 packed probes in one step (expected 1..2); remains red until DP-10/DP-11",
+  "path": "loopback",
+  "scenario": "red-rc-03",
+  "schema": "kvs3-result/1",
+  "started_at": "2026-12-29T00:00:00Z",
+  "state": "red",
+  "test": "test_lookup_counts::test_tentative_step_probe_count",
+  "valid": true,
+  "warmup_s": 0.0
+}

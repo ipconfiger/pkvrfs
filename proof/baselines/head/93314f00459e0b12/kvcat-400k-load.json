@@ -1,0 +1,65 @@
+{
+  "artifact_sha256": "8144d1a2b0c03546cd4b72df1fa1d7d6d9e153dd2b80bbf8240e02b691b6579f",
+  "asserts": [],
+  "build_id": "4533f842c8d1813f2e0aa644b9ba9bcb72a6bd03",
+  "env": "93314f00459e0b12",
+  "gate": "GN-04",
+  "invalid": [],
+  "measure_s": 11.001179614,
+  "metrics": {
+    "claim_ms_p99": {
+      "better": "lower",
+      "n": 3,
+      "unit": "ms",
+      "value": 1.547
+    },
+    "claim_ms_p999": {
+      "better": "lower",
+      "n": 3,
+      "unit": "ms",
+      "value": 1.547
+    },
+    "claim_timeout_ratio": {
+      "better": "lower",
+      "n": 3,
+      "unit": "ratio",
+      "value": 0.0
+    },
+    "delta_visible_ms_p99": {
+      "better": "lower",
+      "n": 666,
+      "unit": "ms",
+      "value": 88.827
+    },
+    "rss_bytes_peak": {
+      "better": "lower",
+      "n": 1,
+      "unit": "B",
+      "value": 873738240.0
+    },
+    "snapshot_ms_p99": {
+      "better": "lower",
+      "n": 100,
+      "unit": "ms",
+      "value": 0.98
+    },
+    "snapshot_success_ratio": {
+      "better": "higher",
+      "n": 100,
+      "unit": "ratio",
+      "value": 1.0
+    },
+    "startup_s": {
+      "better": "lower",
+      "n": 100,
+      "unit": "s",
+      "value": 0.493877
+    }
+  },
+  "path": "loopback",
+  "scenario": "kvcat-400k-load",
+  "schema": "kvs3-result/1",
+  "started_at": "2026-12-29T01:50:56Z",
+  "valid": true,
+  "warmup_s": 0.0
+}

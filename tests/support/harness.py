@@ -178,13 +178,32 @@ class MockS3:
 
 
 class KVCat:
-    def __init__(self, mocks3_url: str, bucket: str = "kv-tier1", meta_bucket: str = "kvcat-meta",
-                 config_dir: str | None = None, extra_toml: str = ""):
+    """kvcat process fixture.
+
+    Backwards compatible with the original single-credential MockS3 form.
+    Pass `s3_url` (or `mocks3_url`) plus per-account `access_key` /
+    `secret_key` for the real RustFS least-privilege gate.  `start()`,
+    `kill()` and `restart()` support the kill -9 / cold-start cases.
+    """
+
+    def __init__(self, mocks3_url: str | None = None, bucket: str = "kv-tier1",
+                 meta_bucket: str = "kvcat-meta", config_dir: str | None = None,
+                 extra_toml: str = "", *, s3_url: str | None = None,
+                 access_key: str | None = None, secret_key: str | None = None,
+                 usage_source: str = "mock", write_meter_source: str = "mock",
+                 total_bytes: int = 1000000000000, env: dict | None = None,
+                 log_path: str | None = None, start: bool = True,
+                 ready_timeout: float = 10.0):
+        endpoint = s3_url or mocks3_url
+        if not endpoint:
+            raise ValueError("KVCat requires mocks3_url or s3_url")
+        self.endpoint = endpoint
         self.port = free_port()
         self.url = f"http://127.0.0.1:{self.port}"
         self.dir = config_dir or "/tmp/opencode"
         os.makedirs(self.dir, exist_ok=True)
         self.config_path = os.path.join(self.dir, f"kvcat-{self.port}.toml")
+        self.log_path = log_path or os.path.join(self.dir, f"kvcat-{self.port}.log")
         self.token_file = os.path.join(self.dir, f"kvcat-{self.port}.token")
         self.admin_token_file = os.path.join(self.dir, f"kvcat-{self.port}-admin.token")
         self.token = secrets.token_hex(16)
@@ -195,38 +214,95 @@ class KVCat:
             os.chmod(path, 0o600)
         self.data_headers = {"Authorization": f"Bearer {self.token}"}
         self.admin_headers = {"Authorization": f"Bearer {self.admin_token}"}
+        self.access_key = access_key or TEST_AK
+        self.secret_key = secret_key or TEST_SK
+        self.bucket = bucket
+        self.meta_bucket = meta_bucket
+        self.env = dict(env or {})
+        self.ready_timeout = ready_timeout
+        # Never leak a parent test's S3 credentials into a deliberately
+        # per-account kvcat process.
+        for k in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"):
+            self.env.pop(k, None)
         config = (
             f'listen = "127.0.0.1:{self.port}"\n'
-            f's3_endpoint = "{mocks3_url}"\n'
+            f's3_endpoint = "{endpoint}"\n'
             f's3_bucket = "{bucket}"\n'
             f'kvcat_meta_bucket = "{meta_bucket}"\n'
-            f'usage_source = "mock"\n'
-            f'write_meter_source = "mock"\n'
+            f'usage_source = "{usage_source}"\n'
+            f'write_meter_source = "{write_meter_source}"\n'
             f'auth_token_file = "{self.token_file}"\n'
             f'admin_token_file = "{self.admin_token_file}"\n'
-            f'access_key = "{TEST_AK}"\n'
-            f'secret_key = "{TEST_SK}"\n'
-            f'total_bytes = 1000000000000\n'
+            f'access_key = "{self.access_key}"\n'
+            f'secret_key = "{self.secret_key}"\n'
+            f'total_bytes = {int(total_bytes)}\n'
             + (extra_toml + "\n" if extra_toml else "")
         )
         with open(self.config_path, "w", encoding="utf-8") as fh:
             fh.write(config)
         os.chmod(self.config_path, 0o600)
-        self.proc = subprocess.Popen([str(KVCAT), "--config", self.config_path],
-                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        wait_http(self.url + "/v1/healthz")
+        self._log_fh = None
+        self.proc = None
+        if start:
+            self.start()
+
+    def start(self, timeout: float | None = None):
+        if self.proc and self.proc.poll() is None:
+            return
+        os.makedirs(os.path.dirname(self.log_path), exist_ok=True)
+        if self._log_fh is not None:
+            try:
+                self._log_fh.close()
+            except Exception:  # noqa: BLE001
+                pass
+        self._log_fh = open(self.log_path, "ab")
+        proc_env = os.environ.copy()
+        proc_env.update(self.env)
+        self.proc = subprocess.Popen(
+            [str(KVCAT), "--config", self.config_path],
+            stdout=self._log_fh, stderr=subprocess.STDOUT, env=proc_env)
+        try:
+            wait_http(self.url + "/v1/healthz",
+                      timeout=self.ready_timeout if timeout is None else timeout)
+        except Exception:
+            self.stop()
+            raise
 
     def get_json(self, path: str):
         return http_get_json(self.url + path, headers=self.data_headers)
+
+    def get_text(self, path: str, timeout: float = 2.0):
+        req = urllib.request.Request(self.url + path)
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read().decode()
+
+    def kill(self):
+        """SIGKILL, simulating an ungraceful crash (LP-07)."""
+        if self.proc and self.proc.poll() is None:
+            self.proc.kill()
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+
+    def restart(self, timeout: float | None = None):
+        self.stop()
+        self.start(timeout=timeout)
 
     def stop(self):
         if self.proc and self.proc.poll() is None:
             self.proc.terminate()
             try:
-                self.proc.wait(timeout=3)
+                self.proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
                 self.proc.wait(timeout=3)
+        if self._log_fh is not None:
+            try:
+                self._log_fh.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._log_fh = None
 
 
 def write_creds(path: str) -> str:

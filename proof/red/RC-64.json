@@ -1,0 +1,37 @@
+{
+  "artifact_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "asserts": [
+    {
+      "actual": 3,
+      "id": "RC-64",
+      "limit": 0,
+      "op": "==",
+      "pass": false,
+      "test": "test_store_semantics::test_policy_skip_is_success[native]"
+    }
+  ],
+  "build_id": "7cf9893e36a8e91114b0949108fe37e312d32fae",
+  "env": "0000000000000000",
+  "fixed_by": "DP-01",
+  "gate": "GN-01",
+  "invalid": [],
+  "measure_s": 0.0,
+  "metrics": {
+    "consecutive_store_failures": {
+      "better": "lower",
+      "cv": 0.0,
+      "n": 1,
+      "unit": "",
+      "value": 3
+    }
+  },
+  "note": "HEAD (7cf9893e36) artifact: 3 busy skips became 3 layer failures, threshold 3; fixed by DP-01",
+  "path": "loopback",
+  "scenario": "red-rc-64",
+  "schema": "kvs3-result/1",
+  "started_at": "2026-12-29T00:00:00Z",
+  "state": "green",
+  "test": "test_store_semantics::test_policy_skip_is_success[native]",
+  "valid": true,
+  "warmup_s": 0.0
+}

@@ -64,7 +64,7 @@ pub fn wal_segment_key(
 }
 
 /// Parse `(state_id, first_seq, last_seq)` from a segment key under `wal/`.
-fn parse_wal_segment_key(bucket: &str, ns: &str, key: &str) -> Option<(u64, u64, u64)> {
+pub fn parse_wal_segment_key(bucket: &str, ns: &str, key: &str) -> Option<(u64, u64, u64)> {
     let prefix = wal_prefix(bucket, ns);
     let rest = key.strip_prefix(&prefix)?;
     let stem = rest.strip_suffix(".zst")?;
@@ -144,22 +144,22 @@ async fn timed_list(
 /// load_state, omitting the large #[serde(skip)] derived indexes
 /// (present_keys / leaf_index / due_index) and avoiding a full NsState clone.
 #[derive(Serialize)]
-struct PersistedNsState {
-    objs: HashMap<String, Obj>,
-    child_count: HashMap<String, u32>,
-    claims: HashMap<String, Claim>,
-    frontier: HashMap<String, Frontier>,
-    log: VecDeque<Delta>,
-    descriptor: Option<Descriptor>,
-    snapshot: Option<Snapshot>,
-    state_id: u64,
-    seq: u64,
-    last_snapshot_adds: u64,
-    read_enabled: bool,
-    write_enabled: bool,
-    last_active_ms: u64,
+pub struct PersistedNsState<O = HashMap<String, Obj>, C = HashMap<String, u32>> {
+    pub objs: O,
+    pub child_count: C,
+    pub claims: HashMap<String, Claim>,
+    pub frontier: HashMap<String, Frontier>,
+    pub log: VecDeque<Delta>,
+    pub descriptor: Option<Descriptor>,
+    pub snapshot: Option<Snapshot>,
+    pub state_id: u64,
+    pub seq: u64,
+    pub last_snapshot_adds: u64,
+    pub read_enabled: bool,
+    pub write_enabled: bool,
+    pub last_active_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    truncated: Option<String>,
+    pub truncated: Option<String>,
 }
 
 /// Incremental WAL payload: all deltas with `seq > base_seq`, where
@@ -175,13 +175,13 @@ pub struct PersistedWal {
     pub deltas: Vec<Delta>,
 }
 
-fn encode_zstd_json<T: Serialize>(v: &T) -> Result<Vec<u8>, String> {
+pub fn encode_zstd_json<T: Serialize>(v: &T) -> Result<Vec<u8>, String> {
     let mut enc = zstd::stream::Encoder::new(Vec::new(), 3).map_err(|e| e.to_string())?;
     serde_json::to_writer(&mut enc, v).map_err(|e| e.to_string())?;
     enc.finish().map_err(|e| e.to_string())
 }
 
-fn decode_wal_bytes(body: &[u8], ns: &str) -> Option<PersistedWal> {
+pub fn decode_wal_bytes(body: &[u8], ns: &str) -> Option<PersistedWal> {
     let raw = match zstd::stream::decode_all(body) {
         Ok(r) => r,
         Err(e) => {
@@ -298,7 +298,7 @@ impl PersistedNsState {
     /// Slim v1 state (CP-02 design 1): claims/frontier/child_count and
     /// snapshot are always written empty/null (fields kept for HEAD), and
     /// only the last 8,000 key changes are kept in the log.
-    fn from_ns(st: &NsState) -> Self {
+    pub fn from_ns(st: &NsState) -> Self {
         Self {
             objs: st.objs.clone(),
             child_count: HashMap::new(),

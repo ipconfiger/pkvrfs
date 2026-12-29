@@ -1,0 +1,13 @@
+# Hash-locked Python dependencies for crates/kvs3-bench/py/engine_bench.py.
+# Install with: pip install --require-hashes -r ci/requirements-bench.txt
+# Keep versions in sync with pyproject.toml [project.optional-dependencies].bench.
+blake3==1.0.12 \
+    --hash=sha256:eb6d54ee4e770d6e486cc5a1a3d9894c0789b19ea961c04956d6d3891e7bda7b \
+    --hash=sha256:fe161b5553711a2fe0f2ada7ba0aa4891a79bf48378ba816e226510b2f69cdfc \
+    --hash=sha256:9ff4789571e9254b5cc682e88075a21bb3455d264aceb24fad57ac2262fd68bc \
+    --hash=sha256:4c50f2526b4868400afec12cf72d35d3950121d439262c3d9dabddb14eaf1916
+xxhash==4.1.0 \
+    --hash=sha256:34b86625dc36b54403b525e1d7b74a64343d9b65cee6e94872c6bd70722267ac \
+    --hash=sha256:9ec781ad63129c8559d035cf0b876a3843c8ebb6e423c3e8742b3e9a92124b39 \
+    --hash=sha256:947868e22608b7bdee242532e707e63d22abf70d05d158640ca2ab94596d63ec \
+    --hash=sha256:b0331d34fd1f9795f3ba0342ebdeedc5e04d3b910d59fa7bdae7d06549c974cd

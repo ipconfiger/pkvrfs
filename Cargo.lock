@@ -485,6 +485,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "kvs3-bench"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "hex",
+ "httparse",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "xxhash-rust",
+]
+
+[[package]]
 name = "kvs3-common"
 version = "0.1.0"
 dependencies = [
@@ -541,6 +556,25 @@ dependencies = [
  "tokio",
  "toml",
  "tower",
+ "zstd",
+]
+
+[[package]]
+name = "kvs3-loadgen"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64",
+ "blake3",
+ "futures",
+ "hex",
+ "kvs3-common",
+ "kvs3-kvcat",
+ "md-5",
+ "serde",
+ "serde_json",
+ "tokio",
  "zstd",
 ]
 

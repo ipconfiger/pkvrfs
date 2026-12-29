@@ -1,0 +1,60 @@
+{
+  "schema": "kvs3-result/1",
+  "scenario": "rc25-restart-1m",
+  "gate": "GN-04",
+  "path": "loopback",
+  "build_id": "4533f842c8d1813f2e0aa644b9ba9bcb72a6bd03",
+  "artifact_sha256": "8144d1a2b0c03546cd4b72df1fa1d7d6d9e153dd2b80bbf8240e02b691b6579f",
+  "env": "93314f00459e0b12",
+  "started_at": "2026-12-29T01:48:21Z",
+  "warmup_s": 0.0,
+  "measure_s": 5.215576171875,
+  "valid": true,
+  "invalid": [],
+  "metrics": {
+    "publish_s": {
+      "value": 3.962684154510498,
+      "unit": "s",
+      "better": "lower",
+      "n": 1
+    },
+    "shutdown_s": {
+      "value": 2.557265043258667,
+      "unit": "s",
+      "better": "lower",
+      "n": 1
+    },
+    "state_bytes": {
+      "value": 47216676,
+      "unit": "B",
+      "better": "lower",
+      "n": 1
+    },
+    "health_200_s": {
+      "value": 0.051409244537353516,
+      "unit": "s",
+      "better": "lower",
+      "n": 1
+    },
+    "restart_snapshot_1m_s": {
+      "value": 5.215576171875,
+      "unit": "s",
+      "better": "lower",
+      "n": 1
+    },
+    "keys_after_restart": {
+      "value": 1000000,
+      "unit": "keys",
+      "better": "higher",
+      "n": 1
+    }
+  },
+  "asserts": [
+    {
+      "id": "RC-25",
+      "op": "<=",
+      "limit": 120.0,
+      "pass": true
+    }
+  ]
+}

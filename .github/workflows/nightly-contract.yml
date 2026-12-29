@@ -1,0 +1,115 @@
+name: nightly-contract
+
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: nightly-contract
+  cancel-in-progress: false
+
+jobs:
+  contract:
+    runs-on: kvs3-cpu
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+      - name: Fetch kvs3 artifacts and align test code to the built commit
+        env:
+          GH_TOKEN: "${{ github.token }}"
+          GH_REPO: "${{ github.repository }}"
+        run: |
+          ci/fetch_artifacts.sh dist
+          source dist/fetch-env.sh
+          echo "KVS3_BUILD_ID=${KVS3_BUILD_ID}" >> "$GITHUB_ENV"
+      - name: Build vLLM 0.35.0 contract image
+        run: |
+          docker build -f ci/images/vllm-contract/Dockerfile \
+            -t "kvs3-vllm-contract:${GITHUB_SHA}" .
+      - name: Run GN-01 real vLLM contract suite
+        run: |
+          mkdir -p out result
+          docker run --rm --shm-size=8g \
+            -e VLLM_TARGET_DEVICE=cpu \
+            -e KVS3_BUILD_ID="${KVS3_BUILD_ID}" \
+            -e KVS3_BIN_DIR=/workspace/dist/bin \
+            -v "$PWD:/workspace" -w /workspace \
+            -v "$PWD/out:/out" \
+            "kvs3-vllm-contract:${GITHUB_SHA}" \
+            bash -lc 'set -euo pipefail; python3 -m pip install --no-deps --no-index dist/wheel/kvs3-*.whl; pytest tests/vllm_contract --red-suite gn01 -vv --junitxml=/out/gn01.xml'
+      - if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: result-gn01
+          path: out
+          if-no-files-found: ignore
+
+  report:
+    needs: contract
+    if: always()
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+      issues: write
+    steps:
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3
+        env:
+          CONTRACT_RESULT: "${{ needs.contract.result }}"
+          RUN_URL: "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+        with:
+          script: |
+            const title = "nightly-contract: GN-01 failed";
+            const result = process.env.CONTRACT_RESULT;
+            const { data: issues } = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: "all",
+              per_page: 100,
+            });
+            const existing = issues.find((i) => i.title === title);
+            if (result === "success") {
+              if (existing && existing.state === "open") {
+                await github.rest.issues.createComment({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: existing.number,
+                  body: `Recovered in ${process.env.RUN_URL}`,
+                });
+                await github.rest.issues.update({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: existing.number,
+                  state: "closed",
+                });
+              }
+            } else if (existing) {
+              if (existing.state === "closed") {
+                await github.rest.issues.update({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: existing.number,
+                  state: "open",
+                });
+              }
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: existing.number,
+                body: `Still failing (${result}): ${process.env.RUN_URL}`,
+              });
+            } else {
+              await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title,
+                body: `GN-01 contract suite failed (${result}): ${process.env.RUN_URL}`,
+              });
+            }

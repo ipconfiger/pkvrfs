@@ -363,12 +363,14 @@ set_user_policy() {
 
 create_policy "$INSTANCE_POLICY_NAME" "$INSTANCE_POLICY_FILE"
 create_policy "$KVCAT_POLICY_NAME" "$KVCAT_POLICY_FILE"
-add_user "$INSTANCE_USER" "$INSTANCE_SK"
-add_user "$KVCAT_USER" "$KVCAT_SK"
-set_user_policy "$INSTANCE_USER" "$INSTANCE_POLICY_NAME"
-set_user_policy "$KVCAT_USER" "$KVCAT_POLICY_NAME"
+# RustFS keys users by their accessKey; the generated access keys are the
+# identities used by add-user and set-user-or-group-policy.
+add_user "$INSTANCE_AK" "$INSTANCE_SK"
+add_user "$KVCAT_AK" "$KVCAT_SK"
+set_user_policy "$INSTANCE_AK" "$INSTANCE_POLICY_NAME"
+set_user_policy "$KVCAT_AK" "$KVCAT_POLICY_NAME"
 
-echo "iam initialized: policies=$INSTANCE_POLICY_NAME,$KVCAT_POLICY_NAME users=$INSTANCE_USER,$KVCAT_USER creds=$INSTANCE_CREDS_FILE,$KVCAT_ENV_FILE policy_out=$IAM_OUT_DIR"
+echo "iam initialized: policies=$INSTANCE_POLICY_NAME,$KVCAT_POLICY_NAME users=$INSTANCE_AK,$KVCAT_AK creds=$INSTANCE_CREDS_FILE,$KVCAT_ENV_FILE policy_out=$IAM_OUT_DIR"
 if [ "$MIGRATE_EPOCH" = "1" ]; then
   echo "WARN: --migrate-epoch 已临时允许 kvcat 读取旧 _epoch.json；迁移完成后重新运行不带该选项以撤销" >&2
 fi
