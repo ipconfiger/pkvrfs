@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib.util
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -9,6 +10,8 @@ ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location("kvs3_doctor", ROOT / "scripts" / "kvs3_doctor.py")
 doctor = importlib.util.module_from_spec(SPEC)
 assert SPEC.loader is not None
+# Python 3.14 dataclasses resolve ANSI annotations through sys.modules.
+sys.modules[SPEC.name] = doctor
 SPEC.loader.exec_module(doctor)
 
 

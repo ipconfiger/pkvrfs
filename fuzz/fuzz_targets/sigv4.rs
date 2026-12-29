@@ -119,6 +119,15 @@ fuzz_target!(|data: &[u8]| {
             900,
         );
 
+        // The SigV4 Credential scope is slash/comma separated with no escaping;
+        // arbitrary scope fields containing those separators cannot round-trip
+        // through parse_auth_header, so only assert the sign/verify invariant
+        // for representable scopes (the parser itself is fuzzed above).
+        let scope_ok = |s: &str| !s.contains('/') && !s.contains(',');
+        if !scope_ok(&input.access_key) || !scope_ok(&input.region) {
+            return;
+        }
+
         let mut headers = BTreeMap::new();
         for (k, v) in &raw_headers {
             if valid_header_name(k) {

@@ -13,11 +13,32 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
 
-ROOT = Path(__file__).resolve().parents[3]
+
+def _find_repo_root(marker: str = "schema/config.json") -> Path:
+    candidates: list[Path] = []
+    env_root = os.environ.get("KVS3_REPO_ROOT") or os.environ.get("KVS3_ROOT")
+    if env_root:
+        candidates.append(Path(env_root).expanduser().resolve())
+    here = Path(__file__).resolve()
+    candidates.extend(here.parents)
+    cwd = Path.cwd().resolve()
+    candidates.extend([cwd, *cwd.parents])
+    seen: set[Path] = set()
+    for root in candidates:
+        if root in seen:
+            continue
+        seen.add(root)
+        if (root / marker).is_file():
+            return root
+    return here.parents[3]
+
+
+ROOT = _find_repo_root()
 DEFAULT_SCHEMA = ROOT / "schema" / "config.json"
 DEFAULT_PY = ROOT / "python" / "kvs3" / "_schema_gen.py"
 

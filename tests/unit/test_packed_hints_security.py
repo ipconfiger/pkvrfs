@@ -170,7 +170,7 @@ def test_hints_helper_all_validation_branches():
     assert rt.admit("nonce-8x", "other", "|", 0.0) is False
 
 
-def test_gateway_rewrite_trusted_signed_and_defaults():
+def test_gateway_rewrite_trusted_signed_and_defaults(creds_file):
     key = b"gw-secret"
     keys = {"t1": b"s1"}
     now = int(time.time())
@@ -207,7 +207,7 @@ def test_gateway_rewrite_trusted_signed_and_defaults():
     assert kv["kvs3"]["v"] == 2 and kv["kvs3"]["rid"] == rid
     from kvs3.config import TierConfig
     from kvs3.request_state import ReqState
-    cfg = TierConfig.parse(tier_cfg_dict("/tmp/opencode/creds.json", trust_client_hints="signed",
+    cfg = TierConfig.parse(tier_cfg_dict(creds_file, trust_client_hints="signed",
                                          gateway_hmac_key_file=None))
     import os
     os.environ["KVS3_GATEWAY_HMAC_KEY"] = key.decode()

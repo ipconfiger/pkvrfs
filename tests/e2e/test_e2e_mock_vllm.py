@@ -226,9 +226,22 @@ def test_e2e_08_storage_and_catalog_down_starts(env):
     tier.shutdown()
 
 
+def wait_probe_object(env, timeout=5.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        objs = env.s3.admin_get("/_mock/objects?bucket=kv-tier1")["objects"]
+        if any(o["key"].startswith("kv/_kvs3_probe/") for o in objs):
+            return True
+        time.sleep(0.05)
+    return False
+
+
 def test_e2e_09_crash_visibility_and_recovery(env):
     tier_a, view_a, _ = env.tier("inst-a")
     assert wait_ready(tier_a)
+    # Wait for the engine's one-shot background probe PUT so the KV write
+    # below is deterministically the most recent store mutation.
+    assert wait_probe_object(env)
     mgr_a = MockManager(tier_a)
     k1 = make_key(41)
     req = mgr_a.new_request("a1", [k1], kv_transfer_params={"kvs3": {"class": "shared"}},

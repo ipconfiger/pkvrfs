@@ -868,7 +868,11 @@ impl NsState {
         match existing {
             Some(old) => {
                 if matches!(old.state, ObjState::Present) {
-                    if old.xxh3 == new_obj.xxh3 && old.len == new_obj.len {
+                    if old.xxh3 == new_obj.xxh3
+                        && old.len == new_obj.len
+                        && old.class == new_obj.class
+                        && old.parent == new_obj.parent
+                    {
                         // Same object re-published: update durability and
                         // segment placement metadata without emitting a delta,
                         // keeping segment reference counts consistent.
@@ -909,6 +913,10 @@ impl NsState {
                         .saturating_sub(old.len as u64)
                         .saturating_add(new_obj.len as u64);
                     if old.parent != new_obj.parent {
+                        // Remove the old object before adjusting child counts so
+                        // a self-parent transition cannot insert a stale leaf
+                        // entry for the metadata being replaced.
+                        self.objs.remove(key);
                         self.parent_dec(&old.parent);
                         self.parent_inc(&new_obj.parent);
                     }

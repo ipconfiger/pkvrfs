@@ -159,7 +159,9 @@ fuzz_target!(|data: &[u8]| {
             assert!(back.iter().all(|b| *b == SENTINEL));
             if let Ok(out) = res {
                 assert!(out.error_body_len <= 64 * 1024);
-                if out.status == 200 {
+                // An explicit RDMA decline with HTTP 200 is a fallback signal
+                // (the caller retries over plain HTTP), not a body outcome.
+                if out.status == 200 && !out.rdma_declined {
                     assert_eq!(out.bytes_read, expected_len);
                     if out.bytes_read <= dst_len {
                         assert_eq!(

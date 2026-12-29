@@ -109,16 +109,18 @@ def check(
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="perf_guard")
     p.add_argument("--paths", default=str(ROOT / "ci" / "perf-paths.txt"))
-    p.add_argument("--changed-files", required=True,
+    p.add_argument("--changed-files",
                    help="JSON list or newline-separated file of changed paths")
-    p.add_argument("--statuses", required=True, help="JSON list of commit statuses")
-    p.add_argument("--patch-id", required=True)
+    p.add_argument("--statuses", help="JSON list of commit statuses")
+    p.add_argument("--patch-id", default="")
     p.add_argument("--labels", default="", help="comma-separated PR labels")
     p.add_argument("--test", action="store_true")
     args = p.parse_args(argv)
     if args.test:
         print(check(["crates/kvs3-engine/src/get.rs"], ["crates/kvs3-engine/src/"], [], "abc")[0])
         return 0
+    if not args.changed_files or not args.statuses:
+        p.error("--changed-files and --statuses are required unless --test is set")
     changed_path = Path(args.changed_files)
     raw = changed_path.read_text(encoding="utf-8") if changed_path.is_file() else args.changed_files
     try:

@@ -45,9 +45,19 @@ jobs:
         with:
           tool: shellcheck@${{ steps.setup.outputs.shellcheck-version }}
       - name: Install actionlint
-        uses: taiki-e/install-action@7623a79cdfecb99d681017af368ca353d9f49bb5
-        with:
-          tool: actionlint@${{ steps.setup.outputs.actionlint-version }}
+        env:
+          ACTIONLINT_VERSION: ${{ steps.setup.outputs.actionlint-version }}
+        run: |
+          set -euo pipefail
+          case "$ACTIONLINT_VERSION" in
+            1.7.7) sum=023070a287cd8cccd71515fedc843f1985bf96c436b7effaecce67290e7e0757 ;;
+            *) echo "unexpected actionlint version $ACTIONLINT_VERSION" >&2; exit 1 ;;
+          esac
+          url="https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          curl -fsSL "$url" -o /tmp/actionlint.tar.gz
+          echo "$sum  /tmp/actionlint.tar.gz" | sha256sum -c -
+          sudo tar -xzf /tmp/actionlint.tar.gz -C /usr/local/bin actionlint
+          actionlint --version
       - name: Python byte-compile CI scripts
         run: python -m py_compile ci/*.py
       - name: Ruff

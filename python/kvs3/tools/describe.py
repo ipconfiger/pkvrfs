@@ -9,8 +9,9 @@ from pathlib import Path
 from typing import Any, Optional
 
 from .. import _schema_gen, metrics, obslog
+from .._paths import find_repo_root
 
-ROOT = Path(__file__).resolve().parents[3]
+ROOT = find_repo_root("ci/keyspace.toml")
 DEFAULT_KEYSPACE = ROOT / "ci" / "keyspace.toml"
 
 EXIT_CODES = {

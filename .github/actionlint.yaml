@@ -1,0 +1,5 @@
+self-hosted-runner:
+  labels:
+    - kvs3-cpu
+    - kvs3-metal
+    - kvs3-gpu

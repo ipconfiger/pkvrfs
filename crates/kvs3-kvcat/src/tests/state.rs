@@ -1418,6 +1418,50 @@ fn timeline_history_and_safe_seq() {
     assert!(s.timeline_acceptable(7));
 }
 
+fn derived_consistent(st: &NsState) -> bool {
+    let mut scan = NsState {
+        objs: st.objs.clone(),
+        ..NsState::default()
+    };
+    scan.rebuild_indexes();
+    scan.present_count == st.present_count
+        && scan.tomb_count == st.tomb_count
+        && scan.present_bytes == st.present_bytes
+        && scan.tomb_bytes == st.tomb_bytes
+        && scan.present_keys == st.present_keys
+        && scan.child_count == st.child_count
+        && scan.seg_refs == st.seg_refs
+        && scan.leaf_index == st.leaf_index
+        && scan.due_index == st.due_index
+        && scan.temp_index == st.temp_index
+        && scan.durable_due_index == st.durable_due_index
+        && scan.temp_due_index == st.temp_due_index
+}
+
+#[test]
+fn replay_republish_updates_parent_and_class_indexes() {
+    let mut st = NsState::default();
+    let mut first = meta("k", "-");
+    first.len = 0;
+    st.replay_add_present(&first, 100);
+    // Same key/len/xxh3 but a different class/parent must be a full replace.
+    let mut second = first.clone();
+    second.class = "shared".into();
+    second.parent = "p".into();
+    st.replay_add_present(&second, 100);
+    assert!(derived_consistent(&st), "changed parent/class drifted");
+    // Self-parent -> no-parent transition must not leave a stale leaf entry
+    // when the replacement also changes class.
+    let mut self_parent = meta("s", "s");
+    self_parent.len = 0;
+    st.replay_add_present(&self_parent, 100);
+    let mut detached = self_parent.clone();
+    detached.parent = "-".into();
+    detached.class = "shared".into();
+    st.replay_add_present(&detached, 100);
+    assert!(derived_consistent(&st), "self-parent replacement drifted");
+}
+
 #[test]
 fn duplicate_boot_id_disables_heartbeat_rw() {
     let s = state();
