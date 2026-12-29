@@ -41,7 +41,7 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install "ruff==$KVS3_RUFF_VERSION" "mypy==$KVS3_MYPY_VERSION"
       - name: Install shellcheck
-        uses: taiki-e/install-action@7623a79cdfecb99d681017af368ca353d9f49bb5
+        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e
         with:
           tool: shellcheck@${{ steps.setup.outputs.shellcheck-version }}
       - name: Install actionlint
