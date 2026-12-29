@@ -1,0 +1,8 @@
+# Metrics not exported by kvs3 itself (EN-23 external allowlist).
+# vLLM upstream metrics (verified via GN-01 real vLLM 0.35.0 export)
+vllm:prompt_tokens_total
+vllm:generation_tokens_total
+vllm:request_success_total
+vllm:num_requests_running
+# node_exporter systemd collector (must be enabled on kvcat/rustfs/vllm hosts)
+node_systemd_unit_state

@@ -5,7 +5,7 @@ use std::time::Duration;
 use kvs3_common::key::deletable_meta_key;
 use kvs3_common::ns::Descriptor;
 use kvs3_common::proto::{Delta, Snapshot};
-use kvs3_common::s3::{CallOpts, GetObject, ListResult, ObjectStore, StoreError};
+use kvs3_common::s3::{CallOpts, CondPut, GetObject, ListResult, ObjectStore, StoreError};
 use serde::{Deserialize, Serialize};
 
 use crate::deleter::{delete_checked, KeyOutcome};
@@ -94,6 +94,7 @@ fn opts_for_bytes(bytes: usize, max_body: usize) -> CallOpts {
     CallOpts {
         max_body,
         timeout: Some(Duration::from_secs_f64(secs)),
+        sign_window: None,
     }
 }
 
@@ -115,6 +116,7 @@ async fn timed_get_state(
     let opts = CallOpts {
         max_body: STATE_READ_MAX,
         timeout: Some(Duration::from_secs(60)),
+        sign_window: None,
     };
     state.s3_timeout(store.get_opts(bucket, key, &opts)).await
 }
@@ -470,6 +472,105 @@ async fn cleanup_wal_objects(state: &KvcatState, store: &Arc<dyn ObjectStore>, n
     }
 }
 
+async fn conditional_state_put(
+    state: &KvcatState,
+    store: &Arc<dyn ObjectStore>,
+    ns: &str,
+    key: &str,
+    body: &[u8],
+    opts: &CallOpts,
+) -> Result<(), String> {
+    let meta = Default::default();
+    let etag = state.state_etag(ns);
+    let res = match &etag {
+        Some(e) => {
+            store
+                .put_if_match(&state.cfg.kvcat_meta_bucket, key, body, &meta, e, opts)
+                .await
+        }
+        None => {
+            store
+                .put_if_absent(&state.cfg.kvcat_meta_bucket, key, body, &meta, opts)
+                .await
+        }
+    };
+    match res {
+        Ok(CondPut::Written { etag }) => {
+            state.mark_state_etag(ns, &etag);
+            Ok(())
+        }
+        Ok(CondPut::Conflict) => {
+            state.metrics.persist_inc("v1_state", "conflict");
+            Err(format!("state conditional conflict for ns {ns}"))
+        }
+        Ok(CondPut::Missing) => {
+            state.metrics.persist_inc("v1_state", "missing");
+            state.clear_state_etag(ns);
+            let r = store
+                .put_if_absent(&state.cfg.kvcat_meta_bucket, key, body, &meta, opts)
+                .await;
+            match r {
+                Ok(CondPut::Written { etag }) => {
+                    state.mark_state_etag(ns, &etag);
+                    Ok(())
+                }
+                _ => Err(format!("state missing retry failed for ns {ns}")),
+            }
+        }
+        Err(StoreError::Unsupported(_)) => {
+            let resp = state
+                .s3_timeout(store.put_opts(&state.cfg.kvcat_meta_bucket, key, body, &meta, opts))
+                .await
+                .map_err(|e| e.to_string())?;
+            if resp.status == 200 {
+                if let Some(e) = resp.etag {
+                    state.mark_state_etag(ns, &e);
+                }
+                Ok(())
+            } else {
+                Err(format!("state put status {}", resp.status))
+            }
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+async fn conditional_wal_put(
+    state: &KvcatState,
+    store: &Arc<dyn ObjectStore>,
+    key: &str,
+    body: &[u8],
+    opts: &CallOpts,
+) -> Result<(), String> {
+    let meta = Default::default();
+    let mb = &state.cfg.kvcat_meta_bucket;
+    match store.put_if_absent(mb, key, body, &meta, opts).await {
+        Ok(CondPut::Written { .. }) => Ok(()),
+        Ok(CondPut::Conflict) => {
+            // Retried request may already have taken effect: read back and
+            // compare bytes.
+            match state.s3_timeout(store.get_opts(mb, key, opts)).await {
+                Ok(g) if g.status == 200 && g.body == body => Ok(()),
+                Ok(g) => Err(format!("WAL position occupied (status {})", g.status)),
+                Err(e) => Err(e.to_string()),
+            }
+        }
+        Ok(CondPut::Missing) => Err("WAL put_if_absent missing".into()),
+        Err(StoreError::Unsupported(_)) => {
+            let resp = state
+                .s3_timeout(store.put_opts(mb, key, body, &meta, opts))
+                .await
+                .map_err(|e| e.to_string())?;
+            if resp.status == 200 {
+                Ok(())
+            } else {
+                Err(format!("wal put status {}", resp.status))
+            }
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 /// Full state-latest persist (caller must hold `persist_lock`). After the
 /// state PUT succeeds, all WAL segments and the legacy `wal-latest.zst` are
 /// deleted (best-effort) so the new base state replaces the WAL.
@@ -519,25 +620,10 @@ async fn persist_state_inner(state: &KvcatState, ns: &str) -> Result<(), String>
         ));
     }
     let opts = opts_for_bytes(compressed.len(), STATE_READ_MAX);
-    let resp = match state
-        .s3_timeout(store.put_opts(
-            &state.cfg.kvcat_meta_bucket,
-            &state_key(&state.cfg.s3_bucket, ns),
-            &compressed,
-            &Default::default(),
-            &opts,
-        ))
-        .await
-    {
-        Ok(r) => r,
-        Err(e) => {
-            state.metrics.persist_inc("v1_state", "error");
-            return Err(e.to_string());
-        }
-    };
-    if resp.status != 200 {
+    let skey = state_key(&state.cfg.s3_bucket, ns);
+    if let Err(e) = conditional_state_put(state, &store, ns, &skey, &compressed, &opts).await {
         state.metrics.persist_inc("v1_state", "error");
-        return Err(format!("state put status {}", resp.status));
+        return Err(e);
     }
     state.metrics.persist_inc("v1_state", "ok");
     state.state_oversize.lock().unwrap().remove(ns);
@@ -786,25 +872,13 @@ async fn persist_incremental_ns_locked(
             };
             let key = wal_segment_key(&state.cfg.s3_bucket, ns, state_id, first_seq, last_seq);
             let opts = opts_for_bytes(compressed.len(), STATE_READ_MAX);
-            let resp = match state
-                .s3_timeout(store.put_opts(
-                    &state.cfg.kvcat_meta_bucket,
-                    &key,
-                    &compressed,
-                    &Default::default(),
-                    &opts,
-                ))
-                .await
-            {
-                Ok(r) => r,
-                Err(e) => {
-                    state.metrics.persist_inc("v1_wal", "error");
-                    return Err(e.to_string());
-                }
-            };
-            if resp.status != 200 {
+            if let Err(e) = conditional_wal_put(state, &store, &key, &compressed, &opts).await {
                 state.metrics.persist_inc("v1_wal", "error");
-                return Err(format!("wal put status {}", resp.status));
+                return Err(e);
+            }
+            if let Err(StoreError::NotWriter) = state.lease_state.check(0) {
+                state.metrics.persist_inc("v1_wal", "unconfirmed");
+                return Err("lease expired after WAL write".into());
             }
             state.metrics.persist_inc("v1_wal", "ok");
             state.metrics.wal_bytes_written_total.fetch_add(
@@ -856,6 +930,7 @@ pub async fn load_state_at(
     let opts = CallOpts {
         max_body: STATE_READ_MAX,
         timeout: Some(Duration::from_secs(60)),
+        sign_window: None,
     };
     let resp = tokio::time::timeout(
         Duration::from_secs(60),
@@ -1274,6 +1349,38 @@ pub async fn foreign_partition_buckets(
 }
 
 /// Load persisted state into the live state for every namespace found for this bucket.
+/// AV-03 takeover: authoritatively reload each namespace (state-latest ETag +
+/// WAL list), rotate `state_id`, and rewrite the base state under the new
+/// conditional ETag. Caller has just acquired the lease.
+pub async fn takeover_reauthoritative(state: &Arc<KvcatState>, now_ms: u64) -> Vec<String> {
+    let nss: Vec<String> = state.namespaces.read().unwrap().keys().cloned().collect();
+    let mut errors = Vec::new();
+    for ns in nss {
+        let outcome = match load_ns_boot_once(state, &ns, now_ms, WAL_RETRY_BUDGET).await {
+            Ok(o) => o,
+            Err(BootLoadErr::Failed(e)) | Err(BootLoadErr::Transient(e)) => {
+                errors.push(format!("takeover reload {ns}: {e}"));
+                continue;
+            }
+        };
+        let mut st = outcome.ns_state;
+        st.set_log_capacity(state.cfg.delta_log_capacity);
+        st.state_id = crate::state::fresh_state_id();
+        let seq = st.seq;
+        let objects = st.present_count;
+        {
+            let mut map = state.namespaces.write().unwrap();
+            map.insert(ns.clone(), st);
+        }
+        state.forget_namespace_runtime(&ns);
+        state.update_ns_stats(&ns, objects, seq, 0, 0);
+        if let Err(e) = persist_state_inner(state, &ns).await {
+            errors.push(format!("takeover rewrite {ns}: {e}"));
+        }
+    }
+    errors
+}
+
 pub async fn load_all_persisted(state: &Arc<KvcatState>) -> usize {
     load_all_persisted_checked(state).await.unwrap_or_default()
 }
@@ -1336,6 +1443,9 @@ pub async fn load_all_persisted_checked(state: &Arc<KvcatState>) -> Result<usize
             state.mark_ns_failed(&ns, &msg);
             errors.push(msg);
             continue;
+        }
+        if let Some(etag) = resp.headers.get("etag") {
+            state.mark_state_etag(&ns, etag);
         }
         let mut ns_state: NsState = match decode_state_blocking(resp.body).await {
             Ok(s) => s,
@@ -1437,6 +1547,7 @@ async fn boot_fetch_wal(
     let opts = CallOpts {
         max_body: STATE_READ_MAX,
         timeout: Some(Duration::from_secs(60)),
+        sign_window: None,
     };
     loop {
         let ms = timeout_ms.max(1);
@@ -1676,6 +1787,7 @@ pub async fn load_ns_boot_once(
     let opts = CallOpts {
         max_body: STATE_READ_MAX,
         timeout: Some(Duration::from_secs(60)),
+        sign_window: None,
     };
     let primary_key = state_key(&state.cfg.s3_bucket, ns);
     let primary = match state
@@ -1685,6 +1797,10 @@ pub async fn load_ns_boot_once(
         Ok(r) => r,
         Err(e) => return Err(BootLoadErr::Transient(format!("state get {ns}: {e}"))),
     };
+    let mut loaded_etag: Option<String> = None;
+    if primary.status == 200 {
+        loaded_etag = primary.headers.get("etag").cloned();
+    }
     let resp: Option<GetObject> = if primary.status == 404 {
         let legacy_key = legacy_state_key(ns);
         let legacy = match state
@@ -1701,11 +1817,17 @@ pub async fn load_ns_boot_once(
         if legacy.status == 404 {
             None
         } else {
+            if legacy.status == 200 {
+                loaded_etag = legacy.headers.get("etag").cloned();
+            }
             Some(legacy)
         }
     } else {
         Some(primary)
     };
+    if let Some(etag) = &loaded_etag {
+        state.mark_state_etag(ns, etag);
+    }
     let mut ns_state = match resp {
         None => NsState::default(),
         Some(resp) if resp.status == 200 => match decode_state_blocking(resp.body).await {

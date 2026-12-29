@@ -27,7 +27,7 @@ def test_kvcat_toml_auth_and_unknown_safe_template():
 
 def test_kvcat_service_restart_and_ordering():
     svc = (DEPLOY / "kvcat" / "kvcat.service").read_text(encoding="utf-8")
-    assert "RestartSec=5" in svc
+    assert "RestartSec=1" in svc
     assert "StartLimitIntervalSec=0" in svc
 
 

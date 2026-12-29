@@ -1,0 +1,22 @@
+{
+  "panels": [
+    {
+      "expr": "sum by (decision) (rate(vllm:kv_offload_rustfs_lookup_decisions_total[5m]))",
+      "title": "lookup decisions"
+    },
+    {
+      "expr": "sum by (result) (rate(vllm:kv_offload_rustfs_cold_hit_requests_total[5m]))",
+      "title": "cold hit SLO"
+    },
+    {
+      "expr": "sum by (decision) (rate(vllm:kv_offload_rustfs_read_admission_total[5m]))",
+      "title": "read admission"
+    },
+    {
+      "expr": "sum(rate(vllm:prompt_tokens_total[5m]))",
+      "title": "saved recompute proxy (tokens)"
+    }
+  ],
+  "schema": "kvs3-dashboard/1",
+  "title": "kvs3 benefit"
+}

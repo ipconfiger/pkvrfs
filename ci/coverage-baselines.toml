@@ -1,0 +1,56 @@
+# Coverage ratchet baselines (EN-24).  covered/count = 0 means "not measured
+# yet"; first real llvm-cov run writes them via --write-baseline.  Do not invent
+# measured values here.
+allowed_drop_pp = 0.2
+
+[crate.kvs3-engine]
+floor = 80.0
+covered = 0
+count = 0
+
+[crate.kvs3-kvcat]
+floor = 80.0
+covered = 0
+count = 0
+
+[crate.kvs3-common]
+floor = 85.0
+covered = 0
+count = 0
+
+[crate.kvs3-mocks3]
+floor = 80.0
+covered = 0
+count = 0
+
+[module.sign-and-http]
+floor = 90.0
+paths = ["crates/kvs3-common/src/s3/sigv4.rs", "crates/kvs3-common/src/s3/http1.rs"]
+
+[module.read-executor]
+floor = 80.0
+paths = ["crates/kvs3-engine/src/read_exec.rs", "crates/kvs3-engine/src/get.rs"]
+
+[module.admission-budget]
+floor = 80.0
+paths = ["crates/kvs3-engine/src/budget.rs", "crates/kvs3-engine/src/config.rs"]
+
+[module.write-path]
+floor = 80.0
+paths = ["crates/kvs3-engine/src/put.rs"]
+
+[module.directory-core]
+floor = 80.0
+paths = ["crates/kvs3-kvcat/src/state.rs", "crates/kvs3-kvcat/src/snapshot.rs"]
+
+[module.persistence]
+floor = 80.0
+paths = ["crates/kvs3-kvcat/src/persist.rs", "crates/kvs3-kvcat/src/reconcile.rs"]
+
+[module.fencing]
+floor = 80.0
+paths = ["crates/kvs3-kvcat/src/lease.rs", "crates/kvs3-kvcat/src/fence.rs"]
+
+[module.delete]
+floor = 80.0
+paths = ["crates/kvs3-kvcat/src/gc.rs", "crates/kvs3-engine/src/put.rs"]

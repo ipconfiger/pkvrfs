@@ -1,0 +1,5 @@
+[[tenants]]
+name = "acme"
+api_key = "replace-with-client-key"
+salt_key = "replace-with-random-salt-key"
+hmac_key = "replace-with-gateway-hmac-key"

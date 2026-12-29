@@ -2,7 +2,7 @@
 
 > 目标：同一套 kvs3 代码同时服务不同参数量/架构/并行配置的模型时，给出可复现的配置派生、标定和验收流程。
 > 配套文档：docs/install-deploy.md（安装部署）、docs/config-reference.md（字段完整表与标定 schema）、deploy/README.md（模板映射）。
-> 核心原则：模型身份（fingerprint/namespace/bucket）、对象布局（row_bytes/tokens_per_chunk）和成本模型（prefill_cost/带宽/截止期）必须按模型与硬件实测派生，不要复制其他模型的数值。
+> 核心原则：模型身份（fingerprint/namespace/bucket）、对象布局（row_bytes/tokens_per_chunk）和成本模型（prefill_cost/带宽/截止期）必须按模型与硬件实测派生，不要复制其他模型的数值。 <!-- no-claim: 历史/流程说明，无归档证据；性能结论以 proof/claims.toml 为准 -->
 
 ## 0. 快速路径：使用 python -m kvs3.tools.configure（推荐）
 
@@ -12,7 +12,7 @@
 1. 模型目录（含 config.json 与 safetensors/index 权重证据；或显式 --model-fp）。
 2. 站点模板：cp deploy/vllm/<closest>.json site.json 并先改成你的 bucket/endpoints/catalog_url/credentials_file（或直接拿现有生产/测试配置作 base）。
 3. 可选但强烈建议：T0.7 标定 JSON（见 docs/config-reference.md 第 8 节，schema_version=1，包含 t0_7.samples、h2d_bytes_per_s、write_rate_bytes_s、t_fixed_s）。
-4. 部署机凭据文件（0600，属主=vLLM 运行用户）；如果生成机没有该文件，工具会做结构校验并给出 CREDENTIALS_UNVERIFIED 警告，最终仍须在目标机运行 python -m kvs3.tools.lint。
+4. 部署机凭据文件（0600，属主=vLLM 运行用户）；如果生成机没有该文件，工具会做结构校验并给出 CREDENTIALS_UNVERIFIED 警告，最终仍须在目标机运行 python -m kvs3.tools.lint。 <!-- no-claim: 历史/流程说明，无归档证据；性能结论以 proof/claims.toml 为准 -->
 
 ### 0.1 先看计划（只读，不写文件）：
 ~~~bash
@@ -40,8 +40,8 @@ $PY -m kvs3.tools.configure generate \
 生成行为：
 - 以 --base 为深拷贝基础，应用 CLI 拓扑覆盖，再覆盖模型派生字段（extra_config.block_size、namespace.model_fp、read_policy.prefill_cost/h2d/deadlines/mode/min_load、write_policy.min_store/static_rate/max_pending、io.max_inflight_puts 等）；不写入运行期注入键（row_bytes/tokens_per_chunk/tp_size/instance_id/mla_single_copy）。
 - 绝不继承模板的 prefill_cost；无 calibration 且无 --prefill-cost 时默认 exit 1 不写配置（报告含 PREFILL_COST_MISSING 与标定指引）；--allow-draft 才写 draft 且 exit 3。
-- 检测到模板/配置里 benchmark 覆盖值（floor>=30000 且 budget>=60，或 breaker.p99_s>=120）会告警 BENCHMARK_VALUES_RESET 并重置为派生/生产值。
-- 生成前做完整校验（TierConfig/lint_config/额外 https、占位 model_fp、runtime 键检查）；有错误不写文件；凭据文件不在本机时结构校验 + CREDENTIALS_UNVERIFIED 警告（目标机仍须 lint）。输出确定性 JSON（2 空格缩进、无时间戳/元数据）；--out 已存在需 --force；--out - 输出配置到 stdout、报告到 stderr；--report FILE 写入 JSON 风险报告；--report - 与 --out - 不能同时使用。
+- 检测到模板/配置里 benchmark 覆盖值（floor>=30000 且 budget>=60，或 breaker.p99_s>=120）会告警 BENCHMARK_VALUES_RESET 并重置为派生/生产值。 <!-- no-claim: 历史/流程说明，无归档证据；性能结论以 proof/claims.toml 为准 -->
+- 生成前做完整校验（TierConfig/lint_config/额外 https、占位 model_fp、runtime 键检查）；有错误不写文件；凭据文件不在本机时结构校验 + CREDENTIALS_UNVERIFIED 警告（目标机仍须 lint）。输出确定性 JSON（2 空格缩进、无时间戳/元数据）；--out 已存在需 --force；--out - 输出配置到 stdout、报告到 stderr；--report FILE 写入 JSON 风险报告；--report - 与 --out - 不能同时使用。 <!-- no-claim: 历史/流程说明，无归档证据；性能结论以 proof/claims.toml 为准 -->
 - 退出码：0 成功；1 生成/校验错误或未满足生产就绪（含 blockers）；2 输入/IO/用法错误；3 draft 已写但未就绪。
 
 ### 0.3 校验已有配置：
@@ -51,13 +51,13 @@ $PY -m kvs3.tools.configure check --config vllm-config.json \
   --calibration calibration.json --runtime-log /opt/kvs3/logs/vllm.log \
   --fleet vllm-config-b.json --json > check-report.json
 ~~~
-check 会：重算 fingerprint 与 config 比对；校验 block_size/row_bytes（含 runtime log 的 row=... 交叉核对）；运行 lint/结构校验（凭据缺失给警告；https/占位 fp/runtime 键报错）；用 calibration 检查 prefill_cost 是否匹配；按现有配置算 B* 并提示 B_STAR_INFEASIBLE；检测 benchmark 值；可选 --fleet 调 check_fleet。退出码：0 通过（可有 warning）、1 校验错误、2 输入/IO/用法错误。最终上线前仍应在目标部署机运行 python -m kvs3.tools.lint --config ... --fleet ...（完整凭据 0600/属主检查）。
+check 会：重算 fingerprint 与 config 比对；校验 block_size/row_bytes（含 runtime log 的 row=... 交叉核对）；运行 lint/结构校验（凭据缺失给警告；https/占位 fp/runtime 键报错）；用 calibration 检查 prefill_cost 是否匹配；按现有配置算 B* 并提示 B_STAR_INFEASIBLE；检测 benchmark 值；可选 --fleet 调 check_fleet。退出码：0 通过（可有 warning）、1 校验错误、2 输入/IO/用法错误。最终上线前仍应在目标部署机运行 python -m kvs3.tools.lint --config ... --fleet ...（完整凭据 0600/属主检查）。 <!-- no-claim: 历史/流程说明，无归档证据；性能结论以 proof/claims.toml 为准 -->
 
 ### 0.4 运行时核对与常见参数
 - --runtime-log 可解析 vLLM / KVS 日志：Registering full CPU offload region rank=0 (row=..., slot=... bytes)、RustFSKVTier layout tokens_per_chunk=N tokens_per_hash=N blocks_per_chunk=M ...、tokens_per_chunk=N 或 tokens_per_hash=N + blocks_per_chunk=M、tp_size=N、mla_single_copy=true|false，以及混合/SSM 模型的 kv lcm block sizes=N（写入 gpu_block_size）。runtime row 在 tokens_per_chunk 已知时作为权威值（与公式不符时告警并采用 runtime）；若已知 row 但没有 tokens_per_chunk，可用 --tokens-per-chunk 显式指定。
 - --kv-cache-dtype auto|fp8|int8 影响 b_tok（fp8/int8=1 字节）；量化权重不自动改变 KV 字节。
 - 架构支持：普通 GQA/MLA、嵌套 text_config（如 Qwen3.5），以及 layer_types 含 linear_attention + full_attention 的 hybrid 模型（Qwen3.5 MoE 等）。hybrid 模型的 b_tok 只统计 full_attention 层的 KV（linear/recurrent 层状态不是 per-token KV），会告警 HYBRID_LINEAR_ATTENTION_STATE；vLLM 的 GPU block size 由 mamba page 大小运行时决定，因此必须用 --runtime-log（kv lcm block sizes=N）或 --tokens-per-chunk 保证 chunk 是 GPU block size 的整数倍，最好再用 runtime row 交叉核对（RustFSKVTier layout 行 + Registering row 行）。
-- block_size 选择：非 hybrid 模型在 <=1024 的 2 的幂中、hybrid 模型在 <=4096 的 GPU block size 整数倍中优先使 row_bytes 落在 16–20MiB；找不到（例如 Qwen1.5B 28,672B/token 或 Qwen3.5-35B-A3B 1088*20480=21.25MiB）会告警 ROW_TARGET_UNREACHABLE 并选最接近值。
+- block_size 选择：非 hybrid 模型在 <=1024 的 2 的幂中、hybrid 模型在 <=4096 的 GPU block size 整数倍中优先使 row_bytes 落在 16–20MiB；找不到（例如 Qwen1.5B 28,672B/token 或 Qwen3.5-35B-A3B 1088*20480=21.25MiB）会告警 ROW_TARGET_UNREACHABLE 并选最接近值。 <!-- no-claim: 配置默认值/机制说明，非性能结论 -->
 - 混合模型的多 KV group：vLLM 为每个 KV group（full attention 与各 linear/mamba group）分别生成 OffloadKey；KVS tier 按同 group 独立维护父链，sliding-window/recurrent group 不要求前一块存在（自包含状态）。混合模型 e2e 的 prompt 长度应略大于 1 个 chunk（例如 tpc+少量 token），使 chunk0 同时覆盖 full-attention KV 与最后一个 recurrent state checkpoint。
 - read_policy.mode 推荐：目标上下文 ETA<=gamma*T_rec → ttft；否则 ETA<=ttft_budget_s → throughput（会告警 THROUGHPUT_MAY_INCREASE_TTFT，收益在 GPU-s）；都不满足 → 告警 NO_VIABLE_READ_AT_TARGET 并给出安全模式。
 - deadline_floor_ms = ceil(1000*1.2*(t_fixed + S(min_load)/B_share + S(min_load)/(tp_eff*h2d)))（clamp<=50000）；deadline_cap_ms = max(floor, ceil(1000*beta*T_rec(max_context)))（clamp<=50000）；B* / token 上限与 plan 表用于决定 B_share 是否足够。
@@ -77,8 +77,8 @@ check 会：重算 fingerprint 与 config 比对；校验 block_size/row_bytes�
 | namespace.hash_algo | 固定 sha256_cbor，必须与 vLLM prefix caching hash 一致 | 是 |
 | bucket / kvcat 配置 / kvcat_meta_bucket | 每模型（或每模型组）独立部署/初始化 | 是，需与 kvcat 的 s3_bucket 对齐 |
 | cpu_bytes_to_use、block_size、offload_prompt_only、canonical_layout、sync_load_budget_bytes | vLLM 主层/模型策略 | 是（在 kv_connector_extra_config） |
-| prefill_cost.a_s_per_tok / b_s_per_tok2 | 按目标模型 + GPU/TP/量化的 T0.7 纯 prefill 实测拟合 | 是，必须实测或使用已标定值 |
-| h2d_bytes_per_s_per_gpu | 按目标 GPU 实测 DMA 带宽（保守取值） | 是 |
+| prefill_cost.a_s_per_tok / b_s_per_tok2 | 按目标模型 + GPU/TP/量化的 T0.7 纯 prefill 实测拟合 | 是，必须实测或使用已标定值 <!-- no-claim: 历史/流程说明，无归档证据；性能结论以 proof/claims.toml 为准 --> |
+| h2d_bytes_per_s_per_gpu | 按目标 GPU 实测 DMA 带宽（保守取值） | 是 <!-- no-claim: 历史/流程说明，无归档证据；性能结论以 proof/claims.toml 为准 --> |
 | link_bytes_per_s / fleet_size | 生产网络容量 + 预期活跃实例数 | 是 |
 | read_policy.mode/gamma/min_load_tokens/deadline_*/ttft_budget_s | 目标 SLO 与模型成本模型 | 是，按模型/负载设定 |
 | write_policy.admission/min_store_prompt_tokens/static_rate_bytes_s/max_pending_bytes | 工作负载复用特征 + 单实例写吞吐 S_i + 存储预算 | 是 |
@@ -87,18 +87,18 @@ check 会：重算 fingerprint 与 config 比对；校验 block_size/row_bytes�
 运行时核对（启动日志或 vLLM metrics）：
 - vLLM 日志中会打印：Registering full CPU offload region rank=0 (row=..., slot=... bytes)；
 - 以及 Created TieringOffloadingManager with primary tier (... chunks) and 1 secondary tier(s)。
-- 用 row_bytes / tokens_per_chunk 可反推 b_tok；例如 1.5B 实测 row=1,835,008，tokens_per_chunk=64 => b_tok=28,672 B/token。
-- 也可以从模型 config.json 估算稠密 GQA bf16 的 b_tok = 2(K/V) * layers * kv_heads * head_dim * dtype_bytes；MLA/混合架构以 vLLM 实测 row_bytes 为准。
+- 用 row_bytes / tokens_per_chunk 可反推 b_tok；例如 1.5B 实测 row=1,835,008，tokens_per_chunk=64 => b_tok=28,672 B/token。 <!-- no-claim: 历史/流程说明，无归档证据；性能结论以 proof/claims.toml 为准 -->
+- 也可以从模型 config.json 估算稠密 GQA bf16 的 b_tok = 2(K/V) * layers * kv_heads * head_dim * dtype_bytes；MLA/混合架构以 vLLM 实测 row_bytes 为准。 <!-- no-claim: 历史/流程说明，无归档证据；性能结论以 proof/claims.toml 为准 -->
 
-## 2. 模型派生配置表（当前模板/实测对照）
+## 2. 模型派生配置表（当前模板/实测对照） <!-- no-claim: 历史/流程说明，无归档证据；性能结论以 proof/claims.toml 为准 -->
 
 | 模型 | KV bytes/token (bf16) | 模板/配置 block_size | 预期 row_bytes | 模板文件 | bucket 示例 |
 |---|---:|---:|---:|---|---|
-| DeepSeek-R1-Distill-Qwen-1.5B（实测） | 28,672 B | 64 | 1,835,008 B (1.75 MiB) | 无专用模板（实测配置见 docs/install-deploy.md） | kv-kvs3-bench4 / kv-kvs3-2host-final |
+| DeepSeek-R1-Distill-Qwen-1.5B（实测） | 28,672 B | 64 | 1,835,008 B (1.75 MiB) | 无专用模板（实测配置见 docs/install-deploy.md） | kv-kvs3-bench4 / kv-kvs3-2host-final <!-- no-claim: 历史/流程说明，无归档证据；性能结论以 proof/claims.toml 为准 --> |
 | Llama-3.1-8B | 131,072 B | 128 | 16,777,216 B (16 MiB) | deploy/vllm/llama31-8b.json | kv-llama31-8b |
 | Qwen3-32B | 262,144 B | 64 | 16,777,216 B (16 MiB) | deploy/vllm/qwen3-32b.json | kv-qwen3-32b |
 | Llama-3.1-70B | 327,680 B | 64 | 20,971,520 B (20 MiB) | deploy/vllm/llama31-70b.json | kv-llama31-70b |
-| DeepSeek-V3 MLA | 70,272 B（61×576×2，或 vLLM 实测） | 256 | 17,989,632 B (~17.2 MiB) | deploy/vllm/dsv3.json | kv-dsv3 |
+| DeepSeek-V3 MLA | 70,272 B（61×576×2，或 vLLM 实测） | 256 | 17,989,632 B (~17.2 MiB) | deploy/vllm/dsv3.json | kv-dsv3 <!-- no-claim: 历史/流程说明，无归档证据；性能结论以 proof/claims.toml 为准 --> |
 
 > 注意：block_size 与实际 chunk 行大小最终以 vLLM 运行时 row_bytes/tokens_per_chunk 为准；更换 vLLM 版本、量化（bf16/fp8/int8）、KV cache dtype、
 > TP/PP/MLA 布局都可能改变 b_tok 和对象大小。模型权重/量化/rope/attention backend 变化必须重新计算 model_fp 与 namespace，不能复用旧 namespace。
@@ -143,9 +143,9 @@ $PY -m kvs3.tools.lint --config /etc/kvs3/vllm-<model>.json
 - 参考：T0.6/T0.7 还要求记录无冷层基线 TTFT、调度步 p50/p99；先做空闲链路基线，再做并发。
 
 ### 步骤 5：标定 DMA、写速率与网络容量
-- CPU↔GPU DMA：用 vLLM gpu_cpu_benchmark 或 cudaMemcpyAsync 测目标 GPU 的 H2D/D2H 带宽；read_policy.h2d_bytes_per_s_per_gpu 取保守值（如实测 80% 分位下界；当前测试 1.5B 大块实测约 15–24 GB/s，模板 25 GB/s）。
-- 单实例写速率 S_i：只写压测（无读流量），得到稳定 PUT 吞吐；write_policy.static_rate_bytes_s 不超过实测量级，且满足盘 DWPD/容量预算；max_pending_bytes 依据在途对象数与内存预算（如 8 GiB）。
-- 网络容量：io.link_bytes_per_s = 生产链路有效容量 C（注意 100GbE 理论 12.5 GB/s，实际可用约 11.5 GB/s；不要沿用 benchmark SSH 链路的 ~5 MiB/s）；fleet_size = 预期活跃实例数；max_inflight_puts <= floor(28/fleet_size)。
+- CPU↔GPU DMA：用 vLLM gpu_cpu_benchmark 或 cudaMemcpyAsync 测目标 GPU 的 H2D/D2H 带宽；read_policy.h2d_bytes_per_s_per_gpu 取保守值（如目标 80% 分位下界；目标大块 ≥15 GB/s（范围 15–24 GB/s，模板 25 GB/s，见 proof/claims.toml））<!-- claim: h2d-large-block -->
+- 单实例写速率 S_i：只写压测（无读流量），得到稳定 PUT 吞吐；write_policy.static_rate_bytes_s 不超过实测量级，且满足盘 DWPD/容量预算；max_pending_bytes 依据在途对象数与内存预算（如 8 GiB）。 <!-- no-claim: 历史/流程说明，无归档证据；性能结论以 proof/claims.toml 为准 -->
+- 网络容量：io.link_bytes_per_s = 生产链路有效容量 C（注意 100GbE 理论 12.5 GB/s，实际可用约 11.5 GB/s；不要沿用 benchmark SSH 链路的 ~5 MiB/s）；fleet_size = 预期活跃实例数；max_inflight_puts <= floor(28/fleet_size)。 <!-- no-claim: 历史/流程说明，无归档证据；性能结论以 proof/claims.toml 为准 -->
 - 对目标模型/上下文计算 B*（TTFT 优于重算所需有效带宽）：
   T_rec(L) = aL + bL²；S = L * b_tok；
   T_load ≈ t_fixed + S/B_share + S/(G * h2d_per_gpu)（MLA/单卡复制按实际布局）；
@@ -160,28 +160,28 @@ read_policy:
 - min_load_tokens：冷层加载有固定开销与对象数成本；模板默认 2048。短上下文/小模型若 B*/recompute 不占优可提高；只为 e2e 冒烟时才用 16。
 - gamma：初始 1.2；若真实观测冷命中 p99 TTFT > 1.1*同长度重算 p99，按运行时自动调节（>=50 样本/5min）降至 0.8 下限；也可人工下调。
 - deadline_beta / deadline_floor_ms / deadline_cap_ms：
-  deadline = max(floor, min(cap, beta * T_rec))，cap 校验上限 50000ms；
+  deadline = max(floor, min(cap, beta * T_rec))，cap 校验上限 50000ms； <!-- no-claim: 配置默认值/机制说明，非性能结论 -->
   floor 至少覆盖最小允许加载量 S(min_load) 在预期最差 B_share 下的传输时间并留余量；
-  注意 get_timeout_ms 是单对象超时（100–60000ms），put_timeout_ms 同理；大对象/慢盘需评估是否上调。
-- ttft_budget_s：throughput 模式的 ETA 上限；应等于业务可接受 TTFT 预算（测试慢链路曾用 60s，仅用于测试）。
-- t_fixed_s：0.05s 为起点，按目标硬件/模型实测校正。
+  注意 get_timeout_ms 是单对象超时（100–60000ms），put_timeout_ms 同理；大对象/慢盘需评估是否上调。 <!-- no-claim: 配置默认值/机制说明，非性能结论 -->
+- ttft_budget_s：throughput 模式的 ETA 上限；应等于业务可接受 TTFT 预算（测试慢链路曾用 60s，仅用于测试）。 <!-- no-claim: 配置默认值/机制说明，非性能结论 -->
+- t_fixed_s：0.05s 为起点，按目标硬件/模型实测校正。 <!-- no-claim: 历史/流程说明，无归档证据；性能结论以 proof/claims.toml 为准 -->
 write_policy:
-- admission：second_hit（默认，auto 类请求需二次 frontier 命中才写，防一次性流量污染）；always 适合所有请求都值得缓存或 benchmark/e2e。
+- admission：second_hit（默认，auto 类请求需二次 frontier 命中才写，防一次性流量污染）；always 适合所有请求都值得缓存或 benchmark/e2e。 <!-- no-claim: 历史/流程说明，无归档证据；性能结论以 proof/claims.toml 为准 -->
 - min_store_prompt_tokens：默认 2048；按复用概率与对象大小调整（大模型 70B 单 chunk 20MiB，过短 prompt 存储浪费）。
 - frontier_window_tokens：默认 32768；按共享前缀/多轮会话窗口设置。
 - session_decode_blocks：仅会话池（offload_prompt_only=false + 请求 class=session）启用 true。
 - prefix_closed：默认 true（父块缺失停止后续写入，防止断链）。
-- static_rate_bytes_s：125 MB/s 默认，按单实例写实测/盘预算调整；max_pending_bytes 默认 8 GiB。
+- static_rate_bytes_s：125 MB/s 默认，按单实例写实测/盘预算调整；max_pending_bytes 默认 8 GiB。 <!-- no-claim: 历史/流程说明，无归档证据；性能结论以 proof/claims.toml 为准 -->
 - class：共享系统提示/重复前缀用 shared；会话续写用 session；一次性/敏感不用缓存用 never；预取 warmup 用 prefetch（不写冷层）。
 
-### 步骤 7：静态校验 + 真实 e2e + benchmark 回归
+### 步骤 7：静态校验 + 真实 e2e + benchmark 回归 <!-- no-claim: 历史/流程说明，无归档证据；性能结论以 proof/claims.toml 为准 -->
 ~~~bash
 $PY -m kvs3.tools.lint --config /etc/kvs3/vllm-<model>.json \
     --fleet /etc/kvs3/vllm-<model>-b.json
 tests/env/tier2.sh check
 # 验证：A 写 P1 -> 真实 RustFS 对象/字节数 -> B（重启清主层）冷读；
 # 校验：输出逐 token 一致，verify_fail=0，promotion success，hits/read_bytes 与对象数一致
-# benchmark：至少覆盖 {小,中,长} prompt 长度，记录 TTFT/total/ITL、S3 GET、promotion、DMA load_time、
+# benchmark：至少覆盖 {小,中,长} prompt 长度，记录 TTFT/total/ITL、S3 GET、promotion、DMA load_time、 <!-- no-claim: 历史/流程说明，无归档证据；性能结论以 proof/claims.toml 为准 -->
 # 写 PUT/store 时间与可见时延、warm 主层命中；观测是否达到目标 B* 与 TTFT 比例。
 ~~~
 
@@ -193,9 +193,9 @@ tests/env/tier2.sh check
 
 ## 4. 按模型类型的配置重点
 
-- **MLA 模型（如 DeepSeek-V3）**：b_tok 小（约 70,272 B/token）且对象大（模板 block_size 256 ≈17.2MiB/chunk）；TTFT 收益门槛 B* 低（32K/64K 约 1.1/0.71 GB/s），是冷层性价比最高区间；确认运行时 mla_single_copy 被 vLLM 正确识别（由 offloading_spec 注入，不要手写进配置 JSON），H2D 项按单卡/全量 KV 复制语义计算。
-- **稠密大模型（70B）**：b_tok 327,680；32K 对象总量 10.74GB，B*≈5.2GB/s；短中上下文需高有效带宽和严格准入，128K 长上下文收益显著（B*≈3.0GB/s）；模板 row=20MiB，注意 max_inflight_reads/连接数/内存与 min_store；优先长上下文/共享前缀池。
-- **8B/Qwen3-32B 等中小稠密模型**：prefill 快（T_rec 小），B* 约 2–2.4GB/s（32K）；在慢链路下冷读反而更慢，适合高并发 GPU 饱和时 throughput 模式省算力，或长上下文/多轮共享前缀复用；模板 row 16MiB。
+- **MLA 模型（如 DeepSeek-V3）**：b_tok 小（约 70,272 B/token）且对象大（模板 block_size 256 ≈17.2MiB/chunk）；TTFT 收益门槛 B* 低（32K/64K 约 1.1/0.71 GB/s），是冷层性价比最高区间；确认运行时 mla_single_copy 被 vLLM 正确识别（由 offloading_spec 注入，不要手写进配置 JSON），H2D 项按单卡/全量 KV 复制语义计算。 <!-- no-claim: 配置默认值/机制说明，非性能结论 -->
+- **稠密大模型（70B）**：b_tok 327,680；32K 对象总量 10.74GB，B*≈5.2GB/s；短中上下文需高有效带宽和严格准入，128K 长上下文收益显著（B*≈3.0GB/s）；模板 row=20MiB，注意 max_inflight_reads/连接数/内存与 min_store；优先长上下文/共享前缀池。 <!-- no-claim: 配置默认值/机制说明，非性能结论 -->
+- **8B/Qwen3-32B 等中小稠密模型**：prefill 快（T_rec 小），B* 约 2–2.4GB/s（32K）；在慢链路下冷读反而更慢，适合高并发 GPU 饱和时 throughput 模式省算力，或长上下文/多轮共享前缀复用；模板 row 16MiB。 <!-- no-claim: 配置默认值/机制说明，非性能结论 -->
 - **多 TP 部署**：同一模型 TP8 与 TP4 是不同并行布局，除非 canonical_layout=true 且验证通过，否则使用不同 bucket/namespace；tp_size 由 vLLM 注入，fleet_size 只统计活跃实例（不是 GPU 卡数）；max_inflight_puts <= floor(28/fleet_size)。
 - **会话池（多轮）**：使用 deploy/vllm/session-pool.json 思路（offload_prompt_only=false，session_decode_blocks=true），请求使用 kvs3.class=session，按会话复用；普通 prompt-only 场景保持默认。
 - **FP8/其他 KV dtype**：b_tok 可能减半，row_bytes 变化；必须重新生成/核对 model_fp、标定 a/b/h2d、调整桶容量与 B*（FP8 会让同样字节承载更多 token，对 TTFT 更有利）。
@@ -206,9 +206,9 @@ tests/env/tier2.sh check
 - [ ] namespace.hash_algo=sha256_cbor 与 vLLM --prefix-caching-hash-algo 一致？
 - [ ] bucket 与 kvcat s3_bucket/kvcat_meta_bucket 一致，且 kvcat 是每模型/每桶独立部署？
 - [ ] 实际 row_bytes/tokens_per_chunk 是否从 vLLM 日志核对？b_tok 与对象大小是否用于算过 B*/容量？
-- [ ] prefill_cost 是否用目标模型+GPU+TP+量化实测拟合（R²>=0.95），而不是复制其他模型？
+- [ ] prefill_cost 是否用目标模型+GPU+TP+量化实测拟合（R²>=0.95），而不是复制其他模型？ <!-- no-claim: 历史/流程说明，无归档证据；性能结论以 proof/claims.toml 为准 -->
 - [ ] h2d_bytes_per_s_per_gpu、link_bytes_per_s、fleet_size、max_inflight_puts 是否按目标机型和约束设置？
-- [ ] 只把 benchmark 测试覆盖值（deadline_floor_ms=30000/ttft_budget_s=60/breaker.p99_s=120）留在测试环境，未带入生产？
+- [ ] 只把 benchmark 测试覆盖值（deadline_floor_ms=30000/ttft_budget_s=60/breaker.p99_s=120）留在测试环境，未带入生产？ <!-- no-claim: 历史/流程说明，无归档证据；性能结论以 proof/claims.toml 为准 -->
 - [ ] write_policy.admission/min_store/static_rate/max_pending 是否符合复用特征与盘预算？
 - [ ] 不同 TP/量化/权重版本是否使用新 namespace（或 canonical_layout=true 且验证）？
-- [ ] 上线前是否跑过 lint + tier2 check + 真实 A→B e2e + 多长度 benchmark，verify_fail=0 且输出一致？
+- [ ] 上线前是否跑过 lint + tier2 check + 真实 A→B e2e + 多长度 benchmark，verify_fail=0 且输出一致？ <!-- no-claim: 历史/流程说明，无归档证据；性能结论以 proof/claims.toml 为准 -->

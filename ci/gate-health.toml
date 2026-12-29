@@ -1,0 +1,104 @@
+# Gate health registry (EN-10 design 6).  Owners, maximum interval and measured
+# false-positive rate.  false_positive_rate is "unmeasured" until nightly runs
+# accumulate data; do not invent numbers here.
+schema = 1
+
+[gates.GP-01]
+owner = "platform"
+max_interval_hours = 24
+false_positive_rate = "unmeasured"
+
+[gates.GP-02]
+owner = "platform"
+max_interval_hours = 24
+false_positive_rate = "unmeasured"
+
+[gates.GP-03]
+owner = "platform"
+max_interval_hours = 24
+false_positive_rate = "unmeasured"
+
+[gates.GP-04]
+owner = "platform"
+max_interval_hours = 24
+false_positive_rate = "unmeasured"
+
+[gates.GP-05]
+owner = "storage"
+max_interval_hours = 24
+false_positive_rate = "unmeasured"
+
+[gates.GP-09]
+owner = "data-plane"
+max_interval_hours = 24
+false_positive_rate = "unmeasured"
+
+[gates.GP-11]
+owner = "verification"
+max_interval_hours = 24
+false_positive_rate = "unmeasured"
+
+[gates.GN-01]
+owner = "contract"
+max_interval_hours = 48
+false_positive_rate = "unmeasured"
+
+[gates.GN-02]
+owner = "storage"
+max_interval_hours = 48
+false_positive_rate = "unmeasured"
+
+[gates.GN-03]
+owner = "performance"
+max_interval_hours = 48
+false_positive_rate = "unmeasured"
+
+[gates.GN-04]
+owner = "performance"
+max_interval_hours = 48
+false_positive_rate = "unmeasured"
+
+[gates.GN-05]
+owner = "data-plane"
+max_interval_hours = 48
+false_positive_rate = "unmeasured"
+
+[gates.GN-06]
+owner = "chaos"
+max_interval_hours = 48
+false_positive_rate = "unmeasured"
+
+[gates.GN-07]
+owner = "chaos"
+max_interval_hours = 72
+false_positive_rate = "unmeasured"
+
+[gates.GN-08]
+owner = "chaos"
+max_interval_hours = 48
+false_positive_rate = "unmeasured"
+
+[gates.GN-09]
+owner = "release"
+max_interval_hours = 48
+false_positive_rate = "unmeasured"
+
+[gates.GN-10]
+owner = "release"
+max_interval_hours = 72
+false_positive_rate = "unmeasured"
+
+[gates.GN-11]
+owner = "e2e"
+max_interval_hours = 72
+false_positive_rate = "unmeasured"
+
+[gates.GW-01]
+owner = "gpu"
+max_interval_hours = 192
+false_positive_rate = "unmeasured"
+
+[gates.GW-02]
+owner = "rdma"
+max_interval_hours = 192
+false_positive_rate = "unmeasured"

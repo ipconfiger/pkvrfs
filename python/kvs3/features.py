@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import difflib
 import json
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -176,6 +177,12 @@ def parse_features(raw: Any, notes: list[Note]) -> Features:
     vals = {n: (json.loads(json.dumps(s.default)) if isinstance(s.default, (list, dict)) else s.default)
             for n, s in REGISTRY.items()}
     for k, v in raw.items():
+        if k == "prefetch_unsafe":
+            notes.append(Note(
+                "unknown", f"features.{k}",
+                "scratch prefetch was removed (DP-17); ignored",
+            ))
+            continue
         spec = REGISTRY.get(k)
         if spec is None:
             near = difflib.get_close_matches(str(k), REGISTRY, n=1)
@@ -186,6 +193,15 @@ def parse_features(raw: Any, notes: list[Note]) -> Features:
             ))
             continue
         vals[k] = spec.coerce(v, notes)
+    urls = vals.get("catalog_urls") or []
+    if len(urls) > 8:
+        raise ConfigError("features.catalog_urls: at most 8 URLs are allowed")
+    if len(set(urls)) != len(urls):
+        raise ConfigError("features.catalog_urls: URLs must be distinct")
+    cat_re = re.compile(r"^https?://[^/\s]+:\d+$")
+    for i, url in enumerate(urls):
+        if not cat_re.match(url):
+            raise ConfigError(f"features.catalog_urls[{i}]: must look like http:// or https:// host:port")
     return Features(vals)
 
 

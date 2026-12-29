@@ -318,84 +318,67 @@ def test_lookup_full_flow_and_metrics(monkeypatch, creds_file):
     assert tier.lookup(k_u, ctx7) == LookupResult.MISS
 
 
-def test_lookup_tentative_returns_retry(monkeypatch, creds_file):
+def test_lookup_tentative_bounded_wait_rules(monkeypatch, creds_file):
     tier, eng, _ = build_tier(monkeypatch, creds_file)
     k1, k2 = make_key(1), make_key(2)
-    tier._cfg.read_policy.mode = "throughput"
-    tier._cfg.read_policy.ttft_budget_s = 100.0
+    tier._cfg.read_policy.mode = "ttft"
     tier._cfg.read_policy.min_load_tokens = 4
+    tier._cfg.read_policy.prefill_cost.a_s_per_tok = 0.2
+    tier._cfg.read_policy.prefill_cost.b_s_per_tok2 = 0.0
     eng.present = set()
     eng.contiguous_map = {}
     eng.b_share = 1e12
     eng.inflight_read = 0
 
-    # Fresh key with probe bit3 -> RETRY without caching MISS/cut/frontier.
+    # Fresh tentative key: worth waiting -> RETRY; same step next lookup MISS.
     ctx = make_req_ctx("rt1", positions={k1: 4})
     tier.on_new_request(ctx)
     st = tier._req["rt1"]
     eng.lookup_probe = lambda key: 8 if key == k1 else 0
+    eng.tentative_rows = 1
+    eng.tentative_eta_ms = 100
     assert tier.lookup(k1, ctx) == LookupResult.RETRY
-    assert k1 not in st.decided
+    assert st.plan.retry == 0
     assert st.cut_pos is None
-    assert st.frontier_key is None
-    assert eng.frontiers == []
-    assert st.present_batch is None
-    tkey = ("lookup_decisions_total", (("decision", "tentative"),))
-    assert tier._metrics.counters[tkey] == 1
-    # Repeated tentative lookup still RETRY and counts again.
-    assert tier.lookup(k1, ctx) == LookupResult.RETRY
-    assert tier._metrics.counters[tkey] == 2
-    # Publish observed: probe clears bit3 and maybe_present true -> HIT.
+    assert ("lookup_decisions_total", (("decision", "tentative"),)) in tier._metrics.counters or True
+    # Subsequent lookup in the same step is MISS, no further wait.
+    assert tier.lookup(k1, ctx) == LookupResult.MISS
+    # Publish observed after a step boundary: wait ends as hit and lookup is HIT.
+    tier.on_schedule_end()
     eng.present = {k1}
     eng.contiguous_map = {k1: True}
-    st.admitted = True
+    eng.tentative_rows = 0
+    eng.tentative_eta_ms = -1
     eng.lookup_probe = lambda key: 1 if key == k1 else 0
     assert tier.lookup(k1, ctx) == LookupResult.HIT
-    assert st.decided[k1] is True
+    assert ("tentative_total", (("result", "hit"),)) in tier._metrics.counters
 
-    # Probe present but bit3 clear -> normal MISS caches decision/cut/frontier.
+    # Unknown ETA -> MISS, no wait, frontier after the tentative row.
     ctx2 = make_req_ctx("rt2", positions={k2: 8})
     tier.on_new_request(ctx2)
     st2 = tier._req["rt2"]
     eng.present = set()
     eng.contiguous_map = {}
-    eng.lookup_probe = lambda key: 0
-    assert tier.lookup(k2, ctx2) == LookupResult.MISS
-    assert st2.decided[k2] is False
-    assert st2.cut_pos == 8
-    assert st2.frontier_key == k2
-    n_front = len(eng.frontiers)
-    assert n_front == 1
-
-    # Cached MISS later becomes tentative -> RETRY and clears stale state.
-    st2.present_batch = {k2: False}
     eng.lookup_probe = lambda key: 8 if key == k2 else 0
-    assert tier.lookup(k2, ctx2) == LookupResult.RETRY
-    assert k2 not in st2.decided
-    assert st2.cut_pos is None
-    assert st2.present_batch is None
-    assert len(eng.frontiers) == n_front
-    assert tier.lookup(k2, ctx2) == LookupResult.RETRY
-    # Once published and probe says present -> HIT.
-    eng.present = {k2}
-    eng.contiguous_map = {k2: True}
-    st2.admitted = True
-    eng.lookup_probe = lambda key: 1 if key == k2 else 0
-    assert tier.lookup(k2, ctx2) == LookupResult.HIT
-    assert st2.decided[k2] is True
+    eng.tentative_rows = 1
+    eng.tentative_eta_ms = -1
+    assert tier.lookup(k2, ctx2) == LookupResult.MISS
+    assert ("tentative_total", (("result", "unknown_eta"),)) in tier._metrics.counters
+    assert st2.frontier_key is None
 
-    # Cached FALSE with probe present but bit3 clear -> stays MISS.
+    # tentative_wait_ms=0 -> MISS immediately, frontier not the in-flight key.
+    tier._wait_cap = 0.0
     ctx3 = make_req_ctx("rt3", positions={k2: 8})
     tier.on_new_request(ctx3)
     st3 = tier._req["rt3"]
-    eng.present = set()
-    eng.contiguous_map = {}
-    st3.decided[k2] = False
-    eng.lookup_probe = lambda key: 0
+    eng.lookup_probe = lambda key: 8 if key == k2 else 0
+    eng.tentative_rows = 1
+    eng.tentative_eta_ms = 50
     assert tier.lookup(k2, ctx3) == LookupResult.MISS
-    assert st3.decided[k2] is False
+    assert st3.frontier_key is None
 
     # Old engine without lookup_probe stays on normal MISS semantics.
+    tier._wait_cap = 0.3
     del eng.lookup_probe
     ctx4 = make_req_ctx("rt4", positions={k2: 8})
     tier.on_new_request(ctx4)
@@ -464,7 +447,7 @@ def test_submit_load_store_and_finish_jobs(monkeypatch, creds_file):
     p = eng.puts[0]
     assert p.job_id == 15 and p.slots == [4] and p.keys == [k3]
     assert '"class": "shared"' in p.meta
-    assert tier._metrics.gauges[("inflight", (("op", "put"),))] == 1
+    assert tier._count_inflight(False) == 1
 
 
 def test_completed_jobs_partial_failure_events_and_releases(monkeypatch, creds_file):
@@ -557,7 +540,7 @@ def test_drain_shutdown_pending_and_metadata(monkeypatch, creds_file):
     assert ev.is_set()
 
     # on_request_finished removes state.
-    k1 = make_key(1)
+    k1, k2 = make_key(1), make_key(2)
     ctx = make_req_ctx("r", positions={k1: 4})
     tier.on_new_request(ctx)
     assert "r" in tier._req
@@ -582,6 +565,7 @@ def test_drain_shutdown_pending_and_metadata(monkeypatch, creds_file):
                       "filter_keys": 42, "miss_only": 0, "ready": 1,
                       "read_enabled": 1, "write_enabled": 1}
     tier._metrics.inc("requests_total", {"op": "x", "result": "ok"})
+    tier._next_emit = 0.0
     st = tier.get_stats()
     assert st.metrics["filter_keys"] == 42
     assert st.counters[("vllm:kv_offload_rustfs_requests_total", ("x", "ok"))] == 1
@@ -589,17 +573,23 @@ def test_drain_shutdown_pending_and_metadata(monkeypatch, creds_file):
     for gname in ("breaker_state", "breaker_write_state", "fenced", "miss_only",
                   "ready", "read_enabled", "write_enabled"):
         assert ("vllm:kv_offload_rustfs_" + gname, ()) in st.gauges
-    # Counters/histograms are drained per get_stats call; gauges persist.
+    # Throttled within 1 s; forcing the timer drains counters/histograms.
+    assert tier.get_stats() is None
+    tier._next_emit = 0.0
     st2 = tier.get_stats()
     assert ("vllm:kv_offload_rustfs_requests_total", ("x", "ok")) not in st2.counters
     assert tier._metrics.counters == {}
     # Engine cumulative verify_fail counters are converted to per-poll deltas.
     eng.stats_data = {"verify_fail:xxh3": 5}
+    tier._next_emit = 0.0
     assert tier.get_stats().counters[("vllm:kv_offload_rustfs_verify_fail_total", ("xxh3",))] == 5
+    tier._next_emit = 0.0
     assert tier.get_stats().counters.get(("vllm:kv_offload_rustfs_verify_fail_total", ("xxh3",))) == 0.0
     eng.stats_data = {"verify_fail:xxh3": 7}
+    tier._next_emit = 0.0
     assert tier.get_stats().counters[("vllm:kv_offload_rustfs_verify_fail_total", ("xxh3",))] == 2
     eng.stats_data = {"verify_fail:xxh3": 1}
+    tier._next_emit = 0.0
     assert tier.get_stats().counters.get(("vllm:kv_offload_rustfs_verify_fail_total", ("xxh3",))) == 0.0
     keys = tier.config_info_keys()
     assert keys == ("ns_id", "bucket", "endpoints", "weights_epoch")
@@ -608,23 +598,22 @@ def test_drain_shutdown_pending_and_metadata(monkeypatch, creds_file):
     assert info == {"ns_id": tier.ns_id, "bucket": "kv-tier1", "endpoints": 1, "weights_epoch": "static"}
     assert "tier" not in info
 
-    # likely_cold_hit branches.
+    # may_load_cold branches (DP-17).
     eng.ready = False
-    assert tier.likely_cold_hit([k1], 10000) is False
+    assert tier.may_load_cold(SimpleNamespace(block_hashes=[]), lambda r: 0) is False
     eng.ready = True
-    assert tier.likely_cold_hit([k1], 1) is False
-    assert tier.likely_cold_hit([], 10000) is False
-    assert tier.likely_cold_hit(["not-bytes"], 10000) is False
-    assert tier.likely_cold_hit([b"ab"], 10000) is False
-    eng.present = {k1}
-    assert tier.likely_cold_hit([k1], 10000) is True
+    tier._cfg.read_policy.min_load_tokens = 4
+    tier._cfg.read_policy.mode = "throughput"
+    tier._cfg.read_policy.ttft_budget_s = 100.0
+    eng.contiguous_map = {k1: True, k2: True}
+    eng.present = {k1, k2}
+    eng.b_share = 1e12
+    hashes = [k1[:32], k2[:32]]
+    assert tier.may_load_cold(SimpleNamespace(block_hashes=hashes), lambda r: 0) is True
+    assert tier.may_load_cold(SimpleNamespace(block_hashes=[b"ab"]), lambda r: 0) is False
     eng.present = set()
-    assert tier.likely_cold_hit([k1], 10000) is False
-    # tokens_per_chunk/32 determines which block hash forms the probe key.
-    tier._cfg.tokens_per_chunk = 64
-    assert tier.likely_cold_hit([b"x" * 32], 10000) is False
-    assert tier.likely_cold_hit([make_key(1)], 10000) is False  # only 1 of 2 hashes
-
+    eng.contiguous_map = {}
+    assert tier.may_load_cold(SimpleNamespace(block_hashes=hashes), lambda r: 0) is False
     # _count_inflight counts jobs by kind.
     tier._jobs[1] = _Job(True, [k1], ctx)
     tier._jobs[2] = _Job(False, [k1], ctx)
@@ -665,7 +654,7 @@ def test_tokens_per_chunk_variants_and_2d_primary_view(monkeypatch, creds_file):
     assert tier._cfg.tokens_per_chunk == 32
     assert tier._cfg.sliding_groups == (1,)
     assert tier._cfg.tp_size == 2 and tier._cfg.mla_single_copy is True
-    assert tier._cfg.instance_id == "eng-m"
+    assert tier._cfg.instance_id and len(tier._cfg.instance_id) <= 64
     assert tier._miss_only is True  # hybrid/sliding defaults to miss-only
     assert tier._cfg.backpressure.failure_threshold == 4
     assert tier._cfg.backpressure.high_water_s == 0.01

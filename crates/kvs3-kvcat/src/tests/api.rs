@@ -493,3 +493,151 @@ async fn snapshot_binary_default_json_compat_and_cache() {
     assert_eq!(d3.seq, first_seq + 1);
     assert_eq!(d3.keys, 2);
 }
+
+#[tokio::test]
+async fn dp07_dp11_wire_fields_and_long_poll() {
+    let (app, _state) = app(None);
+    // Heartbeat with new §3.4 fields returns offers/permits/timeline.
+    let hb = json!({
+        "ns":"ns1","boot_id":"b1","hb_seq":1,
+        "read_demand_bytes_per_s":1000.0,
+        "read_backlog_bytes": 4096,
+        "get_permits_held": 0, "get_permits_cap": 8,
+        "put_permits_held": 0, "put_permits_cap": 4
+    });
+    let (s, v) = send(&app, "POST", "/v1/instances/i1/heartbeat", None, Some(hb)).await;
+    assert_eq!(s, 200);
+    assert!(v["read_offer_bytes_per_s"].as_f64().unwrap() > 0.0);
+    assert_eq!(v["read_readers"], 1);
+    assert!(v["get_permits"].is_u64());
+    let gp = v["get_permits"].as_u64().unwrap();
+    assert!((1..=8).contains(&gp));
+    assert!(v["timeline"].is_u64());
+    // Claim with boot_id/est_ms, publish response carries seq/timeline.
+    let (s, v) = send(
+        &app,
+        "POST",
+        "/v1/ns/ns1/claim",
+        None,
+        Some(json!({"owner":"i1","boot_id":"b1","ttl_s":9999,"est_ms":5000,"keys":["aa-g0","bb-g0"]})),
+    )
+    .await;
+    assert_eq!(s, 200);
+    assert_eq!(v["results"], json!(["granted", "granted"]));
+    let (_, sv) = send(&app, "GET", "/v1/ns/ns1/snapshot?format=json", None, None).await;
+    let base_seq = sv["seq"].as_u64().unwrap();
+    let (s, v) = send(
+        &app,
+        "GET",
+        &format!("/v1/ns/ns1/delta?since={base_seq}&instance=i2"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, 200);
+    assert!(v["timeline"].is_u64());
+    let tent = v["tentative"].as_array().unwrap();
+    assert_eq!(tent.len(), 1);
+    assert_eq!(tent[0]["key"], "aa-g0");
+    assert_eq!(tent[0]["rows"], 2);
+    assert_eq!(tent[0]["owner16"].as_str().unwrap().len(), 16);
+    assert!(tent[0]["eta_ms"].as_u64().unwrap() > 0);
+    // Long poll wakes up on publish.
+    let app2 = app.clone();
+    let waiter = tokio::spawn(async move {
+        let (s, v) = send(
+            &app2,
+            "GET",
+            &format!("/v1/ns/ns1/delta?since={base_seq}&instance=i3&wait_ms=500"),
+            None,
+            None,
+        )
+        .await;
+        (s, v)
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    let (s, v) = send(
+        &app,
+        "POST",
+        "/v1/ns/ns1/publish",
+        None,
+        Some(json!({"owner":"i1","objs":[{"key":"aa-g0","len":4,"pos":1,"parent":"-","class":"auto","xxh3":"aa"}]})),
+    )
+    .await;
+    assert_eq!(s, 200);
+    assert!(v["seq"].as_u64().unwrap() > 0);
+    assert!(v["timeline"].is_u64());
+    let (s, v) = waiter.await.unwrap();
+    assert_eq!(s, 200);
+    assert_eq!(v["adds"].as_array().unwrap().len(), 1);
+    // invalid wait_ms is clamped, not rejected; timeline mismatch 410.
+    let (s, v) = send(
+        &app,
+        "GET",
+        &format!("/v1/ns/ns1/delta?since={base_seq}&timeline=99"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, 410);
+    assert_eq!(v["error"], "timeline_changed");
+}
+
+#[tokio::test]
+async fn strict_ns_and_admin_rules_and_instances() {
+    let mut cfg = Config {
+        s3_endpoint: "http://127.0.0.1:9100".into(),
+        s3_bucket: "kv".into(),
+        kvcat_meta_bucket: "meta".into(),
+        ..Default::default()
+    };
+    cfg.parsed_features.strict_ns = true;
+    let state = Arc::new(KvcatState::new(cfg, None));
+    let app = router(Arc::new(AppState { state }));
+    let (s, v) = send(
+        &app,
+        "GET",
+        "/v1/ns/unknown/snapshot?format=json",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, 404);
+    assert_eq!(v["error"], "unknown_ns");
+    // Rules PUT/GET and instances list.
+    let body = json!({"expect_rev":0,"rules":[{"id":"iso","match":{"instance":"i*"},"read":true,"write":false}]});
+    let (s, v) = send(&app, "PUT", "/v1/admin/rules", None, Some(body)).await;
+    assert_eq!(s, 200);
+    assert_eq!(v["rev"], 1);
+    let (s, v) = send(&app, "GET", "/v1/admin/rules", None, None).await;
+    assert_eq!(s, 200);
+    assert_eq!(v["rev"], 1);
+    assert_eq!(v["rules"][0]["id"], "iso");
+    // Stale expect_rev conflicts.
+    let (s, _) = send(
+        &app,
+        "PUT",
+        "/v1/admin/rules",
+        None,
+        Some(json!({"expect_rev":0,"rules":[]})),
+    )
+    .await;
+    assert_eq!(s, 409);
+    let hb = json!({"ns":"ns1","read_demand_bytes_per_s":1.0});
+    let (s, _) = send(&app, "POST", "/v1/instances/i1/heartbeat", None, Some(hb)).await;
+    assert_eq!(s, 200);
+    let (s, v) = send(&app, "GET", "/v1/admin/instances", None, None).await;
+    assert_eq!(s, 200);
+    assert_eq!(v["instances"][0]["instance_id"], "i1");
+    // Rule applies on heartbeat (write disabled, read enabled).
+    let (_, v) = send(
+        &app,
+        "POST",
+        "/v1/instances/i1/heartbeat",
+        None,
+        Some(json!({"ns":"ns1"})),
+    )
+    .await;
+    assert_eq!(v["write_enabled"], false);
+    assert_eq!(v["read_enabled"], true);
+}

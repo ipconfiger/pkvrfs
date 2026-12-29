@@ -15,15 +15,26 @@ class MetricDef:
     type: str
     labels: tuple[str, ...] = ()
     help: str = ""
+    buckets: tuple[float, ...] = ()
 
     @property
     def full_name(self) -> str:
         return PREFIX + self.name
 
 
+METHOD_SECONDS_BUCKETS = (
+    1e-5, 2e-5, 5e-5, 1e-4, 2e-4, 5e-4,
+    1e-3, 2e-3, 5e-3, 1e-2, 2e-2, 5e-2,
+)
+LOAD_PRED_BUCKETS = (0.25, 0.5, 0.67, 0.8, 0.9, 1.0, 1.1, 1.2, 1.5, 2.0, 4.0)
+DEFAULT_SECONDS_BUCKETS = (
+    0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
+)
+
 _METRIC_DEFS: tuple[MetricDef, ...] = (
     MetricDef("requests_total", "counter", ("op", "result"), "Tier requests by operation and result"),
-    MetricDef("request_seconds", "histogram", ("op",), "Tier request latency"),
+    MetricDef("request_seconds", "histogram", ("op",), "Tier request latency", DEFAULT_SECONDS_BUCKETS),
+    MetricDef("object_seconds", "histogram", ("op", "phase"), "Object transfer latency", DEFAULT_SECONDS_BUCKETS),
     MetricDef("bytes_total", "counter", ("op",), "Bytes transferred by operation"),
     MetricDef("inflight", "gauge", ("op",), "In-flight operations"),
     MetricDef("lookup_decisions_total", "counter", ("decision",), "Lookup decisions"),
@@ -38,14 +49,26 @@ _METRIC_DEFS: tuple[MetricDef, ...] = (
     MetricDef("filter_keys", "gauge", (), "Keys in local presence filter"),
     MetricDef("catalog_lag_seconds", "gauge", (), "Catalog lag in seconds"),
     MetricDef("breaker_state", "gauge", (), "Breaker state 0 closed 1 open 2 half-open"),
-    MetricDef("load_pred_over_actual", "histogram", (), "Predicted over actual load time"),
-    MetricDef("method_seconds", "histogram", ("method",), "Tier method latency"),
+    MetricDef("load_pred_over_actual", "histogram", (), "Predicted over actual load time", LOAD_PRED_BUCKETS),
+    MetricDef("method_seconds", "histogram", ("method",), "Tier method latency", METHOD_SECONDS_BUCKETS),
+    MetricDef("read_admission_total", "counter", ("decision", "reason"), "Read admission decisions"),
+    MetricDef("tentative_wait_seconds", "histogram", (), "Time spent waiting on tentative keys", DEFAULT_SECONDS_BUCKETS),
+    MetricDef("tentative_total", "counter", ("result",), "Tentative wait results"),
+    MetricDef("cold_hit_requests_total", "counter", ("result",), "Cold hit SLO by request"),
+    MetricDef("write_rows_total", "counter", ("result",), "Write row outcomes"),
+    MetricDef("get_retries_total", "counter", (), "GET object retries"),
+    MetricDef("admit_bandwidth_bytes_per_s", "gauge", (), "Admission bandwidth estimate"),
+    MetricDef("read_permits", "gauge", (), "Fleet GET permits held"),
+    MetricDef("endpoint_state", "gauge", (), "Endpoint health summary"),
+    MetricDef("register_rejected_total", "counter", ("reason",), "Registration rejections"),
+    MetricDef("config_errors_total", "counter", (), "Engine configuration errors"),
+    MetricDef("numa_bind_failures_total", "counter", (), "NUMA bind failures"),
     MetricDef("read_share_bytes_per_s", "gauge", (), "kvcat read share"),
     MetricDef("write_share_bytes_per_s", "gauge", (), "kvcat write share"),
     MetricDef("absent_keys", "gauge", (), "Absent keys in local set"),
     MetricDef("gamma", "gauge", (), "Read admission gamma"),
-    MetricDef("queue_seconds", "histogram", ("op",), "Tier request queue latency"),
-    MetricDef("service_seconds", "histogram", ("op",), "Tier request service latency"),
+    MetricDef("queue_seconds", "histogram", ("op",), "Tier request queue latency", DEFAULT_SECONDS_BUCKETS),
+    MetricDef("service_seconds", "histogram", ("op",), "Tier request service latency", DEFAULT_SECONDS_BUCKETS),
     MetricDef("breaker_write_state", "gauge", (), "Write breaker state 0 closed 1 open 2 half-open"),
     MetricDef("fenced", "gauge", (), "Instance is fenced / miss-only"),
     MetricDef("miss_only", "gauge", (), "Instance is miss-only"),
@@ -70,9 +93,7 @@ _METRIC_DEFS: tuple[MetricDef, ...] = (
     MetricDef("rdma_enabled", "gauge", (), "RDMA transport enabled flag"),
     MetricDef("rdma_mode", "gauge", (), "Effective RDMA mode 0=http 1=get 2=rdma"),
     MetricDef("rdma_degraded", "gauge", (), "RDMA adaptive fallback degraded flag"),
-    MetricDef("prefetch_requests", "gauge", (), "Scratch prefetch requests submitted"),
-    MetricDef("prefetch_hits", "gauge", (), "GETs served from the scratch prefetch cache"),
-    MetricDef("prefetch_drops", "gauge", (), "Prefetch entries discarded or failed"),
+
     MetricDef("rdma_put_objects", "gauge", (), "PUT objects staged via RDMA multipart upload"),
     MetricDef("rdma_put_bytes", "gauge", (), "PUT bytes staged via RDMA multipart upload"),
     MetricDef("rdma_put_fallbacks", "gauge", (), "RDMA PUT attempts that fell back to HTTP PUT"),
@@ -102,6 +123,29 @@ _METRIC_DEFS: tuple[MetricDef, ...] = (
     MetricDef("get_seg_chunks", "gauge", (), "GET chunks fetched via ranged segment requests"),
     MetricDef("get_seg_range_ignored", "gauge", (), "Segment GETs served with HTTP 200 Range ignored"),
     MetricDef("get_seg_map_fail", "gauge", (), "GET jobs failed due to kvcat segmap lookup failure"),
+    # Additional engine-emitted keys (EN-14).
+    MetricDef("read_demand_bytes_per_s", "gauge", (), "Engine read demand estimate"),
+    MetricDef("queued_read_bytes", "gauge", (), "Bytes queued for GET"),
+    MetricDef("inflight_read_bytes", "gauge", (), "Bytes in-flight for GET"),
+    MetricDef("write_tokens", "gauge", (), "Write budget tokens"),
+    MetricDef("none_hash_mismatch", "gauge", (), "NONE_HASH fingerprint mismatch flag"),
+    MetricDef("switch_pending", "gauge", (), "Namespace/weights switch pending flag"),
+    MetricDef("switch_attempts", "gauge", (), "Namespace/weights switch attempts"),
+    MetricDef("mac_enabled", "gauge", (), "Control/data MAC enabled flag"),
+    MetricDef("frontier_counts_len", "gauge", (), "Frontier count table entries"),
+    MetricDef("frontier_len", "gauge", (), "Frontier entries"),
+    MetricDef("frontier_dropped", "gauge", (), "Dropped frontier updates"),
+    MetricDef("frontier_rtt_ms", "gauge", (), "Frontier report RTT milliseconds"),
+    MetricDef("pending_publishes_len", "gauge", (), "Pending publish entries"),
+    MetricDef("pending_releases_len", "gauge", (), "Pending release entries"),
+    MetricDef("report_buf_absent_len", "gauge", (), "Buffered absent reports"),
+    MetricDef("report_buf_corrupt_len", "gauge", (), "Buffered corrupt reports"),
+    MetricDef("report_buf_frontier_len", "gauge", (), "Buffered frontier reports"),
+    MetricDef("own_writes_keys", "gauge", (), "Own-write filter keys"),
+    MetricDef("key_cooldown", "gauge", (), "Keys in failure cooldown"),
+    MetricDef("presence_tentative_len", "gauge", (), "Tentative presence entries"),
+    MetricDef("block", "gauge", (), "Read block bitmask"),
+    MetricDef("write_block", "gauge", (), "Write block bitmask"),
 )
 _DEFS_BY_NAME: dict[str, MetricDef] = {d.name: d for d in _METRIC_DEFS}
 
@@ -129,6 +173,17 @@ def _load_metadata_classes():
         raise ImportError("vLLM metric metadata classes unavailable") from exc
 
 
+def _make_metadata(counter_cls: Any, gauge_cls: Any, hist_cls: Any, d: MetricDef) -> Any:
+    if d.type == "counter":
+        return counter_cls(documentation=d.help, labelnames=d.labels)
+    if d.type == "gauge":
+        return gauge_cls(documentation=d.help, labelnames=d.labels)
+    try:
+        return hist_cls(documentation=d.help, labelnames=d.labels, buckets=list(d.buckets))
+    except TypeError:
+        return hist_cls(documentation=d.help, labelnames=d.labels)
+
+
 @functools.lru_cache(maxsize=None)
 def _vllm_metric_definitions_cached(loader: Any) -> dict[str, Any]:
     try:
@@ -137,14 +192,31 @@ def _vllm_metric_definitions_cached(loader: Any) -> dict[str, Any]:
         return {d.full_name: d for d in _METRIC_DEFS}
     out: dict[str, Any] = {}
     for d in _METRIC_DEFS:
-        if d.type == "counter":
-            md = counter_cls(documentation=d.help, labelnames=d.labels)
-        elif d.type == "gauge":
-            md = gauge_cls(documentation=d.help, labelnames=d.labels)
-        else:
-            md = hist_cls(documentation=d.help, labelnames=d.labels)
-        out[d.full_name] = md
+        out[d.full_name] = _make_metadata(counter_cls, gauge_cls, hist_cls, d)
     return out
+
+
+def _engine_metric_defs() -> list[MetricDef]:
+    try:
+        from . import _native  # type: ignore[attr-defined]
+        raw = _native.engine_metric_descs()  # type: ignore[attr-defined]
+    except Exception:  # noqa: BLE001 - old engine or stub
+        return []
+    defs: list[MetricDef] = []
+    for item in raw or ():
+        try:
+            name, kind, labels, help_text = item
+        except (TypeError, ValueError):
+            continue
+        if isinstance(labels, str):
+            names = tuple(
+                token.split("=", 1)[0] for token in labels.split(",") if token.strip()
+            )
+        else:
+            names = tuple(labels or ())
+        typ = "counter" if str(kind).lower().startswith("count") else "gauge"
+        defs.append(MetricDef(str(name), typ, names, str(help_text)))
+    return defs
 
 
 def vllm_metric_definitions(extra_config: Any = None) -> dict[str, Any]:
@@ -154,7 +226,18 @@ def vllm_metric_definitions(extra_config: Any = None) -> dict[str, Any]:
     MetricDef in the lightweight mock environment. Results are cached per
     metadata loader so repeated scrapes do not rebuild definition objects.
     """
-    return dict(_vllm_metric_definitions_cached(_load_metadata_classes))
+    out = dict(_vllm_metric_definitions_cached(_load_metadata_classes))
+    engine_defs = _engine_metric_defs()
+    if engine_defs:
+        try:
+            counter_cls, gauge_cls, hist_cls = _load_metadata_classes()
+        except ImportError:
+            for d in engine_defs:
+                out.setdefault(PREFIX + d.name, d)
+        else:
+            for d in engine_defs:
+                out.setdefault(PREFIX + d.name, _make_metadata(counter_cls, gauge_cls, hist_cls, d))
+    return out
 
 
 def _real_stats_class():
@@ -195,8 +278,33 @@ def _fill_real_stats(stats: Any, metrics: "Metrics", engine_stats: Optional[dict
             if k.startswith("verify_fail:"):
                 reason = k.split(":", 1)[1]
                 stats.increase_counter(PREFIX + "verify_fail_total", float(v), (reason,))
-            elif k in defs:
-                stats.set_gauge(PREFIX + k, float(v))
+                continue
+            for prefix, metric_name in (
+                ("load_outcome_total:", "load_outcome_total"),
+                ("write_rows_total:", "write_rows_total"),
+                ("register_rejected_total:", "register_rejected_total"),
+                ("register_rejected:", "register_rejected_total"),
+            ):
+                if k.startswith(prefix):
+                    label = k.split(":", 1)[1]
+                    d = defs[metric_name]
+                    stats.increase_counter(PREFIX + metric_name, float(v), _label_values(d, (("outcome" if metric_name == "load_outcome_total" else ("result" if metric_name != "register_rejected_total" else "reason"), label),)))
+                    break
+            else:
+                if k == "config_error":
+                    stats.increase_counter(PREFIX + "config_errors_total", float(v), ())
+                elif k == "numa_bind_failures":
+                    stats.increase_counter(PREFIX + "numa_bind_failures_total", float(v), ())
+                elif k in ("adds_keys", "removes_keys", "prefetch_requests",
+                          "prefetch_hits", "prefetch_drops"):
+                    continue
+                else:
+                    md = defs.get(k)
+                    assert md is not None, f"unregistered engine metric: {k}"
+                    if md.type == "counter":
+                        stats.increase_counter(PREFIX + k, float(v), ())
+                    else:
+                        stats.set_gauge(PREFIX + k, float(v), ())
 
 
 def make_connector_stats(metrics: "Metrics", engine_stats: Optional[dict[str, Any]] = None):
@@ -205,8 +313,11 @@ def make_connector_stats(metrics: "Metrics", engine_stats: Optional[dict[str, An
         stats = real_cls()
         _fill_real_stats(stats, metrics, engine_stats)
         return stats
-    from vllm.v1.kv_offload.tiering.base import OffloadingConnectorStats as MockStats
-    return MockStats(metrics=metrics.flatten(engine_stats))
+    mod = __import__(
+        "vllm.v1.kv_offload.tiering.base",
+        fromlist=["OffloadingConnectorStats"],
+    )
+    return mod.OffloadingConnectorStats(metrics=metrics.flatten(engine_stats))
 
 
 def _labels_key(labels: Optional[dict[str, str]]) -> tuple[tuple[str, str], ...]:
@@ -221,6 +332,20 @@ def _format_labels(labels: tuple[tuple[str, str], ...]) -> str:
     return "{" + ",".join(f'{k}="{v}"' for k, v in labels) + "}"
 
 
+class CounterCell:
+    """Pre-bound counter handle: hot paths only do one dict update."""
+    __slots__ = ("key", "v", "_d")
+
+    def __init__(self, counters: dict, key: tuple[str, tuple[tuple[str, str], ...]], v: float = 0.0):
+        self._d = counters
+        self.key = key
+        self.v = v
+
+    def add(self, n: float = 1.0) -> None:
+        self.v += n
+        self._d[self.key] = self._d.get(self.key, 0.0) + n
+
+
 @dataclass
 class Metrics:
     counters: dict[tuple[str, tuple[tuple[str, str], ...]], float] = field(default_factory=dict)
@@ -231,12 +356,27 @@ class Metrics:
         key = (name, _labels_key(labels))
         self.counters[key] = self.counters.get(key, 0.0) + value
 
+    def counter(self, name: str, labels: Optional[dict[str, str]] = None, **extra: str) -> CounterCell:
+        if labels:
+            merged: dict[str, str] = {str(k): str(v) for k, v in labels.items()}
+        else:
+            merged = {}
+        for k, v in extra.items():
+            merged[str(k)] = str(v)
+        key = (name, _labels_key(merged))
+        return CounterCell(self.counters, key, self.counters.get(key, 0.0))
+
     def set_gauge(self, name: str, labels: Optional[dict[str, str]], value: float) -> None:
         self.gauges[(name, _labels_key(labels))] = float(value)
 
     def observe(self, name: str, labels: Optional[dict[str, str]], value: float) -> None:
         key = (name, _labels_key(labels))
         self.histograms.setdefault(key, []).append(float(value))
+
+    def move_into(self, stats: Any) -> None:
+        _fill_real_stats(stats, self, None)
+        self.counters = {}
+        self.histograms = {}
 
     def flatten(self, engine_stats: Optional[dict[str, Any]] = None) -> dict[str, float]:
         out: dict[str, float] = {}
@@ -269,3 +409,129 @@ def render_prometheus(definitions: list[MetricDef], stats: dict[str, float]) -> 
             for key, val in sorted(matched):
                 lines.append(f"{full}{key[len(d.name):]} {val}")
     return "\n".join(lines) + "\n"
+
+# Fixed sample id ordering for drain_samples(): the Rust side drains in this
+# order.  Each entry is (metric name, label tuple).
+_SAMPLE_SERIES: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
+    ("object_seconds", (("op", "get"), ("phase", "queue"))),
+    ("object_seconds", (("op", "get"), ("phase", "first_byte"))),
+    ("object_seconds", (("op", "get"), ("phase", "body"))),
+    ("object_seconds", (("op", "put"), ("phase", "queue"))),
+    ("object_seconds", (("op", "put"), ("phase", "first_byte"))),
+    ("object_seconds", (("op", "put"), ("phase", "body"))),
+    ("request_seconds", (("op", "get"),)),
+    ("request_seconds", (("op", "put"),)),
+    ("request_seconds", (("op", "claim"),)),
+    ("request_seconds", (("op", "publish"),)),
+    ("request_seconds", (("op", "report"),)),
+    ("request_seconds", (("op", "heartbeat"),)),
+    ("request_seconds", (("op", "delta"),)),
+    ("request_seconds", (("op", "snapshot"),)),
+    ("request_seconds", (("op", "register"),)),
+)
+
+
+def parse_desc_labels(labels: str) -> tuple[tuple[str, str], ...]:
+    """Parse an engine descriptor label string like 'op=get,phase=body'."""
+    if not labels:
+        return ()
+    out: list[tuple[str, str]] = []
+    for token in labels.split(","):
+        token = token.strip()
+        if not token:
+            continue
+        if "=" in token:
+            k, v = token.split("=", 1)
+            out.append((k.strip(), v.strip()))
+        else:
+            out.append((token, ""))
+    return tuple(out)
+
+
+class Emitter:
+    """Delta emitter from engine stats frames/samples to vLLM stats objects."""
+
+    FULL_EVERY = 30.0
+
+    def __init__(self, engine: Any, metrics: "Metrics", stats_cls: Any,
+                 descs: Optional[list[tuple[str, str, str, str]]] = None):
+        self._engine = engine
+        self._metrics = metrics
+        self._stats_cls = stats_cls
+        if descs is None:
+            try:
+                from . import _native  # type: ignore[attr-defined]
+                descs = list(_native.engine_metric_descs())  # type: ignore[attr-defined]
+            except Exception:  # noqa: BLE001
+                descs = []
+        parsed = []
+        for item in descs or ():
+            name, kind, labels, _help = item
+            parsed.append((
+                PREFIX + str(name),
+                str(kind).lower().startswith("count"),
+                parse_desc_labels(str(labels)),
+            ))
+        self._descs = parsed
+        self._last = [0.0] * len(parsed)
+        self._full_at = 0.0
+
+    @property
+    def has_native(self) -> bool:
+        return bool(self._descs) and hasattr(self._engine, "stats_frame")
+
+    def collect(self, now: float) -> Any:
+        if not self.has_native:
+            return None
+        out = self._stats_cls()
+        raw = self._engine.stats_frame()
+        if isinstance(raw, (bytes, bytearray, memoryview)) and len(raw) >= 8:
+            import array
+            header = bytes(raw[:8])
+            generation = int.from_bytes(header, "little")
+            vals = list(array.array("d", bytes(raw[8:])))
+            if len(vals) < len(self._descs):
+                vals.extend([0.0] * (len(self._descs) - len(vals)))
+        else:
+            vals = [float(x) for x in (raw or [])]
+            generation = 0
+            del generation
+        full = now >= self._full_at
+        if full:
+            self._full_at = now + self.FULL_EVERY
+        old_vals = self._last
+        for idx, (name, is_counter, labels) in enumerate(self._descs):
+            new = vals[idx] if idx < len(vals) else 0.0
+            old = old_vals[idx] if idx < len(old_vals) else 0.0
+            if is_counter:
+                if full or new > old:
+                    out.increase_counter(name, max(0.0, new - old), tuple(
+                        v for _k, v in labels))
+            else:
+                if full or new != old:
+                    out.set_gauge(name, new, tuple(v for _k, v in labels))
+        self._last = vals
+        drain = getattr(self._engine, "drain_samples", None)
+        if drain is not None:
+            for entry in drain() or ():
+                try:
+                    sid, payload = entry
+                except (TypeError, ValueError):
+                    continue
+                if sid < 0 or sid >= len(_SAMPLE_SERIES):
+                    continue
+                name, labels = _SAMPLE_SERIES[sid]
+                if isinstance(payload, (bytes, bytearray, memoryview)):
+                    import array
+                    samples = list(array.array("f", bytes(payload)))
+                else:
+                    samples = list(payload or ())
+                lv = tuple(v for _k, v in labels)
+                for x in samples:
+                    out.observe_histogram(PREFIX + name, float(x), lv)
+        self._metrics.move_into(out)
+        is_empty = getattr(out, "is_empty", None)
+        if callable(is_empty) and is_empty():
+            return None
+        return out
+

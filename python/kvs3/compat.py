@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import logging
 import os
+import re
 import socket
 from typing import Any, Optional
 
@@ -23,8 +25,22 @@ def _legacy(source: str, detail: str) -> None:
     logger.warning("kvs3 compat: using legacy fallback for %s: %s", source, detail)
 
 
-def base_init_kwargs(primary_kv_view=None, parent_ctx=None) -> dict:
-    return {"parent_ctx": parent_ctx} if parent_ctx is not None else {"primary_kv_view": primary_kv_view}
+def base_init_kwargs(primary_kv_view=None, parent_ctx=None, *,
+                     locality: Any = None, enable_kv_events: Optional[bool] = None) -> dict:
+    out = {"parent_ctx": parent_ctx} if parent_ctx is not None else {
+        "primary_kv_view": primary_kv_view}
+    try:
+        import inspect
+        sig = inspect.signature(SecondaryTierManager.__init__)
+        names = sig.parameters
+        varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in names.values())
+        if (varkw or "locality" in names) and locality is not None:
+            out["locality"] = locality
+        if (varkw or "enable_kv_events" in names) and enable_kv_events is not None:
+            out["enable_kv_events"] = enable_kv_events
+    except (TypeError, ValueError):
+        pass
+    return out
 
 
 def materialize(job) -> bool:
@@ -181,16 +197,53 @@ def spec_sliding_groups(spec: Any) -> tuple[int, ...]:
     return tuple(out)
 
 
-def spec_instance_id(spec: Any, explicit: str = "") -> str:
-    if explicit:
-        return explicit
+def _systemd_unit(cgroup: str = "/proc/self/cgroup") -> Optional[str]:
+    try:
+        with open(cgroup, "r", encoding="utf-8") as fh:
+            text = fh.read()
+    except OSError:
+        return None
+    found = None
+    for line in text.splitlines():
+        parts = line.rsplit(":", 1)
+        rel = parts[-1] if len(parts) == 2 else line
+        names = re.findall(r"([^/]+)\.service", rel)
+        if names:
+            found = names[-1]
+    return found
+
+
+def _default_prefix(env: Any = None, cgroup: str = "/proc/self/cgroup") -> str:
+    """systemd unit name (without .service), else 'vllm'; GPU-limited suffix."""
+    env = os.environ if env is None else env
+    unit = _systemd_unit(cgroup) or "vllm"
+    dev = env.get("CUDA_VISIBLE_DEVICES") or env.get("NVIDIA_VISIBLE_DEVICES") or ""
+    if dev and dev not in ("all", "void", "none"):
+        unit += "-g" + hashlib.sha256(dev.encode("utf-8")).hexdigest()[:4]
+    return unit
+
+
+def _canon_id(raw: str) -> str:
+    """Normalize to [A-Za-z0-9._-]{1,64}; append original hash if changed."""
+    raw_s = str(raw)
+    s = re.sub(r"[^A-Za-z0-9._-]", "-", raw_s)
+    if s == raw_s and 1 <= len(s) <= 64:
+        return s
+    return f"{s[:47]}-{hashlib.sha256(raw_s.encode('utf-8')).hexdigest()[:16]}"
+
+
+def spec_instance_id(spec: Any, explicit: str = "",
+                     env: Any = None) -> str:
     cfg = _spec_config(spec)
-    engine_id = getattr(cfg, "engine_id", None) if cfg is not None else None
-    if engine_id:
-        return str(engine_id)
     parallel = getattr(cfg, "parallel", None) if cfg is not None else None
-    dp_rank = getattr(parallel, "data_parallel_rank", 0) if parallel is not None else 0
-    return f"{socket.gethostname()}:{os.getpid()}:{int(dp_rank or 0)}"
+    dp = getattr(parallel, "data_parallel_index", None) if parallel is not None else None
+    if dp is None:
+        dp = getattr(parallel, "data_parallel_rank", 0) if parallel is not None else 0
+    dp_i = int(dp or 0)
+    if explicit:
+        return _canon_id(f"{explicit}-{dp_i}" if dp_i else explicit)
+    host = socket.gethostname()
+    return _canon_id(f"{_default_prefix(env)}-{host}-{dp_i}")
 
 
 def backpressure_config(detector: Any) -> Optional[dict]:
@@ -211,3 +264,59 @@ def backpressure_config(detector: Any) -> Optional[dict]:
         "low_water_s": float(low),
         "failure_threshold": ft,
     }
+
+
+class V035:
+    """vLLM 0.35.0 data source: private positions map on ReqContext."""
+    PUSHES_KEYS = False
+
+    @staticmethod
+    def sync_chain(st, ctx):
+        positions = getattr(ctx, "_offload_key_positions", None)
+        if not isinstance(positions, dict):
+            return False
+        return st.chain.sync(positions)
+
+    @staticmethod
+    def job_position(job, ctx, key):
+        pos = ctx.get_offload_key_position(key)
+        return int(pos or 0)
+
+
+class VMain:
+    """vLLM main data source: keys pushed via on_request_keys()."""
+    PUSHES_KEYS = True
+
+    @staticmethod
+    def sync_chain(st, ctx):
+        return st.chain.single_group
+
+    @staticmethod
+    def job_position(job, ctx, key):
+        positions = getattr(job, "positions", None)
+        if isinstance(positions, dict) and key in positions:
+            return int(positions[key] or 0)
+        pos = ctx.get_offload_key_position(key) if hasattr(ctx, "get_offload_key_position") else None
+        return int(pos or 0)
+
+
+def _select_api():
+    try:
+        if hasattr(SecondaryTierManager, "on_request_keys"):
+            return VMain
+    except NameError:  # pragma: no cover
+        pass
+    try:
+        from vllm.v1.kv_offload.tiering.base import ReqContext
+        slots = getattr(ReqContext, "__slots__", ())
+        if "_offload_key_positions" in slots or hasattr(ReqContext, "_offload_key_positions"):
+            return V035
+        if (hasattr(ReqContext, "__dataclass_fields__")
+                and "_offload_key_positions" in ReqContext.__dataclass_fields__):
+            return V035
+    except Exception:  # noqa: BLE001
+        return V035
+    return None
+
+
+API = _select_api()

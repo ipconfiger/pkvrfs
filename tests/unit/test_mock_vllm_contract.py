@@ -40,7 +40,8 @@ def test_spec_has_real_shape_without_fake_attrs():
     assert spec.kv_events_config.enable_kv_cache_events is False
     assert compat.spec_tp_size(spec) == 4
     assert compat.spec_tokens_per_chunk(spec) == 32
-    assert compat.spec_instance_id(spec) == "eng-1"
+    iid = compat.spec_instance_id(spec)
+    assert iid and len(iid) <= 64 and all(c.isalnum() or c in "._-" for c in iid)
 
 
 def test_secondary_tier_manager_signature_and_memoryview_buffer():

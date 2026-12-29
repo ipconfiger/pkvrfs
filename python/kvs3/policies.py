@@ -11,7 +11,36 @@ from typing import Any, Optional
 from . import packed
 from .config import TierConfig
 from .namespace import key_to_kid
-from .request_state import ReqState
+from .request_state import PrefixChain, ReqState
+
+
+@dataclass(frozen=True)
+class Verdict:
+    ok: bool
+    reason: str
+
+
+class EtaBias:
+    """Actual/predicted load-time EWMA with a 20 s half-life back to 1.0."""
+
+    ALPHA = 0.2
+    LO = 0.8
+    HI = 2.0
+    HALF = 20.0
+
+    def __init__(self) -> None:
+        self._v = 1.0
+        self._at = 0.0
+
+    def value(self, now: float) -> float:
+        return 1.0 + (self._v - 1.0) * 0.5 ** ((now - self._at) / self.HALF)
+
+    def observe(self, now: float, ratio: float) -> None:
+        v = self.value(now)
+        clipped = min(self.HI, max(self.LO, float(ratio)))
+        self._v = min(self.HI, max(self.LO, v + self.ALPHA * (clipped - v)))
+        self._at = now
+
 
 
 def _record(metrics: Any, level: str, decision: str) -> None:
@@ -44,6 +73,7 @@ class ReadPolicy:
         self._clock = clock or time.monotonic
         self._samples: deque[tuple[float, float, bool]] = deque()
         self._last_check = self._clock()
+        self.bias = EtaBias()
 
     def t_rec(self, L: int, c: int, a: Optional[float] = None, b: Optional[float] = None) -> float:
         aa = self.cfg.read_policy.prefill_cost.a_s_per_tok if a is None else a
@@ -59,8 +89,67 @@ class ReadPolicy:
         rp = self.cfg.read_policy
         floor_s = rp.deadline_floor_ms / 1000.0
         cap_s = min(rp.deadline_cap_ms / 1000.0, 50.0)
-        d = max(floor_s, min(cap_s, rp.deadline_beta * trec))
+        mult = 2.0 if getattr(self.cfg.features, "read_stop", False) else 1.0
+        d = max(floor_s, min(cap_s, mult * rp.deadline_beta * trec))
         return d
+
+    def _h2d(self) -> float:
+        rp = self.cfg.read_policy
+        tp = 1 if self.cfg.mla_single_copy else max(1, self.cfg.tp_size)
+        return max(1e-9, tp * float(rp.h2d_bytes_per_s_per_gpu))
+
+    def eta(self, s: float, q_ahead: float, bw: float, now: float) -> float:
+        rp = self.cfg.read_policy
+        if bw <= 0.0:
+            return float("inf")
+        return self.bias.value(now) * ((q_ahead + s) / bw + rp.t_fixed_s) + s / self._h2d()
+
+    def decide(self, rows: int, start: int, q_ahead: float, bw: float, now: float) -> Verdict:
+        tpc = max(1, int(self.cfg.tokens_per_chunk))
+        L = rows * tpc
+        c = max(0, start) * tpc
+        rp = self.cfg.read_policy
+        if L < rp.min_load_tokens:
+            return Verdict(False, "small" if rows else "absent")
+        if bw <= 0.0:
+            return Verdict(False, "no_bandwidth")
+        s = rows * self.cfg.row_bytes
+        eta = self.eta(s, q_ahead, bw, now)
+        limit = self.gamma * self.t_rec(L, c) if rp.mode != "throughput" else rp.ttft_budget_s
+        return Verdict(eta <= limit, "eta")
+
+    def observe(self, now: float, ratio: float) -> None:
+        self.bias.observe(now, ratio)
+
+    def best_rows(self, total_rows: int, bw: float, now: float = 0.0) -> int:
+        """Best suffix length (rows) for discovery-phase admission (EN-27)."""
+        rp = self.cfg.read_policy
+        tpc = max(1, int(self.cfg.tokens_per_chunk))
+        min_rows = max(0, (rp.min_load_tokens + tpc - 1) // tpc)
+        if total_rows <= 0:
+            return 0
+        if total_rows < min_rows:
+            return total_rows
+        if rp.mode == "throughput":
+            return min_rows
+        if bw <= 0.0:
+            return min_rows
+        T = total_rows * tpc
+        row_tok = self.cfg.row_bytes / tpc
+        k = self.bias.value(now) * row_tok / bw + row_tok / self._h2d()
+        a = rp.prefill_cost.a_s_per_tok
+        b = rp.prefill_cost.b_s_per_tok2
+        gamma = max(1e-9, self.gamma)
+        L_tok: float
+        if b <= 0.0:
+            L_tok = float(T) if k <= gamma * a else float(rp.min_load_tokens)
+        else:
+            L_tok = T - (k / gamma - a) / (2.0 * b)
+            L_tok = min(float(T), max(float(rp.min_load_tokens), L_tok))
+        rows = int(L_tok // tpc)
+        if rows * tpc < rp.min_load_tokens:
+            rows = min_rows
+        return max(min_rows, min(total_rows, rows))
 
     def admit(self, st: ReqState, ctx: Any, key: bytes) -> bool:
         if st.admitted is not None:
@@ -171,6 +260,13 @@ class WritePolicy:
             packed.note_frontier(self.engine, [key], st.req_id)
             st.frontier_admitted = self.engine.frontier_count(key) >= 2
 
+    def note_frontier_at(self, st: ReqState, ctx: Any, idx: int) -> None:
+        ordered = st.prefix_info(ctx, self.cfg)[0]
+        if 0 <= idx < len(ordered):
+            key = ordered[idx]
+            pos = int(ctx.get_offload_key_position(key) or 0)
+            self.note_frontier(st, key, pos)
+
     def _empty(self, level: str) -> Plan:
         _record(self.metrics, level, "drop")
         return Plan()
@@ -194,6 +290,7 @@ class WritePolicy:
                 return self._empty("L5")
 
         ctx = job.req_context
+        st.ctx = ctx
         ordered, pos_map, prev_map, _index = st.prefix_info(ctx, cfg)
         frontier_pos = None
         if st.cls == "auto" and st.frontier_key is not None:
@@ -246,6 +343,10 @@ class WritePolicy:
             if parent_key is not None:
                 prev_present = present.get(parent_key, False) or parent_key in reserved
                 if not prev_present:
+                    if getattr(self.cfg.features, "write_partial_grant", False) and out.keys:
+                        counts[("L3", "drop")] = counts.get(("L3", "drop"), 0) + 1
+                        _record_many(self.metrics, counts)
+                        return out
                     _record_many(self.metrics, counts)
                     return self._empty("L3")
             # L4: local dedup pre-check.
@@ -260,6 +361,127 @@ class WritePolicy:
             counts[("L5", "admit")] = counts.get(("L5", "admit"), 0) + 1
         _record_many(self.metrics, counts)
         return out
+
+    def _class_bounds(self, st: ReqState, lo: int, hi: int, ctx: Any = None) -> tuple[int, int]:
+        wp = self.cfg.write_policy
+        tpc = max(1, int(self.cfg.tokens_per_chunk))
+        if st.cls in ("never", "prefetch"):
+            return lo, lo
+        if st.cls not in ("auto", "shared", "session"):
+            return lo, lo
+        a, b = lo, hi
+        npt = st.num_prompt_tokens
+        decode_allowed = st.cls == "session" and wp.session_decode_blocks
+        if not decode_allowed and npt is not None:
+            b = min(b, npt // tpc)
+        if st.cls == "auto" and wp.admission != "always":
+            if st.frontier_key is None or not st.frontier_admitted:
+                return lo, lo
+            c = ctx if ctx is not None else st.ctx
+            pf: Optional[int] = None
+            if c is not None and hasattr(c, "get_offload_key_position"):
+                pf_raw = c.get_offload_key_position(st.frontier_key)
+                if pf_raw is not None:
+                    pf = int(pf_raw)
+            if pf is not None:
+                wa = (pf + tpc - 1) // tpc - 1
+                wb = (pf + wp.frontier_window_tokens + tpc - 1) // tpc - 1
+                a = max(a, wa)
+                b = min(b, wb)
+        return max(lo, a), max(lo, min(b, hi))
+
+    def _present_flags(self, chain: PrefixChain, base: int, end: int) -> list[bool]:
+        keys = chain.keys[base:end]
+        if not keys:
+            return []
+        return packed.maybe_present_for_write(self.engine, keys)
+
+    def plan_fast(self, st: ReqState, lo: int, hi: int, ctx: Any = None) -> list[tuple[int, int]]:
+        """Fast contiguous write admission; equivalent to plan() for a chain run."""
+        if st is None or not self.engine.write_ready():
+            self._empty("L0")
+            return []
+        if not st.store_enabled:
+            self._empty("L1")
+            return []
+        cfg = self.cfg
+        wp = cfg.write_policy
+        tpc = max(1, int(cfg.tokens_per_chunk))
+        lo = max(0, int(lo))
+        hi = max(lo, int(hi))
+        chain = st.chain
+        if hi > len(chain.keys):
+            hi = len(chain.keys)
+        if lo >= hi:
+            return []
+        # L5 whole-job pending budget check.
+        job_bytes = (hi - lo) * cfg.row_bytes
+        if wp.max_pending_bytes:
+            if float(self.engine.inflight_write_bytes()) + job_bytes > wp.max_pending_bytes:
+                self._empty("L5")
+                return []
+        # L1 truncation point: first key position (i+1)*tpc > max_offload_tokens.
+        l1_idx = hi
+        if st.max_offload_tokens is not None:
+            max_rows = st.max_offload_tokens // tpc
+            if max_rows < hi:
+                l1_idx = max(lo, max_rows) if max_rows > lo else lo
+        proc_end = min(hi, l1_idx)
+        a, b = self._class_bounds(st, lo, hi, ctx)
+        proc_allowed_end = min(b, proc_end)
+        proc_allowed_start = max(a, lo)
+        counts: dict[tuple[str, str], int] = {}
+        # If the first L2-allowed item is before the L1 cutoff, check L3.
+        l3_abort = False
+        try:
+            group_id = int.from_bytes(chain.group, "big")
+        except (TypeError, ValueError):
+            group_id = 0
+        skip_parent = group_id in self.cfg.sliding_groups
+        if proc_allowed_start < proc_allowed_end and not skip_parent:
+            i0 = proc_allowed_start
+            base = max(i0 - 1, 0)
+            flags_parent = self._present_flags(chain, base, i0)
+            parent_present = True if i0 == 0 else (flags_parent[0] if flags_parent else False)
+            if i0 > 0 and not parent_present:
+                l3_abort = True
+        if l3_abort:
+            drop2 = proc_allowed_start - lo
+            if drop2:
+                counts[("L2", "drop")] = drop2
+            counts[("L3", "drop")] = counts.get(("L3", "drop"), 0) + 1
+            _record_many(self.metrics, counts)
+            return []
+        drop2 = (proc_allowed_start - lo) if proc_allowed_start < proc_allowed_end else (proc_end - lo)
+        if proc_allowed_start < proc_allowed_end:
+            drop2 += max(0, proc_end - proc_allowed_end)
+        if drop2:
+            counts[("L2", "drop")] = counts.get(("L2", "drop"), 0) + drop2
+        runs: list[tuple[int, int]] = []
+        if proc_allowed_start < proc_allowed_end:
+            i0 = proc_allowed_start
+            flags = self._present_flags(chain, i0, proc_allowed_end)
+            present = sum(1 for f in flags if f)
+            admits = len(flags) - present
+            if present:
+                counts[("L4", "drop")] = counts.get(("L4", "drop"), 0) + present
+            if admits:
+                counts[("L5", "admit")] = counts.get(("L5", "admit"), 0) + admits
+            i = 0
+            n = len(flags)
+            while i < n:
+                if flags[i]:
+                    i += 1
+                    continue
+                j = i
+                while j < n and not flags[j]:
+                    j += 1
+                runs.append((i0 + i, i0 + j))
+                i = j
+        if l1_idx < hi:
+            counts[("L1", "drop")] = counts.get(("L1", "drop"), 0) + 1
+        _record_many(self.metrics, counts)
+        return runs
 
     def _l2_allowed(self, st: ReqState, pos: int, frontier_pos: Optional[int],
                     tpc: int) -> bool:

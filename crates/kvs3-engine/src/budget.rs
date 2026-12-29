@@ -1,5 +1,82 @@
 use crate::config::EngineConfig;
 
+/// Valid bandwidth sample produced when a read job ends (DP-08).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Sample {
+    pub rate: f64,
+    pub rows: u32,
+    pub secs: f64,
+    pub blocked: f64,
+    pub faulted: bool,
+    pub offer: f64,
+}
+
+/// Engine read-bandwidth cap estimator (ADR-04).
+#[derive(Debug, Clone)]
+pub(crate) struct BwEstimator {
+    link: f64,
+    cap: f64,
+    ring: [f64; 8],
+    len: usize,
+    pos: usize,
+    valid_ms: u64,
+    raised_ms: u64,
+}
+
+impl BwEstimator {
+    pub fn new(link: f64) -> Self {
+        Self {
+            link,
+            cap: link,
+            ring: [0.0; 8],
+            len: 0,
+            pos: 0,
+            valid_ms: 0,
+            raised_ms: 0,
+        }
+    }
+
+    pub fn observe(&mut self, s: &Sample, now: u64) {
+        if s.rows < 8
+            || s.secs < 0.02
+            || s.blocked >= 0.05
+            || s.faulted
+            || s.offer < 0.9 * self.link
+        {
+            return;
+        }
+        self.ring[self.pos] = s.rate;
+        self.pos = (self.pos + 1) % 8;
+        self.len = (self.len + 1).min(8);
+        let best = self.ring[..self.len].iter().fold(0.0_f64, |a, &b| a.max(b));
+        self.cap = (1.15 * best).min(self.link);
+        self.valid_ms = now;
+    }
+
+    /// 30 s without a valid sample: multiply by 1.5 every 10 s up to link.
+    pub fn cap(&mut self, now: u64) -> f64 {
+        while self.cap < self.link {
+            let next = if self.raised_ms > self.valid_ms {
+                self.raised_ms + 10_000
+            } else {
+                self.valid_ms + 40_000
+            };
+            if now < next {
+                break;
+            }
+            self.cap = (self.cap * 1.5).min(self.link);
+            self.raised_ms = next;
+            self.len = 0;
+            self.pos = 0;
+        }
+        self.cap
+    }
+
+    pub fn current_cap(&self) -> f64 {
+        self.cap
+    }
+}
+
 /// Read/write budget and demand estimation for one engine instance.
 #[derive(Debug, Clone)]
 pub struct Budget {
@@ -29,6 +106,12 @@ pub struct Budget {
     pub write_enabled_grant: bool,
     pub write_auto_stopped: bool,
     pub static_write_rate: f64,
+    pub offer: f64,
+    pub offer_at_ms: u64,
+    pub readers: u32,
+    pub last_heartbeat_ms: u64,
+    pub ever_connected: bool,
+    pub bw: BwEstimator,
 }
 
 impl Budget {
@@ -64,6 +147,12 @@ impl Budget {
             write_enabled_grant: true,
             write_auto_stopped: false,
             static_write_rate: static_write,
+            offer: 0.0,
+            offer_at_ms: 0,
+            readers: 0,
+            last_heartbeat_ms: 0,
+            ever_connected: false,
+            bw: BwEstimator::new(cfg.io.link_bytes_per_s as f64),
         }
     }
 
@@ -163,11 +252,104 @@ impl Budget {
         now_ms: u64,
     ) {
         self.reachable = true;
+        self.ever_connected = true;
+        self.last_heartbeat_ms = now_ms;
         self.grant = Some(read_grant.max(0.0));
         self.write_grant = Some(write_grant.max(0.0));
         self.write_enabled_grant = write_enabled;
         self.write_auto_stopped = false;
         self.set_write_rate(write_grant.max(0.0), now_ms);
+    }
+
+    /// Heartbeat with DP-07 offer/readers fields. `offer` <= 0 keeps the
+    /// legacy grant-only behaviour.
+    pub fn on_heartbeat_fields(
+        &mut self,
+        read_grant: f64,
+        offer: Option<f64>,
+        readers: Option<u32>,
+        write_grant: f64,
+        write_enabled: bool,
+        now_ms: u64,
+    ) {
+        self.on_heartbeat_ok(read_grant, write_grant, write_enabled, now_ms);
+        if let Some(o) = offer {
+            self.offer = o.max(0.0);
+            self.offer_at_ms = now_ms;
+        }
+        if let Some(r) = readers {
+            if r > 0 {
+                self.readers = r;
+            }
+        }
+    }
+
+    /// Bandwidth share used for admission and demand: kvcat offer when fresh,
+    /// otherwise degraded fallback (ADR-04 / ADR-07).
+    pub fn server_share(&self, now_ms: u64) -> (f64, bool) {
+        if !self.reachable {
+            let link = self.link_bytes_per_s;
+            if self.ever_connected && self.readers > 0 {
+                return (link / self.readers as f64, false);
+            }
+            return (link / self.fleet_size.max(1) as f64, false);
+        }
+        let stale =
+            self.last_heartbeat_ms != 0 && now_ms.saturating_sub(self.last_heartbeat_ms) > 5_000;
+        if stale {
+            let link = self.link_bytes_per_s;
+            let r = self.readers.max(1);
+            return (link / r as f64, false);
+        }
+        if self.offer_at_ms != 0 && now_ms.saturating_sub(self.offer_at_ms) <= 5_000 {
+            let g = self.grant.unwrap_or(0.0).max(0.0);
+            return (g.max(self.offer), true);
+        }
+        (self.b_share(), true)
+    }
+
+    /// Admission bandwidth `b_admit = min(cap(now), max(grant, offer))`.
+    pub fn admit_rate(&mut self, now_ms: u64, admission_v2: bool) -> f64 {
+        if !admission_v2 {
+            return self.b_share();
+        }
+        let cap = self.bw.cap(now_ms);
+        let grant = self.grant.unwrap_or(0.0).max(0.0);
+        let offer = if self.offer_at_ms != 0 && now_ms.saturating_sub(self.offer_at_ms) <= 5_000 {
+            self.offer
+        } else {
+            0.0
+        };
+        let target = if grant > 0.0 || offer > 0.0 {
+            grant.max(offer)
+        } else {
+            self.server_share(now_ms).0
+        };
+        cap.min(target)
+    }
+
+    /// Longest prefix of rows affordable from the write token bucket (DP-14).
+    pub fn take_rows(&mut self, n: usize, row_bytes: usize, now_ms: u64) -> usize {
+        if !self.write_enabled_grant || self.write_auto_stopped || n == 0 || row_bytes == 0 {
+            return 0;
+        }
+        self.refill_write(now_ms);
+        let avail = self.write_tokens + self.write_overdraft;
+        if avail <= 0.0 {
+            return 0;
+        }
+        let k = (avail / row_bytes as f64).floor() as usize;
+        let k = k.min(n);
+        if k > 0 {
+            self.write_tokens -= k as f64 * row_bytes as f64;
+            // Leave a sub-row epsilon above the overdraft floor so the
+            // already-granted job's in-flight uploads still observe
+            // write_ready=true; no further full row can be granted.
+            if self.write_tokens <= -self.write_overdraft {
+                self.write_tokens = -self.write_overdraft + 1e-3;
+            }
+        }
+        k
     }
 
     /// Heartbeat with demand-proportional shares. When the server grant is 0
@@ -245,6 +427,21 @@ impl Budget {
         }
         self.refill_write(now_ms);
         self.write_tokens > -self.write_overdraft
+    }
+
+    /// Earliest monotonic ms at which write_ready becomes true (DP-15), or
+    /// u64::MAX while writes are disabled/stopped.
+    pub fn write_ok_at(&mut self, now_ms: u64) -> u64 {
+        if !self.write_enabled_grant || self.write_auto_stopped {
+            return u64::MAX;
+        }
+        self.refill_write(now_ms);
+        if self.write_tokens > -self.write_overdraft {
+            return now_ms;
+        }
+        let deficit = (-self.write_overdraft - self.write_tokens).max(0.0) + 1e-3;
+        let rate = self.write_rate.max(1.0);
+        now_ms.saturating_add((deficit / rate * 1000.0).ceil() as u64)
     }
 
     /// Return reserved write tokens that were not consumed by a job. Refills

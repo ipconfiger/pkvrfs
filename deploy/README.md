@@ -9,14 +9,14 @@
 | 本目录文件 | 目标路径/用途 | 说明 |
 |---|---|---|
 | rustfs/rustfs.env | /etc/default/rustfs | RustFS 1.1.0 默认环境：卷、erasure、durability、线程、lockless 桶列表、mimalloc；凭据只走 RUSTFS_ACCESS_KEY_FILE/SECRET_KEY_FILE，RUSTFS_ADDRESS 绑存储网卡，控制台关闭 |
-| rustfs/rustfs.service | /etc/systemd/system/rustfs.service | systemd 单元（LoadCredential 下发 root 凭据文件，ExecStartPre 调用 check-credentials.sh files，再启动 /usr/local/bin/rustfs server） |
+| rustfs/rustfs.service | /etc/systemd/system/rustfs.service | systemd 单元（User=rustfs、Type=notify、沙箱；LoadCredential 下发 root 凭据文件，ExecStartPre 调用 check-credentials.sh files，再启动 /usr/local/bin/rustfs server） |
 | rustfs/check-credentials.sh | /usr/local/lib/kvs3/check-credentials.sh | 凭据检查：files（缺失/默认/占位/长度/明文冲突）与 probe（公开默认凭据必须 403）；失败退出 78 且不打印密钥 |
 | rustfs/sysctl.conf | /etc/sysctl.d/99-rustfs.conf | 网络缓冲/拥塞控制等（按实际网卡/交换机确认后应用） |
 | rustfs/limits.conf | /etc/security/limits.d/99-rustfs.conf | 文件句柄限制（配合 LimitNOFILE=1048576） |
 | rustfs/irq.sh | 运维脚本 | NIC IRQ/NUMA 绑定参考；按 /sys/class/net/<nic>/device/msi_irqs 枚举中断并分配到 NUMA 节点 cpulist 中的 CPU（注意 irqbalance 会覆盖绑定）；按实际 PCIe/NUMA 拓扑修改后执行 |
 | rustfs/bucket-init.sh | 桶初始化脚本 | 先 probe 公开默认凭据；需要 aws CLI、curl>=8、python3（或 jq）；删除前不把凭据放命令行（curl -K - 与 aws 子 shell 环境）；创建 kvcat-meta（保持 strict）与数据桶，配置 durability/etag/lifecycle；env：RUSTFS_ENDPOINT、RUSTFS_ADMIN_AK、RUSTFS_ADMIN_SK、KVS3_BUCKETS、KVS3_DURABILITY_MODE、KVS3_RUSTFS_COMPAT_1_0 |
 | rustfs/iam-init.sh | 账号/策略初始化脚本 | 先 probe；调用 add-canned-policy/add-user/set-user-or-group-policy；把策略中的 kv-* 替换为具体数据桶与 temp 桶；0600 写入凭据文件且不回显；幂等，支持 --rotate、--migrate-epoch、--policy-dir；404 时打印手工步骤并退出 78 |
-| kvcat/kvcat.service | /etc/systemd/system/kvcat.service | kvcat systemd 单元（After/Wants rustfs.service、RestartSec=5、StartLimitIntervalSec=0）；可选 EnvironmentFile=/etc/kvs3/kvcat.env（AWS 凭据） |
+| kvcat/kvcat.service | /etc/systemd/system/kvcat.service | kvcat systemd 单元（User=kvs3-kvcat、沙箱、RestartSec=1、RestartPreventExitStatus=78、StartLimitIntervalSec=0）；EnvironmentFile=/etc/kvs3/kvcat.env（必需，缺文件启动失败） |
 | kvcat/kvcat.toml | /etc/kvs3/kvcat.toml | kvcat 配置模板（默认 127.0.0.1:7070、双 token 文件、20 盘 statvfs + smart_log；单机/测试环境按第 6 节检查） |
 | iam/instance-policy.json | S3/IAM 策略 | vLLM 实例账号：kv/* GET/PUT，_ns/* GET/PUT，数据桶无条件 ListBucket，meta 桶仅 snap-latest GET |
 | iam/kvcat-policy.json | S3/IAM 策略 | kvcat 账号：kv/* GET/Delete，_ns/* GET，数据桶与 meta 桶无条件 ListBucket，_epoch/* GET/PUT，kvcat-meta/kvcat-meta/kv-*/* GET/PUT/Delete，显式 Deny 删除 LEASE/RULES；不授权 seg/seg2 |
@@ -46,6 +46,14 @@
 
 - 真实 e2e 测试可用两台 GPU 主机 + RustFS 1.0.7 兼容实例（admin 路由缺失时用 KVS3_RUSTFS_COMPAT_1_0=1）通过中继或直连验证；测试环境通常覆盖模板值：
   cpu_bytes_to_use=536870912、io.threads=4、write_policy.admission=always、min_store_prompt_tokens=16、min_load_tokens=16，
-  benchmark 覆盖 deadline_floor_ms=30000/deadline_cap_ms=50000/ttft_budget_s=60/breaker.p99_s=120。
+  benchmark 覆盖 deadline_floor_ms=30000/deadline_cap_ms=50000/ttft_budget_s=60/breaker.p99_s=120。 <!-- no-claim: 历史/流程说明，无归档证据；性能结论以 proof/claims.toml 为准 -->
 - 这些测试覆盖值不要带回生产模板；生产使用 deploy/vllm/*.json 并按 dev-docs 的 T0.7 标定回填 a、b、S_i、deadline/背压阈值。
 - 模板 backpressure 默认 high_water_s=0.05、low_water_s=0.025（不写 failure_threshold，外部 tier 由 vLLM 默认启用）；read_policy.gamma=0.85；model_fp 为占位值 REPLACE_WITH_KVS3_FINGERPRINT，部署前用 fingerprint 工具替换。kvcat 模板 temp_ttl_s=3600、temp_grace_s=60（按公式按行大小调整为上限值）。
+
+| sysusers.d/kvs3.conf | /etc/sysusers.d/kvs3.conf | 创建 kvs3-kvcat 与 rustfs 服务用户（非 root 运行，SE-04） |
+| tmpfiles.d/kvs3.conf | /etc/tmpfiles.d/kvs3.conf | /etc/kvs3、/var/log/kvs3、/var/lib/kvs3、/run/kvs3-serve 目录与属主 |
+| rustfs/migrate-owner.sh | 运维脚本 | 停 rustfs、第一块盘计时并外推，超维护窗口即停；并行 chown 到 rustfs 用户；支持 --dry-run |
+| vllm/kvs3-vllm@.service | /etc/systemd/system/kvs3-vllm@.service | 受监管的 vLLM 服务模板（EN-28）：Restart=always、journald 日志、三类探测、240s 停机预算 <!-- no-claim: 配置说明 --> |
+| vllm/kvs3-vllm-live@.timer | systemd timer | 每 60s 执行 kvs3 probe live，仅在返回 10 时重启 <!-- no-claim: 配置说明 --> |
+| vllm/k8s/ | Kubernetes 清单 | StatefulSet + 探针 + emptyDir /dev/shm + runAsUser 2000 + preStop drain |
+| monitoring/ | Prometheus 规则/告警/看板 | 由 ci/gen_slo_rules.py 从 slo.toml 生成；见 deploy/monitoring/README.md |

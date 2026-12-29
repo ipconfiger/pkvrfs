@@ -5,7 +5,16 @@ tests/vllm_contract rootdir as well as the normal test suite.
 """
 from __future__ import annotations
 
+import struct
 from types import SimpleNamespace
+
+
+def decode_offsets(offsets):
+    if isinstance(offsets, (bytes, bytearray, memoryview)):
+        raw = bytes(offsets)
+        n = len(raw) // 4
+        return list(struct.unpack("<" + "I" * n, raw)) if n else []
+    return list(offsets)
 
 
 class FakeEngine:
@@ -39,6 +48,15 @@ class FakeEngine:
         self.started = []
         self.taken_absent = []
         self.blocks = {}
+        self.probe_runs = None
+        self.probe_q = 0
+        self.probe_bw = None
+        self.probe_flags = 1
+        self.admission_calls = []
+        self.tentative_rows = 0
+        self.tentative_eta_ms = -1
+        self.tentative_calls = []
+        self.runs = []
 
     def set_block(self, reason, on):
         self.blocks[reason] = bool(on)
@@ -88,6 +106,41 @@ class FakeEngine:
             return lambda key: self.frontier_counts.get(key, 0)
         if name == "mark_absent":
             return lambda keys: self.taken_absent.extend(keys) or self.absent.update(keys)
+        if name == "admission_probe":
+            def probe(blob, offsets, start):
+                keys = unpack_keys(blob, offsets)
+                self.admission_calls.append((keys, start))
+                n = len(keys)
+                if start >= n:
+                    return (0, 0, 0.0, self.probe_flags)
+                if self.probe_runs is not None:
+                    run = int(self.probe_runs)
+                    q = int(self.probe_q)
+                    bw = self.b_share if self.probe_bw is None else float(self.probe_bw)
+                    return (max(0, min(run, n - start)), q, bw, int(self.probe_flags))
+                run = 0
+                for k in keys[start:]:
+                    if self.contiguous_map.get(k, k in self.present):
+                        run += 1
+                    else:
+                        break
+                q = int(self.inflight_read)
+                bw = self.b_share if self.probe_bw is None else float(self.probe_bw)
+                return (run, q, bw, int(self.probe_flags))
+            return probe
+        if name == "tentative_probe":
+            def tprobe(blob, offsets, start):
+                keys = unpack_keys(blob, offsets)
+                self.tentative_calls.append((keys, start))
+                n = len(keys) - start
+                rows = min(int(self.tentative_rows), max(0, n))
+                return (max(0, rows), int(self.tentative_eta_ms))
+            return tprobe
+        if name == "fence_drain":
+            def fdrain():
+                self.fenced = True
+                return self.fence_drain_no
+            return fdrain
         raise AttributeError(name)
 
     def write_ready(self):
@@ -116,7 +169,10 @@ class FakeEngine:
         out, self.released = self.released, []
         return out
 
+    fence_drain_no = 0
+
     def drain(self, cancel_queued=True):
+        self.drain_args = (cancel_queued,)
         self.drained.append(cancel_queued)
 
     def await_releases(self):
@@ -133,7 +189,7 @@ class FakeEngine:
 
 
 def unpack_keys(blob: bytes, offsets) -> list[bytes]:
-    vals = list(offsets)
+    vals = decode_offsets(offsets)
     return [blob[vals[i]:vals[i + 1]] for i in range(len(vals) - 1)]
 
 
@@ -213,3 +269,45 @@ class FakePackedGetEngine(FakeEngine):
             key_offsets=list(keys_offsets), pos=list(pos), parents=parents,
             parents_blob=parents_blob, parent_offsets=list(parents_offsets),
             prio=prio, deadline=deadline))
+
+
+class FakeRunEngine(FakeEngine):
+    """FakeEngine exposing the DP-16 contiguous run FFI."""
+
+    def submit_get_run(self, job_id, slots_blob, keys_blob, stride, first_idx,
+                       parent0, prio, deadline):
+        n_slots = len(slots_blob) // 4
+        slots = list(struct.unpack("<" + "i" * n_slots, bytes(slots_blob))) if n_slots else []
+        n_keys = len(keys_blob) // stride if stride else 0
+        keys = [bytes(keys_blob[i * stride:(i + 1) * stride]) for i in range(n_keys)]
+        positions = [(int(first_idx) + i + 1) * 4 for i in range(n_keys)]
+        parents = [bytes(parent0)] + keys[:-1] if n_keys else []
+        self.runs.append(SimpleNamespace(
+            op="get", job_id=job_id, slots=slots, keys=keys, pos=positions,
+            parents=parents, first_idx=first_idx, parent0=bytes(parent0),
+            prio=prio, deadline=deadline))
+        self.gets.append(SimpleNamespace(
+            job_id=job_id, slots=slots, keys=keys, pos=positions,
+            parents=parents, prio=prio, deadline=deadline))
+
+    def submit_put_run(self, job_id, slots_blob, keys_blob, stride, first_idx,
+                       parent0, cls):
+        n_slots = len(slots_blob) // 4
+        slots = list(struct.unpack("<" + "i" * n_slots, bytes(slots_blob))) if n_slots else []
+        n_keys = len(keys_blob) // stride if stride else 0
+        keys = [bytes(keys_blob[i * stride:(i + 1) * stride]) for i in range(n_keys)]
+        positions = [(int(first_idx) + i + 1) * 4 for i in range(n_keys)]
+        parents = [bytes(parent0)] + keys[:-1] if n_keys else []
+        self.runs.append(SimpleNamespace(
+            op="put", job_id=job_id, slots=slots, keys=keys, pos=positions,
+            parents=parents, first_idx=first_idx, parent0=bytes(parent0), cls=cls))
+        import json as _json
+        meta = _json.dumps([
+            {"key": k.hex(), "pos": p, "parent": "-", "class": cls}
+            for k, p in zip(keys, positions)
+        ])
+        self.puts.append(SimpleNamespace(
+            job_id=job_id, slots=slots, keys=keys, meta=meta))
+        self.pending.update(keys)
+        self.pending_jobs[job_id] = list(keys)
+

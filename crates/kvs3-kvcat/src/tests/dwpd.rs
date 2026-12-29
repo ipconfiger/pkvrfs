@@ -181,3 +181,30 @@ fn statvfs_on_root() {
     assert!(statvfs_ratio("/definitely/not/here").is_none());
     assert!(statvfs_ratio("bad\0path").is_none());
 }
+
+#[test]
+fn meter_judge_and_sysfs_parse() {
+    use crate::dwpd::{judge, parse_sysfs_write_sectors, MeterState};
+    assert_eq!(judge(20, 0, 0), MeterState::Ok);
+    assert_eq!(judge(20, 1, 0), MeterState::Degraded);
+    assert_eq!(judge(20, 2, 0), MeterState::Degraded);
+    assert_eq!(judge(20, 3, 29_999), MeterState::Degraded);
+    assert_eq!(judge(20, 3, 30_000), MeterState::Failed);
+    assert_eq!(judge(20, 20, 0), MeterState::Degraded);
+    assert_eq!(judge(20, 20, 30_000), MeterState::Failed);
+    assert_eq!(judge(0, 0, 0), MeterState::Failed);
+    // block/stat field 7 (1-based) = write sectors (index 6).
+    let sample = "10 20 30 40 50 60 12345 70 80 90 100";
+    assert_eq!(parse_sysfs_write_sectors(sample), Some(12345));
+    assert_eq!(parse_sysfs_write_sectors("1 2 3"), None);
+}
+
+#[test]
+fn accounted_usage_and_volume_tracker() {
+    let r = crate::dwpd::accounted_ratio(0.5, 1000, 2000, 1.25, 10_000.0);
+    let expect = (0.5 + 1000.0 * 1.25) / 10_000.0;
+    assert!((r - expect).abs() < 1e-9);
+    let t = crate::dwpd::UsageTracker::new(&["/".to_string()]);
+    assert!(t.check("/"));
+    assert!(!t.check("/definitely/missing/path"));
+}

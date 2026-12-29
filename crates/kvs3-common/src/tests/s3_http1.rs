@@ -2,6 +2,7 @@ use super::*;
 use crate::s3::UploadPartRdmaResult;
 use std::sync::atomic::AtomicUsize;
 use tokio::net::TcpListener;
+use tokio::sync::Mutex;
 
 #[test]
 fn url_parsing() {

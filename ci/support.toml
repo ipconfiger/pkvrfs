@@ -1,0 +1,52 @@
+# Support matrix source (EN-30 / section 3.9).  Generated docs/support-matrix.md
+# by ci/gen_support_matrix.py; last_green is "not-run" until a real nightly run.
+schema = 1
+
+[[cell]]
+component = "vLLM"
+version = "0.35.0"
+gate = "GN-01"
+last_green = "not-run"
+note = "real manager contract suite"
+
+[[cell]]
+component = "RustFS"
+version = "1.1.0"
+gate = "GN-02"
+last_green = "not-run"
+note = "baseline release; least-privilege gate"
+
+[[cell]]
+component = "RustFS"
+version = "1.0.7"
+gate = "GN-02"
+last_green = "not-run"
+note = "compat mode (KVS3_RUSTFS_COMPAT_1_0=1)"
+
+[[cell]]
+component = "Python"
+version = "3.12"
+gate = "GP-03"
+last_green = "not-run"
+note = "manylinux abi3 wheel build/readback"
+
+[[cell]]
+component = "Python"
+version = "3.14"
+gate = "GP-02"
+last_green = "not-run"
+note = "CI test interpreter (vLLM runtime)"
+
+[[cell]]
+component = "kvcat/engine protocol"
+version = "N/N-1"
+gate = "GN-10"
+last_green = "not-run"
+note = "upgrade compatibility matrix (EN-31)"
+
+[[cell]]
+component = "kvcat state format"
+version = "v1/v2"
+gate = "GN-10"
+last_green = "not-run"
+note = "export-v1 / shadow migration"

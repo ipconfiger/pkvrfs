@@ -76,16 +76,24 @@ pub struct Breaker {
     open_until: f64,
     buckets: [Bucket; WINDOW_BUCKETS],
     half_open_probe: bool,
+    use_p99: bool,
 }
 
 impl Breaker {
     pub fn new(cfg: BreakerCfg, _now: f64) -> Self {
+        Self::new_with(cfg, _now, true)
+    }
+
+    /// `use_p99` is false when endpoint_health=on (DP-06: p99 is parsed but
+    /// ignored; only response error rates matter).
+    pub fn new_with(cfg: BreakerCfg, _now: f64, use_p99: bool) -> Self {
         Self {
             cfg,
             state: BreakerState::Closed,
             open_until: 0.0,
             buckets: std::array::from_fn(|_| Bucket::empty()),
             half_open_probe: false,
+            use_p99,
         }
     }
 
@@ -165,7 +173,7 @@ impl Breaker {
         }
         let err_rate = errors as f64 / n as f64;
         let mut should_open = err_rate > self.cfg.error_rate;
-        if !should_open && n >= 100 {
+        if !should_open && n >= 100 && self.use_p99 {
             // p99: first histogram bin whose cumulative count reaches rank.
             let rank = ((n as f64) * 0.99).ceil() as u64;
             let mut cum = 0u64;

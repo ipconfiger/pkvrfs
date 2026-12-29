@@ -1,0 +1,43 @@
+name: perf-ab
+
+# Manual ABBA run for a performance-path PR (EN-10 design 5).  A = first parent
+# of the merge commit on main; B = PR merge artifact.  Actual leg execution is
+# scaffolding only until ci/nightly_perf.py gains the ABBA leg runner; the job
+# exits 78 instead of writing a fake success status.
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: PR number to evaluate
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+  statuses: write
+
+concurrency:
+  group: perf-ab-${{ inputs.pr }}
+  cancel-in-progress: false
+
+jobs:
+  abba:
+    if: vars.KVS3_METAL_PERF_ENABLED == 'true'
+    runs-on: [self-hosted, kvs3-metal]
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+      - name: Validate PR input
+        env:
+          PR: ${{ inputs.pr }}
+        run: |
+          set -euo pipefail
+          [[ "$PR" =~ ^[0-9]+$ ]] || { echo "pr must be numeric" >&2; exit 1; }
+      - name: ABBA leg runner (placeholder; exits 78 until implemented)
+        run: |
+          python3 ci/abba.py --self-test
+          python3 ci/nightly_perf.py --run GN-03

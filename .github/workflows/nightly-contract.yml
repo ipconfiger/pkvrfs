@@ -113,3 +113,71 @@ jobs:
                 body: `GN-01 contract suite failed (${result}): ${process.env.RUN_URL}`,
               });
             }
+
+  main-lane:
+    if: vars.KVS3_VLLM_MAIN_IMAGE != ''
+    continue-on-error: true
+    runs-on: kvs3-cpu
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+      - name: Run vLLM main symbol diff and contract suite (advisory lane)
+        id: mainrun
+        env:
+          MAIN_IMAGE: ${{ vars.KVS3_VLLM_MAIN_IMAGE }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          status=0
+          docker run --rm --shm-size=8g -e VLLM_TARGET_DEVICE=cpu             -v "$PWD:/workspace" -w /workspace             -v "$PWD/out:/out" "$MAIN_IMAGE"             bash -lc 'set -uo pipefail
+              python3 ci/vllm_symbols.py --export /out/vllm-main.json || true
+              if [ -f tests/vllm_contract/symbols/vllm-0.35.0.json ] && [ -f /out/vllm-main.json ]; then
+                python3 ci/vllm_symbols.py --compare tests/vllm_contract/symbols/vllm-0.35.0.json /out/vllm-main.json || echo SYMBOL_DIFF > /out/main-diff.txt
+              fi
+              python3 -m pip install --no-deps --no-index dist/wheel/kvs3-*.whl || true
+              pytest tests/vllm_contract -vv --junitxml=/out/main-lane.xml' || status=$?
+          echo "MAIN_STATUS=$status" >> "$GITHUB_OUTPUT"
+      - name: Update single issue for main-lane drift
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3
+        env:
+          MAIN_STATUS: ${{ steps.mainrun.outputs.MAIN_STATUS }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        with:
+          script: |
+            const title = "nightly-contract: vLLM main drift";
+            const status = Number(process.env.MAIN_STATUS || "1");
+            const { data: issues } = await github.rest.issues.listForRepo({
+              owner: context.repo.owner, repo: context.repo.repo, state: "all", per_page: 100,
+            });
+            const existing = issues.find((i) => i.title === title);
+            if (status === 0) {
+              if (existing && existing.state === "open") {
+                await github.rest.issues.createComment({
+                  owner: context.repo.owner, repo: context.repo.repo,
+                  issue_number: existing.number,
+                  body: "Main lane green: " + process.env.RUN_URL,
+                });
+              }
+            } else if (existing) {
+              if (existing.state === "closed") {
+                await github.rest.issues.update({
+                  owner: context.repo.owner, repo: context.repo.repo,
+                  issue_number: existing.number, state: "open",
+                });
+              }
+              await github.rest.issues.createComment({
+                owner: context.repo.owner, repo: context.repo.repo,
+                issue_number: existing.number,
+                body: "Still failing (exit " + status + "): " + process.env.RUN_URL,
+              });
+            } else {
+              await github.rest.issues.create({
+                owner: context.repo.owner, repo: context.repo.repo, title,
+                body: "vLLM main lane drift or failure (exit " + status + "): " + process.env.RUN_URL,
+              });
+            }

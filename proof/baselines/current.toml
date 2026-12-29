@@ -1,0 +1,9 @@
+# Fixed ABBA comparison baseline (EN-10).  A = this commit; B = today's main.
+# Advance only in a dedicated PR with a reason; baseline artifacts are published
+# as prereleases by .github/workflows/baseline.yml (tag baseline-<first12>).
+# No baseline has been published yet; fill build_id/tag/url from proof/baselines.
+build_id = ""
+release_tag = ""
+artifact_url = ""
+artifact_sha256 = ""
+reason = "initial placeholder - publish first baseline artifact before enabling nightly-perf"

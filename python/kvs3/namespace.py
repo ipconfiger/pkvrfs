@@ -89,8 +89,6 @@ class Namespace:
             "weights_epoch": weights_epoch,
             "tenant_partition": cfg.namespace.tenant_partition,
         }
-        if cfg.namespace.weights_version_file is not None:
-            fields["weights_version_file"] = cfg.namespace.weights_version_file
         return cls(fields, cfg)
 
     def descriptor(self, instance_id: str, created_at: str) -> dict:

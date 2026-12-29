@@ -167,3 +167,16 @@ Pull/load the new image digest, `docker stop kvs3-a && docker rm kvs3-a`, and
 run the new image with the same `/srv/models`, `/srv/kvs3/<model>/{etc,logs}`
 volumes; config/creds/logs survive. Rollback by recreating with the previous
 image digest. Upgrade kvcat before vLLM when the kvs3 engine/kvcat protocol changes.
+
+## Non-root runtime and image variants (SE-04 / EN-17)
+
+The production image runs as UID 2000 (group 0) and does not contain `mocks3`;
+the test-only image is tagged with the `-test` suffix and adds `mocks3`.
+Credentials mounted into the container must be mode `0600` and owned by
+`2000:0` (or root/systemd credentials ACL). Run with:
+
+    docker run --user 2000:0 --cap-drop ALL --cap-add SYS_NICE \
+      --security-opt no-new-privileges:true --ulimit memlock=-1:-1 ...
+
+`/opt/kvs3/assert_image.sh --expect-user 2000` verifies production contents.
+`kvs3 doctor` runs the read-only deployment self-check without starting vLLM.

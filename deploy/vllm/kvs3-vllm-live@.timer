@@ -1,0 +1,11 @@
+[Unit]
+Description=Run kvs3 live probe every 60s
+
+[Timer]
+OnBootSec=60s
+OnUnitActiveSec=60s
+AccuracySec=5s
+Unit=kvs3-vllm-live@%i.service
+
+[Install]
+WantedBy=timers.target

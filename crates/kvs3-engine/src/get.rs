@@ -34,7 +34,7 @@ impl ReadGuard {
             return;
         }
         {
-            let mut b = self.inner.budget.lock().unwrap();
+            let mut b = self.inner.budget.lock().unwrap_or_else(|e| e.into_inner());
             b.inflight_read_bytes = b.inflight_read_bytes.saturating_sub(self.bytes);
             b.on_get_bytes(bytes);
         }
@@ -49,7 +49,7 @@ impl Drop for ReadGuard {
             return;
         }
         {
-            let mut b = self.inner.budget.lock().unwrap();
+            let mut b = self.inner.budget.lock().unwrap_or_else(|e| e.into_inner());
             b.inflight_read_bytes = b.inflight_read_bytes.saturating_sub(self.bytes);
         }
         // One release frees room for a single queued object; wake one waiter.
@@ -65,13 +65,12 @@ fn s3_error_code(body: &[u8]) -> Option<String> {
     Some(text[start..start + end].trim().to_string())
 }
 
-fn cooldown_key(inner: &Arc<EngineInner>, key: &[u8], reason: &str) {
-    inner.presence.write().unwrap().mark_cooldown_raw(
-        key,
-        mono_now_ms(),
-        KEY_COOLDOWN_DEFAULT_MS,
-        reason,
-    );
+pub(crate) fn cooldown_key(inner: &Arc<EngineInner>, key: &[u8], reason: &str) {
+    inner
+        .presence
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .mark_cooldown_raw(key, mono_now_ms(), KEY_COOLDOWN_DEFAULT_MS, reason);
 }
 
 struct CallFlags {
@@ -157,7 +156,7 @@ pub(crate) async fn prefetch_one(
         return;
     }
     {
-        let c = inner.prefetch.lock().unwrap();
+        let c = inner.prefetch.lock().unwrap_or_else(|e| e.into_inner());
         let live = c.epoch == epoch
             && matches!(
                 c.entries.get(&key),
@@ -324,13 +323,18 @@ async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize
     };
     let now_ms = mono_now_ms();
     let invalid_key = {
-        let p = inner.presence.read().unwrap();
+        let p = inner.presence.read().unwrap_or_else(|e| e.into_inner());
         p.in_cooldown_raw(key, now_ms)
     };
     if invalid_key {
         return (FAIL_LOCAL, false);
     }
-    let region = match inner.slot_region.read().unwrap().clone() {
+    let region = match inner
+        .slot_region
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
         Some(r) => r,
         None => return (FAIL_LOCAL, false),
     };
@@ -352,7 +356,7 @@ async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize
         tokio::pin!(notified);
         notified.as_mut().enable();
         let fits = {
-            let mut b = inner.budget.lock().unwrap();
+            let mut b = inner.budget.lock().unwrap_or_else(|e| e.into_inner());
             let qmax = b.q_max().max((inner.row_bytes * K_WAY) as f64);
             let fits = (b.inflight_read_bytes as f64) + (inner.row_bytes as f64) <= qmax;
             if fits {
@@ -393,7 +397,7 @@ async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize
     // release the guard before any await) to avoid a per-object String clone.
     let mut ns_buf = [0u8; 256];
     let ns_borrow: Cow<'_, str> = {
-        let ns = inner.ns.read().unwrap();
+        let ns = inner.ns.read().unwrap_or_else(|e| e.into_inner());
         let bytes = ns.ns_id.as_bytes();
         if bytes.len() <= ns_buf.len() {
             ns_buf[..bytes.len()].copy_from_slice(bytes);
@@ -411,7 +415,7 @@ async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize
     match inner
         .prefetch
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .take_ready(key, ns_id, Instant::now())
     {
         crate::PrefetchTake::Ready(data) => {
@@ -425,9 +429,22 @@ async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize
                 dst.copy_from_slice(&data);
                 let elapsed = start.elapsed().as_secs_f64();
                 let now_s = mono_now_ms() as f64 / 1000.0;
-                inner.breaker.lock().unwrap().record_success(now_s, elapsed);
-                if inner.presence.read().unwrap().has_cooldown_raw(key) {
-                    inner.presence.write().unwrap().clear_cooldown_raw(key);
+                inner
+                    .breaker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record_success(now_s, elapsed);
+                if inner
+                    .presence
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .has_cooldown_raw(key)
+                {
+                    inner
+                        .presence
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear_cooldown_raw(key);
                 }
                 let bytes = data.len() as u64;
                 inner.metrics.inc_prefetch_hit();
@@ -641,14 +658,22 @@ async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize
             if Instant::now() >= job.deadline {
                 return (FAIL_CANCELLED, uncertain);
             }
-            inner.breaker.lock().unwrap().record_error(now_s, elapsed);
+            inner
+                .breaker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_error(now_s, elapsed);
             return (FAIL_TRANSIENT, uncertain);
         }
         Err(
             StoreError::Chunked | StoreError::MissingContentLength | StoreError::ShortBody { .. },
         ) => {
             inner.metrics.verify_fail("len");
-            inner.breaker.lock().unwrap().record_error(now_s, elapsed);
+            inner
+                .breaker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_error(now_s, elapsed);
             return (FAIL_TRANSIENT, uncertain);
         }
         Err(StoreError::LengthMismatch { .. }) => {
@@ -667,7 +692,11 @@ async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize
             return (FAIL_CORRUPT, uncertain);
         }
         Err(_) => {
-            inner.breaker.lock().unwrap().record_error(now_s, elapsed);
+            inner
+                .breaker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_error(now_s, elapsed);
             return (FAIL_TRANSIENT, uncertain);
         }
         Ok(r) => r,
@@ -683,7 +712,11 @@ async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize
                     || code.eq_ignore_ascii_case("AccessDenied") =>
             {
                 inner.metrics.verify_fail("status");
-                inner.breaker.lock().unwrap().record_error(now_s, elapsed);
+                inner
+                    .breaker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record_error(now_s, elapsed);
                 let attempt_bucket = if temp_retried {
                     inner.get_temp_bucket().unwrap_or(main_bucket)
                 } else {
@@ -697,7 +730,11 @@ async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize
             }
             _ => {
                 inner.metrics.verify_fail("status");
-                inner.breaker.lock().unwrap().record_error(now_s, elapsed);
+                inner
+                    .breaker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record_error(now_s, elapsed);
                 return (FAIL_TRANSIENT, uncertain);
             }
         }
@@ -705,14 +742,22 @@ async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize
     if resp.status == 401 || resp.status == 403 {
         let code = s3_error_code(&resp.error_body).unwrap_or_default();
         inner.metrics.verify_fail("status");
-        inner.breaker.lock().unwrap().record_error(now_s, elapsed);
+        inner
+            .breaker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_error(now_s, elapsed);
         inner.record_config_error(&format!("GET status {} code {code}", resp.status));
         cooldown_key(inner, key, "403");
         return (FAIL_CONFIG, uncertain);
     }
     if resp.status != 200 {
         inner.metrics.verify_fail("status");
-        inner.breaker.lock().unwrap().record_error(now_s, elapsed);
+        inner
+            .breaker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_error(now_s, elapsed);
         if resp.status >= 500 || resp.status == 408 || resp.status == 429 {
             return (FAIL_TRANSIENT, uncertain);
         }
@@ -721,17 +766,34 @@ async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize
     }
     if resp.bytes_read != inner.row_bytes {
         inner.metrics.verify_fail("len");
-        inner.breaker.lock().unwrap().record_error(now_s, elapsed);
+        inner
+            .breaker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_error(now_s, elapsed);
         return (FAIL_TRANSIENT, uncertain);
     }
     if Instant::now() >= job.deadline {
         return (FAIL_CANCELLED, false);
     }
-    inner.breaker.lock().unwrap().record_success(now_s, elapsed);
+    inner
+        .breaker
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .record_success(now_s, elapsed);
     // Only take the global presence write lock when this key actually has a
     // cooldown entry; the common success path needs a read lock only.
-    if inner.presence.read().unwrap().has_cooldown_raw(key) {
-        inner.presence.write().unwrap().clear_cooldown_raw(key);
+    if inner
+        .presence
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .has_cooldown_raw(key)
+    {
+        inner
+            .presence
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear_cooldown_raw(key);
     }
     let bytes = resp.bytes_read as u64;
     if resp.rdma {
@@ -839,7 +901,12 @@ async fn fetch_segment_span(
     {
         return span_fail(rows, FAIL_CANCELLED);
     }
-    let region = match inner.slot_region.read().unwrap().clone() {
+    let region = match inner
+        .slot_region
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
         Some(r) => r,
         None => return span_fail(rows, FAIL_LOCAL),
     };
@@ -900,7 +967,7 @@ async fn fetch_segment_span(
         tokio::pin!(notified);
         notified.as_mut().enable();
         let fits = {
-            let mut b = inner.budget.lock().unwrap();
+            let mut b = inner.budget.lock().unwrap_or_else(|e| e.into_inner());
             let qmax = b.q_max().max(span_bytes as f64);
             let fits = (b.inflight_read_bytes as f64) + (span_bytes as f64) <= qmax;
             if fits {
@@ -1061,20 +1128,37 @@ async fn fetch_segment_span(
                 inner.metrics.add_get_bytes(rb);
                 inner.metrics.add_zero_copy_get(rb);
                 inner.queue_access_raw(key);
-                if inner.presence.read().unwrap().has_cooldown_raw(key) {
-                    inner.presence.write().unwrap().clear_cooldown_raw(key);
+                if inner
+                    .presence
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .has_cooldown_raw(key)
+                {
+                    inner
+                        .presence
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear_cooldown_raw(key);
                 }
                 ok_bytes += rb;
                 out.push((row.idx, FAIL_OK, false));
             }
-            inner.breaker.lock().unwrap().record_success(now_s, elapsed);
+            inner
+                .breaker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_success(now_s, elapsed);
             read_guard.finish_success(ok_bytes);
             out
         }
         Ok(_) => {
             let deadline_expired = Instant::now() >= job.deadline;
             if !deadline_expired {
-                inner.breaker.lock().unwrap().record_error(now_s, elapsed);
+                inner
+                    .breaker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record_error(now_s, elapsed);
             }
             let code = if deadline_expired {
                 FAIL_CANCELLED
@@ -1097,7 +1181,11 @@ async fn fetch_segment_span(
             }
             let deadline_expired = Instant::now() >= job.deadline;
             if !deadline_expired {
-                inner.breaker.lock().unwrap().record_error(now_s, elapsed);
+                inner
+                    .breaker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record_error(now_s, elapsed);
             }
             let code = if deadline_expired {
                 FAIL_CANCELLED
@@ -1192,7 +1280,11 @@ async fn run_get_job_segment(inner: Arc<EngineInner>, job: GetJob) -> Completion
             seg_by_kid.insert(e.key.clone(), e);
         }
     }
-    let region_opt = inner.slot_region.read().unwrap().clone();
+    let region_opt = inner
+        .slot_region
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     let now_ms = mono_now_ms();
     let mut legacy_indices: Vec<usize> = Vec::new();
     let mut seg_rows_raw: Vec<(String, SegRow)> = Vec::new();
@@ -1202,7 +1294,12 @@ async fn run_get_job_segment(inner: Arc<EngineInner>, job: GetJob) -> Completion
             continue;
         };
         let key = job.key(idx);
-        if inner.presence.read().unwrap().in_cooldown_raw(key, now_ms) {
+        if inner
+            .presence
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .in_cooldown_raw(key, now_ms)
+        {
             outcomes[idx] = FAIL_LOCAL;
             continue;
         }
@@ -1225,7 +1322,7 @@ async fn run_get_job_segment(inner: Arc<EngineInner>, job: GetJob) -> Completion
         let prefetch_take = inner
             .prefetch
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .take_ready(key, &ns_id, Instant::now());
         match prefetch_take {
             crate::PrefetchTake::Ready(data) => {
@@ -1239,9 +1336,22 @@ async fn run_get_job_segment(inner: Arc<EngineInner>, job: GetJob) -> Completion
                 if dst.len() == data.len() {
                     dst.copy_from_slice(&data);
                     let now_s = mono_now_ms() as f64 / 1000.0;
-                    inner.breaker.lock().unwrap().record_success(now_s, 0.0);
-                    if inner.presence.read().unwrap().has_cooldown_raw(key) {
-                        inner.presence.write().unwrap().clear_cooldown_raw(key);
+                    inner
+                        .breaker
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .record_success(now_s, 0.0);
+                    if inner
+                        .presence
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .has_cooldown_raw(key)
+                    {
+                        inner
+                            .presence
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clear_cooldown_raw(key);
                     }
                     let bytes = data.len() as u64;
                     inner.metrics.inc_prefetch_hit();

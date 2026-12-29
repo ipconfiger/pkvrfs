@@ -2,7 +2,74 @@
   "Version": "2012-10-17",
   "Statement": [
     {
-      "Sid": "DataList",
+      "Sid": "Allow_epoch",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject",
+        "s3:PutObject"
+      ],
+      "Resource": [
+        "arn:aws:s3:::kvcat-meta/_epoch/*"
+      ]
+    },
+    {
+      "Sid": "Allow_lease",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject",
+        "s3:PutObject"
+      ],
+      "Resource": [
+        "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/*"
+      ]
+    },
+    {
+      "Sid": "Allow_meta-snap-v1",
+      "Effect": "Allow",
+      "Action": [
+        "s3:DeleteObject",
+        "s3:GetObject",
+        "s3:PutObject"
+      ],
+      "Resource": [
+        "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/*/snap-latest"
+      ]
+    },
+    {
+      "Sid": "Allow_meta-state-v1",
+      "Effect": "Allow",
+      "Action": [
+        "s3:DeleteObject",
+        "s3:GetObject",
+        "s3:PutObject"
+      ],
+      "Resource": [
+        "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/*"
+      ]
+    },
+    {
+      "Sid": "Allow_ns-descriptor",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject"
+      ],
+      "Resource": [
+        "arn:aws:s3:::kv-*/_ns/*"
+      ]
+    },
+    {
+      "Sid": "Allow_row",
+      "Effect": "Allow",
+      "Action": [
+        "s3:DeleteObject",
+        "s3:GetObject"
+      ],
+      "Resource": [
+        "arn:aws:s3:::kv-*/kv/*"
+      ]
+    },
+    {
+      "Sid": "KvcatDataList",
       "Effect": "Allow",
       "Action": [
         "s3:ListBucket"
@@ -22,58 +89,23 @@
       ]
     },
     {
-      "Sid": "Rows",
-      "Effect": "Allow",
-      "Action": [
-        "s3:GetObject",
-        "s3:DeleteObject"
-      ],
-      "Resource": [
-        "arn:aws:s3:::kv-*/kv/*"
-      ]
-    },
-    {
-      "Sid": "NsDescriptor",
-      "Effect": "Allow",
-      "Action": [
-        "s3:GetObject"
-      ],
-      "Resource": [
-        "arn:aws:s3:::kv-*/_ns/*"
-      ]
-    },
-    {
-      "Sid": "Epoch",
-      "Effect": "Allow",
-      "Action": [
-        "s3:GetObject",
-        "s3:PutObject"
-      ],
-      "Resource": [
-        "arn:aws:s3:::kvcat-meta/_epoch/*"
-      ]
-    },
-    {
-      "Sid": "MetaState",
-      "Effect": "Allow",
-      "Action": [
-        "s3:GetObject",
-        "s3:PutObject",
-        "s3:DeleteObject"
-      ],
-      "Resource": [
-        "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/*"
-      ]
-    },
-    {
-      "Sid": "LeaseKeep",
+      "Sid": "Deny_lease",
       "Effect": "Deny",
       "Action": [
         "s3:DeleteObject"
       ],
       "Resource": [
-        "arn:aws:s3:::kvcat-meta/kvcat-meta/*/LEASE",
-        "arn:aws:s3:::kvcat-meta/kvcat-meta/*/RULES"
+        "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/LEASE"
+      ]
+    },
+    {
+      "Sid": "Deny_rules",
+      "Effect": "Deny",
+      "Action": [
+        "s3:DeleteObject"
+      ],
+      "Resource": [
+        "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/RULES"
       ]
     }
   ]

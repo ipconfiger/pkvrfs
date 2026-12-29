@@ -70,6 +70,10 @@ pub async fn delete_checked(
     if keys.is_empty() {
         return Vec::new();
     }
+    // AV-04: no data-bucket deletions during the 20 s takeover quarantine.
+    if !st.deletes_allowed(crate::state::real_now_ms()) {
+        return vec![KeyOutcome::Unknown; keys.len()];
+    }
     let Some(store) = st.store.as_ref() else {
         return vec![KeyOutcome::Unknown; keys.len()];
     };

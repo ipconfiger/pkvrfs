@@ -1,0 +1,7 @@
+[Unit]
+Description=kvs3 liveness probe for %i
+After=kvs3-vllm@%i.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'rc=0; /usr/local/bin/kvs3 probe live || rc=$?; if [ "$rc" -eq 10 ]; then /usr/bin/docker kill kvs3-%i; fi; exit 0'

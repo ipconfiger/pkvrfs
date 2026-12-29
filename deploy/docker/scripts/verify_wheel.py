@@ -64,6 +64,61 @@ def main():
     with zipfile.ZipFile(whl) as z:
         names = z.namelist()
         native = z.read("kvs3/_native.abi3.so") if "kvs3/_native.abi3.so" in names else b""
+        dist_infos = sorted({n.split("/", 1)[0] for n in names if n.endswith(".dist-info/METADATA")})
+        if len(dist_infos) != 1:
+            print(f"verify_wheel: expected one dist-info METADATA, got {dist_infos}", file=sys.stderr)
+            return 1
+        dist = dist_infos[0]
+        meta_text = z.read(f"{dist}/METADATA").decode("utf-8", errors="replace")
+        req_py = [ln.split(":", 1)[1].strip() for ln in meta_text.splitlines()
+                  if ln.lower().startswith("requires-python:")]
+        if not req_py or not re.search(r">=\s*3\.12", req_py[0]):
+            print(f"verify_wheel: Requires-Python must include >=3.12 (got {req_py!r})",
+                  file=sys.stderr)
+            return 1
+        record_path = f"{dist}/RECORD"
+        if record_path not in names:
+            print(f"verify_wheel: missing {record_path}", file=sys.stderr)
+            return 1
+        import base64
+        import csv
+        import io
+        rows = list(csv.reader(io.StringIO(z.read(record_path).decode("utf-8"))))
+        listed = set()
+        for row in rows:
+            if not row:
+                continue
+            rel = row[0]
+            listed.add(rel)
+            if rel == record_path:
+                continue
+            if rel not in names:
+                print(f"verify_wheel: RECORD references missing file {rel}", file=sys.stderr)
+                return 1
+            data = z.read(rel)
+            if len(row) >= 3 and row[2]:
+                try:
+                    if int(row[2]) != len(data):
+                        print(f"verify_wheel: RECORD size mismatch for {rel}", file=sys.stderr)
+                        return 1
+                except ValueError:
+                    print(f"verify_wheel: bad RECORD size for {rel}", file=sys.stderr)
+                    return 1
+            if len(row) >= 2 and row[1]:
+                if not row[1].startswith("sha256="):
+                    print(f"verify_wheel: unsupported RECORD hash for {rel}: {row[1]}",
+                          file=sys.stderr)
+                    return 1
+                import hashlib as _h
+                want = row[1].split("=", 1)[1]
+                got = base64.urlsafe_b64encode(_h.sha256(data).digest()).rstrip(b"=").decode("ascii")
+                if got != want:
+                    print(f"verify_wheel: RECORD hash mismatch for {rel}", file=sys.stderr)
+                    return 1
+        unlisted = sorted(set(names) - listed - {record_path})
+        if unlisted:
+            print(f"verify_wheel: files missing from RECORD: {unlisted[:5]}", file=sys.stderr)
+            return 1
     required = [
         "kvs3/_native.abi3.so",
         "kvs3/tools/configure.py",

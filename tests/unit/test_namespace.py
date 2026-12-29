@@ -68,10 +68,10 @@ def test_namespace_build_deterministic_and_sensitive(creds_file):
     ns_min = Namespace.build(MinimalSpec(), cfg_row)
     assert ns_min.fields["worker_kv_bytes_per_block"] == 32
     assert ns_min.fields["kv_cache_layout"] == "direct"
-    # Optional fenced weights version file is carried into fields.
+    # The version-file path no longer enters ns_id fields (CS-05).
     cfg_v = make_cfg(creds_file, namespace={"weights_version_file": "/run/kvs3/weights-version"})
     ns_v = Namespace.build(spec, cfg_v)
-    assert ns_v.fields["weights_version_file"] == "/run/kvs3/weights-version"
+    assert "weights_version_file" not in ns_v.fields
 
 
 def test_parents_mapping(creds_file):

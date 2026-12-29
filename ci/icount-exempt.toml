@@ -1,0 +1,7 @@
+# EN-10 GP-09 exemptions: case, reason, owner, expires (ISO date).
+schema = 1
+# [[exempt]]
+# case = "key_id"
+# reason = "..."
+# owner = "engine-rust"
+# expires = "2027-03-31"

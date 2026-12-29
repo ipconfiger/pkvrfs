@@ -1,0 +1,308 @@
+{
+  "counts": {
+    "full": 14,
+    "pr_subset": 13
+  },
+  "full": [
+    {
+      "backend": "mocks3",
+      "class": "auto",
+      "durability": "template",
+      "groups": 1,
+      "mac": "off",
+      "restart": "term",
+      "row_bytes": 1835008,
+      "transport": "http",
+      "version": "N/N"
+    },
+    {
+      "backend": "mocks3",
+      "class": "session",
+      "durability": "temp",
+      "groups": 2,
+      "mac": "v1",
+      "restart": "kill9",
+      "row_bytes": 16777216,
+      "transport": "rdma-stub",
+      "version": "N-1/N"
+    },
+    {
+      "backend": "rustfs",
+      "class": "shared",
+      "durability": "durable",
+      "groups": 2,
+      "mac": "off",
+      "restart": "kill9",
+      "row_bytes": 20971520,
+      "transport": "http",
+      "version": "N/N-1"
+    },
+    {
+      "backend": "rustfs",
+      "class": "session",
+      "durability": "temp",
+      "groups": 1,
+      "mac": "v1",
+      "restart": "term",
+      "row_bytes": 1835008,
+      "transport": "http",
+      "version": "N/N-1"
+    },
+    {
+      "backend": "mocks3",
+      "class": "shared",
+      "durability": "durable",
+      "groups": 1,
+      "mac": "v1",
+      "restart": "term",
+      "row_bytes": 20971520,
+      "transport": "rdma-stub",
+      "version": "N/N"
+    },
+    {
+      "backend": "rustfs",
+      "class": "auto",
+      "durability": "template",
+      "groups": 1,
+      "mac": "off",
+      "restart": "kill9",
+      "row_bytes": 16777216,
+      "transport": "http",
+      "version": "N-1/N"
+    },
+    {
+      "backend": "mocks3",
+      "class": "auto",
+      "durability": "template",
+      "groups": 2,
+      "mac": "v1",
+      "restart": "kill9",
+      "row_bytes": 1835008,
+      "transport": "rdma-stub",
+      "version": "N/N"
+    },
+    {
+      "backend": "mocks3",
+      "class": "session",
+      "durability": "durable",
+      "groups": 2,
+      "mac": "off",
+      "restart": "term",
+      "row_bytes": 1835008,
+      "transport": "rdma-stub",
+      "version": "N-1/N"
+    },
+    {
+      "backend": "rustfs",
+      "class": "shared",
+      "durability": "temp",
+      "groups": 1,
+      "mac": "off",
+      "restart": "term",
+      "row_bytes": 16777216,
+      "transport": "http",
+      "version": "N/N"
+    },
+    {
+      "backend": "mocks3",
+      "class": "auto",
+      "durability": "durable",
+      "groups": 1,
+      "mac": "off",
+      "restart": "term",
+      "row_bytes": 16777216,
+      "transport": "http",
+      "version": "N/N-1"
+    },
+    {
+      "backend": "mocks3",
+      "class": "auto",
+      "durability": "temp",
+      "groups": 1,
+      "mac": "off",
+      "restart": "term",
+      "row_bytes": 20971520,
+      "transport": "http",
+      "version": "N-1/N"
+    },
+    {
+      "backend": "mocks3",
+      "class": "session",
+      "durability": "template",
+      "groups": 1,
+      "mac": "off",
+      "restart": "term",
+      "row_bytes": 20971520,
+      "transport": "http",
+      "version": "N/N"
+    },
+    {
+      "backend": "mocks3",
+      "class": "shared",
+      "durability": "template",
+      "groups": 1,
+      "mac": "off",
+      "restart": "term",
+      "row_bytes": 1835008,
+      "transport": "http",
+      "version": "N/N-1"
+    },
+    {
+      "backend": "mocks3",
+      "class": "shared",
+      "durability": "template",
+      "groups": 1,
+      "mac": "off",
+      "restart": "term",
+      "row_bytes": 1835008,
+      "transport": "http",
+      "version": "N-1/N"
+    }
+  ],
+  "pr_subset": [
+    {
+      "backend": "mocks3",
+      "class": "auto",
+      "durability": "template",
+      "groups": 1,
+      "mac": "off",
+      "restart": "term",
+      "row_bytes": 1835008,
+      "transport": "http",
+      "version": "N/N"
+    },
+    {
+      "backend": "mocks3",
+      "class": "session",
+      "durability": "temp",
+      "groups": 2,
+      "mac": "v1",
+      "restart": "kill9",
+      "row_bytes": 1835008,
+      "transport": "rdma-stub",
+      "version": "N/N"
+    },
+    {
+      "backend": "mocks3",
+      "class": "shared",
+      "durability": "durable",
+      "groups": 1,
+      "mac": "off",
+      "restart": "kill9",
+      "row_bytes": 16777216,
+      "transport": "rdma-stub",
+      "version": "N/N"
+    },
+    {
+      "backend": "mocks3",
+      "class": "shared",
+      "durability": "durable",
+      "groups": 2,
+      "mac": "v1",
+      "restart": "term",
+      "row_bytes": 20971520,
+      "transport": "http",
+      "version": "N/N"
+    },
+    {
+      "backend": "mocks3",
+      "class": "auto",
+      "durability": "template",
+      "groups": 2,
+      "mac": "v1",
+      "restart": "kill9",
+      "row_bytes": 16777216,
+      "transport": "http",
+      "version": "N/N"
+    },
+    {
+      "backend": "mocks3",
+      "class": "session",
+      "durability": "temp",
+      "groups": 1,
+      "mac": "off",
+      "restart": "term",
+      "row_bytes": 20971520,
+      "transport": "http",
+      "version": "N/N"
+    },
+    {
+      "backend": "mocks3",
+      "class": "auto",
+      "durability": "template",
+      "groups": 2,
+      "mac": "off",
+      "restart": "term",
+      "row_bytes": 20971520,
+      "transport": "rdma-stub",
+      "version": "N/N"
+    },
+    {
+      "backend": "mocks3",
+      "class": "auto",
+      "durability": "temp",
+      "groups": 1,
+      "mac": "v1",
+      "restart": "term",
+      "row_bytes": 16777216,
+      "transport": "http",
+      "version": "N/N"
+    },
+    {
+      "backend": "mocks3",
+      "class": "auto",
+      "durability": "durable",
+      "groups": 1,
+      "mac": "off",
+      "restart": "term",
+      "row_bytes": 1835008,
+      "transport": "http",
+      "version": "N/N"
+    },
+    {
+      "backend": "mocks3",
+      "class": "shared",
+      "durability": "template",
+      "groups": 1,
+      "mac": "off",
+      "restart": "term",
+      "row_bytes": 1835008,
+      "transport": "http",
+      "version": "N/N"
+    },
+    {
+      "backend": "mocks3",
+      "class": "session",
+      "durability": "template",
+      "groups": 1,
+      "mac": "off",
+      "restart": "term",
+      "row_bytes": 16777216,
+      "transport": "http",
+      "version": "N/N"
+    },
+    {
+      "backend": "mocks3",
+      "class": "session",
+      "durability": "durable",
+      "groups": 1,
+      "mac": "off",
+      "restart": "kill9",
+      "row_bytes": 20971520,
+      "transport": "http",
+      "version": "N/N"
+    },
+    {
+      "backend": "mocks3",
+      "class": "shared",
+      "durability": "temp",
+      "groups": 1,
+      "mac": "off",
+      "restart": "term",
+      "row_bytes": 1835008,
+      "transport": "http",
+      "version": "N/N"
+    }
+  ],
+  "schema": 1
+}

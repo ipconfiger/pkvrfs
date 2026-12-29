@@ -8,7 +8,7 @@ if [ "$1" = "kvs3" ]; then
   exec /usr/local/bin/kvs3 "$@"
 fi
 case "$1" in
-  configure|plan|generate|check|lint|fingerprint|warmup|smoke-keyname|serve|hold|idle|kvcat|mocks3|version|help|--help|-h)
+  configure|plan|generate|check|lint|fingerprint|warmup|smoke-keyname|doctor|probe|drain|serve|hold|idle|kvcat|mocks3|version|help|--help|-h)
     exec /usr/local/bin/kvs3 "$@"
     ;;
   *)

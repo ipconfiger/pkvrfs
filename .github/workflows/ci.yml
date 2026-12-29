@@ -66,6 +66,30 @@ jobs:
         run: actionlint -shellcheck= .github/workflows/*.yml
       - name: Check documentation links and path:line references
         run: python ci/check_docs.py
+      - name: Check claims registry and documentation markers
+        run: python ci/check_claims.py
+      - name: Validate performance gate scaffolding
+        run: |
+          python ci/abba.py --self-test
+          python ci/perf_guard.py --test
+          python ci/nightly_perf.py --check
+      - name: Validate dependency exception registry
+        run: python ci/gen_exceptions.py --check
+      - name: Validate vLLM symbol registry
+        run: python ci/vllm_symbols.py --check-used
+      - name: Validate monitoring rules, dashboards and SLO generation
+        run: |
+          python ci/gen_slo_rules.py --check
+          python ci/check_monitoring.py
+      - name: EN-24 file-size and unused public function checks
+        run: |
+          python ci/check_file_size.py
+          python ci/unused_pub.py
+      - name: EN-25 keyspace / IAM generation and EN-26 config schema checks
+        run: |
+          python ci/gen_iam.py --release R5.0 --check
+          python ci/gen_config.py --check
+          python ci/gen_support_matrix.py
       - name: Gate config and version consistency
         run: python ci/gate.py --check-config
       - name: Gate self-test
@@ -264,6 +288,8 @@ jobs:
           "$PY" -m pip install "pytest==$KVS3_PYTEST_VERSION" "pytest-cov==$KVS3_PYTEST_COV_VERSION" "numpy==$KVS3_NUMPY_VERSION"
           WHEEL="$(find dist/wheel -maxdepth 1 -name 'kvs3-*.whl' | head -1)"
           "$PY" -m pip install --no-deps "$WHEEL"
+      - name: Validate deploy templates against schema (EN-25)
+        run: python ci/check_templates.py
       - name: Run integration tests
         run: |
           set -euo pipefail

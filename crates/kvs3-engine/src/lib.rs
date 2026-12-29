@@ -31,11 +31,13 @@ mod flags;
 mod frontier;
 mod get;
 mod kvcat_client;
+mod logging;
 mod metrics;
 mod numa;
 mod presence;
 mod put;
 mod rdma;
+mod read_exec;
 mod sched;
 mod slots;
 mod verify;
@@ -44,9 +46,11 @@ use breaker::{Breaker, BreakerState};
 use budget::Budget;
 use config::*;
 use frontier::FrontierState;
-use kvcat_client::{DeltaResult, KvcatClient};
+use kvcat_client::{DeltaExtResult, KvcatClient};
+use kvs3_sync::PermitGate;
 use metrics::EngineMetrics;
 use presence::{PresKey, Presence};
+use read_exec::ReadExec;
 use slots::SlotRegion;
 
 pub(crate) fn mono_now_ms() -> u64 {
@@ -135,6 +139,29 @@ pub(crate) fn validate_packed_offsets(blob_len: usize, offsets: &[u32]) -> Resul
     Ok(offsets.len() - 1)
 }
 
+/// Parse n+1 little-endian u32 offsets passed as bytes and split blob into
+/// borrowed key slices for the admission/tentative probes.
+pub(crate) fn packed_keys_from_bytes<'a>(
+    blob: &'a [u8],
+    offsets_bytes: &[u8],
+) -> Result<Vec<&'a [u8]>, String> {
+    if offsets_bytes.len() < 4 || !offsets_bytes.len().is_multiple_of(4) {
+        return Err("offsets bytes must be (n+1) little-endian u32".into());
+    }
+    let offsets: Vec<u32> = offsets_bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
+        .collect();
+    let n = validate_packed_offsets(blob.len(), &offsets)?;
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        out.push(&blob[offsets[i] as usize..offsets[i + 1] as usize]);
+    }
+    Ok(out)
+}
+
 pub(crate) const FAIL_OK: u8 = 0;
 pub(crate) const FAIL_NOT_FOUND: u8 = 1;
 pub(crate) const FAIL_CORRUPT: u8 = 2;
@@ -158,6 +185,41 @@ pub(crate) const BLOCK_FENCED: u32 = 64;
 
 /// Write-only block bits (AV-01).
 pub(crate) const WRITE_BLOCK_TEMP_BUCKET: u32 = 1;
+
+/// Lock-free readiness bitmap (DP-15). Each bit has one writer class and is
+/// refreshed under the corresponding source lock; hot paths read atomically.
+pub(crate) const HOT_READY: u32 = 1 << 0;
+pub(crate) const HOT_MISS_ONLY: u32 = 1 << 1;
+pub(crate) const HOT_FENCED: u32 = 1 << 2;
+pub(crate) const HOT_WRITE_BLOCKED: u32 = 1 << 3;
+pub(crate) const HOT_READ_OFF_SRV: u32 = 1 << 4;
+pub(crate) const HOT_WRITE_OFF_SRV: u32 = 1 << 5;
+pub(crate) const HOT_READ_OFF_HOST: u32 = 1 << 6;
+pub(crate) const HOT_WRITE_OFF_HOST: u32 = 1 << 7;
+pub(crate) const HOT_READ_BREAKER: u32 = 1 << 8;
+pub(crate) const HOT_WRITE_BREAKER: u32 = 1 << 9;
+pub(crate) const HOT_EP_DOWN: u32 = 1 << 10;
+pub(crate) const HOT_CLOSED: u32 = 1 << 11;
+pub(crate) const HOT_FAILED: u32 = 1 << 12;
+pub(crate) const HOT_READ_BLOCK: u32 = HOT_MISS_ONLY
+    | HOT_FENCED
+    | HOT_READ_OFF_SRV
+    | HOT_READ_OFF_HOST
+    | HOT_READ_BREAKER
+    | HOT_EP_DOWN
+    | HOT_CLOSED
+    | HOT_FAILED;
+pub(crate) const HOT_WRITE_BLOCK: u32 = HOT_MISS_ONLY
+    | HOT_FENCED
+    | HOT_WRITE_BLOCKED
+    | HOT_READ_OFF_SRV
+    | HOT_WRITE_OFF_SRV
+    | HOT_READ_OFF_HOST
+    | HOT_WRITE_OFF_HOST
+    | HOT_WRITE_BREAKER
+    | HOT_EP_DOWN
+    | HOT_CLOSED
+    | HOT_FAILED;
 
 pub(crate) const FRONTIER_COUNTS_CAP: usize = 4096;
 pub(crate) const PENDING_PUBLISHES_CAP: usize = 4096;
@@ -289,9 +351,11 @@ pub(crate) fn dedupe_publish_queue(queue: Vec<(String, ObjMeta)>) -> Vec<(String
 /// serialized bytes, always taking at least one matching entry. Remaining
 /// entries keep their original order. Stale-ns entries are dropped and both
 /// their count and logical bytes are returned.
-pub(crate) fn select_publish_batch_with_drops(
+pub(crate) fn select_publish_batch_with_limits(
     orig: Vec<(String, ObjMeta)>,
     ns_id: &str,
+    max_objs: usize,
+    max_bytes: usize,
 ) -> (Vec<ObjMeta>, Vec<(String, ObjMeta)>, PublishDropInfo) {
     let mut matched: Vec<ObjMeta> = Vec::new();
     let mut matched_bytes = 0usize;
@@ -307,8 +371,7 @@ pub(crate) fn select_publish_batch_with_drops(
         let est = estimate_obj_meta_bytes(&o);
         let can_take = !batch_full
             && (matched.is_empty()
-                || (matched.len() < PUBLISH_BATCH_MAX_OBJS
-                    && matched_bytes.saturating_add(est) <= PUBLISH_BATCH_MAX_BYTES));
+                || (matched.len() < max_objs && matched_bytes.saturating_add(est) <= max_bytes));
         if can_take {
             matched_bytes = matched_bytes.saturating_add(est);
             matched.push(o);
@@ -318,6 +381,13 @@ pub(crate) fn select_publish_batch_with_drops(
         }
     }
     (matched, keep, stale)
+}
+
+pub(crate) fn select_publish_batch_with_drops(
+    orig: Vec<(String, ObjMeta)>,
+    ns_id: &str,
+) -> (Vec<ObjMeta>, Vec<(String, ObjMeta)>, PublishDropInfo) {
+    select_publish_batch_with_limits(orig, ns_id, PUBLISH_BATCH_MAX_OBJS, PUBLISH_BATCH_MAX_BYTES)
 }
 
 /// Compatibility wrapper returning the stale-ns dropped entry count.
@@ -482,6 +552,73 @@ pub(crate) fn complete(
     }
 }
 
+/// One published object kept for timeline/fork replay (§3.4).
+#[derive(Clone)]
+pub(crate) struct PublishedEntry {
+    pub ns: String,
+    pub seq: u64,
+    pub obj: ObjMeta,
+}
+
+/// Ensures a submit entry point always yields exactly one completion item
+/// even if a panic unwinds before the job reaches the queue/executor (AV-06).
+pub(crate) struct CompletionDebt {
+    inner: Arc<EngineInner>,
+    job: u64,
+    n: usize,
+    kind: JobKind,
+    submitted: Instant,
+    paid: bool,
+}
+
+impl CompletionDebt {
+    pub(crate) fn new(
+        inner: Arc<EngineInner>,
+        job: u64,
+        n: usize,
+        kind: JobKind,
+        submitted: Instant,
+    ) -> Self {
+        Self {
+            inner,
+            job,
+            n,
+            kind,
+            submitted,
+            paid: false,
+        }
+    }
+
+    pub(crate) fn pay(&mut self) {
+        self.paid = true;
+    }
+}
+
+impl Drop for CompletionDebt {
+    fn drop(&mut self) {
+        if self.paid {
+            return;
+        }
+        let code = match self.kind {
+            JobKind::Load => FAIL_LOCAL,
+            JobKind::Store => FAIL_SKIPPED,
+        };
+        let comp = complete(
+            self.kind,
+            self.job,
+            self.submitted,
+            None,
+            vec![false; self.n],
+            vec![code; self.n],
+            0,
+            false,
+            Some(Outcome::Error),
+            0,
+        );
+        self.inner.push_completion(comp);
+    }
+}
+
 /// Only explicit server errors or missing replies are write-breaker samples;
 /// cancellation, expiry, skips and configuration errors are not (DP-02).
 pub(crate) fn note_put(inner: &EngineInner, code: u8, rows: u64, elapsed_s: f64) {
@@ -497,7 +634,7 @@ pub(crate) fn note_put(inner: &EngineInner, code: u8, rows: u64, elapsed_s: f64)
         inner
             .write_breaker
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .record(now_s, ok, elapsed_s);
     }
     inner.metrics.write_rows(result, rows);
@@ -974,6 +1111,8 @@ pub(crate) struct EngineInner {
     pub breaker: Mutex<Breaker>,
     pub write_breaker: Mutex<Breaker>,
     pub ready: AtomicBool,
+    /// DP-15 lock-free readiness bitmap (mirror of slow-path state).
+    pub hot: AtomicU32,
     /// AV-01/CS-01 read/write block reason bitmap; non-zero => MISS-only.
     pub block: AtomicU32,
     /// Write-only block bitmap (AV-01 TEMP_BUCKET).
@@ -1001,14 +1140,97 @@ pub(crate) struct EngineInner {
     pub notify_job_done: tokio::sync::Notify,
     pub notify_budget: tokio::sync::Notify,
     pub notify_publish: tokio::sync::Notify,
+    pub notify_heartbeat: tokio::sync::Notify,
     pub publish_mu: tokio::sync::Mutex<()>,
     pub get_sem: tokio::sync::Semaphore,
-    pub put_sem: tokio::sync::Semaphore,
+    pub put_gate: PermitGate,
+    pub feat: Feat,
+    pub exec: Arc<ReadExec>,
+    /// DP-07/DP-11 heartbeat and timeline state.
+    pub hb_seq: AtomicU64,
+    pub timeline: AtomicU64,
+    pub fork_seq: AtomicU64,
+    pub durable_seq: AtomicU64,
+    /// Recent published objects for replay on timeline/fork switch (≤4096).
+    pub published_ring: Mutex<kvcat_client::ReplayRing>,
+    /// First submission time of a pending start-read permit request (50 ms
+    /// fallback) and last heartbeat permit application timestamp.
+    pub read_pending_since_ms: AtomicU64,
+    pub last_permit_ms: AtomicU64,
+    pub last_hb_ok_ms: AtomicU64,
+    pub resync_requested: AtomicBool,
+    pub write_ok_at_ms: AtomicU64,
+    pub last_put_cut_ms: AtomicU64,
+    /// True once a store job enqueues publishes row-by-row; flush then caps
+    /// each request at 32 rows (DP-11) while legacy bulk enqueues keep the
+    /// 500-row compatibility batch.
+    pub publish_row_mode: AtomicBool,
+    pub loop_stop: Arc<AtomicBool>,
+    pub prefault_stop: Arc<AtomicBool>,
+    pub prefault_stats: Arc<slots::PrefaultStats>,
+    pub prefault_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl EngineInner {
     pub(crate) fn now_ms(&self) -> u64 {
         mono_now_ms()
+    }
+
+    pub(crate) fn note_panic(&self, component: &'static str) {
+        kvs3_common::supervise::note_panic(component);
+    }
+
+    /// Enter the irreversible FAILED state (AV-06): stop accepting work,
+    /// drain in-flight rows, and report ready=false until process restart.
+    pub(crate) fn fail(&self, reason: &'static str, msg: &str) {
+        self.note_panic("ffi");
+        self.exec.set_bit(read_exec::EXEC_FAILED);
+        self.metrics.config_error();
+        logging::log_event("engine_failed", "error", reason, "", "", "", msg);
+    }
+
+    /// Admission probe flags: bit0 readable, bit2 offer expired, bit3 cap
+    /// exploration, bit4 draining.
+    pub(crate) fn ready_flags(&self) -> u32 {
+        let mut fl = 0u32;
+        if self.is_read_ready() {
+            fl |= 1;
+        }
+        const OFFER_TTL_MS: u64 = 5000;
+        let (expired, exploring) = {
+            let b = self.budget.lock().unwrap_or_else(|p| p.into_inner());
+            let now = mono_now_ms();
+            let expired = b.offer_at_ms != 0 && now.saturating_sub(b.offer_at_ms) > OFFER_TTL_MS;
+            let exploring = b.bw.current_cap() < b.link_bytes_per_s * 0.999;
+            (expired, exploring)
+        };
+        if expired {
+            fl |= 4;
+        }
+        if exploring {
+            fl |= 8;
+        }
+        if self.draining.load(Ordering::Relaxed) {
+            fl |= 16;
+        }
+        fl
+    }
+
+    /// (b_admit bytes/s, flags bits 2/3/4).
+    pub(crate) fn admit_rate(&self, now: u64) -> (f64, u32) {
+        let mut b = self.budget.lock().unwrap_or_else(|p| p.into_inner());
+        let rate = b.admit_rate(now, self.feat.admission_v2);
+        let mut f = 0u32;
+        if b.offer_at_ms != 0 && now.saturating_sub(b.offer_at_ms) > 5000 {
+            f |= 4;
+        }
+        if b.bw.current_cap() < b.link_bytes_per_s * 0.999 {
+            f |= 8;
+        }
+        if self.draining.load(Ordering::Relaxed) {
+            f |= 16;
+        }
+        (rate, f)
     }
 
     /// Bucket selected for PUTs under the resolved key durability class.
@@ -1032,16 +1254,122 @@ impl EngineInner {
         }
     }
 
+    /// Record publish acknowledgement and keep the bounded replay ring.
+    pub(crate) fn record_publish_ack(
+        &self,
+        ns: &str,
+        objs: &[ObjMeta],
+        ack: &crate::kvcat_client::PublishAck,
+    ) {
+        self.published_ring
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .on_ack(ns, ack.timeline, ack.seq, objs);
+        if ack.timeline != 0 {
+            let old = self.timeline.load(Ordering::Acquire);
+            if old == 0 {
+                self.timeline.store(ack.timeline, Ordering::Release);
+            }
+        }
+        self.prune_published();
+    }
+
+    pub(crate) fn prune_published(&self) {
+        let durable = self.durable_seq.load(Ordering::Acquire);
+        if durable == 0 {
+            return;
+        }
+        let ns = self.current_ns_id();
+        let tl = self.timeline.load(Ordering::Acquire);
+        self.published_ring
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .on_durable(&ns, tl, durable);
+    }
+
+    /// 410 without a known fork boundary: replay every entry for this ns.
+    pub(crate) fn replay_all_published(&self) {
+        let ns = self.current_ns_id();
+        let objs = self
+            .published_ring
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take_all(&ns);
+        if !objs.is_empty() {
+            self.metrics
+                .publish_replayed
+                .fetch_add(objs.len() as u64, Ordering::Relaxed);
+            self.enqueue_publishes(&ns, objs);
+        }
+    }
+
+    /// CP-06/AV-07 timeline/fork/durable handling from heartbeat/publish.
+    pub(crate) fn handle_timeline(&self, timeline: u64, fork_seq: u64, durable_seq: u64) {
+        if durable_seq > 0 {
+            self.durable_seq.fetch_max(durable_seq, Ordering::AcqRel);
+        }
+        if timeline != 0 {
+            let old = self.timeline.swap(timeline, Ordering::AcqRel);
+            self.fork_seq.store(fork_seq, Ordering::Release);
+            if old != 0 && old != timeline {
+                let ns = self.current_ns_id();
+                let objs = self
+                    .published_ring
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .on_timeline(&ns, timeline, fork_seq);
+                if !objs.is_empty() {
+                    self.metrics
+                        .publish_replayed
+                        .fetch_add(objs.len() as u64, Ordering::Relaxed);
+                    self.enqueue_publishes(&ns, objs);
+                }
+                let applied = self.control.lock().unwrap_or_else(|p| p.into_inner()).seq;
+                if applied > fork_seq {
+                    self.resync_requested.store(true, Ordering::Release);
+                }
+            }
+        } else if fork_seq != 0 {
+            self.fork_seq.store(fork_seq, Ordering::Release);
+        }
+        self.prune_published();
+    }
+
+    /// AV-11 PUT congestion window: 503/429 shrinks the effective PUT permit
+    /// limit by 30% (at most once per 200 ms), never below 2.
+    pub(crate) fn note_put_congestion(&self) {
+        let now = mono_now_ms();
+        let last = self.last_put_cut_ms.load(Ordering::Acquire);
+        if now.saturating_sub(last) < 200 {
+            return;
+        }
+        if self
+            .last_put_cut_ms
+            .compare_exchange(last, now, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let local = self.cfg.io.max_inflight_puts.max(1) as u32;
+        let cur = self.put_gate.limit().min(local);
+        let next = ((cur as f64 * 0.7).floor() as u32).max(2.min(local));
+        self.put_gate.set_limit(next);
+    }
+
     pub(crate) fn current_ns_id(&self) -> String {
         // Always the namespace actually in use (also while fenced: the last
         // committed ns, never a placeholder) — R2-17.
-        self.ns.read().unwrap().ns_id.clone()
+        self.ns
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .ns_id
+            .clone()
     }
 
     /// One control-lock acquisition for the GET hot path: return the live S3
     /// store and the pre-derived MAC key together instead of locking twice.
     pub(crate) fn get_s3_and_mac_key(&self) -> Result<(Arc<S3Store>, Option<[u8; 32]>), String> {
-        let ctrl = self.control.lock().unwrap();
+        let ctrl = self.control.lock().unwrap_or_else(|e| e.into_inner());
         match ctrl.s3.clone() {
             Some(s3) => Ok((s3, ctrl.mac_key_derived)),
             None => Err("s3 not initialized".into()),
@@ -1049,7 +1377,11 @@ impl EngineInner {
     }
 
     pub(crate) fn current_generation(&self) -> String {
-        self.control.lock().unwrap().local_generation.clone()
+        self.control
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .local_generation
+            .clone()
     }
 
     pub(crate) fn apply_snapshot(&self, snap: &Snapshot) {
@@ -1059,9 +1391,9 @@ impl EngineInner {
             .and_then(|s| Fuse16::from_snapshot(s).ok());
         self.presence
             .write()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .apply_snapshot(snap.seq, filter, snap.keys);
-        self.control.lock().unwrap().seq = snap.seq;
+        self.control.lock().unwrap_or_else(|e| e.into_inner()).seq = snap.seq;
     }
 
     pub(crate) fn apply_decoded_snapshot(&self, snap: DecodedSnapshot) -> Result<(), String> {
@@ -1072,9 +1404,9 @@ impl EngineInner {
         let filter = snap.into_filter()?;
         self.presence
             .write()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .apply_snapshot(seq, filter, keys);
-        self.control.lock().unwrap().seq = seq;
+        self.control.lock().unwrap_or_else(|e| e.into_inner()).seq = seq;
         Ok(())
     }
 
@@ -1082,7 +1414,10 @@ impl EngineInner {
         if c.kind == JobKind::Load {
             self.metrics.note_load_outcome(c.outcome.as_str());
         }
-        self.completions.lock().unwrap().push_back(c);
+        self.completions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push_back(c);
         self.notify_dispatcher.notify_one();
     }
 
@@ -1095,6 +1430,14 @@ impl EngineInner {
             self.block.fetch_and(!bit, Ordering::AcqRel)
         };
         let new = if on { old | bit } else { old & !bit };
+        // Update only the MISS_ONLY bit here: callers may already hold the
+        // control lock, so refresh_hot (which locks control) must not run
+        // inside set_block_bit.
+        if new == 0 {
+            self.hot.fetch_and(!HOT_MISS_ONLY, Ordering::AcqRel);
+        } else {
+            self.hot.fetch_or(HOT_MISS_ONLY, Ordering::AcqRel);
+        }
         (old == 0) != (new == 0)
     }
 
@@ -1106,7 +1449,7 @@ impl EngineInner {
     }
 
     pub(crate) fn set_rdma_transport(&self, t: Arc<dyn rdma::RdmaTransport>) {
-        *self.rdma.write().unwrap() = Some(t);
+        *self.rdma.write().unwrap_or_else(|e| e.into_inner()) = Some(t);
         self.metrics.set_rdma_enabled(true);
     }
 
@@ -1131,7 +1474,7 @@ impl EngineInner {
         if !self.rdma_adaptive_enabled() {
             return false;
         }
-        let st = self.rdma_degrade.lock().unwrap();
+        let st = self.rdma_degrade.lock().unwrap_or_else(|e| e.into_inner());
         st.degraded && mono_now_ms() < st.degraded_until_ms
     }
 
@@ -1145,7 +1488,7 @@ impl EngineInner {
         let now = mono_now_ms();
         let cooldown_ms = self.cfg.rdma.fallback_cooldown_ms;
         let threshold = self.cfg.rdma.decline_threshold;
-        let mut st = self.rdma_degrade.lock().unwrap();
+        let mut st = self.rdma_degrade.lock().unwrap_or_else(|e| e.into_inner());
         if st.degraded {
             if now >= st.degraded_until_ms {
                 // Half-open probe failed: re-enter a fresh cooldown.
@@ -1170,7 +1513,7 @@ impl EngineInner {
     /// multipart RDMA PUT success). Clears degradation and resets the
     /// consecutive failure counter.
     pub(crate) fn note_rdma_success(&self) {
-        let mut st = self.rdma_degrade.lock().unwrap();
+        let mut st = self.rdma_degrade.lock().unwrap_or_else(|e| e.into_inner());
         st.consecutive_failures = 0;
         if st.degraded {
             st.degraded = false;
@@ -1191,21 +1534,24 @@ impl EngineInner {
     /// and adaptive fallback is not currently degraded.
     pub(crate) fn get_rdma_transport(&self) -> Option<Arc<dyn rdma::RdmaTransport>> {
         if self.rdma_get_enabled() && !self.rdma_degraded() {
-            self.rdma.read().unwrap().clone()
+            self.rdma.read().unwrap_or_else(|e| e.into_inner()).clone()
         } else {
             None
         }
     }
 
     pub(crate) fn clear_rdma_transport(&self) {
-        *self.rdma.write().unwrap() = None;
+        *self.rdma.write().unwrap_or_else(|e| e.into_inner()) = None;
         self.metrics.set_rdma_enabled(false);
     }
 
     /// Clear all prefetch entries and bump the cache epoch so in-flight tasks
     /// discard their results. Called on ns switch, drain and close.
     pub(crate) fn clear_prefetch_cache(&self) {
-        self.prefetch.lock().unwrap().clear();
+        self.prefetch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     /// Complete a prefetch task with validated row data. Returns false when
@@ -1223,7 +1569,7 @@ impl EngineInner {
         if self.closed.load(Ordering::Relaxed) || self.draining.load(Ordering::Relaxed) {
             return false;
         }
-        let mut c = self.prefetch.lock().unwrap();
+        let mut c = self.prefetch.lock().unwrap_or_else(|e| e.into_inner());
         if c.epoch != epoch {
             return false;
         }
@@ -1259,7 +1605,7 @@ impl EngineInner {
     /// Remove an in-flight/ready prefetch entry after a failed task. Returns
     /// true when an entry with the same token was actually removed.
     pub(crate) fn fail_prefetch(&self, key: &[u8], token: u64, epoch: u64) -> bool {
-        let mut c = self.prefetch.lock().unwrap();
+        let mut c = self.prefetch.lock().unwrap_or_else(|e| e.into_inner());
         if c.epoch != epoch {
             return false;
         }
@@ -1284,7 +1630,7 @@ impl EngineInner {
         let ready_at_ms = mono_now_ms()
             .saturating_add(self.cfg.rdma.transfer_timeout_ms)
             .saturating_add(self.cfg.rdma.release_margin_ms);
-        let mut q = self.rdma_releases.lock().unwrap();
+        let mut q = self.rdma_releases.lock().unwrap_or_else(|e| e.into_inner());
         q.push_back(rdma::RdmaRelease { token, ready_at_ms });
         self.metrics.set_rdma_pending_releases(q.len());
         token
@@ -1292,7 +1638,7 @@ impl EngineInner {
 
     pub(crate) fn take_ready_rdma_releases(&self) -> Vec<u64> {
         let now = mono_now_ms();
-        let mut q = self.rdma_releases.lock().unwrap();
+        let mut q = self.rdma_releases.lock().unwrap_or_else(|e| e.into_inner());
         let mut ready = Vec::new();
         let mut still_pending = VecDeque::with_capacity(q.len());
         while let Some(r) = q.pop_front() {
@@ -1313,7 +1659,7 @@ impl EngineInner {
     pub(crate) fn await_rdma_releases(&self) {
         loop {
             let wait_ms = {
-                let q = self.rdma_releases.lock().unwrap();
+                let q = self.rdma_releases.lock().unwrap_or_else(|e| e.into_inner());
                 if q.is_empty() {
                     return;
                 }
@@ -1344,7 +1690,7 @@ impl EngineInner {
             return;
         };
         let dropped = {
-            let mut ctrl = self.control.lock().unwrap();
+            let mut ctrl = self.control.lock().unwrap_or_else(|e| e.into_inner());
             if ctrl.report_buf.access.len() < REPORT_ACCESS_CAP {
                 ctrl.report_buf.access.push(pk);
                 false
@@ -1358,7 +1704,7 @@ impl EngineInner {
     }
 
     pub(crate) fn queue_absent(&self, key: &str, reason: &str) {
-        let mut ctrl = self.control.lock().unwrap();
+        let mut ctrl = self.control.lock().unwrap_or_else(|e| e.into_inner());
         if ctrl.report_buf.absent.len() < REPORT_BUF_CAP {
             ctrl.report_buf.absent.push(AbsentReport {
                 key: key.to_string(),
@@ -1368,7 +1714,7 @@ impl EngineInner {
     }
 
     pub(crate) fn queue_corrupt(&self, key: &str, reason: &str) {
-        let mut ctrl = self.control.lock().unwrap();
+        let mut ctrl = self.control.lock().unwrap_or_else(|e| e.into_inner());
         if ctrl.report_buf.corrupt.len() < REPORT_BUF_CAP {
             ctrl.report_buf.corrupt.push(AbsentReport {
                 key: key.to_string(),
@@ -1378,10 +1724,10 @@ impl EngineInner {
     }
 
     pub(crate) fn mark_absent_key(&self, key: &str, reason: &str, corrupt: bool) {
-        let seq = self.control.lock().unwrap().seq;
+        let seq = self.control.lock().unwrap_or_else(|e| e.into_inner()).seq;
         self.presence
             .write()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .mark_absent(key, seq, mono_now_ms());
         self.metrics.absent_ops.fetch_add(1, Ordering::Relaxed);
         if corrupt {
@@ -1394,10 +1740,10 @@ impl EngineInner {
     /// Raw offload-key variant of mark_absent: marks the compact presence key
     /// directly and only formats the kid string for the report buffer.
     pub(crate) fn mark_absent_raw_key(&self, key: &[u8], reason: &str, corrupt: bool) {
-        let seq = self.control.lock().unwrap().seq;
+        let seq = self.control.lock().unwrap_or_else(|e| e.into_inner()).seq;
         self.presence
             .write()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .mark_absent_raw(key, seq, mono_now_ms());
         self.metrics.absent_ops.fetch_add(1, Ordering::Relaxed);
         let _ = with_key_id(key, |kid| {
@@ -1409,11 +1755,18 @@ impl EngineInner {
         });
     }
 
+    /// Per-row publish entry point (DP-11): enables the 32-row flush cap and
+    /// enqueues one successfully uploaded row.
+    pub(crate) fn enqueue_publish_row(&self, ns_id: &str, obj: ObjMeta) {
+        self.publish_row_mode.store(true, Ordering::Relaxed);
+        self.enqueue_publishes(ns_id, vec![obj]);
+    }
+
     pub(crate) fn enqueue_publishes(&self, ns_id: &str, objs: Vec<ObjMeta>) {
         let incoming: Vec<(String, ObjMeta)> =
             objs.into_iter().map(|o| (ns_id.to_string(), o)).collect();
         let drops = {
-            let mut ctrl = self.control.lock().unwrap();
+            let mut ctrl = self.control.lock().unwrap_or_else(|e| e.into_inner());
             merge_publish_into_with_drops(&mut ctrl.pending_publishes, incoming, true)
         };
         if drops.count > 0 {
@@ -1430,7 +1783,7 @@ impl EngineInner {
     }
 
     pub(crate) fn enqueue_releases(&self, ns_id: &str, keys: Vec<String>) {
-        let mut ctrl = self.control.lock().unwrap();
+        let mut ctrl = self.control.lock().unwrap_or_else(|e| e.into_inner());
         for k in keys {
             if ctrl.pending_releases.len() < PENDING_RELEASES_CAP {
                 ctrl.pending_releases.push((ns_id.to_string(), k));
@@ -1446,22 +1799,103 @@ impl EngineInner {
 
     pub(crate) fn read_breaker_closed(&self) -> bool {
         let now_s = mono_now_ms() as f64 / 1000.0;
-        self.breaker.lock().unwrap().is_closed(now_s)
+        self.breaker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_closed(now_s)
     }
 
     pub(crate) fn write_breaker_closed(&self) -> bool {
         let now_s = mono_now_ms() as f64 / 1000.0;
-        self.write_breaker.lock().unwrap().is_closed(now_s)
+        self.write_breaker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_closed(now_s)
     }
 
-    pub(crate) fn is_read_ready(&self) -> bool {
+    /// Recompute the DP-15 readiness bitmap from the authoritative states.
+    pub(crate) fn refresh_hot(&self) {
+        let mut h = 0u32;
+        if self.ready.load(Ordering::Relaxed) {
+            h |= HOT_READY;
+        }
+        if self.block.load(Ordering::Relaxed) != 0 {
+            h |= HOT_MISS_ONLY;
+        }
+        if self.write_block.load(Ordering::Relaxed) != 0 {
+            h |= HOT_WRITE_BLOCKED;
+        }
+        {
+            let ctrl = self.control.lock().unwrap_or_else(|p| p.into_inner());
+            if ctrl.fenced {
+                h |= HOT_FENCED;
+            }
+            if !ctrl.switch_read_ok {
+                h |= HOT_READ_OFF_HOST;
+            }
+            if !ctrl.read_enabled {
+                h |= HOT_READ_OFF_SRV;
+            }
+            if !ctrl.switch_write_ok {
+                h |= HOT_WRITE_OFF_HOST;
+            }
+            if !ctrl.write_enabled {
+                h |= HOT_WRITE_OFF_SRV;
+            }
+        }
+        if self.closed.load(Ordering::Relaxed) {
+            h |= HOT_CLOSED;
+        }
+        let eb = self.exec.bits.load(Ordering::Acquire);
+        if eb & read_exec::EXEC_BREAKER != 0 {
+            h |= HOT_READ_BREAKER;
+        }
+        if eb & read_exec::EXEC_EP_DOWN != 0 {
+            h |= HOT_EP_DOWN;
+        }
+        if eb & read_exec::EXEC_CLOSED != 0 {
+            h |= HOT_CLOSED;
+        }
+        if eb & read_exec::EXEC_FAILED != 0 {
+            h |= HOT_FAILED;
+        }
+        let now_s = mono_now_ms() as f64 / 1000.0;
+        {
+            let mut br = self.breaker.lock().unwrap_or_else(|p| p.into_inner());
+            if !br.is_closed(now_s) {
+                h |= HOT_READ_BREAKER;
+            }
+        }
+        {
+            let mut bw = self.write_breaker.lock().unwrap_or_else(|p| p.into_inner());
+            if !bw.is_closed(now_s) {
+                h |= HOT_WRITE_BREAKER;
+            }
+        }
+        self.hot.store(h, Ordering::Release);
+        let now_ms = mono_now_ms();
+        let ok_at = self
+            .budget
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .write_ok_at(now_ms);
+        self.write_ok_at_ms.store(ok_at, Ordering::Release);
+    }
+
+    fn is_read_ready_slow(&self) -> bool {
         if self.closed.load(Ordering::Relaxed)
             || !self.ready.load(Ordering::Relaxed)
             || self.block.load(Ordering::Relaxed) != 0
+            || self.exec.bits.load(Ordering::Acquire)
+                & (read_exec::EXEC_BREAKER
+                    | read_exec::EXEC_EP_DOWN
+                    | read_exec::EXEC_CLOSED
+                    | read_exec::EXEC_FAILED)
+                != 0
         {
             return false;
         }
-        let ctrl = self.control.lock().unwrap();
+        let ctrl = self.control.lock().unwrap_or_else(|p| p.into_inner());
         if ctrl.fenced || !ctrl.switch_read_ok || !ctrl.read_enabled {
             return false;
         }
@@ -1469,17 +1903,32 @@ impl EngineInner {
         self.read_breaker_closed()
     }
 
+    pub(crate) fn is_read_ready(&self) -> bool {
+        if self.feat.hot_ready {
+            let h = self.hot.load(Ordering::Acquire);
+            return h & (HOT_READ_BLOCK | HOT_READY) == HOT_READY;
+        }
+        self.is_read_ready_slow()
+    }
+
     /// Write readiness excluding token-bucket pacing (fenced, flags, closed,
     /// breaker). Used to fast-fail queued PUTs (R2-37).
     pub(crate) fn write_gate_ready(&self) -> bool {
+        if self.feat.hot_ready {
+            let h = self.hot.load(Ordering::Acquire);
+            return h & (HOT_WRITE_BLOCK | HOT_READY) == HOT_READY;
+        }
         if self.closed.load(Ordering::Relaxed)
             || !self.ready.load(Ordering::Relaxed)
             || self.block.load(Ordering::Relaxed) != 0
             || self.write_block.load(Ordering::Relaxed) != 0
+            || self.exec.bits.load(Ordering::Acquire)
+                & (read_exec::EXEC_EP_DOWN | read_exec::EXEC_CLOSED | read_exec::EXEC_FAILED)
+                != 0
         {
             return false;
         }
-        let ctrl = self.control.lock().unwrap();
+        let ctrl = self.control.lock().unwrap_or_else(|p| p.into_inner());
         if ctrl.fenced
             || !ctrl.switch_read_ok
             || !ctrl.read_enabled
@@ -1497,14 +1946,17 @@ impl EngineInner {
             return false;
         }
         let now_ms = mono_now_ms();
-        let mut b = self.budget.lock().unwrap();
+        if self.feat.hot_ready {
+            return now_ms >= self.write_ok_at_ms.load(Ordering::Acquire);
+        }
+        let mut b = self.budget.lock().unwrap_or_else(|e| e.into_inner());
         b.write_ready(now_ms)
     }
 
     pub(crate) fn try_take_write_bytes(&self, bytes: u64) -> bool {
         self.budget
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .try_take_write(bytes, mono_now_ms())
     }
 
@@ -1528,7 +1980,7 @@ impl EngineInner {
             block_bits,
             write_block_bits,
         ) = {
-            let ctrl = self.control.lock().unwrap();
+            let ctrl = self.control.lock().unwrap_or_else(|e| e.into_inner());
             (
                 ctrl.catalog_down_start
                     .map(|t| t.elapsed().as_secs_f64())
@@ -1555,7 +2007,7 @@ impl EngineInner {
         };
         let frontier_len = self.frontier.len();
         let (absent, filter_keys, adds, removes, own_writes, cooldown, tentative) = {
-            let p = self.presence.read().unwrap();
+            let p = self.presence.read().unwrap_or_else(|e| e.into_inner());
             (
                 p.absent_count(now_ms) as f64,
                 p.filter_keys() as f64,
@@ -1567,16 +2019,16 @@ impl EngineInner {
             )
         };
         let breaker_state = {
-            let mut br = self.breaker.lock().unwrap();
+            let mut br = self.breaker.lock().unwrap_or_else(|e| e.into_inner());
             br.state(now_s);
             br.state_code() as f64
         };
         let breaker_write_state = {
-            let mut bw = self.write_breaker.lock().unwrap();
+            let mut bw = self.write_breaker.lock().unwrap_or_else(|e| e.into_inner());
             bw.state(now_s);
             bw.state_code() as f64
         };
-        let b = self.budget.lock().unwrap();
+        let b = self.budget.lock().unwrap_or_else(|e| e.into_inner());
         map.insert("filter_keys".into(), filter_keys);
         map.insert("catalog_lag_seconds".into(), lag);
         map.insert("breaker_state".into(), breaker_state);
@@ -1823,6 +2275,77 @@ impl EngineInner {
         for (reason, count) in self.metrics.verify_fail_snapshot() {
             map.insert(format!("verify_fail:{reason}"), count as f64);
         }
+        map.insert(
+            "slot_conflict".into(),
+            self.exec.slot_conflict.load(Ordering::Relaxed) as f64,
+        );
+        map.insert(
+            "retry_denied".into(),
+            self.exec.retry_denied.load(Ordering::Relaxed) as f64,
+        );
+        map.insert(
+            "would_eject".into(),
+            self.exec.endpoints.would_eject() as f64,
+        );
+        map.insert(
+            "probe_total".into(),
+            self.exec.endpoints.probe_total() as f64,
+        );
+        map.insert(
+            "congested_total".into(),
+            self.exec.endpoints.congested_total() as f64,
+        );
+        map.insert(
+            "poisoned_total".into(),
+            kvs3_sync::lock::POISONED_TOTAL.load(Ordering::Relaxed) as f64,
+        );
+        map.insert(
+            "panics_total".into(),
+            kvs3_common::supervise::panic_total() as f64,
+        );
+        map.insert("read_permits_in_use".into(), self.exec.gate.in_use() as f64);
+        map.insert("read_permits_cwnd".into(), self.exec.gate.limit() as f64);
+        for (reason, count) in self
+            .exec
+            .get_retries_total
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+        {
+            map.insert(format!("get_retries_total:{reason}"), *count as f64);
+        }
+        for (i, st) in self.exec.endpoints.states().iter().enumerate() {
+            let ep = self.exec.endpoints.authority(i);
+            map.insert(format!("endpoint_state:{ep}"), *st as u8 as f64);
+        }
+        map.insert(
+            "prefault_blocks_done".into(),
+            self.prefault_stats.done.load(Ordering::Relaxed) as f64,
+        );
+        map.insert(
+            "prefault_blocks".into(),
+            self.prefault_stats.total.load(Ordering::Relaxed) as f64,
+        );
+        map.insert(
+            "prefault_failed".into(),
+            self.prefault_stats.failed.load(Ordering::Relaxed) as f64,
+        );
+        map.insert(
+            "prefault_forced".into(),
+            self.prefault_stats.forced.load(Ordering::Relaxed) as f64,
+        );
+        map.insert(
+            "publish_replayed_total".into(),
+            self.metrics.publish_replayed.load(Ordering::Relaxed) as f64,
+        );
+        map.insert(
+            "presence_hold_us_max".into(),
+            self.metrics.presence_hold_us_max.load(Ordering::Relaxed) as f64,
+        );
+        map.insert(
+            "catalog_timeline".into(),
+            self.timeline.load(Ordering::Relaxed) as f64,
+        );
         for (outcome, count) in self.metrics.load_outcome_snapshot() {
             map.insert(format!("load_outcome_total:{outcome}"), count as f64);
         }
@@ -1862,14 +2385,26 @@ fn random_boot_id() -> String {
 }
 
 fn get_s3(inner: &Arc<EngineInner>) -> Result<Arc<S3Store>, String> {
-    if let Some(s3) = inner.control.lock().unwrap().s3.clone() {
+    if let Some(s3) = inner
+        .control
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .s3
+        .clone()
+    {
         return Ok(s3);
     }
     Err("s3 not initialized".into())
 }
 
 fn get_kvcat(inner: &Arc<EngineInner>) -> Result<Arc<KvcatClient>, String> {
-    if let Some(k) = inner.control.lock().unwrap().kvcat.clone() {
+    if let Some(k) = inner
+        .control
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .kvcat
+        .clone()
+    {
         return Ok(k);
     }
     Err("kvcat not initialized".into())
@@ -1916,8 +2451,14 @@ pub(crate) fn s3_http_config(cfg: &EngineConfig) -> HttpConfig {
     let pool = conns.max(min_needed);
     let get_ms = cfg.io.get_timeout_ms.max(100);
     let put_ms = cfg.io.put_timeout_ms.max(100);
+    let feat = Feat::resolve(&cfg.features, cfg);
+    let connect_ms = if feat.endpoint_on || feat.endpoint_observe {
+        300
+    } else {
+        get_ms.min(3000)
+    };
     HttpConfig {
-        connect_timeout: Duration::from_millis(get_ms.min(3000)),
+        connect_timeout: Duration::from_millis(connect_ms),
         read_timeout: Duration::from_millis(get_ms),
         write_timeout: Duration::from_millis(put_ms),
         total_timeout: None,
@@ -1931,13 +2472,29 @@ pub(crate) fn s3_http_config(cfg: &EngineConfig) -> HttpConfig {
 fn build_s3(cfg: &EngineConfig) -> Result<Arc<S3Store>, String> {
     let creds = load_credentials(cfg)?;
     let hc = s3_http_config(cfg);
-    Ok(Arc::new(S3Store::with_http_config(
+    let s3 = Arc::new(S3Store::with_http_config(
         cfg.endpoints.clone(),
         &cfg.bucket,
         &cfg.region,
         creds,
         hc,
-    )))
+    ));
+    let feat = Feat::resolve(&cfg.features, cfg);
+    if feat.endpoint_on || feat.endpoint_observe {
+        s3.set_probe_target(
+            &cfg.bucket,
+            format!("kv/_kvs3_probe/{}", inst16(&cfg.instance_id)),
+        );
+        s3.install_endpoint_health(
+            if feat.endpoint_on {
+                kvs3_common::s3::endpoints::Mode::On
+            } else {
+                kvs3_common::s3::endpoints::Mode::Observe
+            },
+            true,
+        );
+    }
+    Ok(s3)
 }
 
 /// Reload credentials from credentials_file/env and replace the live S3Store.
@@ -1946,7 +2503,7 @@ fn build_s3(cfg: &EngineConfig) -> Result<Arc<S3Store>, String> {
 pub(crate) fn refresh_s3_credentials(inner: &Arc<EngineInner>) -> Result<Arc<S3Store>, String> {
     let fresh = build_s3(&inner.cfg)?;
     let stamp = credentials_file_mtime(&inner.cfg);
-    let mut ctrl = inner.control.lock().unwrap();
+    let mut ctrl = inner.control.lock().unwrap_or_else(|e| e.into_inner());
     ctrl.s3 = Some(fresh.clone());
     ctrl.creds_mtime = stamp;
     ctrl.creds_mtime_set = true;
@@ -2090,7 +2647,7 @@ fn weights_version_path(inner: &Arc<EngineInner>) -> Option<String> {
             inner
                 .ns
                 .read()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .weights_version_file()
                 .map(|s| s.to_string())
         })
@@ -2227,8 +2784,15 @@ async fn register_descriptor_for(
         descriptor: descriptor.clone(),
         build_id: env!("KVS3_BUILD_ID").to_string(),
         boot_id: inner.boot_id.clone(),
+        caps: vec![
+            "snap_fuzzy".into(),
+            "timeline".into(),
+            "permits".into(),
+            "publish_replay".into(),
+        ],
         row_bytes: inner.row_bytes as u64,
-        ..Default::default()
+        deadline_cap_ms: inner.cfg.read_policy.deadline_cap_ms,
+        timeline: inner.timeline.load(Ordering::Acquire),
     };
     match kvcat.register_req(&ns.ns_id, &reg_req).await {
         Ok((200, resp)) => {
@@ -2340,13 +2904,18 @@ async fn initial_init(inner: &Arc<EngineInner>) -> Result<(), String> {
         return Err("closed".into());
     }
     let s3 = {
-        let existing = inner.control.lock().unwrap().s3.clone();
+        let existing = inner
+            .control
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .s3
+            .clone();
         if let Some(s) = existing {
             s
         } else {
             let s = build_s3(&inner.cfg)?;
             let stamp = credentials_file_mtime(&inner.cfg);
-            let mut ctrl = inner.control.lock().unwrap();
+            let mut ctrl = inner.control.lock().unwrap_or_else(|e| e.into_inner());
             ctrl.s3 = Some(s.clone());
             ctrl.creds_mtime = stamp;
             ctrl.creds_mtime_set = true;
@@ -2354,20 +2923,41 @@ async fn initial_init(inner: &Arc<EngineInner>) -> Result<(), String> {
         }
     };
     let kvcat = {
-        let existing = inner.control.lock().unwrap().kvcat.clone();
+        let existing = inner
+            .control
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .kvcat
+            .clone();
         if let Some(k) = existing {
             k
         } else {
             let token = load_catalog_token(&inner.cfg)?;
-            let k = Arc::new(KvcatClient::new(&inner.cfg.catalog_url, token));
-            inner.control.lock().unwrap().kvcat = Some(k.clone());
+            let bases: Vec<String> = match &inner.cfg.features.catalog_urls {
+                Some(urls) if !urls.is_empty() => urls.clone(),
+                _ => vec![inner.cfg.catalog_url.clone()],
+            };
+            let k = Arc::new(KvcatClient::with_endpoints(
+                bases,
+                token,
+                kvcat_client::DEFAULT_TIMEOUT_MS,
+            ));
+            inner
+                .control
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .kvcat = Some(k.clone());
             k
         }
     };
     run_startup_probe(inner, &s3).await?;
     let fenced_cfg = inner.cfg.namespace.weights_epoch.starts_with("fenced");
-    let start_drain = inner.control.lock().unwrap().drain_counter;
-    let mut new_ns = inner.ns.read().unwrap().clone();
+    let start_drain = inner
+        .control
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .drain_counter;
+    let mut new_ns = inner.ns.read().unwrap_or_else(|e| e.into_inner()).clone();
     let mut epoch = 0u64;
     let mut generation = String::new();
     if fenced_cfg {
@@ -2384,12 +2974,12 @@ async fn initial_init(inner: &Arc<EngineInner>) -> Result<(), String> {
     // allowed to fall back to the same namespace's S3 snapshot (R2-03).
     let snap = fetch_snapshot(inner, &kvcat, &s3, &new_ns.ns_id, true).await?;
     register_descriptor_for(inner, &kvcat, &s3, &new_ns, !fenced_cfg, false).await?;
-    *inner.ns.write().unwrap() = new_ns;
+    *inner.ns.write().unwrap_or_else(|e| e.into_inner()) = new_ns;
     // W8: a namespace change invalidates all scratch prefetch entries.
     inner.clear_prefetch_cache();
     inner.apply_decoded_snapshot(snap)?;
     {
-        let mut ctrl = inner.control.lock().unwrap();
+        let mut ctrl = inner.control.lock().unwrap_or_else(|e| e.into_inner());
         if fenced_cfg {
             ctrl.local_epoch = epoch;
             ctrl.local_generation = generation.clone();
@@ -2408,6 +2998,7 @@ async fn initial_init(inner: &Arc<EngineInner>) -> Result<(), String> {
         }
     }
     inner.ready.store(true, Ordering::Relaxed);
+    inner.refresh_hot();
     Ok(())
 }
 
@@ -2416,9 +3007,13 @@ async fn attempt_switch(
     target_epoch: u64,
     target_gen: &str,
 ) -> Result<bool, String> {
-    let start_drain = inner.control.lock().unwrap().drain_counter;
+    let start_drain = inner
+        .control
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .drain_counter;
     {
-        let c = inner.control.lock().unwrap();
+        let c = inner.control.lock().unwrap_or_else(|e| e.into_inner());
         if target_epoch < c.local_epoch {
             return Err(format!(
                 "refusing to switch to older epoch {target_epoch} < local {}",
@@ -2434,7 +3029,7 @@ async fn attempt_switch(
     }
     let kvcat = get_kvcat(inner)?;
     let s3 = get_s3(inner)?;
-    let mut new_ns = inner.ns.read().unwrap().clone();
+    let mut new_ns = inner.ns.read().unwrap_or_else(|e| e.into_inner()).clone();
     let old_ns = new_ns.ns_id.clone();
     let new_id = new_ns.recompute_for_epoch_gen(target_epoch, target_gen);
     eprintln!(
@@ -2448,20 +3043,20 @@ async fn attempt_switch(
     // All remote steps succeeded. Mark fenced during the commit window so
     // readers never observe a half-switched namespace.
     let keep_fenced = {
-        let mut ctrl = inner.control.lock().unwrap();
+        let mut ctrl = inner.control.lock().unwrap_or_else(|e| e.into_inner());
         ctrl.fenced = true;
         ctrl.drain_counter != start_drain
     };
-    *inner.ns.write().unwrap() = new_ns;
+    *inner.ns.write().unwrap_or_else(|e| e.into_inner()) = new_ns;
     // W8: namespace switch invalidates prefetch entries whose ns_id is stale.
     inner.clear_prefetch_cache();
     {
-        let mut p = inner.presence.write().unwrap();
+        let mut p = inner.presence.write().unwrap_or_else(|e| e.into_inner());
         p.reset();
         p.apply_snapshot(snap_seq, filter, snap_keys);
     }
     {
-        let mut ctrl = inner.control.lock().unwrap();
+        let mut ctrl = inner.control.lock().unwrap_or_else(|e| e.into_inner());
         ctrl.seq = snap_seq;
         ctrl.local_epoch = target_epoch;
         ctrl.local_generation = target_gen.to_string();
@@ -2491,12 +3086,16 @@ async fn attempt_switch(
 }
 
 fn spawn_switch_task(inner: Arc<EngineInner>) {
-    let handle = inner.rt_handle.lock().unwrap().clone();
+    let handle = inner
+        .rt_handle
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     let Some(handle) = handle else {
         return;
     };
     {
-        let mut ctrl = inner.control.lock().unwrap();
+        let mut ctrl = inner.control.lock().unwrap_or_else(|e| e.into_inner());
         if ctrl.switch_in_flight {
             return;
         }
@@ -2509,14 +3108,14 @@ fn spawn_switch_task(inner: Arc<EngineInner>) {
             if inner.closed.load(Ordering::Relaxed) {
                 break;
             }
-            let target = { inner.control.lock().unwrap().switch_target.clone() };
+            let target = { inner.control.lock().unwrap_or_else(|e| e.into_inner()).switch_target.clone() };
             let Some((te, tg)) = target else {
                 break;
             };
             match attempt_switch(&inner, te, &tg).await {
                 Ok(keep_fenced) => {
                     {
-                        let mut ctrl = inner.control.lock().unwrap();
+                        let mut ctrl = inner.control.lock().unwrap_or_else(|e| e.into_inner());
                         ctrl.switch_target = None;
                         ctrl.switch_pending = false;
                         ctrl.switch_in_flight = false;
@@ -2535,7 +3134,7 @@ fn spawn_switch_task(inner: Arc<EngineInner>) {
                 Err(e) => {
                     let attempts;
                     let still = {
-                        let mut ctrl = inner.control.lock().unwrap();
+                        let mut ctrl = inner.control.lock().unwrap_or_else(|e| e.into_inner());
                         ctrl.switch_last_error = e.clone();
                         ctrl.switch_attempts = ctrl.switch_attempts.saturating_add(1);
                         attempts = ctrl.switch_attempts;
@@ -2555,7 +3154,7 @@ fn spawn_switch_task(inner: Arc<EngineInner>) {
                 }
             }
         }
-        let mut ctrl = inner.control.lock().unwrap();
+        let mut ctrl = inner.control.lock().unwrap_or_else(|e| e.into_inner());
         ctrl.switch_in_flight = false;
     });
 }
@@ -2564,42 +3163,106 @@ fn spawn_loops(inner: &Arc<EngineInner>) {
     if inner.loops_started.swap(true, Ordering::SeqCst) {
         return;
     }
-    let h = inner.rt_handle.lock().unwrap().clone();
+    let h = inner
+        .rt_handle
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     let Some(handle) = h else {
         return;
     };
-    let i1 = inner.clone();
-    handle.spawn(async move {
-        delta_loop(i1).await;
-    });
-    let i2 = inner.clone();
-    handle.spawn(async move {
-        heartbeat_loop(i2).await;
-    });
-    let i3 = inner.clone();
-    handle.spawn(async move {
-        report_loop(i3).await;
-    });
-    let i4 = inner.clone();
-    handle.spawn(async move {
-        switch_loop(i4).await;
-    });
-    let i5 = inner.clone();
-    handle.spawn(async move {
-        timer_loop(i5).await;
-    });
-    let i6 = inner.clone();
-    handle.spawn(async move {
-        publish_loop(i6).await;
-    });
-    let i7 = inner.clone();
-    handle.spawn(async move {
-        frontier::frontier_loop(i7).await;
-    });
-    let i8 = inner.clone();
-    handle.spawn(async move {
-        background_probe_put(i8).await;
-    });
+    let stop = inner.loop_stop.clone();
+    let give = |inner: &Arc<EngineInner>| {
+        let g = inner.clone();
+        move |name: &'static str| {
+            g.fail("loop_give_up", name);
+        }
+    };
+    {
+        let i = inner.clone();
+        let g = give(inner);
+        kvs3_common::supervise::supervise(&handle, "delta_loop", 1, stop.clone(), g, move || {
+            let i = i.clone();
+            async move { delta_loop(i).await }
+        });
+    }
+    {
+        let i = inner.clone();
+        let g = give(inner);
+        kvs3_common::supervise::supervise(
+            &handle,
+            "heartbeat_loop",
+            2,
+            stop.clone(),
+            g,
+            move || {
+                let i = i.clone();
+                async move { heartbeat_loop(i).await }
+            },
+        );
+    }
+    {
+        let i = inner.clone();
+        let g = give(inner);
+        kvs3_common::supervise::supervise(&handle, "report_loop", 3, stop.clone(), g, move || {
+            let i = i.clone();
+            async move { report_loop(i).await }
+        });
+    }
+    {
+        let i = inner.clone();
+        let g = give(inner);
+        kvs3_common::supervise::supervise(&handle, "switch_loop", 4, stop.clone(), g, move || {
+            let i = i.clone();
+            async move { switch_loop(i).await }
+        });
+    }
+    {
+        let i = inner.clone();
+        let g = give(inner);
+        kvs3_common::supervise::supervise(&handle, "timer_loop", 5, stop.clone(), g, move || {
+            let i = i.clone();
+            async move { timer_loop(i).await }
+        });
+    }
+    {
+        let i = inner.clone();
+        let g = give(inner);
+        kvs3_common::supervise::supervise(&handle, "publish_loop", 6, stop.clone(), g, move || {
+            let i = i.clone();
+            async move { publish_loop(i).await }
+        });
+    }
+    {
+        let i = inner.clone();
+        let g = give(inner);
+        kvs3_common::supervise::supervise(
+            &handle,
+            "frontier_loop",
+            7,
+            stop.clone(),
+            g,
+            move || {
+                let i = i.clone();
+                async move { frontier::frontier_loop(i).await }
+            },
+        );
+    }
+    {
+        let i = inner.clone();
+        let g = give(inner);
+        kvs3_common::supervise::supervise(
+            &handle,
+            "background_probe_put",
+            8,
+            stop.clone(),
+            g,
+            move || {
+                let i = i.clone();
+                async move { background_probe_put(i).await }
+            },
+        );
+    }
 }
 
 fn probe_key(inner: &EngineInner) -> String {
@@ -2660,19 +3323,19 @@ async fn background_init(inner: Arc<EngineInner>) {
 pub(crate) fn release_put_accounting(inner: &Arc<EngineInner>, job: &PutJob) {
     let bytes = (job.keys.len() as u64).saturating_mul(inner.row_bytes as u64);
     {
-        let mut p = inner.presence.write().unwrap();
+        let mut p = inner.presence.write().unwrap_or_else(|e| e.into_inner());
         for key in &job.keys {
             p.remove_pending_write_raw(key);
         }
     }
-    let mut b = inner.budget.lock().unwrap();
+    let mut b = inner.budget.lock().unwrap_or_else(|e| e.into_inner());
     b.inflight_write_bytes = b.inflight_write_bytes.saturating_sub(bytes);
 }
 
 /// Complete queued jobs whose deadline already passed with FAIL_CANCELLED.
 pub(crate) fn expire_queued(inner: &Arc<EngineInner>, now: Instant) -> usize {
     let (exp_reads, exp_puts) = {
-        let mut q = inner.queue.lock().unwrap();
+        let mut q = inner.queue.lock().unwrap_or_else(|e| e.into_inner());
         let mut er = Vec::new();
         let mut kept_reads = Vec::with_capacity(q.reads.len());
         for j in q.reads.drain(..) {
@@ -2737,7 +3400,7 @@ pub(crate) fn expire_queued(inner: &Arc<EngineInner>, now: Instant) -> usize {
 
 pub(crate) fn fail_queued_puts(inner: &Arc<EngineInner>, failure: u8) -> usize {
     let puts = {
-        let mut q = inner.queue.lock().unwrap();
+        let mut q = inner.queue.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut q.puts)
     };
     let count = puts.len();
@@ -2768,7 +3431,7 @@ pub(crate) fn fail_queued_puts(inner: &Arc<EngineInner>, failure: u8) -> usize {
 
 pub(crate) fn fail_queued_reads(inner: &Arc<EngineInner>, failure: u8) -> usize {
     let reads = {
-        let mut q = inner.queue.lock().unwrap();
+        let mut q = inner.queue.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut q.reads)
     };
     let count = reads.len();
@@ -2809,7 +3472,7 @@ async fn maybe_compact_presence(
         return false;
     }
     let (delta_len, filter_keys) = {
-        let p = inner.presence.read().unwrap();
+        let p = inner.presence.read().unwrap_or_else(|e| e.into_inner());
         (p.add_count() + p.remove_count(), p.filter_keys())
     };
     if !should_compact_presence(delta_len, filter_keys, last_compact.elapsed()) {
@@ -2823,7 +3486,7 @@ async fn maybe_compact_presence(
                 );
                 return false;
             }
-            let old_seq = inner.control.lock().unwrap().seq;
+            let old_seq = inner.control.lock().unwrap_or_else(|e| e.into_inner()).seq;
             if snap.seq < old_seq {
                 eprintln!(
                     "kvs3-engine: presence-compaction snapshot seq {} behind control seq {}; keeping current state",
@@ -2833,7 +3496,11 @@ async fn maybe_compact_presence(
             }
             match inner.apply_decoded_snapshot(snap) {
                 Ok(()) => {
-                    inner.control.lock().unwrap().catalog_down_start = None;
+                    inner
+                        .control
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .catalog_down_start = None;
                     *last_compact = Instant::now();
                     true
                 }
@@ -2866,10 +3533,54 @@ fn apply_delta_to_presence(p: &mut Presence, d: &Delta, now_ms: u64) {
     );
 }
 
+/// Short-lock delta application for the live loop (DP-15): at most 256
+/// entries per write-lock hold, then the tentative table is replaced.
+fn apply_delta_batched(inner: &Arc<EngineInner>, d: &Delta, now_ms: u64) {
+    for chunk in d.adds.chunks(256) {
+        let t0 = Instant::now();
+        {
+            let mut p = inner.presence.write().unwrap_or_else(|e| e.into_inner());
+            for a in chunk {
+                p.apply_add(&a.key, d.seq);
+            }
+        }
+        inner
+            .metrics
+            .presence_hold_us_max
+            .fetch_max(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
+    for chunk in d.removes.chunks(256) {
+        let t0 = Instant::now();
+        {
+            let mut p = inner.presence.write().unwrap_or_else(|e| e.into_inner());
+            for r in chunk {
+                p.apply_remove(r, d.seq);
+            }
+        }
+        inner
+            .metrics
+            .presence_hold_us_max
+            .fetch_max(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
+    let t0 = Instant::now();
+    {
+        let mut p = inner.presence.write().unwrap_or_else(|e| e.into_inner());
+        p.set_tentative_kids(
+            d.tentative.iter().map(|t| (t.key.as_str(), t.ttl_ms)),
+            now_ms,
+        );
+    }
+    inner
+        .metrics
+        .presence_hold_us_max
+        .fetch_max(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+}
+
 async fn delta_loop(inner: Arc<EngineInner>) {
     let mut interval = tokio::time::interval(Duration::from_millis(DELTA_POLL_MS));
     interval.tick().await;
     let mut last_presence_compact = Instant::now();
+    let mut fails: u32 = 0;
     loop {
         interval.tick().await;
         if inner.closed.load(Ordering::Relaxed) {
@@ -2883,24 +3594,60 @@ async fn delta_loop(inner: Arc<EngineInner>) {
         };
         let ns_id = inner.current_ns_id();
         let generation = inner.current_generation();
-        let seq = inner.control.lock().unwrap().seq;
-        match kvcat.delta(&ns_id, seq).await {
-            Ok(DeltaResult::Delta(d)) => {
+        // CP-06: timeline switch with local seq ahead of the fork boundary
+        // requests a full snapshot reload before applying further deltas.
+        if inner.resync_requested.swap(false, Ordering::AcqRel) {
+            match fetch_snapshot(&inner, &kvcat, &s3, &ns_id, true).await {
+                Ok(snap) => {
+                    if inner.current_ns_id() == ns_id
+                        && inner.current_generation() == generation
+                        && inner.apply_decoded_snapshot(snap).is_ok()
+                    {
+                        inner
+                            .control
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .catalog_down_start = None;
+                        last_presence_compact = Instant::now();
+                        fails = 0;
+                    }
+                }
+                Err(e) => eprintln!("kvs3-engine: timeline resync snapshot failed: {e}"),
+            }
+            continue;
+        }
+        let seq = inner.control.lock().unwrap_or_else(|e| e.into_inner()).seq;
+        let timeline = inner.timeline.load(Ordering::Acquire);
+        match kvcat
+            .delta_ext(&ns_id, seq, timeline, Some(&inner.cfg.instance_id), 0)
+            .await
+        {
+            Ok(DeltaExtResult::Delta(de)) => {
+                fails = 0;
+                let d = de.delta;
                 if inner.current_ns_id() != ns_id || inner.current_generation() != generation {
                     eprintln!("kvs3-engine: discarding stale delta response for old ns {ns_id}");
                     continue;
                 }
-                {
-                    let now_ms = mono_now_ms();
-                    let mut p = inner.presence.write().unwrap();
-                    apply_delta_to_presence(&mut p, &d, now_ms);
+                if de.timeline != 0 {
+                    let old = inner.timeline.load(Ordering::Acquire);
+                    if old != 0 && old != de.timeline {
+                        let fork = inner.fork_seq.load(Ordering::Acquire);
+                        let durable = inner.durable_seq.load(Ordering::Acquire);
+                        inner.handle_timeline(de.timeline, fork, durable);
+                    } else if old == 0 {
+                        inner.timeline.store(de.timeline, Ordering::Release);
+                    }
                 }
-                let mut ctrl = inner.control.lock().unwrap();
+                apply_delta_batched(&inner, &d, mono_now_ms());
+                let mut ctrl = inner.control.lock().unwrap_or_else(|e| e.into_inner());
                 ctrl.seq = d.seq;
                 ctrl.catalog_down_start = None;
             }
-            Ok(DeltaResult::TooFarBehind(_)) => {
-                // 410: reload snapshot atomically; read_ready stays true during reload.
+            Ok(DeltaExtResult::TooFarBehind(_)) => {
+                // 410: replay ring entries with unknown fork boundary, then
+                // reload snapshot atomically; read_ready stays true during reload.
+                inner.replay_all_published();
                 match fetch_snapshot(&inner, &kvcat, &s3, &ns_id, true).await {
                     Ok(snap) => {
                         if inner.current_ns_id() != ns_id
@@ -2915,12 +3662,17 @@ async fn delta_loop(inner: Arc<EngineInner>) {
                             eprintln!("kvs3-engine: snapshot apply failed: {e}");
                             continue;
                         }
-                        inner.control.lock().unwrap().catalog_down_start = None;
+                        inner
+                            .control
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .catalog_down_start = None;
                         last_presence_compact = Instant::now();
+                        fails = 0;
                         eprintln!("kvs3-engine: catalog delta behind, snapshot reloaded");
                     }
                     Err(e) => {
-                        let mut ctrl = inner.control.lock().unwrap();
+                        let mut ctrl = inner.control.lock().unwrap_or_else(|e| e.into_inner());
                         if ctrl.catalog_down_start.is_none() {
                             ctrl.catalog_down_start = Some(Instant::now());
                         }
@@ -2929,15 +3681,25 @@ async fn delta_loop(inner: Arc<EngineInner>) {
                 }
             }
             Err(_) => {
-                let mut ctrl = inner.control.lock().unwrap();
-                if ctrl.catalog_down_start.is_none() {
-                    ctrl.catalog_down_start = Some(Instant::now());
-                }
-                if ctrl.catalog_down_start.unwrap().elapsed().as_secs() > CATALOG_DOWN_STOP_WRITE_S
+                fails = fails.saturating_add(1);
                 {
-                    drop(ctrl);
-                    inner.budget.lock().unwrap().write_auto_stopped = true;
+                    let mut ctrl = inner.control.lock().unwrap_or_else(|e| e.into_inner());
+                    if ctrl.catalog_down_start.is_none() {
+                        ctrl.catalog_down_start = Some(Instant::now());
+                    }
+                    if ctrl.catalog_down_start.unwrap().elapsed().as_secs()
+                        > CATALOG_DOWN_STOP_WRITE_S
+                    {
+                        drop(ctrl);
+                        inner
+                            .budget
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .write_auto_stopped = true;
+                    }
                 }
+                let backoff = (200u64.saturating_mul(1 << fails.min(4))).min(5_000);
+                tokio::time::sleep(Duration::from_millis(backoff)).await;
             }
         }
         let _ = maybe_compact_presence(
@@ -2957,7 +3719,12 @@ async fn heartbeat_loop(inner: Arc<EngineInner>) {
     interval.tick().await;
     let mut reregister_at = Instant::now() + Duration::from_secs(60);
     loop {
-        interval.tick().await;
+        // DP-07 HbPacer: start-read/backlog events wake the loop early; the
+        // fixed 1 s cadence remains the fallback.
+        tokio::select! {
+            _ = interval.tick() => {}
+            _ = inner.notify_heartbeat.notified() => {}
+        }
         if inner.closed.load(Ordering::Relaxed) {
             return;
         }
@@ -2966,8 +3733,11 @@ async fn heartbeat_loop(inner: Arc<EngineInner>) {
         };
         // Real backlog demand for kvcat max-min: queued + inflight bytes over
         // the closest deadline, with EMA as a floor (EF-5).
-        let (queued_bytes, min_remaining) = {
-            let q = inner.queue.lock().unwrap();
+        let (queued_bytes, min_remaining_s) = if inner.feat.read_v2 {
+            let (b, d) = inner.exec.demand();
+            (b, d)
+        } else {
+            let q = inner.queue.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
             let mut bytes = 0u64;
             let mut min_d: Option<Duration> = None;
@@ -2976,26 +3746,46 @@ async fn heartbeat_loop(inner: Arc<EngineInner>) {
                 let d = j.deadline.saturating_duration_since(now);
                 min_d = Some(min_d.map(|m| m.min(d)).unwrap_or(d));
             }
-            (bytes, min_d)
+            (bytes, min_d.map(|d| d.as_secs_f64()))
         };
         inner
             .budget
             .lock()
-            .unwrap()
-            .update_read_demand(queued_bytes, min_remaining.map(|d| d.as_secs_f64()));
+            .unwrap_or_else(|e| e.into_inner())
+            .update_read_demand(queued_bytes, min_remaining_s);
         let ns_id = inner.current_ns_id();
         let (seq, local_epoch, fenced_cfg) = {
-            let ctrl = inner.control.lock().unwrap();
+            let ctrl = inner.control.lock().unwrap_or_else(|e| e.into_inner());
             (
                 ctrl.seq,
                 ctrl.local_epoch,
                 inner.cfg.namespace.weights_epoch.starts_with("fenced"),
             )
         };
-        let (read_demand, write_demand) = {
-            let b = inner.budget.lock().unwrap();
-            (b.read_demand_bytes_per_s(), b.static_write_rate)
+        let (read_demand, write_demand, read_used, read_backlog, put_backlog, readers_hint) = {
+            let b = inner.budget.lock().unwrap_or_else(|p| p.into_inner());
+            (
+                b.read_demand_bytes_per_s(),
+                b.static_write_rate,
+                b.ema,
+                queued_bytes.saturating_add(b.inflight_read_bytes),
+                b.inflight_write_bytes,
+                b.readers,
+            )
         };
+        let tentative_waiters = inner
+            .presence
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .tentative_count() as u32;
+        let chars: Vec<&str> = vec![
+            "snap_fuzzy",
+            "timeline",
+            "permits",
+            "publish_replay",
+            "mac_v2",
+        ];
+        let caps: Vec<String> = chars.iter().map(|s| (*s).to_string()).collect();
         let req = HeartbeatRequest {
             ns: ns_id.clone(),
             epoch: if fenced_cfg { Some(local_epoch) } else { None },
@@ -3005,26 +3795,95 @@ async fn heartbeat_loop(inner: Arc<EngineInner>) {
             write_weight: 1.0,
             applied_seq: seq,
         };
-        match kvcat.heartbeat_meta(&inner.cfg.instance_id, &req).await {
+        let local_get = inner.cfg.io.max_inflight_reads.max(1) as u32;
+        let local_put = inner.cfg.io.max_inflight_puts.max(1) as u32;
+        let ext = kvcat_client::HeartbeatExtFields {
+            boot_id: inner.boot_id.clone(),
+            caps,
+            hb_seq: inner.hb_seq.fetch_add(1, Ordering::AcqRel) + 1,
+            timeline: inner.timeline.load(Ordering::Acquire),
+            read_used_bytes_per_s: read_used,
+            read_backlog_bytes: read_backlog,
+            put_backlog_bytes: put_backlog,
+            tentative_waiters,
+            get_permits_held: Some(inner.exec.gate.held()),
+            get_permits_cap: Some(inner.exec.gate.limit().min(local_get)),
+            put_permits_held: Some(inner.put_gate.held()),
+            put_permits_cap: Some(inner.put_gate.limit().min(local_put)),
+        };
+        match kvcat
+            .heartbeat_ext(&inner.cfg.instance_id, &req, &ext)
+            .await
+        {
             Ok(reply) => {
                 let r = reply.resp;
                 let now_ms = mono_now_ms();
-                inner.budget.lock().unwrap().on_heartbeat_ok_with_link(
-                    r.read_grant_bytes_per_s,
-                    r.read_link_bytes_per_s,
-                    r.read_active_instances,
-                    r.write_grant_bytes_per_s,
-                    r.write_enabled,
-                    now_ms,
-                );
+                inner.last_hb_ok_ms.store(now_ms, Ordering::Release);
+                let effective_read_grant = if r.read_grant_bytes_per_s > 0.0 {
+                    r.read_grant_bytes_per_s
+                } else if r.read_link_bytes_per_s > 0.0 {
+                    r.read_link_bytes_per_s / r.read_active_instances.max(1) as f64
+                } else {
+                    0.0
+                };
+                inner
+                    .budget
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .on_heartbeat_fields(
+                        effective_read_grant,
+                        reply.read_offer_bytes_per_s,
+                        reply
+                            .read_readers
+                            .or(Some(r.read_active_instances.max(1) as u32))
+                            .or(Some(readers_hint).filter(|x| *x > 0)),
+                        r.write_grant_bytes_per_s,
+                        r.write_enabled,
+                        now_ms,
+                    );
                 inner.notify_budget.notify_waiters();
+                if let Some(p) = reply.get_permits {
+                    inner.exec.set_fleet_limit(p.min(local_get));
+                } else if inner.feat.read_v2 {
+                    // Legacy kvcat (no get_permits): bound v2 concurrency by
+                    // the byte share in rows, never panicking when lanes < K_WAY.
+                    let share = inner
+                        .budget
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .b_share();
+                    let by_bytes = (share / inner.row_bytes.max(1) as f64).floor();
+                    let by_bytes = if by_bytes.is_finite() && by_bytes > 0.0 {
+                        by_bytes as u32
+                    } else {
+                        1
+                    };
+                    let lim = local_get.min(by_bytes.max(crate::config::K_WAY as u32));
+                    inner.exec.set_fleet_limit(lim.max(1));
+                } else {
+                    inner.exec.set_fleet_limit(local_get);
+                }
+                if let Some(p) = reply.put_permits {
+                    inner.put_gate.set_limit(p.min(local_put));
+                } else {
+                    inner.put_gate.set_limit(local_put);
+                }
+                inner.last_permit_ms.store(now_ms, Ordering::Release);
+                inner.read_pending_since_ms.store(0, Ordering::Release);
+                kvcat.hint_leader(reply.leader.as_deref());
+                inner.handle_timeline(reply.timeline, reply.fork_seq, reply.durable_seq);
+                inner.prune_published();
                 {
-                    let mut ctrl = inner.control.lock().unwrap();
+                    let mut ctrl = inner.control.lock().unwrap_or_else(|p| p.into_inner());
                     ctrl.read_enabled = r.read_enabled;
                     ctrl.write_enabled = r.write_enabled;
                     ctrl.catalog_down_start = None;
                 }
-                inner.budget.lock().unwrap().write_auto_stopped = false;
+                inner
+                    .budget
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .write_auto_stopped = false;
 
                 // Monitor the weights version file: a change means new weights
                 // were loaded locally, so fence until the new epoch matches.
@@ -3033,7 +3892,7 @@ async fn heartbeat_loop(inner: Arc<EngineInner>) {
                 let cur_wv = wv_path.as_deref().and_then(read_weights_version);
                 let mut spawn_switch = false;
                 {
-                    let mut ctrl = inner.control.lock().unwrap();
+                    let mut ctrl = inner.control.lock().unwrap_or_else(|e| e.into_inner());
                     let changed_wv = match (&ctrl.last_weights_version, &cur_wv) {
                         (Some(old), Some(cur)) if old != cur => Some((old.clone(), cur.clone())),
                         _ => None,
@@ -3121,7 +3980,7 @@ async fn heartbeat_loop(inner: Arc<EngineInner>) {
                 }
                 if inner.nh_dirty.swap(false, Ordering::SeqCst) {
                     if let (Ok(s3), Ok(kvcat2)) = (get_s3(&inner), get_kvcat(&inner)) {
-                        let ns = inner.ns.read().unwrap().clone();
+                        let ns = inner.ns.read().unwrap_or_else(|e| e.into_inner()).clone();
                         let allow_fallback = !fenced_cfg;
                         if let Err(e) = register_descriptor_for(
                             &inner,
@@ -3141,15 +4000,42 @@ async fn heartbeat_loop(inner: Arc<EngineInner>) {
             }
             Err(_) => {
                 let now_ms = mono_now_ms();
-                inner.budget.lock().unwrap().on_catalog_unreachable(now_ms);
-                let mut ctrl = inner.control.lock().unwrap();
+                inner
+                    .budget
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .on_catalog_unreachable(now_ms);
+                if inner.feat.read_v2 {
+                    // 5 s without heartbeat: degraded clamp
+                    // clamp(56 / last known readers, 2, max_inflight_reads).
+                    let last_ok = inner.last_hb_ok_ms.load(Ordering::Relaxed);
+                    if last_ok == 0 || now_ms.saturating_sub(last_ok) > 5_000 {
+                        let readers = inner
+                            .budget
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .readers
+                            .max(1);
+                        let local = inner.cfg.io.max_inflight_reads.max(1) as u32;
+                        let lim = (56 / readers).clamp(2, local);
+                        inner.exec.set_fleet_limit(lim);
+                    }
+                }
+                inner
+                    .put_gate
+                    .set_limit(inner.cfg.io.max_inflight_puts.max(1) as u32);
+                let mut ctrl = inner.control.lock().unwrap_or_else(|e| e.into_inner());
                 if ctrl.catalog_down_start.is_none() {
                     ctrl.catalog_down_start = Some(Instant::now());
                 }
                 if ctrl.catalog_down_start.unwrap().elapsed().as_secs() > CATALOG_DOWN_STOP_WRITE_S
                 {
                     drop(ctrl);
-                    inner.budget.lock().unwrap().write_auto_stopped = true;
+                    inner
+                        .budget
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .write_auto_stopped = true;
                 }
             }
         }
@@ -3165,7 +4051,7 @@ async fn heartbeat_loop(inner: Arc<EngineInner>) {
             let jitter_ms = 48_000 + (mono_now_ms() % 24_000);
             reregister_at = Instant::now() + Duration::from_millis(jitter_ms);
             if let (Ok(s3), Ok(kvcat2)) = (get_s3(&inner), get_kvcat(&inner)) {
-                let ns = inner.ns.read().unwrap().clone();
+                let ns = inner.ns.read().unwrap_or_else(|e| e.into_inner()).clone();
                 let allow_fallback = !inner.cfg.namespace.weights_epoch.starts_with("fenced");
                 if let Err(e) =
                     register_descriptor_for(&inner, &kvcat2, &s3, &ns, allow_fallback, false).await
@@ -3208,7 +4094,7 @@ async fn report_loop(inner: Arc<EngineInner>) {
         let ns_id = inner.current_ns_id();
         let generation = inner.current_generation();
         let (req, access_keys) = {
-            let mut ctrl = inner.control.lock().unwrap();
+            let mut ctrl = inner.control.lock().unwrap_or_else(|e| e.into_inner());
             let buf = std::mem::take(&mut ctrl.report_buf);
             let access_keys = buf.access;
             let access = access_report_kids(&access_keys);
@@ -3235,7 +4121,7 @@ async fn report_loop(inner: Arc<EngineInner>) {
                 }
             }
             Err(_) => {
-                let mut ctrl = inner.control.lock().unwrap();
+                let mut ctrl = inner.control.lock().unwrap_or_else(|e| e.into_inner());
                 if inner.current_ns_id() != ns_id {
                     continue;
                 }
@@ -3271,9 +4157,15 @@ async fn flush_pending_publishes(inner: &Arc<EngineInner>) -> bool {
     let ns_id = inner.current_ns_id();
     let generation = inner.current_generation();
     let (objs, stale_drops) = {
-        let mut ctrl = inner.control.lock().unwrap();
+        let mut ctrl = inner.control.lock().unwrap_or_else(|e| e.into_inner());
         let orig = dedupe_publish_queue(std::mem::take(&mut ctrl.pending_publishes));
-        let (matched, keep, stale) = select_publish_batch_with_drops(orig, &ns_id);
+        let (max_objs, max_bytes) = if inner.publish_row_mode.load(Ordering::Relaxed) {
+            (32usize, PUBLISH_BATCH_MAX_BYTES)
+        } else {
+            (PUBLISH_BATCH_MAX_OBJS, PUBLISH_BATCH_MAX_BYTES)
+        };
+        let (matched, keep, stale) =
+            select_publish_batch_with_limits(orig, &ns_id, max_objs, max_bytes);
         ctrl.pending_publishes = keep;
         (matched, stale)
     };
@@ -3291,13 +4183,15 @@ async fn flush_pending_publishes(inner: &Arc<EngineInner>) -> bool {
     if !objs.is_empty() {
         let mut ok = false;
         if let Ok(kvcat) = get_kvcat(inner) {
-            ok = tokio::time::timeout(
+            if let Ok(Ok(ack)) = tokio::time::timeout(
                 Duration::from_millis(2000),
-                kvcat.publish(&ns_id, &inner.cfg.instance_id, &objs),
+                kvcat.publish_ack(&ns_id, &inner.cfg.instance_id, &objs),
             )
             .await
-            .map(|r| r.is_ok())
-            .unwrap_or(false);
+            {
+                inner.record_publish_ack(&ns_id, &objs, &ack);
+                ok = true;
+            }
         }
         if !ok {
             all_ok = false;
@@ -3306,7 +4200,7 @@ async fn flush_pending_publishes(inner: &Arc<EngineInner>) -> bool {
             let same_ns =
                 inner.current_ns_id() == ns_id && inner.current_generation() == generation;
             if same_ns {
-                let mut ctrl = inner.control.lock().unwrap();
+                let mut ctrl = inner.control.lock().unwrap_or_else(|e| e.into_inner());
                 // The failed batch is older than anything enqueued while the
                 // RPC was in flight, so existing queue entries win collisions.
                 // Retries are unlimited (no attempt cap/drop).
@@ -3340,7 +4234,7 @@ async fn flush_pending_publishes(inner: &Arc<EngineInner>) -> bool {
     }
     // Releases: best-effort async; TTL expiry on kvcat is the safety net.
     let (keys, stale_releases) = {
-        let mut ctrl = inner.control.lock().unwrap();
+        let mut ctrl = inner.control.lock().unwrap_or_else(|e| e.into_inner());
         let orig = std::mem::take(&mut ctrl.pending_releases);
         let mut keep = Vec::with_capacity(orig.len());
         let mut matched = Vec::new();
@@ -3378,7 +4272,7 @@ async fn flush_pending_publishes(inner: &Arc<EngineInner>) -> bool {
             let same_ns =
                 inner.current_ns_id() == ns_id && inner.current_generation() == generation;
             if same_ns {
-                let mut ctrl = inner.control.lock().unwrap();
+                let mut ctrl = inner.control.lock().unwrap_or_else(|e| e.into_inner());
                 for k in keys {
                     if ctrl.pending_releases.len() < PENDING_RELEASES_CAP {
                         ctrl.pending_releases.push((ns_id.clone(), k));
@@ -3391,7 +4285,7 @@ async fn flush_pending_publishes(inner: &Arc<EngineInner>) -> bool {
 }
 
 async fn publish_loop(inner: Arc<EngineInner>) {
-    let mut interval = tokio::time::interval(Duration::from_millis(200));
+    let mut interval = tokio::time::interval(Duration::from_millis(50));
     interval.tick().await;
     let mut backoff_ms: u64 = 0;
     let mut retry_at: Option<Instant> = None;
@@ -3404,7 +4298,7 @@ async fn publish_loop(inner: Arc<EngineInner>) {
             return;
         }
         let has_pending = {
-            let ctrl = inner.control.lock().unwrap();
+            let ctrl = inner.control.lock().unwrap_or_else(|e| e.into_inner());
             !ctrl.pending_publishes.is_empty() || !ctrl.pending_releases.is_empty()
         };
         if !has_pending {
@@ -3421,7 +4315,7 @@ async fn publish_loop(inner: Arc<EngineInner>) {
         }
         let ok = flush_pending_publishes(&inner).await;
         let still_pending = {
-            let ctrl = inner.control.lock().unwrap();
+            let ctrl = inner.control.lock().unwrap_or_else(|e| e.into_inner());
             !ctrl.pending_publishes.is_empty() || !ctrl.pending_releases.is_empty()
         };
         if !still_pending {
@@ -3448,7 +4342,7 @@ async fn switch_loop(inner: Arc<EngineInner>) {
             return;
         }
         let (r, w) = flags::read_switch_file(Path::new(SWITCH_FILE));
-        let mut ctrl = inner.control.lock().unwrap();
+        let mut ctrl = inner.control.lock().unwrap_or_else(|e| e.into_inner());
         ctrl.switch_read_ok = r;
         ctrl.switch_write_ok = w;
     }
@@ -3467,7 +4361,12 @@ async fn timer_loop(inner: Arc<EngineInner>) {
         // so jobs do not linger even if dispatcher wakes are delayed.
         expire_queued(&inner, Instant::now());
         if !inner.write_gate_ready() {
-            let q_puts = inner.queue.lock().unwrap().puts.len();
+            let q_puts = inner
+                .queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .puts
+                .len();
             if q_puts > 0 {
                 fail_queued_puts(&inner, FAIL_SKIPPED);
             }
@@ -3476,7 +4375,7 @@ async fn timer_loop(inner: Arc<EngineInner>) {
         if inner.cfg.credentials_file.is_some() {
             let cur = credentials_file_mtime(&inner.cfg);
             let need = {
-                let c = inner.control.lock().unwrap();
+                let c = inner.control.lock().unwrap_or_else(|e| e.into_inner());
                 c.creds_mtime_set && c.creds_mtime != cur
             };
             if need {
@@ -3486,17 +4385,25 @@ async fn timer_loop(inner: Arc<EngineInner>) {
                 }
             }
         }
-        inner.budget.lock().unwrap().sample_tick(now_ms);
+        inner
+            .budget
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sample_tick(now_ms);
+        inner.refresh_hot();
         inner.notify_budget.notify_waiters();
         {
-            let mut p = inner.presence.write().unwrap();
+            let mut p = inner.presence.write().unwrap_or_else(|e| e.into_inner());
             p.prune_delta();
             p.prune_expired(now_ms);
         }
         let now_s = now_ms as f64 / 1000.0;
         let (need_read, need_write) = {
-            let mut br = inner.breaker.lock().unwrap();
-            let mut bw = inner.write_breaker.lock().unwrap();
+            let mut br = inner.breaker.lock().unwrap_or_else(|e| e.into_inner());
+            let mut bw = inner
+                .write_breaker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let nr = if br.state(now_s) == BreakerState::HalfOpen {
                 br.allow_probe(now_s)
             } else {
@@ -3545,7 +4452,11 @@ async fn timer_loop(inner: Arc<EngineInner>) {
                 false
             };
             let now_s2 = mono_now_ms() as f64 / 1000.0;
-            inner.breaker.lock().unwrap().record_probe(now_s2, ok);
+            inner
+                .breaker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_probe(now_s2, ok);
         }
         if need_write {
             // Authorized write probe: PUT 16 bytes (inst16) to the same probe
@@ -3584,7 +4495,11 @@ async fn timer_loop(inner: Arc<EngineInner>) {
                 false
             };
             let now_s2 = mono_now_ms() as f64 / 1000.0;
-            inner.write_breaker.lock().unwrap().record_probe(now_s2, ok);
+            inner
+                .write_breaker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_probe(now_s2, ok);
         }
     }
 }
@@ -3690,13 +4605,18 @@ async fn dispatcher_loop(inner: Arc<EngineInner>) {
         }
         let write_ready = inner.is_write_ready();
         let write_gate = inner.write_gate_ready();
-        let q_puts = inner.queue.lock().unwrap().puts.len();
+        let q_puts = inner
+            .queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .puts
+            .len();
         if q_puts > 0 && !write_gate {
             // R2-37: fast-fail queued PUTs when writes are not ready.
             fail_queued_puts(&inner, FAIL_SKIPPED);
         }
         let next: Option<Result<GetJob, PutJob>> = {
-            let mut q = inner.queue.lock().unwrap();
+            let mut q = inner.queue.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
             select_next_job(
                 &inner,
@@ -3735,7 +4655,7 @@ async fn dispatcher_loop(inner: Arc<EngineInner>) {
                         });
                     inner2.push_completion(comp);
                     {
-                        let mut q = inner2.queue.lock().unwrap();
+                        let mut q = inner2.queue.lock().unwrap_or_else(|e| e.into_inner());
                         q.active_jobs = q.active_jobs.saturating_sub(1);
                         q.active_reads = q.active_reads.saturating_sub(1);
                     }
@@ -3770,7 +4690,7 @@ async fn dispatcher_loop(inner: Arc<EngineInner>) {
                         });
                     inner2.push_completion(comp);
                     {
-                        let mut q = inner2.queue.lock().unwrap();
+                        let mut q = inner2.queue.lock().unwrap_or_else(|e| e.into_inner());
                         q.active_jobs = q.active_jobs.saturating_sub(1);
                         q.active_puts = q.active_puts.saturating_sub(1);
                     }
@@ -3780,7 +4700,7 @@ async fn dispatcher_loop(inner: Arc<EngineInner>) {
             }
             None => {
                 let sleep_ms = {
-                    let q = inner.queue.lock().unwrap();
+                    let q = inner.queue.lock().unwrap_or_else(|e| e.into_inner());
                     if !q.reads.is_empty() || !q.puts.is_empty() {
                         10u64
                     } else {
@@ -3868,9 +4788,48 @@ struct PutMetaWire {
 pub struct Engine {
     inner: Arc<EngineInner>,
     runtime: Mutex<Option<tokio::runtime::Runtime>>,
+    /// Serialises start/close so concurrent callers cannot build two runtimes
+    /// or race shutdown (AV-06 lifecycle).
+    lifecycle: Mutex<()>,
 }
 
 impl Engine {
+    fn guard<R>(&self, what: &'static str, safe: R, f: impl FnOnce() -> R) -> R {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+            Ok(v) => v,
+            Err(p) => {
+                let msg = if let Some(s) = p.downcast_ref::<&str>() {
+                    (*s).to_string()
+                } else if let Some(s) = p.downcast_ref::<String>() {
+                    s.clone()
+                } else {
+                    "panic".to_string()
+                };
+                self.inner.fail(what, &msg);
+                safe
+            }
+        }
+    }
+
+    /// Like guard but reports whether the closure panicked so callers can
+    /// keep a CompletionDebt unpaid for the panic path.
+    fn guard_checked<R>(&self, what: &'static str, safe: R, f: impl FnOnce() -> R) -> (R, bool) {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+            Ok(v) => (v, false),
+            Err(p) => {
+                let msg = if let Some(s) = p.downcast_ref::<&str>() {
+                    (*s).to_string()
+                } else if let Some(s) = p.downcast_ref::<String>() {
+                    s.clone()
+                } else {
+                    "panic".to_string()
+                };
+                self.inner.fail(what, &msg);
+                (safe, true)
+            }
+        }
+    }
+
     fn parse_put_meta(meta: &str, n: usize) -> Result<Vec<PutMetaItem>, String> {
         // Deserialize directly into a typed wire struct instead of an
         // intermediate serde_json::Value tree with per-field clones.
@@ -3904,50 +4863,85 @@ impl Engine {
         deadline_s: f64,
     ) -> PyResult<()> {
         let n = slots.len();
-        let mut q = self.inner.queue.lock().unwrap();
-        if q.reads.len() + q.puts.len() >= 1024 {
-            let comp = complete(
-                JobKind::Load,
-                job,
-                Instant::now(),
-                None,
-                vec![false; n],
-                vec![FAIL_LOCAL; n],
-                0,
-                false,
-                None,
-                0,
-            );
+        let mut debt =
+            CompletionDebt::new(self.inner.clone(), job, n, JobKind::Load, Instant::now());
+        let res = self.guard("ffi", Ok(()), || {
+            let deadline_secs = if deadline_s.is_finite() && deadline_s > 0.0 {
+                deadline_s
+            } else {
+                self.inner.cfg.io.get_timeout_ms as f64 / 1000.0
+            };
+            let now = Instant::now();
+            let total_bytes = if prio_bytes > 0 {
+                prio_bytes as f64
+            } else {
+                (n * self.inner.row_bytes) as f64
+            };
+            // DP-03: read_exec=v2 submits to the global executor directly; the
+            // legacy queue stays empty.
+            if self.inner.feat.read_v2 {
+                let deadline = now + read_exec::duration_safe(deadline_secs, 50.0);
+                let job = GetJob {
+                    job_id: job,
+                    slots,
+                    keys_blob,
+                    key_offsets,
+                    pos,
+                    parents_blob,
+                    parent_offsets,
+                    deadline,
+                    submitted: now,
+                    remaining_bytes: total_bytes,
+                };
+                self.inner.exec.submit(&self.inner, job);
+                let _ = self.inner.read_pending_since_ms.compare_exchange(
+                    0,
+                    mono_now_ms().max(1),
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                );
+                self.inner.notify_heartbeat.notify_one();
+                debt.pay();
+                return Ok(());
+            }
+            let mut q = self.inner.queue.lock().unwrap_or_else(|p| p.into_inner());
+            if q.reads.len() + q.puts.len() >= 1024 {
+                let comp = complete(
+                    JobKind::Load,
+                    job,
+                    Instant::now(),
+                    None,
+                    vec![false; n],
+                    vec![FAIL_LOCAL; n],
+                    0,
+                    false,
+                    None,
+                    0,
+                );
+                drop(q);
+                self.inner.push_completion(comp);
+                debt.pay();
+                return Ok(());
+            }
+            q.reads.push(GetJob {
+                job_id: job,
+                slots,
+                keys_blob,
+                key_offsets,
+                pos,
+                parents_blob,
+                parent_offsets,
+                deadline: now + read_exec::duration_safe(deadline_secs, 50.0),
+                submitted: now,
+                remaining_bytes: total_bytes,
+            });
             drop(q);
-            self.inner.push_completion(comp);
-            return Ok(());
-        }
-        let deadline_secs = if deadline_s.is_finite() && deadline_s > 0.0 {
-            deadline_s
-        } else {
-            self.inner.cfg.io.get_timeout_ms as f64 / 1000.0
-        };
-        let now = Instant::now();
-        let total_bytes = if prio_bytes > 0 {
-            prio_bytes as f64
-        } else {
-            (n * self.inner.row_bytes) as f64
-        };
-        q.reads.push(GetJob {
-            job_id: job,
-            slots,
-            keys_blob,
-            key_offsets,
-            pos,
-            parents_blob,
-            parent_offsets,
-            deadline: now + Duration::from_secs_f64(deadline_secs),
-            submitted: now,
-            remaining_bytes: total_bytes,
+            self.inner.notify_dispatcher.notify_one();
+            debt.pay();
+            Ok(())
         });
-        drop(q);
-        self.inner.notify_dispatcher.notify_one();
-        Ok(())
+        drop(debt);
+        res
     }
 
     fn submit_put_items(
@@ -3958,13 +4952,61 @@ impl Engine {
         meta_items: Vec<PutMetaItem>,
     ) -> PyResult<()> {
         let n = keys.len();
-        let job_bytes = (n as u64).saturating_mul(self.inner.row_bytes as u64);
-        let max_pending = self.inner.cfg.write_policy.max_pending_bytes;
-        {
-            let mut b = self.inner.budget.lock().unwrap();
-            if max_pending > 0 && b.inflight_write_bytes.saturating_add(job_bytes) > max_pending {
-                drop(b);
-                // L5 pending budget rejection is a policy skip, not a layer error.
+        let mut debt =
+            CompletionDebt::new(self.inner.clone(), job, n, JobKind::Store, Instant::now());
+        let res = self.guard("ffi", Ok(()), || {
+            let job_bytes = (n as u64).saturating_mul(self.inner.row_bytes as u64);
+            let max_pending = self.inner.cfg.write_policy.max_pending_bytes;
+            {
+                let mut b = self.inner.budget.lock().unwrap_or_else(|e| e.into_inner());
+                if max_pending > 0 && b.inflight_write_bytes.saturating_add(job_bytes) > max_pending
+                {
+                    drop(b);
+                    // L5 pending budget rejection is a policy skip, not a layer error.
+                    let comp = complete(
+                        JobKind::Store,
+                        job,
+                        Instant::now(),
+                        None,
+                        vec![false; n],
+                        vec![FAIL_SKIPPED; n],
+                        0,
+                        false,
+                        None,
+                        0,
+                    );
+                    self.inner.push_completion(comp);
+                    self.inner.metrics.write_rows("budget", n as u64);
+                    debt.pay();
+                    return Ok(());
+                }
+                b.inflight_write_bytes = b.inflight_write_bytes.saturating_add(job_bytes);
+            }
+            let now = Instant::now();
+            let ns_id = self.inner.current_ns_id();
+            let deadline = if self.inner.feat.write_partial_grant {
+                // DP-14 shrinkable deadline: clamp(3 * (ahead+job bytes) / r,
+                // 20 s, 120 s) with r from the current write grant (>= 50 MB/s).
+                let (ahead, rate) = {
+                    let b = self.inner.budget.lock().unwrap_or_else(|p| p.into_inner());
+                    (
+                        b.inflight_write_bytes,
+                        b.write_grant.unwrap_or(b.write_rate).max(50_000_000.0),
+                    )
+                };
+                let secs =
+                    (3.0 * (ahead.saturating_add(job_bytes)) as f64 / rate).clamp(20.0, 120.0);
+                now + Duration::from_secs_f64(secs)
+            } else {
+                now + Duration::from_millis(self.inner.cfg.io.put_timeout_ms)
+            };
+            let mut q = self.inner.queue.lock().unwrap_or_else(|e| e.into_inner());
+            if q.reads.len() + q.puts.len() >= 1024 {
+                drop(q);
+                {
+                    let mut b = self.inner.budget.lock().unwrap_or_else(|e| e.into_inner());
+                    b.inflight_write_bytes = b.inflight_write_bytes.saturating_sub(job_bytes);
+                }
                 let comp = complete(
                     JobKind::Store,
                     job,
@@ -3978,54 +5020,35 @@ impl Engine {
                     0,
                 );
                 self.inner.push_completion(comp);
-                self.inner.metrics.write_rows("budget", n as u64);
+                debt.pay();
                 return Ok(());
             }
-            b.inflight_write_bytes = b.inflight_write_bytes.saturating_add(job_bytes);
-        }
-        let now = Instant::now();
-        let ns_id = self.inner.current_ns_id();
-        let deadline = now + Duration::from_millis(self.inner.cfg.io.put_timeout_ms);
-        let mut q = self.inner.queue.lock().unwrap();
-        if q.reads.len() + q.puts.len() >= 1024 {
-            drop(q);
             {
-                let mut b = self.inner.budget.lock().unwrap();
-                b.inflight_write_bytes = b.inflight_write_bytes.saturating_sub(job_bytes);
+                let mut p = self
+                    .inner
+                    .presence
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                for k in &keys {
+                    p.add_pending_write_raw(k);
+                }
             }
-            let comp = complete(
-                JobKind::Store,
-                job,
-                Instant::now(),
-                None,
-                vec![false; n],
-                vec![FAIL_SKIPPED; n],
-                0,
-                false,
-                None,
-                0,
-            );
-            self.inner.push_completion(comp);
-            return Ok(());
-        }
-        {
-            let mut p = self.inner.presence.write().unwrap();
-            for k in &keys {
-                p.add_pending_write_raw(k);
-            }
-        }
-        q.puts.push_back(PutJob {
-            job_id: job,
-            slots,
-            keys,
-            meta: meta_items,
-            ns_id,
-            deadline,
-            submitted: now,
+            q.puts.push_back(PutJob {
+                job_id: job,
+                slots,
+                keys,
+                meta: meta_items,
+                ns_id,
+                deadline,
+                submitted: now,
+            });
+            drop(q);
+            self.inner.notify_dispatcher.notify_one();
+            debt.pay();
+            Ok(())
         });
-        drop(q);
-        self.inner.notify_dispatcher.notify_one();
-        Ok(())
+        drop(debt);
+        res
     }
 
     /// W8: enqueue scratch prefetches for a batch of keys without touching
@@ -4034,11 +5057,15 @@ impl Engine {
     /// before its async HTTP GET task is spawned.
     fn submit_prefetch_batch(&self, req_id: String, items: Vec<(Vec<u8>, Vec<u8>)>) {
         let inner = &self.inner;
-        let handle = inner.rt_handle.lock().unwrap().clone();
+        let handle = inner
+            .rt_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let ns_id = inner.current_ns_id();
         let mut to_spawn: Vec<(Vec<u8>, Vec<u8>, u64, u64)> = Vec::new();
         {
-            let mut c = inner.prefetch.lock().unwrap();
+            let mut c = inner.prefetch.lock().unwrap_or_else(|e| e.into_inner());
             let epoch = c.epoch;
             let now = Instant::now();
             for (key, parent) in items {
@@ -4089,6 +5116,8 @@ impl Engine {
         let mac_key = load_mac_key(&cfg).map_err(pyo3::exceptions::PyValueError::new_err)?;
         let mac_key_derived = mac_key.as_deref().map(kv_mac_key_from_secret);
         let fenced_cfg = cfg.namespace.weights_epoch.starts_with("fenced");
+        let feat = Feat::resolve(&cfg.features, &cfg);
+        let exec = Arc::new(ReadExec::new(&cfg, feat));
         let metrics = EngineMetrics::default();
         metrics.set_write_budget_enforced(cfg.write_policy.enforce_write_budget);
         let has_temp_durability = cfg.write_policy.durability == "temp"
@@ -4103,9 +5132,18 @@ impl Engine {
             ns: RwLock::new(ns),
             row_bytes,
             presence: RwLock::new(Presence::new()),
-            breaker: Mutex::new(Breaker::new(cfg.breaker.clone(), 0.0)),
-            write_breaker: Mutex::new(Breaker::new(cfg.breaker.clone(), 0.0)),
+            breaker: Mutex::new(Breaker::new_with(
+                cfg.breaker.clone(),
+                0.0,
+                !feat.endpoint_on,
+            )),
+            write_breaker: Mutex::new(Breaker::new_with(
+                cfg.breaker.clone(),
+                0.0,
+                !feat.endpoint_on,
+            )),
             ready: AtomicBool::new(false),
+            hot: AtomicU32::new(0),
             block: AtomicU32::new(0),
             write_block: AtomicU32::new(0),
             frontier: FrontierState::new(),
@@ -4142,13 +5180,33 @@ impl Engine {
             notify_job_done: tokio::sync::Notify::new(),
             notify_budget: tokio::sync::Notify::new(),
             notify_publish: tokio::sync::Notify::new(),
+            notify_heartbeat: tokio::sync::Notify::new(),
             publish_mu: tokio::sync::Mutex::new(()),
             get_sem: tokio::sync::Semaphore::new(cfg.io.max_inflight_reads.max(1)),
-            put_sem: tokio::sync::Semaphore::new(cfg.io.max_inflight_puts.max(1)),
+            put_gate: PermitGate::new(cfg.io.max_inflight_puts.max(1) as u32),
+            feat,
+            exec,
+            hb_seq: AtomicU64::new(0),
+            timeline: AtomicU64::new(0),
+            fork_seq: AtomicU64::new(0),
+            durable_seq: AtomicU64::new(0),
+            published_ring: Mutex::new(kvcat_client::ReplayRing::new()),
+            read_pending_since_ms: AtomicU64::new(0),
+            last_permit_ms: AtomicU64::new(0),
+            last_hb_ok_ms: AtomicU64::new(0),
+            resync_requested: AtomicBool::new(false),
+            write_ok_at_ms: AtomicU64::new(0),
+            last_put_cut_ms: AtomicU64::new(0),
+            publish_row_mode: AtomicBool::new(false),
+            loop_stop: Arc::new(AtomicBool::new(false)),
+            prefault_stop: Arc::new(AtomicBool::new(false)),
+            prefault_stats: Arc::new(slots::PrefaultStats::default()),
+            prefault_handle: Mutex::new(None),
         });
         Ok(Self {
             inner,
             runtime: Mutex::new(None),
+            lifecycle: Mutex::new(()),
         })
     }
 
@@ -4172,36 +5230,61 @@ impl Engine {
                 )));
             }
         }
+        let lifecycle = self.lifecycle.lock().unwrap_or_else(|p| p.into_inner());
         let runtime_res: Result<(), String> = py.allow_threads(|| {
             if inner.started.load(Ordering::SeqCst) {
                 return Ok(());
             }
+            // SAFETY: region_addr/rows are validated by the caller and owned by
+            // vLLM for the engine lifetime.
+            let region =
+                Arc::new(unsafe { SlotRegion::new(region_addr as *mut u8, rows, inner.row_bytes) });
             let mut rt_builder = tokio::runtime::Builder::new_multi_thread();
             rt_builder
                 .worker_threads(inner.cfg.io.threads.max(1))
                 .enable_all()
                 .thread_name("kvs3-io");
+            let mut bound_cpus: Option<Vec<usize>> = None;
             if let Some(spec) = &inner.cfg.io.cpu_list {
                 if let Ok(cpus) = numa::parse_cpu_list(spec) {
-                    let cpus = Arc::new(cpus);
-                    rt_builder.on_thread_start(move || {
-                        // bind_current_thread logs and counts failures itself.
-                        let _ = numa::bind_current_thread(&cpus);
-                    });
+                    bound_cpus = Some(cpus);
                 }
+            } else if inner.feat.cpu_auto_numa {
+                // DP-12: choose NIC node unless slot pages say otherwise.
+                if let Some(ep) = inner.cfg.endpoints.first() {
+                    let host = ep
+                        .trim_start_matches("http://")
+                        .trim_end_matches('/')
+                        .to_string();
+                    if let Ok(addrs) = std::net::ToSocketAddrs::to_socket_addrs(&host) {
+                        if let Some(sa) = addrs.into_iter().next() {
+                            if let Some(cpus) =
+                                numa::auto_cpus(sa, &region, inner.cfg.io.threads.max(1))
+                            {
+                                eprintln!("kvs3-engine: event=cpu_binding cpus={:?}", cpus);
+                                bound_cpus = Some(cpus);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(cpus) = bound_cpus {
+                let cpus = Arc::new(cpus);
+                rt_builder.on_thread_start(move || {
+                    // bind_current_thread logs and counts failures itself.
+                    let _ = numa::bind_current_thread(&cpus);
+                });
             }
             let rt = rt_builder.build().map_err(|e| e.to_string())?;
             let handle = rt.handle().clone();
-            *inner.rt_handle.lock().unwrap() = Some(handle.clone());
-            let region =
-                Arc::new(unsafe { SlotRegion::new(region_addr as *mut u8, rows, inner.row_bytes) });
+            *inner.rt_handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle.clone());
             let region_bytes = rows.saturating_mul(inner.row_bytes);
             if inner.cfg.rdma.resolved_mode != crate::config::TransportMode::Http {
                 match rdma::create_transport(&inner.cfg, region_addr, region_bytes) {
                     Some(t) => inner.set_rdma_transport(t),
                     None => {
                         if inner.cfg.rdma.require {
-                            *inner.rt_handle.lock().unwrap() = None;
+                            *inner.rt_handle.lock().unwrap_or_else(|e| e.into_inner()) = None;
                             rt.shutdown_background();
                             return Err(
                                 "rdma.require=true but RDMA transport initialization failed"
@@ -4211,12 +5294,32 @@ impl Engine {
                     }
                 }
             }
-            *inner.slot_region.write().unwrap() = Some(region);
+            inner.exec.slots.configure(rows);
+            *inner.slot_region.write().unwrap_or_else(|e| e.into_inner()) = Some(region.clone());
+            if inner.feat.read_v2 {
+                read_exec::spawn_executor(&inner);
+            }
+            if inner.feat.prefault {
+                inner.prefault_stop.store(false, Ordering::SeqCst);
+                // Reset stats for this start.
+                let st = inner.prefault_stats.clone();
+                st.done.store(0, Ordering::Relaxed);
+                st.failed.store(0, Ordering::Relaxed);
+                st.forced.store(0, Ordering::Relaxed);
+                st.total.store(0, Ordering::Relaxed);
+                let h = slots::spawn_prefault(region.clone(), inner.prefault_stop.clone(), st);
+                *inner
+                    .prefault_handle
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(h);
+            }
             handle.spawn(dispatcher_loop(inner.clone()));
             if inner.cfg.startup_probe == "fail" {
                 let res = handle.block_on(initial_init(&inner));
                 if let Err(e) = res {
-                    *inner.rt_handle.lock().unwrap() = None;
+                    *inner.rt_handle.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    *inner.slot_region.write().unwrap_or_else(|e| e.into_inner()) = None;
+                    inner.clear_rdma_transport();
                     rt.shutdown_background();
                     return Err(e);
                 }
@@ -4224,43 +5327,50 @@ impl Engine {
             } else {
                 handle.spawn(background_init(inner.clone()));
             }
-            *self.runtime.lock().unwrap() = Some(rt);
+            *self.runtime.lock().unwrap_or_else(|e| e.into_inner()) = Some(rt);
             inner.started.store(true, Ordering::SeqCst);
             Ok(())
         });
+        drop(lifecycle);
         runtime_res.map_err(pyo3::exceptions::PyRuntimeError::new_err)
     }
 
     fn read_ready(&self) -> bool {
-        self.inner.is_read_ready()
+        self.guard("ffi", false, || self.inner.is_read_ready())
     }
 
     fn write_ready(&self) -> bool {
-        self.inner.is_write_ready()
+        self.guard("ffi", false, || self.inner.is_write_ready())
     }
 
     fn maybe_present(&self, key: &[u8]) -> bool {
-        self.inner
-            .presence
-            .read()
-            .unwrap()
-            .maybe_present_raw(key, mono_now_ms())
+        self.guard("ffi", false, || {
+            self.inner
+                .presence
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .maybe_present_raw(key, mono_now_ms())
+        })
     }
 
     fn maybe_present_for_write(&self, key: &[u8]) -> bool {
-        self.inner
-            .presence
-            .read()
-            .unwrap()
-            .maybe_present_for_write_raw(key, mono_now_ms())
+        self.guard("ffi", false, || {
+            self.inner
+                .presence
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .maybe_present_for_write_raw(key, mono_now_ms())
+        })
     }
 
     fn is_absent(&self, key: &[u8]) -> bool {
-        self.inner
-            .presence
-            .read()
-            .unwrap()
-            .is_absent_raw(key, mono_now_ms())
+        self.guard("ffi", false, || {
+            self.inner
+                .presence
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_absent_raw(key, mono_now_ms())
+        })
     }
 
     /// Single-key lookup probe returning bit flags:
@@ -4268,22 +5378,28 @@ impl Engine {
     /// bit3 = tentative claim (present/absent/cooldown take priority).
     /// Uses a stack key id and one presence read lock (zero allocations).
     fn lookup_probe(&self, key: &[u8]) -> u32 {
-        let now = mono_now_ms();
-        let p = self.inner.presence.read().unwrap();
-        let mut flags = 0u32;
-        if p.maybe_present_raw(key, now) {
-            flags |= 1;
-        }
-        if p.is_absent_raw(key, now) {
-            flags |= 2;
-        }
-        if p.in_cooldown_raw(key, now) {
-            flags |= 4;
-        }
-        if p.is_tentative_raw(key, now) {
-            flags |= 8;
-        }
-        flags
+        self.guard("ffi", 0, || {
+            let now = mono_now_ms();
+            let p = self
+                .inner
+                .presence
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut flags = 0u32;
+            if p.maybe_present_raw(key, now) {
+                flags |= 1;
+            }
+            if p.is_absent_raw(key, now) {
+                flags |= 2;
+            }
+            if p.in_cooldown_raw(key, now) {
+                flags |= 4;
+            }
+            if p.is_tentative_raw(key, now) {
+                flags |= 8;
+            }
+            flags
+        })
     }
 
     /// Batch zero-copy presence query: keys is a concatenated bytes blob and
@@ -4296,7 +5412,11 @@ impl Engine {
     ) -> PyResult<Bound<'py, PyBytes>> {
         let blob = keys.as_bytes();
         let now = mono_now_ms();
-        let p = self.inner.presence.read().unwrap();
+        let p = self
+            .inner
+            .presence
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let out = packed_present_flags(&p, blob, &offsets, now, false)
             .map_err(pyo3::exceptions::PyValueError::new_err)?;
         drop(p);
@@ -4311,7 +5431,11 @@ impl Engine {
     ) -> PyResult<Bound<'py, PyBytes>> {
         let blob = keys.as_bytes();
         let now = mono_now_ms();
-        let p = self.inner.presence.read().unwrap();
+        let p = self
+            .inner
+            .presence
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let out = packed_present_flags(&p, blob, &offsets, now, true)
             .map_err(pyo3::exceptions::PyValueError::new_err)?;
         drop(p);
@@ -4326,11 +5450,88 @@ impl Engine {
     ) -> PyResult<Bound<'py, PyBytes>> {
         let blob = keys.as_bytes();
         let now = mono_now_ms();
-        let p = self.inner.presence.read().unwrap();
+        let p = self
+            .inner
+            .presence
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let out = packed_absent_flags(&p, blob, &offsets, now)
             .map_err(pyo3::exceptions::PyValueError::new_err)?;
         drop(p);
         Ok(PyBytes::new(py, &out))
+    }
+
+    /// Single-FFI admission probe (DP-08/§3.3). Returns
+    /// (contiguous rows from start, bytes ahead, b_admit, flags).
+    fn admission_probe(
+        &self,
+        blob: &Bound<'_, PyBytes>,
+        offsets: &Bound<'_, PyBytes>,
+        start: usize,
+    ) -> PyResult<(usize, u64, f64, u32)> {
+        self.guard("ffi", Ok((0, 0, 0.0, 0)), || {
+            let keys = packed_keys_from_bytes(blob.as_bytes(), offsets.as_bytes())
+                .map_err(pyo3::exceptions::PyValueError::new_err)?;
+            let mut fl = self.inner.ready_flags();
+            if fl & 1 == 0 || start >= keys.len() {
+                return Ok((0, 0, 0.0, fl));
+            }
+            let now = mono_now_ms();
+            let (rows, tentative) = {
+                let p = self
+                    .inner
+                    .presence
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                p.run_from_raw(&keys[start..], now)
+            };
+            let ahead = self
+                .inner
+                .exec
+                .bytes_ahead(rows as f64 * self.inner.row_bytes as f64);
+            let (b, f) = self.inner.admit_rate(now);
+            fl |= f | ((tentative as u32) << 1);
+            Ok((rows, ahead, b, fl))
+        })
+    }
+
+    /// Tentative wait probe (DP-10/§3.3): contiguous present-or-writing rows
+    /// from start and max remaining ETA (ms, -1 when unknown).
+    fn tentative_probe(
+        &self,
+        blob: &Bound<'_, PyBytes>,
+        offsets: &Bound<'_, PyBytes>,
+        start: usize,
+    ) -> PyResult<(usize, i64)> {
+        self.guard("ffi", Ok((0, -1)), || {
+            let keys = packed_keys_from_bytes(blob.as_bytes(), offsets.as_bytes())
+                .map_err(pyo3::exceptions::PyValueError::new_err)?;
+            if start >= keys.len() {
+                return Ok((0, -1));
+            }
+            let now = mono_now_ms();
+            let p = self
+                .inner
+                .presence
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let (rows, eta) = p.tentative_run_from_raw(&keys, start, now);
+            Ok((rows, eta.unwrap_or(-1)))
+        })
+    }
+
+    /// Structured log entry from Python (EN-22); rate limiting lives in Python.
+    #[pyo3(signature = (event, level, msg = "", req16 = "", kv = None))]
+    fn log_event(
+        &self,
+        event: &str,
+        level: &str,
+        msg: &str,
+        req16: &str,
+        kv: Option<&Bound<'_, PyAny>>,
+    ) {
+        let _ = kv;
+        logging::log_event(event, level, msg, req16, "", "", "");
     }
 
     fn contiguous_present_packed(
@@ -4341,7 +5542,11 @@ impl Engine {
     ) -> PyResult<usize> {
         let blob = keys.as_bytes();
         let now = mono_now_ms();
-        let p = self.inner.presence.read().unwrap();
+        let p = self
+            .inner
+            .presence
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let count = packed_contiguous_present(&p, blob, &offsets, start, now)
             .map_err(pyo3::exceptions::PyValueError::new_err)?;
         Ok(count)
@@ -4380,32 +5585,56 @@ impl Engine {
     }
 
     fn contiguous_present(&self, keys: Vec<Vec<u8>>, start: usize) -> usize {
-        let now = mono_now_ms();
-        let p = self.inner.presence.read().unwrap();
-        let mut count = 0;
-        for k in keys.iter().skip(start) {
-            if !p.maybe_present_raw(k, now) {
-                break;
+        self.guard("ffi", 0, || {
+            let now = mono_now_ms();
+            let p = self
+                .inner
+                .presence
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut count = 0;
+            for k in keys.iter().skip(start) {
+                if !p.maybe_present_raw(k, now) {
+                    break;
+                }
+                count += 1;
             }
-            count += 1;
-        }
-        count
+            count
+        })
     }
 
     fn inflight_read_bytes(&self) -> u64 {
-        self.inner.budget.lock().unwrap().inflight_read_bytes
+        self.guard("ffi", 0, || {
+            self.inner
+                .budget
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .inflight_read_bytes
+        })
     }
 
     fn inflight_write_bytes(&self) -> u64 {
-        self.inner.budget.lock().unwrap().inflight_write_bytes
+        self.guard("ffi", 0, || {
+            self.inner
+                .budget
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .inflight_write_bytes
+        })
     }
 
     fn b_share_bytes_per_s(&self) -> f64 {
-        self.inner.budget.lock().unwrap().b_share()
+        self.guard("ffi", 0.0, || {
+            self.inner
+                .budget
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .b_share()
+        })
     }
 
     fn try_take_write_bytes(&self, bytes: u64) -> bool {
-        self.inner.try_take_write_bytes(bytes)
+        self.guard("ffi", false, || self.inner.try_take_write_bytes(bytes))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4425,40 +5654,50 @@ impl Engine {
             ));
         }
         let n = keys.len();
-        let (keys_blob, key_offsets) = pack_keys(keys);
-        let parents_full = if parents.len() == n {
-            parents
-        } else {
-            let mut v = Vec::with_capacity(n);
-            for i in 0..n {
-                v.push(parents.get(i).cloned().unwrap_or_default());
-            }
-            v
-        };
-        let (parents_blob, parent_offsets) = pack_keys(parents_full);
-        let pos_full = if pos.len() == n {
-            pos
-        } else {
-            let mut v = Vec::with_capacity(n);
-            for i in 0..n {
-                v.push(pos.get(i).copied().unwrap_or(0));
-            }
-            v
-        };
-        self.enqueue_get(
-            job,
-            slots,
-            keys_blob,
-            key_offsets,
-            pos_full,
-            parents_blob,
-            parent_offsets,
-            prio_bytes,
-            deadline_s,
-        )
+        let mut debt =
+            CompletionDebt::new(self.inner.clone(), job, n, JobKind::Load, Instant::now());
+        let (res, panicked) = self.guard_checked("ffi", Ok(()), || {
+            let (keys_blob, key_offsets) = pack_keys(keys);
+            let parents_full = if parents.len() == n {
+                parents
+            } else {
+                let mut v = Vec::with_capacity(n);
+                for i in 0..n {
+                    v.push(parents.get(i).cloned().unwrap_or_default());
+                }
+                v
+            };
+            let (parents_blob, parent_offsets) = pack_keys(parents_full);
+            let pos_full = if pos.len() == n {
+                pos
+            } else {
+                let mut v = Vec::with_capacity(n);
+                for i in 0..n {
+                    v.push(pos.get(i).copied().unwrap_or(0));
+                }
+                v
+            };
+            self.enqueue_get(
+                job,
+                slots,
+                keys_blob,
+                key_offsets,
+                pos_full,
+                parents_blob,
+                parent_offsets,
+                prio_bytes,
+                deadline_s,
+            )
+        });
+        if !panicked {
+            debt.pay();
+        }
+        drop(debt);
+        res
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (job, slots, keys_blob, keys_offsets, pos, parents_blob, parents_offsets, prio_bytes, deadline_s, req16 = ""))]
     fn submit_get_packed(
         &self,
         job: u64,
@@ -4470,7 +5709,9 @@ impl Engine {
         parents_offsets: Vec<u32>,
         prio_bytes: u64,
         deadline_s: f64,
+        req16: &str,
     ) -> PyResult<()> {
+        let _ = req16;
         let kb = keys_blob.as_bytes();
         let pb = parents_blob.as_bytes();
         validate_get_packed_layout(
@@ -4482,17 +5723,27 @@ impl Engine {
             &parents_offsets,
         )
         .map_err(pyo3::exceptions::PyValueError::new_err)?;
-        self.enqueue_get(
-            job,
-            slots,
-            kb.to_vec(),
-            keys_offsets,
-            pos,
-            pb.to_vec(),
-            parents_offsets,
-            prio_bytes,
-            deadline_s,
-        )
+        let n = slots.len();
+        let mut debt =
+            CompletionDebt::new(self.inner.clone(), job, n, JobKind::Load, Instant::now());
+        let (res, panicked) = self.guard_checked("ffi", Ok(()), || {
+            self.enqueue_get(
+                job,
+                slots,
+                kb.to_vec(),
+                keys_offsets,
+                pos,
+                pb.to_vec(),
+                parents_offsets,
+                prio_bytes,
+                deadline_s,
+            )
+        });
+        if !panicked {
+            debt.pay();
+        }
+        drop(debt);
+        res
     }
 
     /// W8 scratch prefetch: warm the engine-side prefetch cache for packed
@@ -4533,7 +5784,11 @@ impl Engine {
     /// W8 best-effort cleanup for finished requests: drop any in-flight or
     /// ready prefetch entries tagged with req_id.
     fn clear_prefetch(&self, req_id: String) {
-        self.inner.prefetch.lock().unwrap().clear_req(&req_id);
+        self.inner
+            .prefetch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear_req(&req_id);
     }
 
     fn submit_put(
@@ -4550,7 +5805,28 @@ impl Engine {
         }
         let meta_items = Self::parse_put_meta(meta, keys.len())
             .map_err(pyo3::exceptions::PyValueError::new_err)?;
-        self.submit_put_items(job, slots, keys, meta_items)
+        let n = keys.len();
+        let (res, panicked) = self.guard_checked("ffi", Ok(()), || {
+            self.submit_put_items(job, slots, keys, meta_items)
+        });
+        if panicked {
+            // submit_put_items creates its own debt only after entering; the
+            // outer guard covers panics before that point.
+            let comp = complete(
+                JobKind::Store,
+                job,
+                Instant::now(),
+                None,
+                vec![false; n],
+                vec![FAIL_SKIPPED; n],
+                0,
+                false,
+                Some(Outcome::Error),
+                0,
+            );
+            self.inner.push_completion(comp);
+        }
+        res
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4585,22 +5861,48 @@ impl Engine {
             );
             keys_owned.push(key_bytes.to_vec());
         }
-        self.submit_put_items(job, slots, keys_owned, meta_items)
+        let (res, panicked) = self.guard_checked("ffi", Ok(()), || {
+            self.submit_put_items(job, slots, keys_owned, meta_items)
+        });
+        if panicked {
+            let comp = complete(
+                JobKind::Store,
+                job,
+                Instant::now(),
+                None,
+                vec![false; n],
+                vec![FAIL_SKIPPED; n],
+                0,
+                false,
+                Some(Outcome::Error),
+                0,
+            );
+            self.inner.push_completion(comp);
+        }
+        res
     }
 
     fn poll(&self) -> Vec<Completion> {
-        let mut q = self.inner.completions.lock().unwrap();
-        q.drain(..).map(Completion::from).collect()
+        self.guard("ffi", Vec::new(), || {
+            let mut q = self
+                .inner
+                .completions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            q.drain(..).map(Completion::from).collect()
+        })
     }
 
     fn released_tokens(&self) -> Vec<u64> {
-        self.inner.take_ready_rdma_releases()
+        self.guard("ffi", Vec::new(), || self.inner.take_ready_rdma_releases())
     }
 
     fn mark_absent(&self, keys: Vec<Vec<u8>>) {
-        for key in &keys {
-            self.inner.mark_absent_raw_key(key, "404", false);
-        }
+        self.guard("ffi", (), || {
+            for key in &keys {
+                self.inner.mark_absent_raw_key(key, "404", false);
+            }
+        })
     }
 
     fn verify_nonehash(&self, nh: &[u8]) {
@@ -4609,14 +5911,14 @@ impl Engine {
             return;
         }
         let fp = sha256_hex(nh);
-        let ns = self.inner.ns.write().unwrap();
+        let ns = self.inner.ns.write().unwrap_or_else(|e| e.into_inner());
         match ns.none_hash_fp() {
             Some(existing) => {
                 if existing != fp {
                     // R2-06: mismatch keeps the NONE_HASH bit only, warns and
                     // exports a gauge; existing fp is never overwritten.
                     self.inner.set_block_bit(BLOCK_NONE_HASH, true);
-                    let mut ctrl = self.inner.control.lock().unwrap();
+                    let mut ctrl = self.inner.control.lock().unwrap_or_else(|e| e.into_inner());
                     if !ctrl.none_hash_mismatch {
                         ctrl.none_hash_mismatch = true;
                         self.inner.metrics.verify_fail("none_hash_mismatch");
@@ -4627,7 +5929,7 @@ impl Engine {
                     }
                 } else {
                     {
-                        let mut ctrl = self.inner.control.lock().unwrap();
+                        let mut ctrl = self.inner.control.lock().unwrap_or_else(|e| e.into_inner());
                         ctrl.none_hash_mismatch = false;
                     }
                     self.inner.set_block_bit(BLOCK_NONE_HASH, false);
@@ -4635,7 +5937,7 @@ impl Engine {
             }
             None => {
                 drop(ns);
-                let mut ns = self.inner.ns.write().unwrap();
+                let mut ns = self.inner.ns.write().unwrap_or_else(|e| e.into_inner());
                 ns.set_none_hash_fp(&fp);
                 self.inner.nh_dirty.store(true, Ordering::SeqCst);
             }
@@ -4643,58 +5945,71 @@ impl Engine {
     }
 
     fn note_frontier(&self, keys: Vec<Vec<u8>>, req_tag: &str) {
-        for key in &keys {
-            self.inner.note_frontier_raw(key, req_tag);
-        }
+        self.guard("ffi", (), || {
+            for key in &keys {
+                self.inner.note_frontier_raw(key, req_tag);
+            }
+        })
     }
 
     fn frontier_count(&self, key: &[u8]) -> u32 {
-        match frontier::raw36(key) {
+        self.guard("ffi", 0, || match frontier::raw36(key) {
             Some(raw) => self.inner.frontier.count(&raw),
             None => 0,
-        }
+        })
     }
 
     /// CS-01 / AV-01 reason bitmap setter from Python. Only the weight and
     /// fenced names are exposed; anything else is a ValueError.
     fn set_block(&self, name: &str, on: bool) -> PyResult<()> {
-        let bit = match name {
-            "weights_unverified" => BLOCK_WEIGHTS_UNVERIFIED,
-            "weights_mismatch" => BLOCK_WEIGHTS_MISMATCH,
-            "fenced" => BLOCK_FENCED,
-            _ => {
-                return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                    "unknown block name: {name}"
-                )))
-            }
-        };
-        self.inner.set_block_bit(bit, on);
-        Ok(())
+        self.guard("ffi", Ok(()), || {
+            let bit = match name {
+                "weights_unverified" => BLOCK_WEIGHTS_UNVERIFIED,
+                "weights_mismatch" => BLOCK_WEIGHTS_MISMATCH,
+                "fenced" => BLOCK_FENCED,
+                _ => {
+                    return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                        "unknown block name: {name}"
+                    )))
+                }
+            };
+            self.inner.set_block_bit(bit, on);
+            Ok(())
+        })
     }
 
-    fn drain(&self, py: Python<'_>, cancel_queued: bool) {
+    #[pyo3(signature = (cancel_queued, flush_ms = 0))]
+    fn drain(&self, py: Python<'_>, cancel_queued: bool, flush_ms: u64) {
+        let _ = flush_ms;
         let inner = self.inner.clone();
-        py.allow_threads(move || {
+        self.guard("ffi", (), || py.allow_threads(move || {
             inner.draining.store(true, Ordering::SeqCst);
+            inner.exec.set_bit(read_exec::EXEC_DRAIN);
             inner.clear_prefetch_cache();
             if cancel_queued {
                 fail_queued_reads(&inner, FAIL_CANCELLED);
                 fail_queued_puts(&inner, FAIL_CANCELLED);
+                if inner.feat.read_v2 {
+                    // DRAIN already prevents new rows; cancel_queued also marks
+                    // in-flight jobs to stop issuing and finish what is sent.
+                    inner.exec.end_all(&inner, read_exec::End::Drain, false);
+                }
             }
             // Wait until every active job has finished or cancelled. Jobs are
             // bounded by their own deadlines; never return with in-flight slot I/O.
-            let handle = inner.rt_handle.lock().unwrap().clone();
+            let handle = inner.rt_handle.lock().unwrap_or_else(|e| e.into_inner()).clone();
             if let Some(handle) = handle {
                 handle.block_on(async {
                     let mut last_log = Instant::now();
                     loop {
-                        if inner.queue.lock().unwrap().active_jobs == 0 {
+                        let qa = inner.queue.lock().unwrap_or_else(|e| e.into_inner()).active_jobs;
+                        let ea = inner.exec.active();
+                        if qa == 0 && ea == 0 {
                             break;
                         }
                         if last_log.elapsed() >= Duration::from_secs(1) {
                             eprintln!(
-                                "kvs3-engine: drain waiting for {} active job(s)",
-                                inner.queue.lock().unwrap().active_jobs
+                                "kvs3-engine: drain waiting for {qa} active job(s) + {ea} read job(s)"
                             );
                             last_log = Instant::now();
                         }
@@ -4706,14 +6021,18 @@ impl Engine {
                     }
                 });
             }
+            inner.exec.clear_bit(read_exec::EXEC_DRAIN);
             inner.draining.store(false, Ordering::SeqCst);
-        });
+            inner.refresh_hot();
+        }));
     }
 
     fn await_releases(&self, py: Python<'_>) {
-        let inner = self.inner.clone();
-        py.allow_threads(move || {
-            inner.await_rdma_releases();
+        self.guard("ffi", (), || {
+            let inner = self.inner.clone();
+            py.allow_threads(move || {
+                inner.await_rdma_releases();
+            });
         });
     }
 
@@ -4722,34 +6041,45 @@ impl Engine {
     /// observed later (not sticky) — R2-28. Compatible with the existing
     /// Python drain_jobs() call order.
     fn fence(&self) {
-        let mut c = self.inner.control.lock().unwrap();
-        c.drain_counter = c.drain_counter.saturating_add(1);
-        c.fenced = true;
-        c.drained_for = Some((c.observed_epoch, c.observed_generation.clone()));
+        self.guard("ffi", (), || {
+            {
+                let mut c = self.inner.control.lock().unwrap_or_else(|p| p.into_inner());
+                c.drain_counter = c.drain_counter.saturating_add(1);
+                c.fenced = true;
+                c.drained_for = Some((c.observed_epoch, c.observed_generation.clone()));
+            }
+            self.inner.refresh_hot();
+        })
     }
 
     /// Explicit confirmation after weights were loaded/reloaded: allow the
     /// switch to (epoch, generation) without waiting for another heartbeat.
     #[pyo3(signature = (epoch, generation=None))]
     fn fence_for_epoch(&self, epoch: u64, generation: Option<&str>) {
-        let mut c = self.inner.control.lock().unwrap();
-        c.drain_counter = c.drain_counter.saturating_add(1);
-        c.fenced = true;
-        let g = generation.unwrap_or("").to_string();
-        if epoch >= c.observed_epoch {
-            c.observed_epoch = epoch;
-            if !g.is_empty() {
-                c.observed_generation = g.clone();
+        self.guard("ffi", (), || {
+            {
+                let mut c = self.inner.control.lock().unwrap_or_else(|p| p.into_inner());
+                c.drain_counter = c.drain_counter.saturating_add(1);
+                c.fenced = true;
+                let g = generation.unwrap_or("").to_string();
+                if epoch >= c.observed_epoch {
+                    c.observed_epoch = epoch;
+                    if !g.is_empty() {
+                        c.observed_generation = g.clone();
+                    }
+                }
+                c.drained_for = Some((epoch, g));
             }
-        }
-        c.drained_for = Some((epoch, g));
-        drop(c);
-        self.inner.notify_dispatcher.notify_one();
+            self.inner.refresh_hot();
+            self.inner.notify_dispatcher.notify_one();
+        })
     }
 
     fn observed_epoch(&self) -> (u64, String) {
-        let c = self.inner.control.lock().unwrap();
-        (c.observed_epoch, c.observed_generation.clone())
+        self.guard("ffi", (0, String::new()), || {
+            let c = self.inner.control.lock().unwrap_or_else(|e| e.into_inner());
+            (c.observed_epoch, c.observed_generation.clone())
+        })
     }
 
     fn stats(&self, py: Python<'_>) -> PyResult<PyObject> {
@@ -4761,60 +6091,129 @@ impl Engine {
     }
 
     fn current_ns_id(&self) -> String {
-        self.inner.current_ns_id()
+        self.guard("ffi", String::new(), || self.inner.current_ns_id())
     }
 
     fn close(&self, py: Python<'_>) {
         let inner = self.inner.clone();
         let runtime = &self.runtime;
-        py.allow_threads(move || {
-            if inner.closed.swap(true, Ordering::SeqCst) {
-                return;
-            }
-            inner.draining.store(true, Ordering::SeqCst);
-            inner.clear_prefetch_cache();
-            fail_queued_reads(&inner, FAIL_CANCELLED);
-            fail_queued_puts(&inner, FAIL_CANCELLED);
-            let handle = inner.rt_handle.lock().unwrap().clone();
-            if let Some(handle) = handle {
-                handle.block_on(async {
-                    loop {
-                        if inner.queue.lock().unwrap().active_jobs == 0 {
-                            break;
-                        }
-                        let _ = tokio::time::timeout(
-                            Duration::from_millis(20),
-                            inner.notify_job_done.notified(),
-                        )
-                        .await;
-                    }
-                });
-                // Best-effort bounded flush of pending publishes/releases;
-                // anything not flushed stays in the bounded pending queues.
-                let _ = handle.block_on(async {
-                    tokio::time::timeout(Duration::from_secs(1), flush_pending_publishes(&inner))
-                        .await
-                });
-                let pending = {
-                    let c = inner.control.lock().unwrap();
-                    (c.pending_publishes.len(), c.pending_releases.len())
-                };
-                if pending.0 > 0 || pending.1 > 0 {
-                    eprintln!(
-                        "kvs3-engine: close with {} pending publish(es), {} pending release(s)",
-                        pending.0, pending.1
-                    );
+        let lifecycle = self.lifecycle.lock().unwrap_or_else(|p| p.into_inner());
+        self.guard("ffi", (), || {
+            py.allow_threads(move || {
+                if inner.closed.swap(true, Ordering::SeqCst) {
+                    return;
                 }
-            }
-            inner.clear_rdma_transport();
-            *inner.slot_region.write().unwrap() = None;
-            *inner.rt_handle.lock().unwrap() = None;
-            let rt = runtime.lock().unwrap().take();
-            if let Some(rt) = rt {
-                rt.shutdown_timeout(Duration::from_secs(2));
-            }
+                inner.draining.store(true, Ordering::SeqCst);
+                inner.exec.set_bit(read_exec::EXEC_CLOSED);
+                inner.clear_prefetch_cache();
+                fail_queued_reads(&inner, FAIL_CANCELLED);
+                fail_queued_puts(&inner, FAIL_CANCELLED);
+                if inner.feat.read_v2 {
+                    // Stop issuing new rows; let in-flight objects finish (AV-06).
+                    inner.exec.end_all(&inner, read_exec::End::Closed, false);
+                }
+                let handle = inner
+                    .rt_handle
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if let Some(handle) = handle {
+                    handle.block_on(async {
+                        loop {
+                            let qa = inner
+                                .queue
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .active_jobs;
+                            let ea = inner.exec.active();
+                            if qa == 0 && ea == 0 {
+                                break;
+                            }
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(20),
+                                inner.notify_job_done.notified(),
+                            )
+                            .await;
+                        }
+                    });
+                    // Best-effort bounded flush of pending publishes/releases;
+                    // anything not flushed stays in the bounded pending queues.
+                    let _ = handle.block_on(async {
+                        tokio::time::timeout(
+                            Duration::from_secs(1),
+                            flush_pending_publishes(&inner),
+                        )
+                        .await
+                    });
+                    let pending = {
+                        let c = inner.control.lock().unwrap_or_else(|e| e.into_inner());
+                        (c.pending_publishes.len(), c.pending_releases.len())
+                    };
+                    if pending.0 > 0 || pending.1 > 0 {
+                        eprintln!(
+                            "kvs3-engine: close with {} pending publish(es), {} pending release(s)",
+                            pending.0, pending.1
+                        );
+                    }
+                }
+                let has_rdma_pending = !inner
+                    .rdma_releases
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .is_empty();
+                if has_rdma_pending {
+                    // AV-06/ADR-16: wait for uncertain RDMA isolation before
+                    // releasing the shared slot region.
+                    inner.await_rdma_releases();
+                }
+                inner.loop_stop.store(true, Ordering::SeqCst);
+                inner.prefault_stop.store(true, Ordering::SeqCst);
+                if let Some(h) = inner
+                    .prefault_handle
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                {
+                    let _ = h.join();
+                }
+                inner.exec.endpoints.shutdown();
+                inner.clear_rdma_transport();
+                *inner.slot_region.write().unwrap_or_else(|e| e.into_inner()) = None;
+                *inner.rt_handle.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                inner.refresh_hot();
+                let rt = runtime.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some(rt) = rt {
+                    rt.shutdown_timeout(Duration::from_secs(2));
+                }
+            })
         });
+        drop(lifecycle);
     }
+}
+
+/// Validate an engine config JSON without starting an engine (§3.3).
+#[pyfunction]
+fn validate_config(json: &str) -> PyResult<()> {
+    EngineConfig::parse(json, 0)
+        .map(|_| ())
+        .map_err(pyo3::exceptions::PyValueError::new_err)
+}
+
+/// Metric description table for EN-14 (name, kind). Minimal list of counters
+/// added by P1; the Python side may append/merge.
+#[pyfunction]
+fn engine_metric_descs() -> Vec<(String, String)> {
+    vec![
+        ("slot_conflict".into(), "counter".into()),
+        ("retry_denied".into(), "counter".into()),
+        ("would_eject".into(), "counter".into()),
+        ("probe_total".into(), "counter".into()),
+        ("congested_total".into(), "counter".into()),
+        ("poisoned_total".into(), "counter".into()),
+        ("panics_total".into(), "counter".into()),
+        ("prefault_blocks_done".into(), "counter".into()),
+        ("prefault_blocks".into(), "counter".into()),
+    ]
 }
 
 #[pyfunction]
@@ -4833,6 +6232,8 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Completion>()?;
     m.add_function(wrap_pyfunction!(__build_id__, m)?)?;
     m.add_function(wrap_pyfunction!(__version__, m)?)?;
+    m.add_function(wrap_pyfunction!(validate_config, m)?)?;
+    m.add_function(wrap_pyfunction!(engine_metric_descs, m)?)?;
     Ok(())
 }
 

@@ -1,0 +1,97 @@
+# Public performance claims registry (EN-10 / GP-11).
+# status = target: recorded target from the design; docs must label it "目标".
+# status = proven: evidence file must exist with valid=true, matching build_id,
+#   metric satisfying op/value and measured_at within max_age_days.
+# Evidence files are not produced yet; all entries start as target until a real
+# nightly run writes proof/results/<gate>/<scenario>.json.
+
+[[claim]]
+id = "get-single-job"
+metric = "throughput_bytes_per_s"
+op = ">="
+value = 10.35
+unit = "GB/s"
+gate = "GN-03"
+status = "target"
+evidence = ""
+build_id = ""
+measured_at = ""
+max_age_days = 90
+
+[[claim]]
+id = "claim-p99"
+metric = "claim_p99_ms"
+op = "<="
+value = 2.0
+unit = "ms"
+gate = "GN-04"
+status = "target"
+evidence = ""
+build_id = ""
+measured_at = ""
+max_age_days = 90
+
+[[claim]]
+id = "snapshot-success"
+metric = "snapshot_success_ratio"
+op = ">="
+value = 99.9
+unit = "%"
+gate = "GN-04"
+status = "target"
+evidence = ""
+build_id = ""
+measured_at = ""
+max_age_days = 90
+
+[[claim]]
+id = "ttft-ratio-8k"
+metric = "ttft_load_over_recompute_8k"
+op = "<="
+value = 0.85
+unit = "ratio"
+gate = "GW-01"
+status = "target"
+evidence = ""
+build_id = ""
+measured_at = ""
+max_age_days = 180
+
+[[claim]]
+id = "ttft-ratio-32k"
+metric = "ttft_load_over_recompute_32k"
+op = "<="
+value = 0.60
+unit = "ratio"
+gate = "GW-01"
+status = "target"
+evidence = ""
+build_id = ""
+measured_at = ""
+max_age_days = 180
+
+[[claim]]
+id = "ttft-ratio-128k"
+metric = "ttft_load_over_recompute_128k"
+op = "<="
+value = 0.35
+unit = "ratio"
+gate = "GW-01"
+status = "target"
+evidence = ""
+build_id = ""
+measured_at = ""
+max_age_days = 180
+
+[[claim]]
+id = "h2d-large-block"
+metric = "h2d_bytes_per_s_per_gpu"
+op = ">="
+value = 15.0
+unit = "GB/s"
+gate = "GN-03"
+status = "target"
+evidence = ""
+build_id = ""
+measured_at = ""
+max_age_days = 90

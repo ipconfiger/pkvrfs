@@ -233,6 +233,84 @@ pub async fn read_mock_write_bytes_timeout(
     Ok(arr.iter().filter_map(|x| x.as_u64()).collect())
 }
 
+/// Verdict for a metered source (AV-05).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict<T> {
+    Ok(T),
+    Degraded { value: T, failed: usize },
+    Failed { reason: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MeterState {
+    Ok,
+    Degraded,
+    Failed,
+}
+
+/// Judge a source aggregate: zero sources = Failed; failed <= total/10 is
+/// Degraded (tolerated while other disks still report); a larger failure
+/// lasting >= 30 s is Failed.
+pub fn judge(total: usize, failed: usize, stale_ms: u64) -> MeterState {
+    if total == 0 {
+        MeterState::Failed
+    } else if failed == 0 {
+        MeterState::Ok
+    } else if failed <= total / 10 {
+        MeterState::Degraded
+    } else if stale_ms >= 30_000 {
+        MeterState::Failed
+    } else {
+        MeterState::Degraded
+    }
+}
+
+/// Parse `/sys/dev/block/{major}:{minor}/stat` field 7 (write sectors, 512 B).
+pub fn parse_sysfs_write_sectors(text: &str) -> Option<u64> {
+    let fields: Vec<&str> = text.split_whitespace().collect();
+    // Linux block stat has 11 fields; field 7 is writes_completed (index 6)
+    // and field 7 in 1-based documentation of read/write sectors is index 6
+    // (sectors written) in block/stat: fields are reads, read_sectors,
+    // read_ticks, writes, write_sectors, ... (index 6 = write_sectors).
+    if fields.len() < 7 {
+        return None;
+    }
+    fields.get(6)?.parse::<u64>().ok()
+}
+
+fn block_stat_path(dev: &str) -> Option<(u32, u32)> {
+    use std::os::unix::fs::MetadataExt;
+    let name = dev.strip_prefix("/dev/").unwrap_or(dev);
+    let st = std::fs::metadata(format!("/dev/{name}"))
+        .or_else(|_| std::fs::metadata(dev))
+        .ok()?;
+    let rdev = st.rdev();
+    let major = ((rdev >> 8) & 0xfff) as u32 | ((rdev >> 32) & !0xfff) as u32;
+    let minor = (rdev & 0xff) as u32 | ((rdev >> 12) & !0xff) as u32;
+    Some((major, minor))
+}
+
+pub fn read_sysfs_write_bytes(dev: &str) -> Result<u64, String> {
+    let (major, minor) =
+        block_stat_path(dev).ok_or_else(|| format!("no block device for {dev}"))?;
+    let path = format!("/sys/dev/block/{major}:{minor}/stat");
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
+    let sectors = parse_sysfs_write_sectors(&text).ok_or_else(|| format!("short stat {path}"))?;
+    Ok(sectors.saturating_mul(512))
+}
+
+fn device_for_volume(vol: &str) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let st = std::fs::metadata(vol).ok()?;
+    let rdev = st.dev();
+    let major = ((rdev >> 8) & 0xfff) as u32 | ((rdev >> 32) & !0xfff) as u32;
+    let minor = (rdev & 0xff) as u32 | ((rdev >> 12) & !0xff) as u32;
+    if major == 0 && minor == 0 {
+        return None;
+    }
+    Some(format!("{major}:{minor}"))
+}
+
 pub async fn read_mock_usage(endpoint: &str) -> Result<f64, String> {
     read_mock_usage_timeout(endpoint, 10_000).await
 }
@@ -250,35 +328,68 @@ pub async fn read_write_meter(cfg: &crate::config::Config) -> Result<u64, String
         let vals = read_mock_write_bytes(&cfg.s3_endpoint).await?;
         Ok(smart_log_bytes(&vals))
     } else {
-        let devices: Vec<String> = cfg.volumes.clone();
-        let vals = tokio::task::spawn_blocking(move || read_nvme_smart_logs(&devices))
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(smart_log_bytes(&vals))
+        let mut devices = cfg.parsed_features.smart_devices.clone();
+        if devices.is_empty() {
+            for v in cfg.usage_volumes() {
+                if let Some(d) = device_for_volume(&v) {
+                    devices.push(d);
+                }
+            }
+        }
+        if devices.is_empty() {
+            return Err("no smart_devices and no derivable volume device".into());
+        }
+        let res = tokio::task::spawn_blocking(move || {
+            let mut total = 0u64;
+            let mut errors = 0usize;
+            for d in &devices {
+                match read_sysfs_write_bytes(d) {
+                    Ok(v) => total = total.saturating_add(v),
+                    Err(_) => errors += 1,
+                }
+            }
+            if errors > devices.len() / 10 {
+                Err(format!(
+                    "write meter failed on {errors}/{} devices",
+                    devices.len()
+                ))
+            } else {
+                Ok(total)
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        res
     }
 }
 
 /// Read usage ratio from statvfs mounts or mocks3.
 pub async fn read_usage(cfg: &crate::config::Config) -> Result<f64, String> {
-    if cfg.usage_source == "mock" {
+    if cfg.usage_source == "mock" || cfg.parsed_features.usage_source == "mock" {
         return read_mock_usage_timeout(&cfg.s3_endpoint, cfg.s3_timeout_ms).await;
     }
-    if cfg.volumes.is_empty() {
+    let vols = cfg.usage_volumes();
+    if vols.is_empty() {
         return Ok(0.0);
     }
     let mut total = 0.0f64;
     let mut used = 0.0f64;
-    for vol in &cfg.volumes {
+    let mut failed = 0usize;
+    for vol in &vols {
         if let Some((u, f)) = statvfs_ratio(vol) {
             used += u;
             total += f;
+        } else {
+            failed += 1;
         }
     }
-    if total <= 0.0 {
-        Ok(0.0)
-    } else {
-        Ok((used / total).clamp(0.0, 1.0))
+    if total <= 0.0 || failed > vols.len() / 10 {
+        return Err(format!(
+            "usage read failed on {failed}/{} volumes",
+            vols.len()
+        ));
     }
+    Ok((used / total).clamp(0.0, 1.0))
 }
 
 pub fn statvfs_total(cfg: &crate::config::Config) -> Option<u64> {
@@ -293,6 +404,81 @@ pub fn statvfs_total(cfg: &crate::config::Config) -> Option<u64> {
     } else {
         None
     }
+}
+
+/// Device identity for a mount point (st_dev).
+pub fn volume_dev(path: &str) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).ok().map(|m| m.dev())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Tracks each volume's device at startup so an unmounted mount point (which
+/// silently returns its parent filesystem) is detected as a failed source.
+///
+/// AV05-U4 semantics: a device that changes mid-run, or a startup device
+/// equal to `/` when other volumes differ, is treated as failed.
+#[derive(Debug, Clone, Default)]
+pub struct UsageTracker {
+    pub devs: std::collections::HashMap<String, u64>,
+    root_dev: Option<u64>,
+    mixed_with_root: bool,
+}
+
+impl UsageTracker {
+    pub fn new(volumes: &[String]) -> Self {
+        let root_dev = volume_dev("/");
+        let mut devs = std::collections::HashMap::new();
+        for v in volumes {
+            if let Some(d) = volume_dev(v) {
+                devs.insert(v.clone(), d);
+            }
+        }
+        let any_diff = root_dev
+            .map(|r| devs.values().any(|&d| d != r))
+            .unwrap_or(false);
+        Self {
+            devs,
+            root_dev,
+            mixed_with_root: any_diff,
+        }
+    }
+
+    pub fn check(&self, vol: &str) -> bool {
+        let Some(&d) = self.devs.get(vol) else {
+            return false;
+        };
+        if volume_dev(vol) != Some(d) {
+            return false;
+        }
+        if self.mixed_with_root && Some(d) == self.root_dev {
+            return false;
+        }
+        true
+    }
+}
+
+/// Accounted usage ratio for an off-host standby (AV-05 §5):
+/// calibrated usage plus accounted-byte delta times EC factor.
+pub fn accounted_ratio(
+    calibrated_used: f64,
+    calibrated_accounted: u64,
+    current_accounted: u64,
+    ec: f64,
+    total: f64,
+) -> f64 {
+    if total <= 0.0 {
+        return 1.0;
+    }
+    let delta = current_accounted as f64 - calibrated_accounted as f64;
+    ((calibrated_used + delta * ec.max(1.0)) / total).clamp(0.0, 1.0)
 }
 
 pub fn statvfs_ratio(path: &str) -> Option<(f64, f64)> {

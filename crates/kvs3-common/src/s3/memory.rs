@@ -94,6 +94,51 @@ impl MemoryStore {
         obj
     }
 
+    /// Atomic conditional put used by `put_if_match` / `put_if_absent`.
+    pub fn put_sync_if(
+        &self,
+        bucket: &str,
+        key: &str,
+        body: Vec<u8>,
+        meta: BTreeMap<String, String>,
+        if_match: Option<&str>,
+        if_absent: bool,
+    ) -> Result<super::CondPut, StoreError> {
+        let mut st = self.inner.lock().unwrap();
+        let map_key = (bucket.to_string(), key.to_string());
+        let current = st.objects.get(&map_key).cloned();
+        if if_absent && current.is_some() {
+            return Ok(super::CondPut::Conflict);
+        }
+        if let Some(expected) = if_match {
+            match &current {
+                None => return Ok(super::CondPut::Missing),
+                Some(o) if format!("\"{}\"", o.etag) != expected => {
+                    return Ok(super::CondPut::Conflict)
+                }
+                Some(_) => {}
+            }
+        }
+        st.seq += 1;
+        let seq = st.seq;
+        let etag = md5_hex(&body);
+        let obj = StoredObject {
+            body,
+            meta,
+            etag: etag.clone(),
+            seq,
+        };
+        st.writes.push(WriteRecord {
+            bucket: bucket.to_string(),
+            key: key.to_string(),
+            prev: current,
+        });
+        st.objects.insert(map_key, obj);
+        Ok(super::CondPut::Written {
+            etag: format!("\"{}\"", etag),
+        })
+    }
+
     pub fn get_sync(&self, bucket: &str, key: &str) -> Option<StoredObject> {
         self.inner
             .lock()
@@ -305,6 +350,35 @@ impl ObjectStore for MemoryStore {
             }
         }
         self.put(bucket, key, body, meta).await
+    }
+
+    async fn put_if_match(
+        &self,
+        bucket: &str,
+        key: &str,
+        body: &[u8],
+        meta: &BTreeMap<String, String>,
+        etag: &str,
+        opts: &CallOpts,
+    ) -> Result<super::CondPut, StoreError> {
+        if body.len() > opts.max_body {
+            return Err(StoreError::TooLarge(body.len()));
+        }
+        self.put_sync_if(bucket, key, body.to_vec(), meta.clone(), Some(etag), false)
+    }
+
+    async fn put_if_absent(
+        &self,
+        bucket: &str,
+        key: &str,
+        body: &[u8],
+        meta: &BTreeMap<String, String>,
+        opts: &CallOpts,
+    ) -> Result<super::CondPut, StoreError> {
+        if body.len() > opts.max_body {
+            return Err(StoreError::TooLarge(body.len()));
+        }
+        self.put_sync_if(bucket, key, body.to_vec(), meta.clone(), None, true)
     }
 
     async fn head(&self, bucket: &str, key: &str) -> Result<GetObject, StoreError> {

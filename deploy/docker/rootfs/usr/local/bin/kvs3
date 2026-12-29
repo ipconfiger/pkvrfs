@@ -21,9 +21,13 @@ Commands:
   plan|generate|check ...             shorthand for configure <subcommand>
   check [configure-check args...]     wait for /health, then run configure check with image defaults
   serve [vllm serve args...]          start vLLM with --kv-transfer-config and prefix caching
+  probe live|ready|tier               liveness/readiness/tier probe (0 yes, 10 no, other unknown)
+  drain                               mark instance draining before stop
   lint|fingerprint|warmup ...         run kvs3 tools
   hold                                PID1 idle loop for docker exec workflows
-  kvcat|mocks3 ...                    run bundled binaries
+  doctor [args...]                    run read-only deployment self-check
+  kvcat ...                           run bundled kvcat binary
+  mocks3 ...                          test image only (production image reports unavailable)
   version                             show versions and provenance path
 """
 
@@ -85,8 +89,10 @@ def _cmd_check(rest):
         ("--model-dir", os.environ.get("KVS3_MODEL_DIR", "/models")),
         ("--revision", os.environ.get("KVS3_REVISION", "local")),
         ("--quant", os.environ.get("KVS3_QUANT", "bf16")),
-        ("--runtime-log", os.environ.get("KVS3_VLLM_LOG", "/var/log/kvs3/vllm.log")),
     ]
+    log_path = os.environ.get("KVS3_VLLM_LOG", "/var/log/kvs3/vllm.log")
+    if os.path.isfile(log_path) and os.path.getsize(log_path) > 0:
+        defaults.append(("--runtime-log", log_path))
     for flag, value in defaults:
         if value and not _has_flag(args, flag):
             args.extend([flag, value])
@@ -136,6 +142,79 @@ def _cmd_hold():
             break
     return 0
 
+
+STATE_FILE = os.environ.get("KVS3_SERVE_STATE_FILE", "/run/kvs3-serve/state.json")
+
+
+def _read_state():
+    import json
+    try:
+        with open(STATE_FILE, encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return None
+
+
+def _health(port):
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=3) as resp:
+            return 200 <= getattr(resp, "status", 200) < 300
+    except Exception:
+        return None
+
+
+def _cmd_probe(rest):
+    if rest and rest[0] in ("-h", "--help"):
+        print("usage: kvs3 probe live|ready|tier")
+        return 0
+    which = rest[0] if rest else "live"
+    st = _read_state()
+    if st is None:
+        return 3
+    port = int(st.get("port") or os.environ.get("VLLM_PORT") or 8000)
+    pid = int(st.get("pid") or 0)
+    alive = bool(pid)
+    if alive:
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            alive = False
+    if which == "tier":
+        tier = st.get("tier_ready")
+        if tier is None:
+            return 3
+        return 0 if tier else 10
+    health = _health(port)
+    if which == "ready":
+        if st.get("draining"):
+            return 10
+        if health is True and alive:
+            return 0
+        return 10 if alive else 3
+    if not alive:
+        return 10
+    if health in (True, False):
+        return 0
+    return 3
+
+
+def _cmd_drain(rest):
+    state = _read_state()
+    if state is None:
+        return 0
+    state["draining"] = True
+    import json
+    try:
+        tmp = STATE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(state, fh)
+        os.replace(tmp, STATE_FILE)
+    except OSError as exc:
+        print(f"kvs3 drain: cannot update state: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def main(argv):
     if not argv or argv[0] in ("-h", "--help", "help"):
         print(USAGE)
@@ -152,6 +231,20 @@ def main(argv):
         return _cmd_check(rest)
     if cmd in ("lint", "fingerprint", "warmup", "smoke-keyname"):
         _module("kvs3.tools." + cmd.replace("-", "_"), rest)
+    if cmd == "probe":
+        return _cmd_probe(rest)
+    if cmd == "drain":
+        return _cmd_drain(rest)
+    if cmd == "doctor":
+        try:
+            import kvs3.tools.doctor as _doctor  # noqa: F401
+        except Exception:
+            script = "/opt/kvs3/scripts/kvs3_doctor.py"
+            if os.path.isfile(script):
+                os.execvpe(sys.executable, [sys.executable, script, *rest], os.environ.copy())
+            print("kvs3 doctor: not available in this image", file=sys.stderr)
+            return 2
+        _module("kvs3.tools.doctor", rest)
     if cmd == "serve":
         os.execv("/opt/kvs3/bin/kvs3-serve", ["/opt/kvs3/bin/kvs3-serve", *rest])
     if cmd in ("hold", "idle"):
@@ -159,6 +252,9 @@ def main(argv):
     if cmd == "kvcat":
         os.execv("/opt/kvs3/bin/kvcat", ["kvcat", *rest])
     if cmd == "mocks3":
+        if not os.path.isfile("/opt/kvs3/bin/mocks3"):
+            print("kvs3: mocks3 is only available in the kvs3 -test image", file=sys.stderr)
+            return 2
         os.execv("/opt/kvs3/bin/mocks3", ["mocks3", *rest])
     if cmd == "version":
         print(f"kvs3 {_version('kvs3')}; vllm {_version('vllm')}; "

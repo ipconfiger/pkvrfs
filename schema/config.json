@@ -1,0 +1,863 @@
+{
+  "version": 1,
+  "keys": [
+    {
+      "path": "type",
+      "type": "enum",
+      "default": "RustFSKVTier",
+      "values": [
+        "RustFSKVTier"
+      ],
+      "consumer": "none",
+      "since": "HEAD",
+      "doc": "Connector type selector"
+    },
+    {
+      "path": "module_path",
+      "type": "enum",
+      "default": "kvs3.vllm_tier",
+      "values": [
+        "kvs3.vllm_tier"
+      ],
+      "consumer": "none",
+      "since": "HEAD",
+      "doc": "Python tier module path"
+    },
+    {
+      "path": "locality",
+      "type": "enum",
+      "default": "REMOTE",
+      "values": [
+        "LOCAL",
+        "REMOTE"
+      ],
+      "consumer": "none",
+      "since": "HEAD",
+      "doc": "vLLM locality tag"
+    },
+    {
+      "path": "access_mode",
+      "type": "enum",
+      "default": "readwrite",
+      "values": [
+        "read",
+        "write",
+        "readwrite"
+      ],
+      "consumer": "none",
+      "since": "HEAD",
+      "doc": "Connector access mode"
+    },
+    {
+      "path": "enable_kv_events",
+      "type": "bool",
+      "default": false,
+      "consumer": "none",
+      "since": "HEAD",
+      "doc": "Emit vLLM KV events"
+    },
+    {
+      "path": "trust_client_hints",
+      "type": "enum",
+      "default": "signed",
+      "values": [
+        "signed",
+        "all",
+        "none"
+      ],
+      "consumer": "tier",
+      "since": "HEAD",
+      "doc": "Client hint trust mode"
+    },
+    {
+      "path": "gateway_hmac_key_file",
+      "type": "str",
+      "nullable": true,
+      "default": null,
+      "min_len": 1,
+      "consumer": "tier",
+      "since": "HEAD",
+      "doc": "Gateway HMAC key file (up to two lines)"
+    },
+    {
+      "path": "allow_hybrid",
+      "type": "bool",
+      "default": false,
+      "consumer": "tier",
+      "since": "HEAD",
+      "doc": "Allow hybrid/multi-group layouts"
+    },
+    {
+      "path": "endpoints",
+      "type": "str_list",
+      "required": true,
+      "min_items": 1,
+      "item_pattern": "^http://[^/\\s]+$",
+      "consumer": "engine",
+      "since": "HEAD",
+      "doc": "S3/RustFS data endpoints (http only)"
+    },
+    {
+      "path": "bucket",
+      "type": "str",
+      "required": true,
+      "pattern": "^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$",
+      "consumer": "engine",
+      "since": "HEAD",
+      "doc": "Main S3 bucket"
+    },
+    {
+      "path": "region",
+      "type": "str",
+      "default": "us-east-1",
+      "min_len": 1,
+      "consumer": "engine",
+      "since": "HEAD",
+      "doc": "S3 region"
+    },
+    {
+      "path": "credentials_file",
+      "type": "str",
+      "nullable": true,
+      "default": null,
+      "min_len": 1,
+      "consumer": "engine",
+      "since": "HEAD",
+      "doc": "S3 credentials JSON file"
+    },
+    {
+      "path": "catalog_url",
+      "type": "str",
+      "required": true,
+      "pattern": "^https?://[^/\\s]+:\\d+$",
+      "consumer": "engine",
+      "since": "HEAD",
+      "doc": "Primary kvcat control URL"
+    },
+    {
+      "path": "startup_probe",
+      "type": "enum",
+      "default": "warn",
+      "values": [
+        "warn",
+        "fail"
+      ],
+      "consumer": "engine",
+      "since": "HEAD",
+      "doc": "Startup probe failure mode"
+    },
+    {
+      "path": "catalog_token_file",
+      "type": "str",
+      "nullable": true,
+      "default": null,
+      "min_len": 1,
+      "consumer": "engine",
+      "since": "HEAD",
+      "doc": "kvcat auth token file (shared or per-instance lines)"
+    },
+    {
+      "path": "catalog_meta_bucket",
+      "type": "str",
+      "default": "kvcat-meta",
+      "pattern": "^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$",
+      "consumer": "engine",
+      "since": "HEAD",
+      "doc": "kvcat metadata bucket"
+    },
+    {
+      "path": "instance_id",
+      "type": "str",
+      "default": "",
+      "consumer": "both",
+      "since": "HEAD",
+      "doc": "Stable instance identity; empty derives from host/dp"
+    },
+    {
+      "path": "mac_key_file",
+      "type": "str",
+      "nullable": true,
+      "default": null,
+      "min_len": 1,
+      "consumer": "both",
+      "since": "HEAD",
+      "doc": "MAC key file"
+    },
+    {
+      "path": "backpressure",
+      "type": "object",
+      "required": true,
+      "consumer": "none",
+      "since": "HEAD",
+      "doc": "vLLM backpressure detector config"
+    },
+    {
+      "path": "backpressure.backpressure_cls",
+      "type": "enum",
+      "required": true,
+      "values": [
+        "EMABackpressureDetector"
+      ],
+      "consumer": "none",
+      "since": "HEAD",
+      "doc": "Backpressure detector class"
+    },
+    {
+      "path": "backpressure.policy_cls",
+      "type": "enum",
+      "required": true,
+      "values": [
+        "ThrottledDropPolicy"
+      ],
+      "consumer": "none",
+      "since": "HEAD",
+      "doc": "Backpressure policy class"
+    },
+    {
+      "path": "backpressure.high_water_s",
+      "type": "float",
+      "required": true,
+      "min": 0,
+      "consumer": "none",
+      "since": "HEAD",
+      "doc": "High water mark seconds"
+    },
+    {
+      "path": "backpressure.low_water_s",
+      "type": "float",
+      "required": true,
+      "min": 0,
+      "consumer": "none",
+      "since": "HEAD",
+      "doc": "Low water mark seconds"
+    },
+    {
+      "path": "backpressure.failure_threshold",
+      "type": "int",
+      "nullable": true,
+      "default": null,
+      "min": 1,
+      "consumer": "none",
+      "since": "HEAD",
+      "doc": "Backpressure failure threshold"
+    },
+    {
+      "path": "namespace",
+      "type": "object",
+      "required": true,
+      "consumer": "both",
+      "since": "HEAD",
+      "doc": "Namespace identity fields"
+    },
+    {
+      "path": "namespace.model_fp",
+      "type": "str",
+      "required": true,
+      "pattern": "^[0-9a-fA-F]{16}$",
+      "deny": [
+        "0123456789abcdef"
+      ],
+      "consumer": "both",
+      "since": "HEAD",
+      "doc": "Model weights fingerprint (16 hex)"
+    },
+    {
+      "path": "namespace.hash_algo",
+      "type": "enum",
+      "required": true,
+      "values": [
+        "sha256_cbor"
+      ],
+      "consumer": "both",
+      "since": "HEAD",
+      "doc": "KV hash algorithm"
+    },
+    {
+      "path": "namespace.weights_epoch",
+      "type": "enum",
+      "default": "static",
+      "values": [
+        "static",
+        "fenced"
+      ],
+      "consumer": "both",
+      "since": "HEAD",
+      "doc": "Weights epoch mode"
+    },
+    {
+      "path": "namespace.tenant_partition",
+      "type": "str",
+      "nullable": true,
+      "default": null,
+      "consumer": "both",
+      "since": "HEAD",
+      "doc": "Tenant partition"
+    },
+    {
+      "path": "namespace.weights_version_file",
+      "type": "str",
+      "nullable": true,
+      "default": null,
+      "min_len": 1,
+      "consumer": "both",
+      "since": "HEAD",
+      "doc": "Weights version confirmation file"
+    },
+    {
+      "path": "io",
+      "type": "object",
+      "default": {},
+      "consumer": "engine",
+      "since": "HEAD",
+      "doc": "Engine I/O configuration"
+    },
+    {
+      "path": "io.threads",
+      "type": "int",
+      "default": 10,
+      "min": 1,
+      "max": 64,
+      "consumer": "engine",
+      "since": "HEAD",
+      "doc": "Worker threads"
+    },
+    {
+      "path": "io.cpu_list",
+      "type": "str",
+      "nullable": true,
+      "default": null,
+      "consumer": "engine",
+      "since": "HEAD",
+      "doc": "Linux CPU list"
+    },
+    {
+      "path": "io.connections",
+      "type": "int",
+      "default": 48,
+      "min": 1,
+      "max": 4096,
+      "consumer": "engine",
+      "since": "HEAD",
+      "doc": "HTTP connection pool size"
+    },
+    {
+      "path": "io.max_inflight_reads",
+      "type": "int",
+      "default": 32,
+      "min": 1,
+      "max": 256,
+      "consumer": "engine",
+      "since": "HEAD",
+      "doc": "Max in-flight GET objects"
+    },
+    {
+      "path": "io.max_inflight_puts",
+      "type": "int",
+      "default": 3,
+      "min": 1,
+      "consumer": "engine",
+      "since": "HEAD",
+      "doc": "Max in-flight PUT operations"
+    },
+    {
+      "path": "io.get_timeout_ms",
+      "type": "int",
+      "default": 5000,
+      "min": 100,
+      "max": 60000,
+      "consumer": "engine",
+      "since": "HEAD",
+      "doc": "GET timeout ms"
+    },
+    {
+      "path": "io.put_timeout_ms",
+      "type": "int",
+      "default": 20000,
+      "min": 100,
+      "max": 120000,
+      "consumer": "engine",
+      "since": "HEAD",
+      "doc": "PUT timeout ms"
+    },
+    {
+      "path": "io.link_bytes_per_s",
+      "type": "int",
+      "default": 11500000000,
+      "min": 1,
+      "consumer": "engine",
+      "since": "HEAD",
+      "doc": "NIC link bandwidth B/s"
+    },
+    {
+      "path": "io.fleet_size",
+      "type": "int",
+      "default": 1,
+      "min": 1,
+      "consumer": "engine",
+      "since": "HEAD",
+      "doc": "Fleet size"
+    },
+    {
+      "path": "io.segment_max_chunks",
+      "type": "int",
+      "default": 0,
+      "min": 0,
+      "consumer": "engine",
+      "since": "HEAD",
+      "doc": "Max rows packed per segment object"
+    },
+    {
+      "path": "io.segment_max_bytes",
+      "type": "int",
+      "default": 268435456,
+      "min": 0,
+      "zero_is_default": true,
+      "consumer": "engine",
+      "since": "HEAD",
+      "doc": "Max segment object bytes"
+    },
+    {
+      "path": "io.segment_gap_max_rows",
+      "type": "int",
+      "default": 4,
+      "min": 0,
+      "consumer": "engine",
+      "since": "HEAD",
+      "doc": "Max skipped rows bridged in ranged GET"
+    },
+    {
+      "path": "breaker",
+      "type": "object",
+      "default": {},
+      "consumer": "engine",
+      "since": "HEAD",
+      "doc": "Circuit breaker config"
+    },
+    {
+      "path": "breaker.error_rate",
+      "type": "float",
+      "default": 0.05,
+      "min": 0,
+      "max": 1,
+      "consumer": "engine",
+      "since": "HEAD",
+      "doc": "Breaker error rate"
+    },
+    {
+      "path": "breaker.p99_s",
+      "type": "float",
+      "default": 2,
+      "min": 0,
+      "consumer": "engine",
+      "since": "HEAD",
+      "doc": "Breaker p99 latency threshold"
+    },
+    {
+      "path": "breaker.open_s",
+      "type": "float",
+      "default": 30,
+      "min": 0,
+      "consumer": "engine",
+      "since": "HEAD",
+      "doc": "Breaker open duration"
+    },
+    {
+      "path": "read_policy",
+      "type": "object",
+      "default": {},
+      "consumer": "both",
+      "since": "HEAD",
+      "doc": "Read admission/deadline policy"
+    },
+    {
+      "path": "read_policy.mode",
+      "type": "enum",
+      "default": "ttft",
+      "values": [
+        "ttft",
+        "throughput"
+      ],
+      "consumer": "tier",
+      "since": "HEAD",
+      "doc": "Admission mode"
+    },
+    {
+      "path": "read_policy.gamma",
+      "type": "float",
+      "default": 0.85,
+      "min": 0.8,
+      "consumer": "tier",
+      "since": "HEAD",
+      "doc": "Admission gamma"
+    },
+    {
+      "path": "read_policy.min_load_tokens",
+      "type": "int",
+      "default": 2048,
+      "min": 0,
+      "consumer": "both",
+      "since": "HEAD",
+      "doc": "Minimum load tokens"
+    },
+    {
+      "path": "read_policy.deadline_beta",
+      "type": "float",
+      "default": 1,
+      "min": 0,
+      "consumer": "both",
+      "since": "HEAD",
+      "doc": "Deadline scale factor"
+    },
+    {
+      "path": "read_policy.deadline_floor_ms",
+      "type": "int",
+      "default": 300,
+      "min": 0,
+      "consumer": "both",
+      "since": "HEAD",
+      "doc": "Deadline floor ms"
+    },
+    {
+      "path": "read_policy.deadline_cap_ms",
+      "type": "int",
+      "default": 20000,
+      "min": 1,
+      "max": 50000,
+      "consumer": "both",
+      "since": "HEAD",
+      "doc": "Deadline cap ms"
+    },
+    {
+      "path": "read_policy.ttft_budget_s",
+      "type": "float",
+      "default": 10,
+      "min": 0,
+      "consumer": "tier",
+      "since": "HEAD",
+      "doc": "Throughput-mode TTFT budget"
+    },
+    {
+      "path": "read_policy.t_fixed_s",
+      "type": "float",
+      "default": 0.05,
+      "min": 0,
+      "consumer": "tier",
+      "since": "HEAD",
+      "doc": "Fixed load overhead seconds"
+    },
+    {
+      "path": "read_policy.h2d_bytes_per_s_per_gpu",
+      "type": "int",
+      "default": 25000000000,
+      "min": 1,
+      "consumer": "both",
+      "since": "HEAD",
+      "doc": "Host-to-device bandwidth per GPU"
+    },
+    {
+      "path": "read_policy.prefetch_window",
+      "type": "int",
+      "default": 0,
+      "min": 0,
+      "consumer": "tier",
+      "since": "HEAD",
+      "deprecated": "R5.2",
+      "doc": "Removed scratch prefetch window; must be 0"
+    },
+    {
+      "path": "read_policy.prefill_cost",
+      "type": "object",
+      "required": true,
+      "default": {
+        "a_s_per_tok": 0,
+        "b_s_per_tok2": 0
+      },
+      "consumer": "both",
+      "since": "HEAD",
+      "doc": "Prefill cost coefficients"
+    },
+    {
+      "path": "read_policy.prefill_cost.a_s_per_tok",
+      "type": "float",
+      "default": 0,
+      "min": 0,
+      "consumer": "both",
+      "since": "HEAD",
+      "doc": "Pre-prefill linear cost s/token"
+    },
+    {
+      "path": "read_policy.prefill_cost.b_s_per_tok2",
+      "type": "float",
+      "default": 0,
+      "min": 0,
+      "consumer": "both",
+      "since": "HEAD",
+      "doc": "Pre-prefill quadratic cost s/token^2"
+    },
+    {
+      "path": "write_policy",
+      "type": "object",
+      "default": {},
+      "consumer": "both",
+      "since": "HEAD",
+      "doc": "Write admission policy"
+    },
+    {
+      "path": "write_policy.admission",
+      "type": "enum",
+      "default": "second_hit",
+      "values": [
+        "second_hit",
+        "always"
+      ],
+      "consumer": "both",
+      "since": "HEAD",
+      "doc": "Auto class store admission"
+    },
+    {
+      "path": "write_policy.min_store_prompt_tokens",
+      "type": "int",
+      "default": 2048,
+      "min": 0,
+      "consumer": "both",
+      "since": "HEAD",
+      "doc": "Minimum prompt tokens to store"
+    },
+    {
+      "path": "write_policy.frontier_window_tokens",
+      "type": "int",
+      "default": 32768,
+      "min": 0,
+      "consumer": "both",
+      "since": "HEAD",
+      "doc": "Frontier window tokens"
+    },
+    {
+      "path": "write_policy.session_decode_blocks",
+      "type": "bool",
+      "default": false,
+      "consumer": "both",
+      "since": "HEAD",
+      "doc": "Store session decode blocks"
+    },
+    {
+      "path": "write_policy.prefix_closed",
+      "type": "bool",
+      "default": true,
+      "consumer": "none",
+      "since": "HEAD",
+      "deprecated": "R5.3",
+      "doc": "No effect; retained for compatibility"
+    },
+    {
+      "path": "write_policy.static_rate_bytes_s",
+      "type": "int",
+      "default": 125000000,
+      "min": 1,
+      "consumer": "both",
+      "since": "HEAD",
+      "doc": "Static write budget B/s"
+    },
+    {
+      "path": "write_policy.max_pending_bytes",
+      "type": "int",
+      "default": 8589934592,
+      "min": 0,
+      "consumer": "both",
+      "since": "HEAD",
+      "doc": "Max pending write bytes (0 unlimited)"
+    },
+    {
+      "path": "write_policy.allow_unclaimed_writes",
+      "type": "bool",
+      "default": false,
+      "consumer": "both",
+      "since": "HEAD",
+      "doc": "Allow upload when claim fails"
+    },
+    {
+      "path": "write_policy.enforce_write_budget",
+      "type": "bool",
+      "default": true,
+      "consumer": "both",
+      "since": "HEAD",
+      "doc": "Enforce write token bucket"
+    },
+    {
+      "path": "write_policy.claim_mode",
+      "type": "enum",
+      "default": "sync",
+      "values": [
+        "sync",
+        "advisory"
+      ],
+      "consumer": "both",
+      "since": "HEAD",
+      "doc": "PUT claim mode"
+    },
+    {
+      "path": "write_policy.durability",
+      "type": "enum",
+      "default": "durable",
+      "values": [
+        "durable",
+        "temp"
+      ],
+      "consumer": "both",
+      "since": "HEAD",
+      "doc": "Default durability fallback"
+    },
+    {
+      "path": "write_policy.durability_by_class",
+      "type": "map",
+      "default": {
+        "auto": "durable",
+        "session": "durable",
+        "shared": "durable"
+      },
+      "keys": [
+        "auto",
+        "session",
+        "shared"
+      ],
+      "values": [
+        "durable",
+        "temp"
+      ],
+      "consumer": "both",
+      "since": "HEAD",
+      "doc": "Per-class durability mapping"
+    },
+    {
+      "path": "write_policy.temp_bucket",
+      "type": "str",
+      "nullable": true,
+      "default": null,
+      "pattern": "^\\s*[a-z0-9][a-z0-9-]{1,61}[a-z0-9]\\s*$",
+      "consumer": "both",
+      "since": "HEAD",
+      "doc": "Optional temp bucket"
+    },
+    {
+      "path": "write_policy.write_burst_bytes",
+      "type": "int",
+      "default": 0,
+      "min": 0,
+      "consumer": "both",
+      "since": "HEAD",
+      "doc": "Write burst bucket bytes (0 default)"
+    },
+    {
+      "path": "rdma",
+      "type": "object",
+      "default": {},
+      "consumer": "engine",
+      "since": "HEAD",
+      "doc": "RDMA transport config"
+    },
+    {
+      "path": "rdma.enabled",
+      "type": "bool",
+      "default": false,
+      "consumer": "engine",
+      "since": "HEAD",
+      "doc": "Legacy RDMA enable switch"
+    },
+    {
+      "path": "rdma.put_enabled",
+      "type": "bool",
+      "default": true,
+      "consumer": "engine",
+      "since": "HEAD",
+      "doc": "Legacy RDMA PUT enable switch"
+    },
+    {
+      "path": "rdma.mode",
+      "type": "enum",
+      "default": "http",
+      "values": [
+        "http",
+        "get",
+        "rdma",
+        "all"
+      ],
+      "values_ci": true,
+      "consumer": "engine",
+      "since": "HEAD",
+      "doc": "Transport mode http/get/rdma"
+    },
+    {
+      "path": "rdma.agent_name",
+      "type": "str",
+      "nullable": true,
+      "default": null,
+      "min_len": 1,
+      "max_len": 128,
+      "pattern": "^[\\x20-\\x7e]+$",
+      "consumer": "engine",
+      "since": "HEAD",
+      "doc": "RDMA agent name"
+    },
+    {
+      "path": "rdma.transfer_timeout_ms",
+      "type": "int",
+      "default": 60000,
+      "min": 1,
+      "consumer": "engine",
+      "since": "HEAD",
+      "doc": "RDMA transfer timeout ms"
+    },
+    {
+      "path": "rdma.release_margin_ms",
+      "type": "int",
+      "default": 5000,
+      "min": 0,
+      "consumer": "engine",
+      "since": "HEAD",
+      "doc": "RDMA release margin ms"
+    },
+    {
+      "path": "rdma.require",
+      "type": "bool",
+      "default": false,
+      "consumer": "engine",
+      "since": "HEAD",
+      "doc": "Require RDMA"
+    },
+    {
+      "path": "rdma.adaptive_fallback",
+      "type": "bool",
+      "default": true,
+      "consumer": "engine",
+      "since": "HEAD",
+      "doc": "Adaptive RDMA fallback"
+    },
+    {
+      "path": "rdma.decline_threshold",
+      "type": "int",
+      "default": 5,
+      "min": 0,
+      "consumer": "engine",
+      "since": "HEAD",
+      "doc": "Decline threshold"
+    },
+    {
+      "path": "rdma.fallback_cooldown_ms",
+      "type": "int",
+      "default": 30000,
+      "min": 0,
+      "consumer": "engine",
+      "since": "HEAD",
+      "doc": "Fallback cooldown ms"
+    }
+  ],
+  "derived": [
+    "tokens_per_chunk",
+    "tp_size",
+    "row_bytes",
+    "mla_single_copy"
+  ],
+  "containers": [
+    "features"
+  ]
+}

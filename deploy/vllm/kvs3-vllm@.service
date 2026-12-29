@@ -1,0 +1,30 @@
+[Unit]
+Description=kvs3 supervised vLLM instance %i
+Wants=network-online.target
+After=network-online.target docker.service
+Requires=docker.service
+StartLimitIntervalSec=0
+
+[Service]
+EnvironmentFile=/etc/kvs3/vllm/%i.env
+ExecStartPre=-/usr/bin/docker rm -f kvs3-%i
+ExecStart=/usr/bin/docker run --rm --init --attach stdout --name kvs3-%i \
+  --user 2000:0 --cap-drop ALL --cap-add SYS_NICE --security-opt no-new-privileges:true \
+  --gpus ${KVS3_GPUS} --network host --ipc host \
+  --ulimit memlock=-1:-1 --ulimit nofile=1048576:1048576 \
+  --tmpfs /run/kvs3-serve:uid=2000,gid=0,mode=0750 -v /run/kvs3:/run/kvs3:ro \
+  -v /srv/models:/models:ro -v /srv/kvs3/%i/etc:/etc/kvs3:ro -v /srv/kvs3/%i/cache:/home/vllm/.cache \
+  --log-driver journald --log-opt tag=kvs3-%i --log-opt mode=non-blocking --log-opt max-buffer-size=8m \
+  -e KVS3_ENGINE_ID=%H-%i ${KVS3_IMAGE} kvs3 serve $KVS3_ARGS
+ExecStop=/usr/local/lib/kvs3/vllm-stop.sh %i
+StandardOutput=null
+StandardError=journal
+Restart=always
+RestartSec=2
+RestartPreventExitStatus=78
+KillMode=mixed
+TimeoutStartSec=infinity
+TimeoutStopSec=240
+
+[Install]
+WantedBy=multi-user.target

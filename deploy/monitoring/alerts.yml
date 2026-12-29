@@ -1,0 +1,336 @@
+groups:
+  - name: kvs3-alerts
+    rules:
+      - alert: Kvs3SloBurnFast
+        expr: "avg_over_time(kvs3:slo_bad:bool{slo=\"cold_hit_ttft\"}[1h]) > 0.144"
+          "  and avg_over_time(kvs3:slo_bad:bool{slo=\"cold_hit_ttft\"}[5m]) > 0.144"
+          "  and sum(increase(vllm:kv_offload_rustfs_cold_hit_requests_total[1h])) >= 100"
+        for: "2m"
+        labels:
+          severity: "P1"
+          slo: "cold_hit_ttft"
+        annotations:
+          summary: "cold hit TTFT <= 1.05x recompute, >=99% burn rate 14.4x exceeded"
+          runbook_url: "docs/ops-runbook.md#rb-slo-cold-hit-ttft"
+      - alert: Kvs3SloBurnMedium
+        expr: "avg_over_time(kvs3:slo_bad:bool{slo=\"cold_hit_ttft\"}[6h]) > 0.06"
+          "  and avg_over_time(kvs3:slo_bad:bool{slo=\"cold_hit_ttft\"}[30m]) > 0.06"
+          "  and sum(increase(vllm:kv_offload_rustfs_cold_hit_requests_total[6h])) >= 100"
+        for: "15m"
+        labels:
+          severity: "P1"
+          slo: "cold_hit_ttft"
+        annotations:
+          summary: "cold hit TTFT <= 1.05x recompute, >=99% burn rate 6.0x exceeded"
+          runbook_url: "docs/ops-runbook.md#rb-slo-cold-hit-ttft"
+      - alert: Kvs3SloBurnSlow
+        expr: "avg_over_time(kvs3:slo_bad:bool{slo=\"cold_hit_ttft\"}[3d]) > 0.01"
+          "  and avg_over_time(kvs3:slo_bad:bool{slo=\"cold_hit_ttft\"}[6h]) > 0.01"
+          "  and sum(increase(vllm:kv_offload_rustfs_cold_hit_requests_total[3d])) >= 100"
+        for: "30m"
+        labels:
+          severity: "P2"
+          slo: "cold_hit_ttft"
+        annotations:
+          summary: "cold hit TTFT <= 1.05x recompute, >=99% burn rate 1.0x exceeded"
+          runbook_url: "docs/ops-runbook.md#rb-slo-cold-hit-ttft"
+      - alert: Kvs3SloBurnFast
+        expr: "avg_over_time(kvs3:slo_bad:bool{slo=\"engine_readable\"}[1h]) > 0.0144"
+          "  and avg_over_time(kvs3:slo_bad:bool{slo=\"engine_readable\"}[5m]) > 0.0144"
+        for: "2m"
+        labels:
+          severity: "P1"
+          slo: "engine_readable"
+        annotations:
+          summary: "engine readable, >=99.9% burn rate 14.4x exceeded"
+          runbook_url: "docs/ops-runbook.md#rb-slo-engine-readable"
+      - alert: Kvs3SloBurnMedium
+        expr: "avg_over_time(kvs3:slo_bad:bool{slo=\"engine_readable\"}[6h]) > 0.006"
+          "  and avg_over_time(kvs3:slo_bad:bool{slo=\"engine_readable\"}[30m]) > 0.006"
+        for: "15m"
+        labels:
+          severity: "P1"
+          slo: "engine_readable"
+        annotations:
+          summary: "engine readable, >=99.9% burn rate 6.0x exceeded"
+          runbook_url: "docs/ops-runbook.md#rb-slo-engine-readable"
+      - alert: Kvs3SloBurnSlow
+        expr: "avg_over_time(kvs3:slo_bad:bool{slo=\"engine_readable\"}[3d]) > 0.001"
+          "  and avg_over_time(kvs3:slo_bad:bool{slo=\"engine_readable\"}[6h]) > 0.001"
+        for: "30m"
+        labels:
+          severity: "P2"
+          slo: "engine_readable"
+        annotations:
+          summary: "engine readable, >=99.9% burn rate 1.0x exceeded"
+          runbook_url: "docs/ops-runbook.md#rb-slo-engine-readable"
+      - alert: Kvs3SloBurnFast
+        expr: "avg_over_time(kvs3:slo_bad:bool{slo=\"claim_latency\"}[1h]) > 0.144"
+          "  and avg_over_time(kvs3:slo_bad:bool{slo=\"claim_latency\"}[5m]) > 0.144"
+        for: "2m"
+        labels:
+          severity: "P1"
+          slo: "claim_latency"
+        annotations:
+          summary: "claim p99 < 10 ms, >=99% of minutes burn rate 14.4x exceeded"
+          runbook_url: "docs/ops-runbook.md#rb-slo-claim-latency"
+      - alert: Kvs3SloBurnMedium
+        expr: "avg_over_time(kvs3:slo_bad:bool{slo=\"claim_latency\"}[6h]) > 0.06"
+          "  and avg_over_time(kvs3:slo_bad:bool{slo=\"claim_latency\"}[30m]) > 0.06"
+        for: "15m"
+        labels:
+          severity: "P1"
+          slo: "claim_latency"
+        annotations:
+          summary: "claim p99 < 10 ms, >=99% of minutes burn rate 6.0x exceeded"
+          runbook_url: "docs/ops-runbook.md#rb-slo-claim-latency"
+      - alert: Kvs3SloBurnSlow
+        expr: "avg_over_time(kvs3:slo_bad:bool{slo=\"claim_latency\"}[3d]) > 0.01"
+          "  and avg_over_time(kvs3:slo_bad:bool{slo=\"claim_latency\"}[6h]) > 0.01"
+        for: "30m"
+        labels:
+          severity: "P2"
+          slo: "claim_latency"
+        annotations:
+          summary: "claim p99 < 10 ms, >=99% of minutes burn rate 1.0x exceeded"
+          runbook_url: "docs/ops-runbook.md#rb-slo-claim-latency"
+      - alert: Kvs3SloBurnFast
+        expr: "avg_over_time(kvs3:slo_bad:bool{slo=\"catalog_lag\"}[1h]) > 0.144"
+          "  and avg_over_time(kvs3:slo_bad:bool{slo=\"catalog_lag\"}[5m]) > 0.144"
+        for: "2m"
+        labels:
+          severity: "P1"
+          slo: "catalog_lag"
+        annotations:
+          summary: "delta lag <= 2 s, >=99% of minutes burn rate 14.4x exceeded"
+          runbook_url: "docs/ops-runbook.md#rb-slo-catalog-lag"
+      - alert: Kvs3SloBurnMedium
+        expr: "avg_over_time(kvs3:slo_bad:bool{slo=\"catalog_lag\"}[6h]) > 0.06"
+          "  and avg_over_time(kvs3:slo_bad:bool{slo=\"catalog_lag\"}[30m]) > 0.06"
+        for: "15m"
+        labels:
+          severity: "P1"
+          slo: "catalog_lag"
+        annotations:
+          summary: "delta lag <= 2 s, >=99% of minutes burn rate 6.0x exceeded"
+          runbook_url: "docs/ops-runbook.md#rb-slo-catalog-lag"
+      - alert: Kvs3SloBurnSlow
+        expr: "avg_over_time(kvs3:slo_bad:bool{slo=\"catalog_lag\"}[3d]) > 0.01"
+          "  and avg_over_time(kvs3:slo_bad:bool{slo=\"catalog_lag\"}[6h]) > 0.01"
+        for: "30m"
+        labels:
+          severity: "P2"
+          slo: "catalog_lag"
+        annotations:
+          summary: "delta lag <= 2 s, >=99% of minutes burn rate 1.0x exceeded"
+          runbook_url: "docs/ops-runbook.md#rb-slo-catalog-lag"
+      - alert: Kvs3SloWriteBudget
+        expr: "increase(kvs3_kvcat_write_bytes_total[6h]) * 120 > 1.2 * 3230000000000000"
+        for: "1m"
+        labels:
+          severity: "P2"
+          slo: "write_budget"
+        annotations:
+          summary: "monthly write bytes <= budget, 100%"
+          runbook_url: "docs/ops-runbook.md#rb-slo-write-budget"
+      - alert: Kvs3SloRequestFailures
+        expr: "increase(vllm:kv_offload_rustfs_panics_total[5m]) > 0 or increase(vllm:request_success_total{finished_reason=\"error\"}[5m]) > 0"
+        for: "1m"
+        labels:
+          severity: "P1"
+          slo: "request_failures"
+        annotations:
+          summary: "request failures caused by this tier, 0"
+          runbook_url: "docs/ops-runbook.md#rb-slo-request-failures"
+      - alert: Kvs3NoWriter
+        expr: "group by (bucket) (last_over_time(kvs3_kvcat_lease_state[1d])) unless on (bucket) (kvs3_kvcat_lease_state == 2)"
+        for: "30s"
+        labels:
+          severity: "P1"
+        annotations:
+          summary: "Kvs3NoWriter"
+          runbook_url: "docs/ops-runbook.md#rb-alert-kvs3nowriter"
+      - alert: Kvs3MeterBlind
+        expr: "floor(kvs3_kvcat_write_gate / 2) % 4 > 0"
+        for: "1m"
+        labels:
+          severity: "P1"
+        annotations:
+          summary: "Kvs3MeterBlind"
+          runbook_url: "docs/ops-runbook.md#rb-alert-kvs3meterblind"
+      - alert: Kvs3MeterDegraded
+        expr: "increase(kvs3_kvcat_meter_failures_total[5m]) > 0"
+        for: "2m"
+        labels:
+          severity: "P2"
+        annotations:
+          summary: "Kvs3MeterDegraded"
+          runbook_url: "docs/ops-runbook.md#rb-alert-kvs3meterdegraded"
+      - alert: Kvs3DeleteMismatch
+        expr: "increase(kvs3_kvcat_delete_audit_mismatch_total[5m]) > 0"
+        for: "1m"
+        labels:
+          severity: "P1"
+        annotations:
+          summary: "Kvs3DeleteMismatch"
+          runbook_url: "docs/ops-runbook.md#rb-alert-kvs3deletemismatch"
+      - alert: Kvs3DiskEmergency
+        expr: "kvs3_kvcat_usage_ratio >= 0.92"
+        for: "30s"
+        labels:
+          severity: "P1"
+        annotations:
+          summary: "Kvs3DiskEmergency"
+          runbook_url: "docs/ops-runbook.md#rb-alert-kvs3diskemergency"
+      - alert: Kvs3VerifyFail
+        expr: "increase(vllm:kv_offload_rustfs_verify_fail_total[5m]) > 0"
+        for: "1m"
+        labels:
+          severity: "P1"
+        annotations:
+          summary: "Kvs3VerifyFail"
+          runbook_url: "docs/ops-runbook.md#rb-alert-kvs3verifyfail"
+      - alert: Kvs3NoneHashMismatch
+        expr: "vllm:kv_offload_rustfs_none_hash_mismatch == 1"
+        for: "1m"
+        labels:
+          severity: "P1"
+        annotations:
+          summary: "Kvs3NoneHashMismatch"
+          runbook_url: "docs/ops-runbook.md#rb-alert-kvs3nonehashmismatch"
+      - alert: Kvs3UnitFailed
+        expr: "node_systemd_unit_state{state=\"failed\",name=~\"rustfs|kvcat|kvs3-vllm.*\"} == 1"
+        for: "1m"
+        labels:
+          severity: "P1"
+        annotations:
+          summary: "Kvs3UnitFailed"
+          runbook_url: "docs/ops-runbook.md#rb-alert-kvs3unitfailed"
+      - alert: Kvs3InstanceMissOnly
+        expr: "vllm:kv_offload_rustfs_miss_only == 1"
+        for: "5m"
+        labels:
+          severity: "P1"
+        annotations:
+          summary: "Kvs3InstanceMissOnly"
+          runbook_url: "docs/ops-runbook.md#rb-alert-kvs3instancemissonly"
+      - alert: Kvs3WeightsMismatch
+        expr: "vllm:kv_offload_rustfs_weights_state == 2"
+        for: "1m"
+        labels:
+          severity: "P1"
+        annotations:
+          summary: "Kvs3WeightsMismatch"
+          runbook_url: "docs/ops-runbook.md#rb-alert-kvs3weightsmismatch"
+      - alert: Kvs3WeightsUnverified
+        expr: "vllm:kv_offload_rustfs_weights_state == 3"
+        for: "10m"
+        labels:
+          severity: "P2"
+        annotations:
+          summary: "Kvs3WeightsUnverified"
+          runbook_url: "docs/ops-runbook.md#rb-alert-kvs3weightsunverified"
+      - alert: Kvs3WeightsStalled
+        expr: "vllm:kv_offload_rustfs_weights_state == 5"
+        for: "10m"
+        labels:
+          severity: "P2"
+        annotations:
+          summary: "Kvs3WeightsStalled"
+          runbook_url: "docs/ops-runbook.md#rb-alert-kvs3weightsstalled"
+      - alert: Kvs3EngineStalled
+        expr: "increase(vllm:prompt_tokens_total[3m]) == 0 and vllm:num_requests_running > 0"
+        for: "3m"
+        labels:
+          severity: "P1"
+        annotations:
+          summary: "Kvs3EngineStalled"
+          runbook_url: "docs/ops-runbook.md#rb-alert-kvs3enginestalled"
+      - alert: Kvs3BreakerOpen
+        expr: "vllm:kv_offload_rustfs_breaker_state == 1"
+        for: "2m"
+        labels:
+          severity: "P2"
+        annotations:
+          summary: "Kvs3BreakerOpen"
+          runbook_url: "docs/ops-runbook.md#rb-alert-kvs3breakeropen"
+      - alert: Kvs3EndpointEjected
+        expr: "vllm:kv_offload_rustfs_endpoint_state == 2"
+        for: "2m"
+        labels:
+          severity: "P2"
+        annotations:
+          summary: "Kvs3EndpointEjected"
+          runbook_url: "docs/ops-runbook.md#rb-alert-kvs3endpointejected"
+      - alert: Kvs3ReadRetries
+        expr: "rate(vllm:kv_offload_rustfs_get_retries_total[5m]) > 0.01 * rate(vllm:kv_offload_rustfs_requests_total{op=\"get\",result=\"ok\"}[5m])"
+        for: "10m"
+        labels:
+          severity: "P2"
+        annotations:
+          summary: "Kvs3ReadRetries"
+          runbook_url: "docs/ops-runbook.md#rb-alert-kvs3readretries"
+      - alert: Kvs3WalLag
+        expr: "kvs3_kvcat_wal_unflushed_records > 0 and increase(kvs3_kvcat_wal_flush_seconds_count[1m]) == 0"
+        for: "1m"
+        labels:
+          severity: "P2"
+        annotations:
+          summary: "Kvs3WalLag"
+          runbook_url: "docs/ops-runbook.md#rb-alert-kvs3wallag"
+      - alert: Kvs3GcParked
+        expr: "kvs3_kvcat_gc_parked_keys > 0"
+        for: "5m"
+        labels:
+          severity: "P2"
+        annotations:
+          summary: "Kvs3GcParked"
+          runbook_url: "docs/ops-runbook.md#rb-alert-kvs3gcparked"
+      - alert: Kvs3SnapshotFailing
+        expr: "sum(rate(kvs3_kvcat_snapshot_requests_total{outcome=~\"building|stale\"}[5m])) / sum(rate(kvs3_kvcat_snapshot_requests_total[5m])) > 0.01"
+        for: "10m"
+        labels:
+          severity: "P2"
+        annotations:
+          summary: "Kvs3SnapshotFailing"
+          runbook_url: "docs/ops-runbook.md#rb-alert-kvs3snapshotfailing"
+      - alert: Kvs3GraceViolation
+        expr: "increase(kvs3_kvcat_grace_violation_total[5m]) > 0"
+        for: "1m"
+        labels:
+          severity: "P2"
+        annotations:
+          summary: "Kvs3GraceViolation"
+          runbook_url: "docs/ops-runbook.md#rb-alert-kvs3graceviolation"
+      - alert: Kvs3FencingDegraded
+        expr: "kvs3_kvcat_fencing_mode == 0"
+        for: "2m"
+        labels:
+          severity: "P2"
+        annotations:
+          summary: "Kvs3FencingDegraded"
+          runbook_url: "docs/ops-runbook.md#rb-alert-kvs3fencingdegraded"
+      - alert: Kvs3VersionSkew
+        expr: "count(count by (build_id) (kvs3_kvcat_build_info)) >= 2"
+        for: "24h"
+        labels:
+          severity: "P2"
+        annotations:
+          summary: "Kvs3VersionSkew"
+          runbook_url: "docs/ops-runbook.md#rb-alert-kvs3versionskew"
+      - alert: Kvs3ConfigDrift
+        expr: "increase(vllm:kv_offload_rustfs_config_unknown_total[5m]) > 0 or increase(vllm:kv_offload_rustfs_config_clamped_total[5m]) > 0 or increase(kvs3_kvcat_config_unknown_total[5m]) > 0"
+        for: "5m"
+        labels:
+          severity: "P2"
+        annotations:
+          summary: "Kvs3ConfigDrift"
+          runbook_url: "docs/ops-runbook.md#rb-alert-kvs3configdrift"
+      - alert: Kvs3LogDropped
+        expr: "increase(vllm:kv_offload_rustfs_log_dropped_total[5m]) > 0 or increase(kvs3_kvcat_log_dropped_total[5m]) > 0"
+        for: "5m"
+        labels:
+          severity: "P2"
+        annotations:
+          summary: "Kvs3LogDropped"
+          runbook_url: "docs/ops-runbook.md#rb-alert-kvs3logdropped"

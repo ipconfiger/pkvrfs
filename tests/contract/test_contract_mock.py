@@ -156,7 +156,10 @@ def test_ct07_backpressure_config(creds_file):
     d["backpressure"]["failure_threshold"] = 3
     cfg2 = TierConfig.parse(d)
     assert cfg2.backpressure.failure_threshold == 3
-    assert '"failure_threshold": 3' in cfg2.to_json()
+    # EN-26 schema marks backpressure.failure_threshold consumer=none so the
+    # generated to_json() omits it from the engine config (external tier uses
+    # vLLM defaults); the parsed Python field remains available.
+    assert "failure_threshold" not in cfg2.to_json()
 
 
 def test_ct08_request_level_switch_and_locality(monkeypatch, creds_file):

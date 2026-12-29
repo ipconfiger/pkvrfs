@@ -2,6 +2,7 @@
 
 mod api;
 mod faults;
+mod iam;
 mod persist;
 mod rustfs_rules;
 mod store;
@@ -10,10 +11,9 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use kvs3_common::s3::sigv4::Credentials;
-
 use crate::api::{router, AppState};
 use crate::faults::FaultEngine;
+use crate::iam::Auth;
 use crate::store::MockStore;
 
 pub const TEST_ACCESS_KEY: &str = "kvs3tier1";
@@ -31,8 +31,11 @@ async fn async_main() {
     let mut listen = "127.0.0.1:9100".to_string();
     let mut data_dir: Option<PathBuf> = None;
     let mut no_sigv4 = false;
-    let mut access_key = TEST_ACCESS_KEY.to_string();
-    let mut secret_key = TEST_SECRET_KEY.to_string();
+    let mut access_key: Option<String> = None;
+    let mut secret_key: Option<String> = None;
+    let mut accounts_path: Option<PathBuf> = None;
+    let mut strict_buckets = false;
+    let mut read_permits: usize = 0;
     let mut region = "us-east-1".to_string();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -56,13 +59,34 @@ async fn async_main() {
             "--access-key" => {
                 i += 1;
                 if let Some(v) = args.get(i) {
-                    access_key = v.clone();
+                    access_key = Some(v.clone());
                 }
             }
             "--secret-key" => {
                 i += 1;
                 if let Some(v) = args.get(i) {
-                    secret_key = v.clone();
+                    secret_key = Some(v.clone());
+                }
+            }
+            "--accounts" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    accounts_path = Some(PathBuf::from(v));
+                }
+            }
+            "--strict-buckets" => {
+                strict_buckets = true;
+            }
+            "--read-permits" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    match v.parse::<usize>() {
+                        Ok(n) => read_permits = n,
+                        Err(_) => {
+                            eprintln!("invalid --read-permits: {v}");
+                            std::process::exit(78);
+                        }
+                    }
                 }
             }
             "--region" => {
@@ -84,7 +108,7 @@ async fn async_main() {
                 return;
             }
             "--help" | "-h" => {
-                println!("mocks3 [--listen 127.0.0.1:9100] [--data-dir DIR] [--no-sigv4] [--access-key K] [--secret-key S] [--region R] [--version] [--build-id]");
+                println!("mocks3 [--listen 127.0.0.1:9100] [--data-dir DIR] [--no-sigv4] [--access-key K] [--secret-key S] [--accounts FILE] [--strict-buckets] [--read-permits N] [--region R] [--version] [--build-id]");
                 return;
             }
             other => {
@@ -94,14 +118,23 @@ async fn async_main() {
         }
         i += 1;
     }
-    let faults = Arc::new(FaultEngine::new());
-    let store = Arc::new(MockStore::new(data_dir, faults));
-    let creds = Credentials {
-        access_key_id: access_key,
-        secret_access_key: secret_key,
-        session_token: None,
+    let auth = match accounts_path {
+        Some(path) => match Auth::load(&path) {
+            Ok(a) => a,
+            Err(e) => {
+                eprintln!("mocks3 accounts: {e}");
+                std::process::exit(78);
+            }
+        },
+        None => Auth::legacy(
+            &access_key.unwrap_or_else(|| TEST_ACCESS_KEY.to_string()),
+            &secret_key.unwrap_or_else(|| TEST_SECRET_KEY.to_string()),
+        ),
     };
-    let state = Arc::new(AppState::new(store, no_sigv4, creds, region));
+    let faults = Arc::new(FaultEngine::new());
+    let store = Arc::new(MockStore::with_strict(data_dir, faults, strict_buckets));
+    let state =
+        Arc::new(AppState::with_auth(store, no_sigv4, auth, region).with_permits(read_permits));
     let app = router(state);
     let addr: SocketAddr = listen.parse().unwrap_or_else(|_| {
         eprintln!("invalid listen address: {listen}");

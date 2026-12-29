@@ -17,6 +17,7 @@ jemalloc = ["dep:tikv-jemallocator", "tikv-jemallocator/disable_initial_exec_tls
 
 [dependencies]
 kvs3-common = { path = "../kvs3-common" }
+kvs3-sync = { path = "../kvs3-sync" }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

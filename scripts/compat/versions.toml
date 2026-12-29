@@ -1,0 +1,13 @@
+# EN-31 compatibility artifact sources.  Hashes/build ids are populated from
+# real published artifacts (or the 7cf9893e36 baseline build) before running
+# the matrix; empty values mean "not built / not run" and are rejected.
+schema = 1
+
+[[version]]
+name = "baseline-7cf9893e36"
+release = "R4"
+build_id = ""
+wheel_sha256 = ""
+kvcat_sha256 = ""
+status = "not-built"
+note = "build once from commit 7cf9893e36a8e91114b0949108fe37e312d32fae and cache by hash"

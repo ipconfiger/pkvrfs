@@ -1,0 +1,35 @@
+# EN-33 conditional feature rollout/rollback matrix (default OFF at GA).
+# Status "not-run": no production rollout or rollback drill has been executed.
+schema = 1
+
+[[feature]]
+name = "seg2"
+default = "off"
+evidence = ["EN33-1", "tamper-seg2", "CS-10 audit 7 nights zero misjudgment"]
+rollout = [
+  "all engines seg2_read",
+  "one namespace seg2_write 24h",
+  "remaining namespaces",
+  "seg2_delete=on",
+]
+rollback = "seg2_write=off + restart <=10 min; keep seg2_read; old segments age out"
+status = "not-run"
+
+[[feature]]
+name = "rdma"
+default = "off"
+evidence = ["GW-02 KPI-12", "EN33-1", "tamper-rdma"]
+rollout = ["one instance 24h", "25%", "100%"]
+rollback = "rdma=off + restart <=10 min; automatic HTTP fallback during rollout"
+status = "not-run"
+
+[[feature]]
+name = "mac_v2"
+default = "off"
+evidence = ["SE-06 single-core rate measurement", "tamper-mac"]
+rollout = [
+  "all engines write until 1000 sampled recent keys >=95% carry kv-mac2",
+  "require",
+]
+rollback = "require->write->off, each step <=10 min; old objects readable while write"
+status = "not-run"

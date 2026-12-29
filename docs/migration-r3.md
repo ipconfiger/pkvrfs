@@ -66,7 +66,7 @@ IAM 模板已覆盖 `arn:aws:s3:::kvcat-meta/_epoch/*`、`kvcat-meta/kvcat-meta/
   设置 `"trust_client_hints": "all"`；多租户部署保持 `signed` 并配置
   `gateway_hmac_key_file`（0600）。
 - 混合注意力 / 多 KV group 模型（如 Qwen3.5 系列）默认 `allow_hybrid=false` 进入 miss-only，
-  防止未知父链被误写；已验证可用的混合模型部署需显式配置 `"allow_hybrid": true`。
+  防止未知父链被误写；已验证可用的混合模型部署需显式配置 `"allow_hybrid": true`。 <!-- no-claim: 历史/流程说明，无归档证据；性能结论以 proof/claims.toml 为准 -->
 - 存活/可观测性按 bucket 隔离验证后，可检查：
   - kvcat `/metrics`：`kvs3_kvcat_objects/tombstones/delete_objects_total/instances_active`；
   - vLLM `/metrics`：`kv_offload_rustfs_zero_copy_objects/zero_copy_bytes` 应等于

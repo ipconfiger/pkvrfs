@@ -1099,10 +1099,6 @@ def validate_config_for_tool(cfg: dict, tier: Optional[dict] = None) -> dict:
             if isinstance(ep, str) and ep.startswith("https://"):
                 errors.append({"code": "E_HTTP_SCHEME", "field": f"endpoints[{i}]",
                                "message": "minimal HTTP client only supports http://"})
-    cat = tier.get("catalog_url")
-    if isinstance(cat, str) and cat.startswith("https://"):
-        errors.append({"code": "E_HTTP_SCHEME", "field": "catalog_url",
-                       "message": "minimal HTTP client only supports http://"})
     ns_obj = tier.get("namespace")
     if isinstance(ns_obj, dict):
         fp_val = ns_obj.get("model_fp")

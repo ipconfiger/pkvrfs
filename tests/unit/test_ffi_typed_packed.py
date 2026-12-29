@@ -63,7 +63,7 @@ def test_submit_store_typed_ffi_and_fallback(monkeypatch, creds_file):
     assert t.pos == [4, 8]
     assert t.parents == [b"", k1]
     assert t.cls == "shared"
-    assert tier._metrics.gauges[("inflight", (("op", "put"),))] == 1
+    assert tier._count_inflight(False) == 1
 
     # Fallback path for engines without the typed FFI builds JSON meta.
     tier2, eng2, _ = build_tier(monkeypatch, creds_file)
@@ -101,7 +101,7 @@ def test_submit_load_packed_ffi_and_fallback(monkeypatch, creds_file):
     assert g.parent_offsets == [0, 0, len(k1)]
     assert g.prio == 2 * ROW_BYTES
     assert g.deadline > 0
-    assert tier._metrics.gauges[("inflight", (("op", "get"),))] == 1
+    assert tier._count_inflight(True) == 1
 
     # Fallback path for engines without the packed FFI passes key lists.
     tier2, eng2, _ = build_tier(monkeypatch, creds_file)

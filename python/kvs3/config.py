@@ -9,12 +9,14 @@ import stat
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
+from . import _schema_gen
 from .errors import ConfigError
 from .features import Features, Note, evaluate_dependencies, parse_features
 
 _BUCKET_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$")
 _ENDPOINT_RE = re.compile(r"^http://[^/\s]+$")
-_CATALOG_RE = re.compile(r"^http://[^/\s]+:\d+$")
+_CATALOG_RE = re.compile(r"^https?://[^/\s]+:\d+$")
+_CATALOG_ITEM_RE = re.compile(r"^https?://[^/\s]+:\d+$")
 _HEX16_RE = re.compile(r"^[0-9a-fA-F]{16}$")
 PLACEHOLDER_FPS = {"0123456789abcdef"}
 
@@ -50,7 +52,7 @@ _WRITE_KEYS = {
 }
 _DURABILITY_CLASSES = ("auto", "session", "shared")
 _DURABILITY_VALUES = ("durable", "temp")
-_DEFAULT_DURABILITY_BY_CLASS = {"auto": "temp", "session": "temp", "shared": "durable"}
+_DEFAULT_DURABILITY_BY_CLASS = {"auto": "durable", "session": "durable", "shared": "durable"}
 _RDMA_KEYS = {
     "enabled", "put_enabled", "mode", "agent_name", "transfer_timeout_ms",
     "release_margin_ms", "require", "adaptive_fallback", "decline_threshold",
@@ -309,99 +311,37 @@ class TierConfig:
         return self.read_policy.deadline_cap_ms / 1000.0
 
     def to_json(self) -> str:
-        data = {
-            "type": self.type,
-            "module_path": self.module_path,
-            "locality": self.locality,
-            "access_mode": self.access_mode,
-            "enable_kv_events": self.enable_kv_events,
-            "backpressure": _backpressure_dict(self.backpressure),
-            "endpoints": list(self.endpoints),
-            "bucket": self.bucket,
-            "region": self.region,
-            "credentials_file": self.credentials_file,
-            "catalog_url": self.catalog_url,
-            "startup_probe": self.startup_probe,
-            "catalog_token_file": self.catalog_token_file,
-            "catalog_meta_bucket": self.catalog_meta_bucket,
-            "namespace": {
-                "model_fp": self.namespace.model_fp,
-                "hash_algo": self.namespace.hash_algo,
-                "weights_epoch": self.namespace.weights_epoch,
-                "weights_version_file": self.namespace.weights_version_file,
-                "tenant_partition": self.namespace.tenant_partition,
-            },
-            "io": {
-                "threads": self.io.threads,
-                "cpu_list": self.io.cpu_list,
-                "connections": self.io.connections,
-                "max_inflight_reads": self.io.max_inflight_reads,
-                "max_inflight_puts": self.io.max_inflight_puts,
-                "get_timeout_ms": self.io.get_timeout_ms,
-                "put_timeout_ms": self.io.put_timeout_ms,
-                "link_bytes_per_s": self.io.link_bytes_per_s,
-                "fleet_size": self.io.fleet_size,
-                "segment_max_chunks": self.io.segment_max_chunks,
-                "segment_max_bytes": self.io.segment_max_bytes,
-                "segment_gap_max_rows": self.io.segment_gap_max_rows,
-            },
-            "breaker": {
-                "error_rate": self.breaker.error_rate,
-                "p99_s": self.breaker.p99_s,
-                "open_s": self.breaker.open_s,
-            },
-            "read_policy": {
-                "mode": self.read_policy.mode,
-                "gamma": self.read_policy.gamma,
-                "min_load_tokens": self.read_policy.min_load_tokens,
-                "deadline_beta": self.read_policy.deadline_beta,
-                "deadline_floor_ms": self.read_policy.deadline_floor_ms,
-                "deadline_cap_ms": self.read_policy.deadline_cap_ms,
-                "ttft_budget_s": self.read_policy.ttft_budget_s,
-                "t_fixed_s": self.read_policy.t_fixed_s,
-                "h2d_bytes_per_s_per_gpu": self.read_policy.h2d_bytes_per_s_per_gpu,
-                "prefetch_window": self.read_policy.prefetch_window,
-                "prefill_cost": {
-                    "a_s_per_tok": self.read_policy.prefill_cost.a_s_per_tok,
-                    "b_s_per_tok2": self.read_policy.prefill_cost.b_s_per_tok2,
-                },
-            },
-            "write_policy": {
-                "admission": self.write_policy.admission,
-                "min_store_prompt_tokens": self.write_policy.min_store_prompt_tokens,
-                "frontier_window_tokens": self.write_policy.frontier_window_tokens,
-                "session_decode_blocks": self.write_policy.session_decode_blocks,
-                "prefix_closed": self.write_policy.prefix_closed,
-                "static_rate_bytes_s": self.write_policy.static_rate_bytes_s,
-                "max_pending_bytes": self.write_policy.max_pending_bytes,
-                "allow_unclaimed_writes": self.write_policy.allow_unclaimed_writes,
-                "enforce_write_budget": self.write_policy.enforce_write_budget,
-                "claim_mode": self.write_policy.claim_mode,
-                "durability": self.write_policy.durability,
-                "durability_by_class": dict(self.write_policy.durability_by_class),
-                "temp_bucket": self.write_policy.temp_bucket,
-                "write_burst_bytes": self.write_policy.write_burst_bytes,
-            },
-            "mac_key_file": self.mac_key_file,
-            "rdma": {
-                "enabled": self.rdma.enabled,
-                "put_enabled": self.rdma.put_enabled,
-                "mode": self.rdma.mode,
-                "agent_name": self.rdma.agent_name,
-                "transfer_timeout_ms": self.rdma.transfer_timeout_ms,
-                "release_margin_ms": self.rdma.release_margin_ms,
-                "require": self.rdma.require,
-                "adaptive_fallback": self.rdma.adaptive_fallback,
-                "decline_threshold": self.rdma.decline_threshold,
-                "fallback_cooldown_ms": self.rdma.fallback_cooldown_ms,
-            },
-            "tokens_per_chunk": self.tokens_per_chunk,
-            "tp_size": self.tp_size,
-            "instance_id": self.instance_id,
-            "row_bytes": self.row_bytes,
-            "mla_single_copy": self.mla_single_copy,
-            "features": self.features.engine_values(),
-        }
+        data: dict[str, Any] = {}
+
+        def put(path: str, value: Any) -> None:
+            parts = path.split(".")
+            cur = data
+            for part in parts[:-1]:
+                nxt = cur.get(part)
+                if not isinstance(nxt, dict):
+                    nxt = {}
+                    cur[part] = nxt
+                cur = nxt
+            cur[parts[-1]] = value
+
+        def resolve(path: str) -> Any:
+            cur: Any = self
+            for part in path.split("."):
+                if isinstance(cur, dict):
+                    cur = cur[part]
+                else:
+                    cur = getattr(cur, part)
+            return cur
+
+        for entry in _schema_gen.KEYS:
+            if entry.get("type") == "object":
+                continue
+            if entry.get("consumer") not in ("engine", "both"):
+                continue
+            put(entry["path"], resolve(entry["path"]))
+        for name in _schema_gen.DERIVED:
+            data[name] = getattr(self, name)
+        data["features"] = self.features.engine_values()
         return json.dumps(data, sort_keys=True, allow_nan=False)
 
     @staticmethod
@@ -409,6 +349,11 @@ class TierConfig:
               check_credentials_file: bool = True) -> "TierConfig":
         if not isinstance(cfg, dict):
             _fail("config", "expected object", cfg)
+        if "locality" in cfg and hasattr(cfg["locality"], "value"):
+            cfg = dict(cfg)
+            cfg["locality"] = cfg["locality"].value
+        # EN-26: generated schema validation (types, ranges, enums, patterns).
+        _schema_gen.validate(cfg)
         # 1. Unknown keys first.
         _check_unknown(cfg, _TOP_KEYS, "")
         notes: list[Note] = []
@@ -421,7 +366,9 @@ class TierConfig:
         if module_path != "kvs3.vllm_tier":
             _fail("module_path", "must be kvs3.vllm_tier", module_path)
         locality = cfg.get("locality", "REMOTE")
-        if locality not in ("LOCAL", "REMOTE"):
+        if hasattr(locality, "value"):
+            locality = locality.value
+        if not isinstance(locality, str) or locality not in ("LOCAL", "REMOTE"):
             _fail("locality", "must be LOCAL or REMOTE", locality)
         access_mode = cfg.get("access_mode", "readwrite")
         if access_mode not in ("read", "write", "readwrite"):
@@ -470,7 +417,8 @@ class TierConfig:
             _fail("credentials_file", "must be a non-empty string or null", credentials_file)
         catalog_url = cfg.get("catalog_url")
         if not isinstance(catalog_url, str) or not _CATALOG_RE.match(catalog_url):
-            _fail("catalog_url", "must look like http://host:port without trailing slash (TLS/https is not supported)", catalog_url)
+            _fail("catalog_url", "must look like http:// or https:// host:port without trailing slash", catalog_url)
+        _validate_catalog_urls(features, catalog_url, check_credentials_file)
         startup_probe = cfg.get("startup_probe", "warn")
         if startup_probe not in ("warn", "fail"):
             _fail("startup_probe", "must be warn or fail", startup_probe)
@@ -572,6 +520,11 @@ class TierConfig:
         t_fixed = _get_float(rp_raw, "t_fixed_s", 0.05, 0.0, None, "read_policy")
         h2d = _get_int(rp_raw, "h2d_bytes_per_s_per_gpu", 25000000000, 1, None, "read_policy")
         prefetch_window = _get_int(rp_raw, "prefetch_window", 0, 0, None, "read_policy")
+        if prefetch_window != 0:
+            raise ConfigError(
+                "read_policy.prefetch_window: scratch prefetch was removed (DP-17); "
+                "the key is kept for compatibility and must be 0"
+            )
         if "prefill_cost" not in rp_raw:
             _fail("read_policy.prefill_cost", "is required")
         pc_raw = _check_unknown(rp_raw["prefill_cost"], _PREFILL_KEYS, "read_policy.prefill_cost")
@@ -750,10 +703,10 @@ class TierConfig:
                 "the isolation window is insufficient (RC-17); "
                 "set features.rdma_unsafe=true to acknowledge"
             )
-        if read_policy.prefetch_window > 0 and not features.prefetch_unsafe:
+        if ns.weights_epoch == "fenced" and features.fp_verify == "off":
             raise ConfigError(
-                "features.prefetch_unsafe: prefetch duplicates downloads and bypasses budget "
-                "(RC-21); set features.prefetch_unsafe=true to acknowledge"
+                "features.fp_verify: off is not allowed with namespace.weights_epoch=fenced "
+                "(the engine needs a recomputed fingerprint)"
             )
         if (ns.weights_epoch == "fenced" and not ns.weights_version_file
                 and not features.fenced_unversioned_unsafe):
@@ -778,6 +731,32 @@ class TierConfig:
             rdma=rdma, instance_id=instance_id_cfg,
             features=features, notes=notes,
         )
+
+
+def _validate_catalog_urls(features: Features, catalog_url: str,
+                             check_credentials_file: bool) -> None:
+    urls = list(features.catalog_urls or ())
+    if len(urls) > 8:
+        raise ConfigError("features.catalog_urls: at most 8 URLs are allowed")
+    if len(set(urls)) != len(urls):
+        raise ConfigError("features.catalog_urls: URLs must be distinct")
+    for i, url in enumerate(urls):
+        if not isinstance(url, str) or not _CATALOG_ITEM_RE.match(url):
+            raise ConfigError(
+                f"features.catalog_urls[{i}]: must look like http:// or https:// host:port"
+            )
+    if features.control_tls == "on":
+        effective = urls if urls else [catalog_url]
+        for url in effective:
+            if not url.startswith("https://"):
+                raise ConfigError(
+                    "features.control_tls: on requires https:// catalog URLs"
+                )
+        ca = features.control_tls_ca
+        if not isinstance(ca, str) or not ca.strip():
+            raise ConfigError("features.control_tls_ca: is required when control_tls=on")
+        if check_credentials_file and not os.path.isfile(ca):
+            raise ConfigError("features.control_tls_ca: cannot read CA file")
 
 
 def _validate_secret_file(path: str, label: str) -> None:

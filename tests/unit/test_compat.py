@@ -145,8 +145,10 @@ def test_spec_helpers_real_and_legacy_shapes():
     assert compat.spec_mla_single_copy(spec) is True
     assert compat.spec_tokens_per_chunk(spec) == 32
     assert compat.spec_sliding_groups(spec) == ()
-    assert compat.spec_instance_id(spec) == "engine-1"
+    iid = compat.spec_instance_id(spec)
+    assert iid and len(iid) <= 64 and all(c.isalnum() or c in "._-" for c in iid)
     assert compat.spec_instance_id(spec, "explicit") == "explicit"
+    assert compat.spec_instance_id(spec, "gpu01:0").startswith("gpu01-0-")
     # Config.groups and dict groups branches.
     cfg2 = SimpleNamespace(
         parallel=SimpleNamespace(tp_size=2),

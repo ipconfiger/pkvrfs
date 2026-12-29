@@ -300,6 +300,136 @@ impl Default for RdmaConfig {
     }
 }
 
+/// Read policy thresholds/coefficients (data-plane DP-03/DP-04). Mirrors the
+/// JSON sent by the Python tier.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PrefillCostCfg {
+    pub a_s_per_tok: f64,
+    pub b_s_per_tok2: f64,
+}
+
+impl Default for PrefillCostCfg {
+    fn default() -> Self {
+        Self {
+            a_s_per_tok: 0.0,
+            b_s_per_tok2: 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReadPolicyCfg {
+    pub mode: String,
+    pub gamma: f64,
+    pub min_load_tokens: u64,
+    pub deadline_beta: f64,
+    pub deadline_floor_ms: u64,
+    pub deadline_cap_ms: u64,
+    pub ttft_budget_s: f64,
+    pub t_fixed_s: f64,
+    pub h2d_bytes_per_s_per_gpu: f64,
+    pub prefill_cost: PrefillCostCfg,
+    pub prefetch_window: u64,
+}
+
+impl Default for ReadPolicyCfg {
+    fn default() -> Self {
+        Self {
+            mode: String::new(),
+            gamma: 0.85,
+            min_load_tokens: 2048,
+            deadline_beta: 1.0,
+            deadline_floor_ms: 300,
+            deadline_cap_ms: 20_000,
+            ttft_budget_s: 10.0,
+            t_fixed_s: 0.05,
+            h2d_bytes_per_s_per_gpu: 25_000_000_000.0,
+            prefill_cost: PrefillCostCfg::default(),
+            prefetch_window: 0,
+        }
+    }
+}
+
+/// Feature switches (data-plane §1.4 / §3.6). Unknown values fall back to the
+/// defaults instead of failing startup (ADR-19 tolerant container).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct FeaturesCfg {
+    pub read_exec: Option<String>,
+    pub read_stop: Option<bool>,
+    pub admission_bw: Option<String>,
+    pub endpoint_health: Option<String>,
+    pub get_retries: Option<u32>,
+    pub tentative_wait_ms: Option<u32>,
+    pub rcv_lowat: Option<bool>,
+    pub prefault: Option<bool>,
+    pub cpu_auto_numa: Option<bool>,
+    pub write_partial_grant: Option<bool>,
+    pub hot_ready: Option<bool>,
+    pub seg2_read: Option<bool>,
+    pub seg2_write: Option<bool>,
+    pub rdma: Option<String>,
+    pub mac_v2: Option<String>,
+    pub catalog_urls: Option<Vec<String>>,
+    pub control_tls: Option<String>,
+    pub control_tls_ca: Option<String>,
+}
+
+/// Resolved, read-only feature decisions used on hot paths.
+#[derive(Debug, Clone, Copy)]
+pub struct Feat {
+    pub read_v2: bool,
+    pub read_stop: bool,
+    pub admission_v2: bool,
+    pub endpoint_on: bool,
+    pub endpoint_observe: bool,
+    pub get_retries: u32,
+    pub tentative_wait_ms: u64,
+    pub rcv_lowat: bool,
+    pub prefault: bool,
+    pub cpu_auto_numa: bool,
+    pub write_partial_grant: bool,
+    pub hot_ready: bool,
+    pub seg2_read: bool,
+    pub seg2_write: bool,
+}
+
+impl Feat {
+    /// Resolve configuration strings once at EngineConfig::parse time.
+    pub fn resolve(f: &FeaturesCfg, cfg: &EngineConfig) -> Self {
+        let rdma_http = cfg.rdma.resolved_mode == TransportMode::Http;
+        let seg_max_ok = cfg.io.segment_max_chunks < 2;
+        let req_v2 = f.read_exec.as_deref() == Some("v2");
+        let read_v2 = req_v2 && rdma_http && seg_max_ok;
+        let read_stop = read_v2 && f.read_stop.unwrap_or(false);
+        let admission_v2 = read_v2 && read_stop && f.admission_bw.as_deref() == Some("v2");
+        let endpoint_mode = match f.endpoint_health.as_deref() {
+            Some("on") => "on",
+            Some("observe") => "observe",
+            Some("off") => "off",
+            _ => "observe",
+        };
+        Self {
+            read_v2,
+            read_stop,
+            admission_v2,
+            endpoint_on: endpoint_mode == "on",
+            endpoint_observe: endpoint_mode == "observe",
+            get_retries: f.get_retries.unwrap_or(0).min(3),
+            tentative_wait_ms: f.tentative_wait_ms.unwrap_or(300) as u64,
+            rcv_lowat: f.rcv_lowat.unwrap_or(false),
+            prefault: f.prefault.unwrap_or(false),
+            cpu_auto_numa: f.cpu_auto_numa.unwrap_or(false),
+            write_partial_grant: f.write_partial_grant.unwrap_or(false),
+            hot_ready: f.hot_ready.unwrap_or(false),
+            seg2_read: f.seg2_read.unwrap_or(false),
+            seg2_write: f.seg2_read.unwrap_or(false) && f.seg2_write.unwrap_or(false),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct EngineConfig {
@@ -324,6 +454,10 @@ pub struct EngineConfig {
     pub mla_single_copy: bool,
     #[serde(default)]
     pub rdma: RdmaConfig,
+    #[serde(default)]
+    pub read_policy: ReadPolicyCfg,
+    #[serde(default)]
+    pub features: FeaturesCfg,
 }
 
 impl EngineConfig {
@@ -412,7 +546,42 @@ impl EngineConfig {
             cfg.catalog_meta_bucket = "kvcat-meta".into();
         }
         if !cfg.catalog_url.is_empty() && !cfg.catalog_url.starts_with("http://") {
+            if cfg.catalog_url.starts_with("https://") {
+                return Err(
+                    "catalog_url uses https:// but this build has no TLS control client; terminate TLS at a local proxy or use http://"
+                        .into(),
+                );
+            }
             return Err("catalog_url must use http:// (TLS is not supported)".into());
+        }
+        if let Some(urls) = &cfg.features.catalog_urls {
+            if urls.len() > 8 {
+                return Err("features.catalog_urls allows at most 8 endpoints".into());
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            for u in urls {
+                if !u.starts_with("http://") {
+                    return Err(format!(
+                        "features.catalog_urls entries must use http:// ({}); TLS is unavailable in this build",
+                        u
+                    ));
+                }
+                if !seen.insert(u.trim_end_matches('/').to_string()) {
+                    return Err(format!("features.catalog_urls duplicate endpoint: {u}"));
+                }
+            }
+        }
+        match cfg.features.control_tls.as_deref() {
+            None | Some("off") => {}
+            Some("on") => {
+                return Err(
+                    "features.control_tls=on requires a TLS control client, which is not available in this build; terminate TLS at a local proxy or set control_tls=off"
+                        .into(),
+                );
+            }
+            Some(other) => {
+                eprintln!("kvs3-engine: unknown features.control_tls '{other}', treating as off");
+            }
         }
         if cfg.endpoints.iter().any(|e| !e.starts_with("http://")) {
             return Err("endpoints must all use http:// (TLS is not supported)".into());
@@ -455,6 +624,17 @@ impl EngineConfig {
         }
         cfg.rdma.resolved_mode = mode;
         cfg.rdma.mode = Some(mode.as_str().to_string());
+        if cfg.read_policy.deadline_floor_ms == 0 {
+            cfg.read_policy.deadline_floor_ms = 300;
+        }
+        if cfg.read_policy.deadline_cap_ms == 0 {
+            cfg.read_policy.deadline_cap_ms = 20_000;
+        }
+        if cfg.read_policy.h2d_bytes_per_s_per_gpu <= 0.0 {
+            cfg.read_policy.h2d_bytes_per_s_per_gpu = 25_000_000_000.0;
+        }
+        // Breaker::p99_s remains parseable but is ignored when endpoint health
+        // is enforced (DP-06, ADR-06); keep the value for the default path.
         Ok(cfg)
     }
 }

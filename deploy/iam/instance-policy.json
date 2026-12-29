@@ -2,28 +2,17 @@
   "Version": "2012-10-17",
   "Statement": [
     {
-      "Sid": "DataList",
+      "Sid": "Allow_meta-snap-v1",
       "Effect": "Allow",
       "Action": [
-        "s3:ListBucket"
+        "s3:GetObject"
       ],
       "Resource": [
-        "arn:aws:s3:::kv-*"
+        "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/*/snap-latest"
       ]
     },
     {
-      "Sid": "Rows",
-      "Effect": "Allow",
-      "Action": [
-        "s3:GetObject",
-        "s3:PutObject"
-      ],
-      "Resource": [
-        "arn:aws:s3:::kv-*/kv/*"
-      ]
-    },
-    {
-      "Sid": "NsDescriptor",
+      "Sid": "Allow_ns-descriptor",
       "Effect": "Allow",
       "Action": [
         "s3:GetObject",
@@ -34,13 +23,24 @@
       ]
     },
     {
-      "Sid": "MetaRead",
+      "Sid": "Allow_row",
       "Effect": "Allow",
       "Action": [
-        "s3:GetObject"
+        "s3:GetObject",
+        "s3:PutObject"
       ],
       "Resource": [
-        "arn:aws:s3:::kvcat-meta/kvcat-meta/*/snap-latest"
+        "arn:aws:s3:::kv-*/kv/*"
+      ]
+    },
+    {
+      "Sid": "EngineDataList",
+      "Effect": "Allow",
+      "Action": [
+        "s3:ListBucket"
+      ],
+      "Resource": [
+        "arn:aws:s3:::kv-*"
       ]
     }
   ]

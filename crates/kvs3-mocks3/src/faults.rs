@@ -44,6 +44,10 @@ pub struct FaultRule {
     pub drop_after_bytes: Option<usize>,
     #[serde(default)]
     pub unreadable_after_put_ms: Option<u64>,
+    #[serde(default)]
+    pub ignore_conditions: Option<bool>,
+    #[serde(default)]
+    pub apply_then_error: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -67,6 +71,8 @@ pub struct FaultAction {
     pub hang_ms: u64,
     pub drop_after_bytes: Option<usize>,
     pub unreadable_after_put_ms: Option<u64>,
+    pub ignore_conditions: bool,
+    pub apply_then_error: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -245,6 +251,8 @@ impl FaultEngine {
                 hang_ms: rule.hang_ms.unwrap_or(0),
                 drop_after_bytes: rule.drop_after_bytes,
                 unreadable_after_put_ms: rule.unreadable_after_put_ms,
+                ignore_conditions: rule.ignore_conditions.unwrap_or(false),
+                apply_then_error: rule.apply_then_error.unwrap_or(false),
             };
             match &mut merged {
                 None => merged = Some(action),
@@ -277,6 +285,8 @@ impl FaultEngine {
                     if m.unreadable_after_put_ms.is_none() {
                         m.unreadable_after_put_ms = action.unreadable_after_put_ms;
                     }
+                    m.ignore_conditions |= action.ignore_conditions;
+                    m.apply_then_error |= action.apply_then_error;
                 }
             }
         }
@@ -415,6 +425,8 @@ mod tests {
         r.hang_ms = Some(30);
         r.drop_after_bytes = Some(7);
         r.unreadable_after_put_ms = Some(50);
+        r.ignore_conditions = Some(true);
+        r.apply_then_error = Some(true);
         e.set_rules(vec![r]);
         let a = e.match_rule("GET", "k").unwrap();
         assert_eq!(a.delay_ms, 5);
@@ -429,6 +441,8 @@ mod tests {
         assert_eq!(a.hang_ms, 30);
         assert_eq!(a.drop_after_bytes, Some(7));
         assert_eq!(a.unreadable_after_put_ms, Some(50));
+        assert!(a.ignore_conditions);
+        assert!(a.apply_then_error);
 
         e.note_put("kv/a", Some(50));
         assert!(e.is_unreadable("kv/a"));

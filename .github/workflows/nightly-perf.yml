@@ -1,0 +1,75 @@
+name: nightly-perf
+
+# GN-03 / GN-04 / GN-05 scaffolding (EN-10).  The config job runs offline on a
+# hosted runner.  Hardware jobs stay disabled until the fresh-process ABBA leg
+# runner is implemented and KVS3_METAL_PERF_ENABLED=true is set by a maintainer.
+on:
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+    inputs:
+      gate:
+        description: Gate to run (config, GN-03, GN-04, GN-05)
+        type: choice
+        default: config
+        options: [config, GN-03, GN-04, GN-05]
+
+permissions:
+  contents: read
+  actions: read
+  statuses: read
+
+concurrency:
+  group: nightly-perf
+  cancel-in-progress: false
+
+jobs:
+  perf-config:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.14"
+      - name: Validate perf gate configuration (offline)
+        run: |
+          python3 ci/check_claims.py
+          python3 ci/abba.py --self-test
+          python3 ci/perf_guard.py --test
+          python3 ci/nightly_perf.py --check
+
+  gn03:
+    if: vars.KVS3_METAL_PERF_ENABLED == 'true' && (github.event_name != 'workflow_dispatch' || inputs.gate == 'GN-03')
+    runs-on: [self-hosted, kvs3-metal]
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+      - name: GN-03 scenario run (placeholder; exits 78 until implemented)
+        run: python3 ci/nightly_perf.py --run GN-03
+
+  gn04:
+    if: vars.KVS3_METAL_PERF_ENABLED == 'true' && (github.event_name != 'workflow_dispatch' || inputs.gate == 'GN-04')
+    runs-on: [self-hosted, kvs3-metal]
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+      - name: GN-04 scenario run (placeholder; exits 78 until implemented)
+        run: python3 ci/nightly_perf.py --run GN-04
+
+  gn05:
+    if: vars.KVS3_METAL_PERF_ENABLED == 'true' && (github.event_name != 'workflow_dispatch' || inputs.gate == 'GN-05')
+    runs-on: [self-hosted, kvs3-metal]
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+      - name: GN-05 scenario run (placeholder; exits 78 until implemented)
+        run: python3 ci/nightly_perf.py --run GN-05

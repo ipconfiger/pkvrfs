@@ -1,5 +1,7 @@
+pub mod endpoints;
 pub mod http1;
 pub mod memory;
+pub mod row_get;
 pub mod sigv4;
 pub mod sigv4_verify;
 
@@ -14,6 +16,8 @@ pub struct CallOpts {
     pub max_body: usize,
     /// Override the store's total timeout for this call.
     pub timeout: Option<Duration>,
+    /// Presigned request window `(signing_time_unix_s, valid_seconds)`.
+    pub sign_window: Option<(u64, u32)>,
 }
 
 impl Default for CallOpts {
@@ -21,6 +25,7 @@ impl Default for CallOpts {
         Self {
             max_body: http1::MAX_RESPONSE_BODY,
             timeout: None,
+            sign_window: None,
         }
     }
 }
@@ -47,6 +52,10 @@ pub enum StoreError {
     Parse(String),
     #[error("status {status}: {code}")]
     Status { status: u16, code: String },
+    #[error("unsupported: {0}")]
+    Unsupported(String),
+    #[error("not writer")]
+    NotWriter,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -192,6 +201,14 @@ pub struct DeleteResult {
     pub errors: Vec<DeleteError>,
 }
 
+/// Result of a conditional PUT (AV-02).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CondPut {
+    Written { etag: String },
+    Conflict,
+    Missing,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListEntry {
     pub key: String,
@@ -245,6 +262,36 @@ pub trait ObjectStore: Send + Sync {
     /// Conditional PUT (If-Match semantics). `if_match` is the quoted ETag to
     /// match, or None for an unconditional write. Stores that do not support
     /// preconditions fall back to an unconditional PUT (status 200).
+    /// Conditional PUT requiring the current ETag to match `etag` (AV-02).
+    /// Stores that do not implement preconditions must return
+    /// `StoreError::Unsupported` (never silently degrade to an unconditional
+    /// write). `Conflict` does not mean the caller lost: a retried request may
+    /// already have taken effect, so callers must read back and compare.
+    async fn put_if_match(
+        &self,
+        bucket: &str,
+        key: &str,
+        body: &[u8],
+        meta: &BTreeMap<String, String>,
+        etag: &str,
+        o: &CallOpts,
+    ) -> Result<CondPut, StoreError> {
+        let _ = (bucket, key, body, meta, etag, o);
+        Err(StoreError::Unsupported("put_if_match".into()))
+    }
+    /// Conditional create requiring the key to be absent (AV-02).
+    async fn put_if_absent(
+        &self,
+        bucket: &str,
+        key: &str,
+        body: &[u8],
+        meta: &BTreeMap<String, String>,
+        o: &CallOpts,
+    ) -> Result<CondPut, StoreError> {
+        let _ = (bucket, key, body, meta, o);
+        Err(StoreError::Unsupported("put_if_absent".into()))
+    }
+
     async fn put_conditional(
         &self,
         bucket: &str,

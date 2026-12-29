@@ -131,15 +131,13 @@ def test_four_interlock_rules_and_env_override(creds_file, monkeypatch):
     TierConfig.parse(tier_cfg_dict(creds_file, rdma={"mode": "http"},
                                    features={"rdma_unsafe": True}))
     monkeypatch.delenv("KVS3_TRANSPORT_MODE", raising=False)
-    # 3. prefetch_window > 0
+    # 3. prefetch_window > 0 is rejected (DP-17 removed scratch prefetch)
     with pytest.raises(ConfigError) as ei:
         TierConfig.parse(tier_cfg_dict(creds_file, read_policy={"prefetch_window": 2}))
-    assert "prefetch_unsafe" in str(ei.value)
+    assert "removed" in str(ei.value)
     with pytest.raises(ConfigError):
         TierConfig.parse(tier_cfg_dict(creds_file, read_policy={"prefetch_window": 2},
-                                       features={"segment_v1_unsafe": True}))
-    TierConfig.parse(tier_cfg_dict(creds_file, read_policy={"prefetch_window": 2},
-                                   features={"prefetch_unsafe": True}))
+                                       features={"prefetch_unsafe": True}))
     # 4. fenced without weights_version_file
     with pytest.raises(ConfigError) as ei:
         TierConfig.parse(tier_cfg_dict(creds_file, namespace={"weights_epoch": "fenced"}))
@@ -210,7 +208,7 @@ def test_tier_converts_notes_metrics_and_unsafe_warning(monkeypatch, creds_file,
     tier, _eng, _ = build_tier(
         monkeypatch, creds_file,
         cfg_overrides={
-            "features": {"raed_exec": True, "prefetch_unsafe": True},
+            "features": {"raed_exec": True, "rdma_unsafe": True},
             "read_policy": {"gamma": 1.2, "deadline_beta": 1.0},
         },
     )
@@ -219,7 +217,7 @@ def test_tier_converts_notes_metrics_and_unsafe_warning(monkeypatch, creds_file,
     assert counters[("config_clamped_total", ())] >= 1.0
     text = caplog.text
     assert "event=config_note" in text and "features.raed_exec" in text
-    assert "event=unsafe_feature_enabled feature=prefetch_unsafe" in text
+    assert "event=unsafe_feature_enabled feature=rdma_unsafe" in text
     names = {d.name for d in build_metric_definitions()}
     assert {"config_unknown_total", "config_clamped_total", "load_outcome_total",
             "weights_state"} <= names

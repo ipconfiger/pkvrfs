@@ -1,0 +1,27 @@
+groups:
+  - name: kvs3-slo
+    rules:
+      - record: kvs3:slo_bad:bool
+        expr: "sum(rate(vllm:kv_offload_rustfs_cold_hit_requests_total{result=\"bad\"}[1m])) / sum(rate(vllm:kv_offload_rustfs_cold_hit_requests_total[1m])) > bool 0.01"
+        labels:
+          slo: "cold_hit_ttft"
+      - record: kvs3:slo_bad:bool
+        expr: "(min by (instance) (vllm:kv_offload_rustfs_ready) < bool 1 or max by (instance) (vllm:kv_offload_rustfs_endpoint_state) == bool 2) and on (instance) (rate(vllm:prompt_tokens_total[1m]) > 0)"
+        labels:
+          slo: "engine_readable"
+      - record: kvs3:slo_bad:bool
+        expr: "sum by (instance) (rate(kvs3_kvcat_http_request_seconds_bucket{route=\"/v1/ns/{ns}/claim\",le=\"0.01\"}[1m])) / sum by (instance) (rate(kvs3_kvcat_http_request_seconds_count{route=\"/v1/ns/{ns}/claim\"}[1m])) < bool 0.99"
+        labels:
+          slo: "claim_latency"
+      - record: kvs3:slo_bad:bool
+        expr: "max_over_time(vllm:kv_offload_rustfs_catalog_lag_seconds[1m]) > bool 2 and on (instance) (rate(vllm:prompt_tokens_total[1m]) > 0)"
+        labels:
+          slo: "catalog_lag"
+      - record: kvs3:slo_bad:bool
+        expr: "increase(kvs3_kvcat_write_bytes_total[6h]) * 120 > bool 1.2 * 3230000000000000"
+        labels:
+          slo: "write_budget"
+      - record: kvs3:slo_bad:bool
+        expr: "increase(vllm:kv_offload_rustfs_panics_total[5m]) > 0 or increase(vllm:request_success_total{finished_reason=\"error\"}[5m]) > 0"
+        labels:
+          slo: "request_failures"

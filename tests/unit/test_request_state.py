@@ -116,12 +116,15 @@ def test_signed_none_hints_and_hmac_key_sources(cfg, tmp_path, monkeypatch):
     from kvs3 import hints
     now = 1_700_000_000.0
     key = b"shared-gateway-key"
-    base = {"class": "shared", "tenant": "t1", "persist": True, "max_offload_tokens": 55,
-            "ts": int(now), "nonce": "n1", "digest": "d" * 64}
+    rid = "0123456789abcdef0123456789abcdef"
+    req_id = f"chatcmpl-{rid}-deadbeef"
+    base = {"v": 2, "class": "shared", "tenant": "t1", "persist": True,
+            "max_offload_tokens": 55, "ts": int(now), "nonce": "n1nonce0",
+            "digest": "d" * 64, "rid": rid}
     signed = hints.sign_hint(base, key)
     m = MetricsStub()
     monkeypatch.setattr("kvs3.hints.time.time", lambda: now)
-    ctx = SimpleNamespace(req_id="r", kv_transfer_params={"kvs3": signed}, num_prompt_tokens=100)
+    ctx = SimpleNamespace(req_id=req_id, kv_transfer_params={"kvs3": signed}, num_prompt_tokens=100)
     # No key configured: rejected with missing_key and hints ignored.
     st = ReqState.parse(ctx, cfg, m)
     assert (st.cls, st.persist, st.max_offload_tokens) == ("auto", False, None)
@@ -148,12 +151,12 @@ def test_signed_none_hints_and_hmac_key_sources(cfg, tmp_path, monkeypatch):
     monkeypatch.setenv("KVS3_GATEWAY_HMAC_KEY", key.decode())
     bad = dict(signed, sig="0" * 64)
     m3 = MetricsStub()
-    st = ReqState.parse(SimpleNamespace(req_id="r", kv_transfer_params={"kvs3": bad}, num_prompt_tokens=100), cfg, m3)
+    st = ReqState.parse(SimpleNamespace(req_id=req_id, kv_transfer_params={"kvs3": bad}, num_prompt_tokens=100), cfg, m3)
     assert st.cls == "auto" and ("hints_rejected_total", {"reason": "bad_sig"}, 1.0) in m3.calls
     # Validly signed but invalid class is rejected.
     bad_cls = hints.sign_hint(dict(base, **{"class": "bogus"}), key)
     m4 = MetricsStub()
-    st = ReqState.parse(SimpleNamespace(req_id="r", kv_transfer_params={"kvs3": bad_cls}, num_prompt_tokens=100), cfg, m4)
+    st = ReqState.parse(SimpleNamespace(req_id=req_id, kv_transfer_params={"kvs3": bad_cls}, num_prompt_tokens=100), cfg, m4)
     assert st.cls == "auto" and ("hints_rejected_total", {"reason": "bad_fields"}, 1.0) in m4.calls
     # mode none ignores hints even with a valid signature.
     cfg.trust_client_hints = "none"

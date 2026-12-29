@@ -1,0 +1,26 @@
+{
+  "panels": [
+    {
+      "expr": "sum by (op) (rate(vllm:kv_offload_rustfs_bytes_total[5m]))",
+      "title": "bytes"
+    },
+    {
+      "expr": "sum by (outcome) (rate(vllm:kv_offload_rustfs_load_outcome_total[5m]))",
+      "title": "load outcome"
+    },
+    {
+      "expr": "vllm:kv_offload_rustfs_endpoint_state",
+      "title": "endpoint state"
+    },
+    {
+      "expr": "vllm:kv_offload_rustfs_read_share_bytes_per_s",
+      "title": "read share"
+    },
+    {
+      "expr": "vllm:kv_offload_rustfs_catalog_lag_seconds",
+      "title": "catalog lag"
+    }
+  ],
+  "schema": "kvs3-dashboard/1",
+  "title": "kvs3 link"
+}

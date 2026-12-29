@@ -1,0 +1,60 @@
+name: weekly-gpu
+
+# GW-01 real TTFT / greedy consistency gate (EN-11).  Only runs on the GPU
+# runner when vars.KVS3_GPU_READY=true; the hosted job validates the fitting
+# script and config so the workflow is syntactically exercised every week.
+on:
+  schedule:
+    - cron: "0 3 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: weekly-gpu
+  cancel-in-progress: false
+
+jobs:
+  fit-selftest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.14"
+      - name: Fit script self-test (synthetic a/b accuracy <=1%)
+        run: |
+          python3 -m py_compile tests/real/gpu/client.py tests/real/gpu/ttft_ab.py tests/real/gpu/fit_prefill.py tests/real/gpu/greedy.py
+          python3 tests/real/gpu/fit_prefill.py --self-test
+
+  gw01:
+    if: vars.KVS3_GPU_READY == 'true'
+    runs-on: [self-hosted, kvs3-gpu]
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+      - name: GW-01 TTFT + greedy consistency (real GPU run)
+        env:
+          KVS3_VLLM_URL: ${{ vars.KVS3_GPU_VLLM_URL }}
+          KVS3_KVCAT_URL: ${{ vars.KVS3_GPU_KVCAT_URL }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          if [ -z "${KVS3_VLLM_URL:-}" ]; then
+            echo "KVS3_GPU_VLLM_URL not configured; refusing to report a fake green" >&2
+            exit 78
+          fi
+          python3 tests/real/gpu/ttft_ab.py --base-url "$KVS3_VLLM_URL" --out out/ttft.json
+          python3 tests/real/gpu/greedy.py --base-url "$KVS3_VLLM_URL" --out out/greedy.json
+      - if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: gw01-gpu
+          path: out
+          if-no-files-found: ignore

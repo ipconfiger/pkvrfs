@@ -129,8 +129,10 @@ def test_policies_packed_paths_and_fallback_coverage(monkeypatch, creds_file):
 def test_hints_helper_all_validation_branches():
     key = b"k"
     now = 1_700_000_000
-    base = {"class": "shared", "tenant": "t", "persist": False, "max_offload_tokens": 4,
-            "ts": now, "nonce": "n", "digest": "d"}
+    rid = "0123456789abcdef0123456789abcdef"
+    base = {"v": 2, "class": "shared", "tenant": "t", "persist": False,
+            "max_offload_tokens": 4, "ts": now, "nonce": "nonce-8x",
+            "digest": "d", "rid": rid}
     sig = hints.sign_hint(base, key)
     assert hints.verify_hint(sig, key, now=now) == (True, "ok")
     assert hints.request_digest("a", 1) == hints.request_digest("a", "1")
@@ -149,7 +151,8 @@ def test_hints_helper_all_validation_branches():
         dict(sig, nonce=""), dict(sig, digest=""),
     ]:
         assert hints.verify_hint(mutate, key, now=now) == (False, "bad_fields")
-    assert hints.verify_hint(dict(sig, ts=now - 400), key, now=now) == (False, "expired")
+    assert hints.verify_hint(dict(sig, v=1), key, now=now) == (False, "version")
+    assert hints.verify_hint(dict(sig, ts=now - 61), key, now=now) == (False, "expired")
     assert hints.verify_hint(dict(sig, sig=""), key, now=now) == (False, "missing_sig")
     assert hints.verify_hint(dict(sig, sig="0" * 64), key, now=now) == (False, "bad_sig")
     fresh = dict(base, ts=int(time.time()))
@@ -157,6 +160,14 @@ def test_hints_helper_all_validation_branches():
     # None tenant/max_offload values also sign/verify.
     base2 = dict(base, tenant=None, max_offload_tokens=None)
     assert hints.verify_hint(hints.sign_hint(base2, key), key, now=now) == (True, "ok")
+    # Rid binding and replay table.
+    assert hints.bind(f"chatcmpl-{rid}-deadbeef", rid) == (f"chatcmpl-{rid}", "|")
+    assert hints.bind(f"chatcmpl-{rid}x-deadbeef", rid) is None
+    rt = hints.ReplayTable()
+    assert rt.admit("nonce-8x", rid, "|", 0.0) is True
+    assert rt.admit("nonce-8x", rid, "1|", 0.0) is True
+    assert rt.admit("nonce-8x", rid, "|", 0.0) is False
+    assert rt.admit("nonce-8x", "other", "|", 0.0) is False
 
 
 def test_gateway_rewrite_trusted_signed_and_defaults():
@@ -188,10 +199,12 @@ def test_gateway_rewrite_trusted_signed_and_defaults():
         "t1", tenant_keys=keys, trusted_source=True)
     assert out_mismatch["kv_transfer_params"]["kvs3"]["class"] == "auto"
     # Signed gateway output round-trips through ReqState signed verification.
+    rid = "00112233445566778899aabbccddeeff"
     out_signed = plugin.rewrite({"prompt": "hello"}, "t1", tenant_keys=keys, hmac_key=key,
-                                now=now, nonce="fixed")
+                                now=now, nonce="fixednonce", rid=rid)
     kv = out_signed["kv_transfer_params"]
     assert "sig" in kv["kvs3"]
+    assert kv["kvs3"]["v"] == 2 and kv["kvs3"]["rid"] == rid
     from kvs3.config import TierConfig
     from kvs3.request_state import ReqState
     cfg = TierConfig.parse(tier_cfg_dict("/tmp/opencode/creds.json", trust_client_hints="signed",
@@ -199,14 +212,17 @@ def test_gateway_rewrite_trusted_signed_and_defaults():
     import os
     os.environ["KVS3_GATEWAY_HMAC_KEY"] = key.decode()
     try:
-        st = ReqState.parse(SimpleNamespace(req_id="r", kv_transfer_params=kv, num_prompt_tokens=100), cfg)
+        req_id = f"chatcmpl-{rid}-deadbeef"
+        st = ReqState.parse(SimpleNamespace(req_id=req_id, kv_transfer_params=kv,
+                                            num_prompt_tokens=100), cfg)
         assert st.cls == "auto" and st.persist is False
     finally:
         os.environ.pop("KVS3_GATEWAY_HMAC_KEY", None)
     # Signed client hint accepted by gateway when valid; invalid ignored.
     signed_hint = hints.sign_hint(
-        {"class": "never", "tenant": "t1", "persist": False, "max_offload_tokens": None,
-         "ts": int(now), "nonce": "n", "digest": "d"}, key)
+        {"v": 2, "class": "never", "tenant": "t1", "persist": False,
+         "max_offload_tokens": None, "ts": int(now), "nonce": "nonce-8x",
+         "digest": "d", "rid": rid}, key)
     out_acc = plugin.rewrite({"prompt": "x", "kv_transfer_params": {"kvs3": signed_hint}},
                              "t1", tenant_keys=keys, hmac_key=key, now=now)
     assert out_acc["kv_transfer_params"]["kvs3"]["class"] == "never"
@@ -252,11 +268,14 @@ def test_request_state_metrics_none_and_defaults(cfg):
     os.environ["KVS3_GATEWAY_HMAC_KEY"] = "k"
     try:
         now = int(time.time())
+        rid = "00112233445566778899aabbccddeeff"
         valid_bad_cls = hints.sign_hint(
-            {"class": "bogus", "tenant": None, "persist": False, "max_offload_tokens": None,
-             "ts": now, "nonce": "n", "digest": "d"}, b"k")
-        out = ReqState.parse(SimpleNamespace(req_id="r", kv_transfer_params={"kvs3": valid_bad_cls},
-                                              num_prompt_tokens=100), cfg)
+            {"v": 2, "class": "bogus", "tenant": None, "persist": False,
+             "max_offload_tokens": None, "ts": now, "nonce": "nonce-8x",
+             "digest": "d", "rid": rid}, b"k")
+        out = ReqState.parse(SimpleNamespace(
+            req_id=f"chatcmpl-{rid}-deadbeef",
+            kv_transfer_params={"kvs3": valid_bad_cls}, num_prompt_tokens=100), cfg)
         assert out.cls == "auto"
     finally:
         os.environ.pop("KVS3_GATEWAY_HMAC_KEY", None)
@@ -443,7 +462,7 @@ def test_tier_miss_only_ns_and_probe_variants(monkeypatch, creds_file):
     rc = tier.on_new_request(ctx)
     assert rc.receives_stores is False
     assert tier.lookup(k1, ctx).value == "MISS"
-    assert tier.likely_cold_hit([k1], 10000) is False
+    assert tier.may_load_cold(SimpleNamespace(block_hashes=[]), lambda r: 0) is False
     tier.submit_store(make_job(1, [k1], ctx=ctx))
     done = tier.get_finished_jobs()
     assert done[0].success is True and done[0].transfer_bytes == 0
@@ -483,7 +502,13 @@ def test_tier_start_1d_view_fallback_and_probe_group(monkeypatch, creds_file):
     assert tier2._probe_group == 5
     key = make_key(3, group=5)
     eng2.present = {key}
-    assert tier2.likely_cold_hit([key], 10000) is True
+    eng2.contiguous_map = {key: True}
+    eng2.b_share = 1e12
+    tier2._cfg.read_policy.min_load_tokens = 4
+    tier2._cfg.read_policy.mode = "throughput"
+    tier2._cfg.read_policy.ttft_budget_s = 100.0
+    assert tier2.may_load_cold(
+        SimpleNamespace(block_hashes=[key[:32]]), lambda r: 0) is True
 
 
 
@@ -512,11 +537,12 @@ def test_cross_job_write_after_l5_and_https_reject(creds_file):
     # FakeEngine pending semantics: submitted keys count as present for write.
     eng.submit_put(2, [0, 1], plan.keys, plan.meta)
     assert packed.maybe_present_for_write(eng, [k1]) == [True]
-    # I-7: https endpoints/catalog rejected with http:// wording.
-    for over in ({"endpoints": ["https://x:9000"]}, {"catalog_url": "https://cat:7070"}):
-        with pytest.raises(ConfigError) as ei:
-            TierConfig.parse(tier_cfg_dict(creds_file, **over))
-        assert "http://" in str(ei.value)
+    # SE-03: https catalog allowed; endpoints stay http:// only.
+    with pytest.raises(ConfigError) as ei:
+        TierConfig.parse(tier_cfg_dict(creds_file, endpoints=["https://x:9000"]))
+    assert "http://" in str(ei.value)
+    cfg_https = TierConfig.parse(tier_cfg_dict(creds_file, catalog_url="https://cat:7070"))
+    assert cfg_https.catalog_url == "https://cat:7070"
 
 
 def test_load_deadline_only_from_outcome(monkeypatch, creds_file):

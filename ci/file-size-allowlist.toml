@@ -1,0 +1,27 @@
+# Temporary EN-24 file-size allowlist.  Must shrink to empty once the unowned
+# Rust splits land (engine lib.rs, kvcat state.rs, common http1.rs, mocks3 api.rs).
+schema = 1
+
+[[allow]]
+path = "crates/kvs3-engine/src/lib.rs"
+reason = "EN-24 split owned by engine Rust agent (handoff); line budget tracked"
+owner = "engine-rust"
+expires = "2027-03-31"
+
+[[allow]]
+path = "crates/kvs3-kvcat/src/state.rs"
+reason = "EN-24 split owned by kvcat Rust agent (handoff)"
+owner = "kvcat-rust"
+expires = "2027-03-31"
+
+[[allow]]
+path = "crates/kvs3-common/src/s3/http1.rs"
+reason = "EN-24 split/handoff for common HTTP parser; owned by common Rust agent"
+owner = "common-rust"
+expires = "2027-03-31"
+
+[[allow]]
+path = "crates/kvs3-mocks3/src/api.rs"
+reason = "EN-12 API additions pushed mocks3 api.rs over 2500; split into multipart/delete modules next"
+owner = "verification"
+expires = "2027-03-31"

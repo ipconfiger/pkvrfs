@@ -342,12 +342,14 @@ def test_metrics_real_vllm_compat_helpers(monkeypatch):
     m.set_gauge("filter_keys", None, 5)
     m.observe("request_seconds", {"op": "get"}, 0.1)
     st = FakeStats()
-    km._fill_real_stats(st, m, {"filter_keys": 9, "unknown": 1, "bool": True, "verify_fail:xxh3": 2})
+    km._fill_real_stats(st, m, {"filter_keys": 9, "bool": True, "verify_fail:xxh3": 2})
     assert st.counters[("vllm:kv_offload_rustfs_requests_total", ("parse", "ok"))] == 1
     assert st.counters[("vllm:kv_offload_rustfs_verify_fail_total", ("xxh3",))] == 2
     assert st.gauges[("vllm:kv_offload_rustfs_gamma", ())] == 3
     assert st.gauges[("vllm:kv_offload_rustfs_filter_keys", ())] == 9
     assert st.hists == [("vllm:kv_offload_rustfs_request_seconds", 0.1, ("get",))]
+    with pytest.raises(AssertionError):
+        km._fill_real_stats(FakeStats(), m, {"unknown_engine_metric": 1})
     # Label missing from mapping gets empty value.
     d = km.MetricDef("x", "counter", ("a", "b"))
     assert km._label_values(d, (("a", "1"),)) == ("1", "")

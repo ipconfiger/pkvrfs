@@ -1,0 +1,115 @@
+# EN-33 tamper cases (22 total): every case must be rejected with no bad row
+# surviving in a succeeded job.  Runs against mocks3 in PR/nightly scaffolding
+# and RustFS nightly; no execution in this change.
+schema = 1
+status = "not-run"
+
+[[case]]
+id = "seg-index-crc32"
+group = "seg-index"
+mutate = "corrupt crc32 in segment index"
+
+[[case]]
+id = "seg-index-base64"
+group = "seg-index"
+mutate = "invalid base64 in segment index"
+
+[[case]]
+id = "seg-index-row-count"
+group = "seg-index"
+mutate = "kv-rows mismatches index row count"
+
+[[case]]
+id = "seg-index-magic-version"
+group = "seg-index"
+mutate = "bad magic or version"
+
+[[case]]
+id = "seg-index-n-bounds"
+group = "seg-index"
+mutate = "n=0 and n=17"
+
+[[case]]
+id = "seg-index-row-bytes"
+group = "seg-index"
+mutate = "row length mismatches kv-row"
+
+[[case]]
+id = "seg-content-flip-bit"
+group = "seg-content"
+mutate = "flip one bit in body"
+
+[[case]]
+id = "seg-content-truncate"
+group = "seg-content"
+mutate = "truncate whole segment"
+
+[[case]]
+id = "seg-content-swap-rows"
+group = "seg-content"
+mutate = "swap two row bodies"
+
+[[case]]
+id = "seg-content-swap-keys"
+group = "seg-content"
+mutate = "swap keys in index"
+
+[[case]]
+id = "seg-content-parent-chain"
+group = "seg-content"
+mutate = "break parent key chain"
+
+[[case]]
+id = "seg-content-ns-mismatch"
+group = "seg-content"
+mutate = "object name disagrees with kv-ns"
+
+[[case]]
+id = "mac-v2-missing"
+group = "mac"
+mutate = "missing MAC under require"
+
+[[case]]
+id = "mac-v2-unknown-kid"
+group = "mac"
+mutate = "unknown kid"
+
+[[case]]
+id = "mac-v2-body-flip"
+group = "mac"
+mutate = "flip body byte"
+
+[[case]]
+id = "mac-v2-splice-row"
+group = "mac"
+mutate = "copy another row MAC in same segment (seg_off differs)"
+
+[[case]]
+id = "mac-v2-ns-copy"
+group = "mac"
+mutate = "copy object from another namespace verbatim"
+
+[[case]]
+id = "mac-v1-only"
+group = "mac"
+mutate = "v1 MAC only"
+
+[[case]]
+id = "rdma-short-write"
+group = "rdma"
+mutate = "reply success but fewer bytes written"
+
+[[case]]
+id = "rdma-wrong-slot"
+group = "rdma"
+mutate = "write wrong slot"
+
+[[case]]
+id = "rdma-late-write"
+group = "rdma"
+mutate = "late write after reply"
+
+[[case]]
+id = "rdma-bytes-mismatch"
+group = "rdma"
+mutate = "bytes-transferred disagrees with actual"

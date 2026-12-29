@@ -29,7 +29,8 @@ for p in _PATH_ENTRIES:
 pytest_plugins = ["support.redlist"]
 
 from support.fake_engine import (  # noqa: E402, F401
-    FakeEngine, FakePackedEngine, FakeTypedEngine, FakePackedGetEngine, unpack_keys,
+    FakeEngine, FakePackedEngine, FakeTypedEngine, FakePackedGetEngine, FakeRunEngine,
+    unpack_keys,
 )
 
 
@@ -186,6 +187,7 @@ def make_spec(**kw):
     row_bytes = int(kw.pop("block_size_bytes", ROW_BYTES))
     tokens_per_chunk = int(kw.pop("tokens_per_chunk", TOKENS_PER_CHUNK))
     tp_size = int(kw.pop("tp_size", 1))
+    dp_index = int(kw.pop("data_parallel_index", 0))
     model_name = kw.pop("model_name", "mock-model")
     kv_cache_layout = kw.pop("kv_cache_layout", "direct")
     canonical_layout = bool(kw.pop("canonical_layout", False))
@@ -201,7 +203,7 @@ def make_spec(**kw):
         groups = kv_cache_groups
     cache = CacheConfig(tokens_per_hash=tokens_per_block, groups=groups)
     config = OffloadingConfig(
-        parallel=ParallelConfig(tp_size=tp_size),
+        parallel=ParallelConfig(tp_size=tp_size, data_parallel_index=dp_index),
         engine_id=instance_id,
         worker_kv_bytes_per_block=row_bytes,
         kv_cache_layout=kv_cache_layout,

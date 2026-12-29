@@ -17,13 +17,20 @@ def test_connector_may_load_async():
     conn = KvS3OffloadingConnector()
     req = SimpleNamespace(block_hashes=[b"abcd"], num_prompt_tokens=100)
     assert conn.may_load_async(req) is False
+    calls = []
     class Tier:
-        def likely_cold_hit(self, hashes, n):
-            return hashes[0] == b"abcd" and n == 100
+        def may_load_cold(self, request, cached_tokens_fn):
+            calls.append((request, cached_tokens_fn(request)))
+            return request.block_hashes[0] == b"abcd"
+    class KCM:
+        def get_num_cached_tokens(self, request):
+            return 64
+    conn._kv_cache_manager = KCM()
     registry.set_tier(Tier())
     try:
         assert conn.may_load_async(req) is True
-        assert conn.may_load_async(SimpleNamespace(block_hashes=[b"x"], num_prompt_tokens=100)) is False
+        assert conn.may_load_async(SimpleNamespace(block_hashes=[b"x"])) is False
+        assert calls and calls[0][1] == 64
         registry.set_tier(SimpleNamespace())
         assert conn.may_load_async(req) is False
     finally:

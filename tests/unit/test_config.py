@@ -11,7 +11,8 @@ from conftest import make_cfg, tier_cfg_dict
 def test_defaults_and_to_json(creds_file):
     cfg = TierConfig.parse(tier_cfg_dict(creds_file))
     data = json.loads(cfg.to_json())
-    assert data["type"] == "RustFSKVTier"
+    # EN-26: to_json contains only engine/both keys, derived values and features.
+    assert "type" not in data and "backpressure" not in data
     assert data["io"]["threads"] == 10
     assert data["io"]["segment_max_chunks"] == 0
     assert data["io"]["segment_max_bytes"] == 268435456
@@ -20,12 +21,12 @@ def test_defaults_and_to_json(creds_file):
     assert cfg.io.segment_max_bytes == 268435456
     assert cfg.io.segment_gap_max_rows == 4
     assert data["read_policy"]["prefill_cost"]["a_s_per_tok"] == 5e-5
-    assert data["read_policy"]["prefetch_window"] == 0
+    assert "prefetch_window" not in data["read_policy"]
     assert cfg.read_policy.prefetch_window == 0
     assert cfg.deadline_cap_s == 20.0
     assert data["tokens_per_chunk"] == 0
     assert data["write_policy"]["allow_unclaimed_writes"] is False
-    assert "failure_threshold" not in data["backpressure"]
+    assert "backpressure" not in data
     assert cfg.backpressure.failure_threshold is None
     assert data["namespace"]["weights_version_file"] is None
     # Optional native keys default.
@@ -86,17 +87,14 @@ def test_io_segment_config_fields(creds_file):
 
 
 def test_read_policy_prefetch_window(creds_file):
-    d = tier_cfg_dict(creds_file, read_policy={"prefetch_window": 4},
-                      features={"prefetch_unsafe": True})
-    c = TierConfig.parse(d)
-    assert c.read_policy.prefetch_window == 4
-    assert json.loads(c.to_json())["read_policy"]["prefetch_window"] == 4
+    c = TierConfig.parse(tier_cfg_dict(creds_file, read_policy={"prefetch_window": 0}))
+    assert c.read_policy.prefetch_window == 0
+    assert "prefetch_window" not in json.loads(c.to_json())["read_policy"]
     with pytest.raises(ConfigError) as ei:
         TierConfig.parse(tier_cfg_dict(creds_file, read_policy={"prefetch_window": 4}))
-    assert "prefetch_unsafe" in str(ei.value)
+    assert "removed" in str(ei.value) or "prefetch_window" in str(ei.value)
     for bad in (-1, True, "4", 1.5, None):
-        d = tier_cfg_dict(creds_file, read_policy={"prefetch_window": bad},
-                          features={"prefetch_unsafe": True})
+        d = tier_cfg_dict(creds_file, read_policy={"prefetch_window": bad})
         with pytest.raises(ConfigError) as ei:
             TierConfig.parse(d)
         assert "prefetch_window" in str(ei.value)
@@ -350,7 +348,7 @@ def test_cpu_list_parsing_and_validation(creds_file):
     d3["backpressure"]["failure_threshold"] = 3
     c3 = TierConfig.parse(d3)
     assert c3.backpressure.failure_threshold == 3
-    assert json.loads(c3.to_json())["backpressure"]["failure_threshold"] == 3
+    assert "backpressure" not in json.loads(c3.to_json())
 
 
 def test_catalog_token_file_and_meta_bucket_validation(creds_file, tmp_path, monkeypatch):
@@ -681,15 +679,15 @@ def test_write_policy_durability_and_temp_bucket(creds_file):
 
 
 def test_write_policy_durability_by_class(creds_file):
-    expected_default = {"auto": "temp", "session": "temp", "shared": "durable"}
+    expected_default = {"auto": "durable", "session": "durable", "shared": "durable"}
     cfg = TierConfig.parse(tier_cfg_dict(creds_file))
     assert cfg.write_policy.durability_by_class == expected_default
     data = json.loads(cfg.to_json())
     assert data["write_policy"]["durability_by_class"] == expected_default
     # Default maps are independent dict copies per parsed config.
     cfg_other = TierConfig.parse(tier_cfg_dict(creds_file))
-    cfg_other.write_policy.durability_by_class["auto"] = "durable"
-    assert cfg.write_policy.durability_by_class["auto"] == "temp"
+    cfg_other.write_policy.durability_by_class["auto"] = "temp"
+    assert cfg.write_policy.durability_by_class["auto"] == "durable"
 
     # Explicit override map round-trips through to_json.
     override = {"auto": "durable", "session": "durable", "shared": "temp"}

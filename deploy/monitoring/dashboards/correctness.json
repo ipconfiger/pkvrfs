@@ -1,0 +1,26 @@
+{
+  "panels": [
+    {
+      "expr": "sum by (reason) (rate(vllm:kv_offload_rustfs_verify_fail_total[5m]))",
+      "title": "verify failures"
+    },
+    {
+      "expr": "increase(kvs3_kvcat_delete_audit_mismatch_total[5m])",
+      "title": "delete audit mismatch"
+    },
+    {
+      "expr": "increase(kvs3_kvcat_grace_violation_total[5m])",
+      "title": "grace violations"
+    },
+    {
+      "expr": "kvs3_kvcat_fencing_mode",
+      "title": "fencing mode"
+    },
+    {
+      "expr": "kvs3_kvcat_ns_load_state",
+      "title": "namespace load state"
+    }
+  ],
+  "schema": "kvs3-dashboard/1",
+  "title": "kvs3 correctness"
+}

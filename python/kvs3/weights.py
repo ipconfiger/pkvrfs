@@ -96,6 +96,18 @@ class WeightsVerifier(threading.Thread):
         self._metrics = metrics
         self._compute_fn = compute_fn
         self._signature_fn = signature_fn
+        self._new_ffi = hasattr(engine, "fp_request")
+        self._version_file = kwargs.pop("weights_version_file", None)
+        self._instance_id = kwargs.pop("instance_id", "")
+        self._proc: Optional[subprocess.Popen] = None
+        self._pending_pair: Optional[tuple[int, int]] = None
+        self._pending_dn: int = 0
+        self._pending_fn: int = 0
+        self._pending_fp: Optional[str] = None
+        self._pending_sig: Any = None
+        self._last_fp_sig: Any = None
+        self._last_fp: Optional[str] = None
+        self._last_ack: Any = None
         self._mu = threading.Lock()
         self._evt = threading.Event()
         self._token = 0
@@ -107,7 +119,7 @@ class WeightsVerifier(threading.Thread):
         self._state: Optional[int] = None
         if mode == "off":
             self._publish_state(4)
-        else:
+        elif not self._new_ffi:
             self._engine_set_block("weights_unverified", True)
             self._publish_state(1)
         self._evt.set()
@@ -281,8 +293,152 @@ class WeightsVerifier(threading.Thread):
         if self.is_alive() and threading.current_thread() is not self:
             self.join(timeout=1.0)
 
+    # -- CS-05 fenced state machine polling (new engine FFI) -----------
+    def on_fence_drain(self) -> None:
+        self._evt.set()
+
+    def _fp_signature(self) -> Optional[bytes]:
+        raw = self._signature()
+        if raw is None:
+            return None
+        if isinstance(raw, (bytes, bytearray)):
+            return bytes(raw)
+        return hashlib.sha256(json.dumps(str(raw), sort_keys=True).encode("utf-8")).digest()
+
+    def _ack_dir(self) -> Optional[str]:
+        if not self._version_file:
+            return None
+        return self._version_file + ".ack"
+
+    def _write_ack(self, nonce: str, state: int) -> None:
+        adir = self._ack_dir()
+        if adir is None:
+            return
+        try:
+            os.makedirs(adir, exist_ok=True)
+            inst16 = hashlib.sha256((self._instance_id or "inst").encode("utf-8")).hexdigest()[:16]
+            payload = json.dumps({
+                "nonce": nonce or "",
+                "boot": os.environ.get("KVS3_BOOT_ID", ""),
+                "state": int(state),
+            }, sort_keys=True)
+            tmp = os.path.join(adir, f".{inst16}.tmp")
+            dst = os.path.join(adir, inst16)
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+            os.replace(tmp, dst)
+        except OSError:
+            logger.debug("kvs3 weights: ack write failed", exc_info=True)
+
+    def _finish_proc(self, drain_no: int, file_no: int) -> None:
+        if self._proc is None:
+            return
+        if self._proc.poll() is None:
+            return
+        out = ""
+        try:
+            if self._proc.stdout is not None:
+                out = self._proc.stdout.read() or ""
+        except OSError:
+            out = ""
+        self._proc = None
+        try:
+            payload = json.loads(out)
+            fp = str(payload["model_fp"])
+            content = payload.get("content")
+        except (ValueError, KeyError, TypeError):
+            return
+        sig = self._fp_signature()
+        try:
+            self._engine.submit_weights_fp(drain_no, file_no, fp, sig)
+        except Exception:  # noqa: BLE001
+            logger.debug("kvs3 weights: submit_weights_fp failed", exc_info=True)
+            return
+        self._last_fp_sig = sig
+        self._last_fp = fp
+        self._publish(WeightsVerdict(
+            kind="ok" if fp == self._expected else "mismatch",
+            expected=self._expected, actual=fp,
+            content=str(content) if content is not None else None,
+            dir=self._resolve_dir(),
+        ))
+
+    def _start_proc(self) -> None:
+        if self._compute_fn is not None:
+            v = self._compute()
+            self._pending_fp = v.actual or ""
+            return
+        d = self._resolve_dir()
+        if d is None:
+            return
+        env = os.environ.copy()
+        pkg_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        if os.path.isdir(os.path.join(pkg_root, "kvs3")):
+            existing = env.get("PYTHONPATH")
+            env["PYTHONPATH"] = pkg_root + (os.pathsep + existing if existing else "")
+        argv = [
+            sys.executable, "-m", "kvs3.tools.fingerprint", "--json",
+            "--model", d, "--extras", json.dumps(self._extras, sort_keys=True),
+        ]
+        try:
+            self._proc = subprocess.Popen(
+                argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, env=env,
+            )
+        except OSError:
+            self._proc = None
+
+    def _run_new(self) -> None:
+        last_sig_at = 0.0
+        sig: Optional[bytes] = None
+        while not self._stopped:
+            now = time.monotonic()
+            if sig is None or now - last_sig_at >= 1.0:
+                sig = self._fp_signature()
+                last_sig_at = now
+            if self._pending_pair is not None:
+                if getattr(self, "_pending_fp", None) is not None:
+                    fp = self._pending_fp
+                    self._pending_fp = None
+                    self._pending_pair = None
+                    dn, fn = self._pending_dn, self._pending_fn
+                    self._engine.submit_weights_fp(dn, fn, fp, sig)
+                    self._last_fp_sig, self._last_fp = sig, fp
+                else:
+                    self._finish_proc(self._pending_dn, self._pending_fn)
+            try:
+                state, nonce, pair = self._engine.fp_request(sig)
+            except Exception:  # noqa: BLE001
+                self._evt.wait(0.2)
+                self._evt.clear()
+                continue
+            if state is not None:
+                self._publish_state(int(state))
+            if nonce and state in (1, 2, 5, 6):
+                self._write_ack(str(nonce), int(state))
+            if pair is not None:
+                dn, fn = int(pair[0]), int(pair[1])
+                if (dn, fn) != self._pending_pair:
+                    if sig is not None and sig == self._last_fp_sig and self._last_fp:
+                        self._engine.submit_weights_fp(dn, fn, self._last_fp, sig)
+                    else:
+                        self._pending_pair = (dn, fn)
+                        self._pending_dn, self._pending_fn = dn, fn
+                        self._pending_fp = None
+                        self._start_proc()
+            self._evt.wait(0.2)
+            self._evt.clear()
+        if self._proc is not None:
+            try:
+                self._proc.terminate()
+            except OSError:
+                pass
+
     def run(self) -> None:  # noqa: C901
         if self._mode == "off":
+            return
+        if self._new_ffi:
+            self._run_new()
             return
         while True:
             timeout = 60.0 if self._verdict is None else (5.0 if self._drained else None)

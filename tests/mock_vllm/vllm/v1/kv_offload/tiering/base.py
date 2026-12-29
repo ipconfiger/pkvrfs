@@ -206,7 +206,7 @@ class SecondaryTierManager:
 class ParallelConfig:
     tp_size: int = 1
     pp_size: int = 1
-    data_parallel_rank: int = 0
+    data_parallel_index: int = 0
 
 
 @dataclass

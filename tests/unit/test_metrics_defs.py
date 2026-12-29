@@ -28,22 +28,34 @@ def test_new_engine_stats_metrics_are_gauges():
     assert not (set(new) & counter_bases)
 
 
-def test_prefetch_and_rdma_degrade_metrics():
+def test_prefetch_removed_and_rdma_degrade_metrics():
     defs = build_metric_definitions()
     names = [d.name for d in defs]
     assert len(names) == len(set(names))
     by_name = {d.name: d for d in defs}
+    for removed in ("prefetch_requests", "prefetch_hits", "prefetch_drops"):
+        assert removed not in by_name
     new = [
-        "prefetch_requests",
-        "prefetch_hits",
-        "prefetch_drops",
         "rdma_degraded",
+        "read_admission_total",
+        "tentative_total",
+        "tentative_wait_seconds",
+        "method_seconds",
+        "object_seconds",
+        "write_rows_total",
+        "cold_hit_requests_total",
     ]
     for name in new:
         assert name in by_name
-        assert by_name[name].type == "gauge"
-        assert by_name[name].labels == ()
         assert by_name[name].help
+    assert by_name["rdma_degraded"].type == "gauge"
+    assert by_name["read_admission_total"].type == "counter"
+    assert by_name["tentative_total"].type == "counter"
+    assert by_name["tentative_wait_seconds"].type == "histogram"
+    assert by_name["method_seconds"].type == "histogram"
+    assert by_name["object_seconds"].type == "histogram"
+    assert by_name["write_rows_total"].type == "counter"
+    assert by_name["cold_hit_requests_total"].type == "counter"
     # No gauge (new or existing) may collide with a counter base name, which
     # prometheus_client registers as the counter's own base name.
     counter_bases = {

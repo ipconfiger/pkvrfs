@@ -10,9 +10,9 @@ use kvs3_common::xxh3::{kv_mac_hex_with_key, kv_mac_key_from_secret, xxh3_hex};
 
 use crate::kvcat_client::ClaimStatus;
 use crate::{
-    complete, get_kvcat, get_s3, key_id_string, mono_now_ms, note_put, refresh_s3_credentials,
-    CompletionData, EngineInner, JobKind, PutJob, CLAIM_TTL_S, FAIL_CANCELLED, FAIL_CONFIG,
-    FAIL_LOCAL, FAIL_OK, FAIL_SKIPPED, FAIL_TRANSIENT,
+    classify, complete, get_kvcat, get_s3, key_id_string, mono_now_ms, note_put,
+    refresh_s3_credentials, CompletionData, EngineInner, JobKind, PutJob, CLAIM_TTL_S,
+    FAIL_CANCELLED, FAIL_CONFIG, FAIL_LOCAL, FAIL_OK, FAIL_SKIPPED, FAIL_TRANSIENT,
 };
 
 fn note_result_codes(inner: &EngineInner, codes: &[u8], elapsed_s: f64) {
@@ -38,7 +38,7 @@ struct WriteBytesGuard {
 
 impl Drop for WriteBytesGuard {
     fn drop(&mut self) {
-        let mut b = self.inner.budget.lock().unwrap();
+        let mut b = self.inner.budget.lock().unwrap_or_else(|e| e.into_inner());
         b.inflight_write_bytes = b.inflight_write_bytes.saturating_sub(self.bytes);
     }
 }
@@ -74,7 +74,7 @@ impl Drop for WriteBudgetGuard {
             return;
         }
         {
-            let mut b = self.inner.budget.lock().unwrap();
+            let mut b = self.inner.budget.lock().unwrap_or_else(|e| e.into_inner());
             b.refund_write(refund, mono_now_ms());
         }
         self.inner.metrics.add_write_budget_refunded(refund);
@@ -82,7 +82,7 @@ impl Drop for WriteBudgetGuard {
 }
 
 fn remove_pending(inner: &Arc<EngineInner>, keys: &[Vec<u8>]) {
-    let mut p = inner.presence.write().unwrap();
+    let mut p = inner.presence.write().unwrap_or_else(|e| e.into_inner());
     for key in keys {
         p.remove_pending_write_raw(key);
     }
@@ -334,8 +334,9 @@ async fn upload_segment_group(task: SegmentTask) -> Vec<KeyResult> {
     if !slices_ok || first_key.len() < 32 {
         return fallback_upload_members(&inner, &job, &region, &s3, mac_key, members).await;
     }
-    let permit = match tokio::time::timeout_at(job_deadline.into(), inner.put_sem.acquire()).await {
-        Ok(Ok(p)) => p,
+    let permit = match tokio::time::timeout_at(job_deadline.into(), inner.put_gate.acquire()).await
+    {
+        Ok(p) => p,
         _ => {
             let code = if Instant::now() >= job_deadline {
                 FAIL_CANCELLED
@@ -463,7 +464,11 @@ async fn upload_segment_group(task: SegmentTask) -> Vec<KeyResult> {
             }
             Ok(Ok(r)) => {
                 last_status = r.status;
-                if r.status == 503 && attempt <= 2 && Instant::now() < job_deadline {
+                if (r.status == 503 || r.status == 429)
+                    && attempt <= 2
+                    && Instant::now() < job_deadline
+                {
+                    inner.note_put_congestion();
                     let backoff = if attempt == 1 { 100 } else { 300 };
                     tokio::time::sleep(Duration::from_millis(backoff)).await;
                     continue;
@@ -818,8 +823,9 @@ async fn upload_one(task: UploadTask) -> KeyResult {
             };
         }
     };
-    let permit = match tokio::time::timeout_at(job_deadline.into(), inner.put_sem.acquire()).await {
-        Ok(Ok(p)) => p,
+    let permit = match tokio::time::timeout_at(job_deadline.into(), inner.put_gate.acquire()).await
+    {
+        Ok(p) => p,
         _ => {
             let code = if Instant::now() >= job_deadline {
                 FAIL_CANCELLED
@@ -912,7 +918,7 @@ async fn upload_one(task: UploadTask) -> KeyResult {
     // plain HTTP PUT loop below (the object key is never created by RDMA
     // except on CompleteMultipartUpload 200).
     let rdma_transport = if inner.rdma_put_enabled() {
-        inner.rdma.read().unwrap().clone()
+        inner.rdma.read().unwrap_or_else(|e| e.into_inner()).clone()
     } else {
         None
     };
@@ -991,7 +997,11 @@ async fn upload_one(task: UploadTask) -> KeyResult {
                 }
                 Ok(Ok(r)) => {
                     last_status = r.status;
-                    if r.status == 503 && attempt <= 2 && Instant::now() < job_deadline {
+                    if (r.status == 503 || r.status == 429)
+                        && attempt <= 2
+                        && Instant::now() < job_deadline
+                    {
+                        inner.note_put_congestion();
                         let backoff = if attempt == 1 { 100 } else { 300 };
                         tokio::time::sleep(Duration::from_millis(backoff)).await;
                         continue;
@@ -1088,7 +1098,11 @@ async fn perform_uploads(
     if upload_indices.is_empty() {
         return phase;
     }
-    let region = inner.slot_region.read().unwrap().clone();
+    let region = inner
+        .slot_region
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     let Some(region) = region else {
         for &i in upload_indices {
             outcomes[i] = FAIL_LOCAL;
@@ -1111,7 +1125,7 @@ async fn perform_uploads(
     let mac_key = inner
         .control
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .mac_key
         .as_deref()
         .map(kv_mac_key_from_secret);
@@ -1189,7 +1203,20 @@ async fn perform_uploads(
             ok[idx] = res.success;
             if res.success {
                 if let Some(p) = res.publish {
-                    phase.publish_slots[idx] = Some(p);
+                    if inner.cfg.write_policy.claim_mode == "sync" {
+                        // DP-11: publish each row as soon as its upload
+                        // succeeds; the background loop batches (32/50 ms in
+                        // spirit, bounded by its queue/batch limits).
+                        let ns_now = inner.current_ns_id();
+                        if ns_now == job.ns_id {
+                            inner.enqueue_publish_row(&job.ns_id, p);
+                        } else {
+                            inner.metrics.dropped_publish_stale_ns(1);
+                            inner.metrics.add_put_orphan_bytes(p.len as u64);
+                        }
+                    } else {
+                        phase.publish_slots[idx] = Some(p);
+                    }
                 }
                 phase.success_indices.push(idx);
             }
@@ -1203,7 +1230,98 @@ async fn perform_uploads(
     phase
 }
 
+/// DP-11 estimate for tentative waiters: clamp(bytes / max(recent rate, 50
+/// MB/s), 50, ttl_s*1000).
+fn claim_est_ms(inner: &EngineInner, bytes: u64, ttl_s: u64) -> u64 {
+    let rate = inner
+        .budget
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .write_grant
+        .unwrap_or(inner.cfg.write_policy.static_rate_bytes_s as f64)
+        .max(50_000_000.0);
+    let ms = (bytes as f64 / rate * 1000.0).round() as u64;
+    ms.clamp(50, ttl_s.saturating_mul(1000).max(50))
+}
+
 pub(crate) async fn run_put_job(inner: Arc<EngineInner>, job: PutJob) -> CompletionData {
+    if inner.feat.write_partial_grant
+        && inner.cfg.write_policy.enforce_write_budget
+        && inner.row_bytes > 0
+        && !job.keys.is_empty()
+    {
+        let ready = !inner.closed.load(std::sync::atomic::Ordering::Relaxed)
+            && !inner.draining.load(std::sync::atomic::Ordering::Relaxed)
+            && inner.is_write_ready();
+        if ready {
+            let n = job.keys.len();
+            let row = inner.row_bytes;
+            let k = inner
+                .budget
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take_rows(n, row, mono_now_ms());
+            if k < n {
+                let suffix_bytes = (n - k).saturating_mul(row) as u64;
+                {
+                    let mut p = inner.presence.write().unwrap_or_else(|e| e.into_inner());
+                    for key in &job.keys[k..] {
+                        p.remove_pending_write_raw(key);
+                    }
+                }
+                {
+                    let mut b = inner.budget.lock().unwrap_or_else(|p| p.into_inner());
+                    b.inflight_write_bytes = b.inflight_write_bytes.saturating_sub(suffix_bytes);
+                }
+                if k == 0 {
+                    inner.metrics.inc_write_budget_denied();
+                    let mut codes = vec![FAIL_SKIPPED; n];
+                    for (i, key) in job.keys.iter().enumerate() {
+                        if key_id_string(key).is_none() {
+                            codes[i] = FAIL_LOCAL;
+                        }
+                    }
+                    inner.metrics.write_rows(
+                        "budget",
+                        codes.iter().filter(|&&c| c == FAIL_SKIPPED).count() as u64,
+                    );
+                    return complete(
+                        JobKind::Store,
+                        job.job_id,
+                        job.submitted,
+                        Some(Instant::now()),
+                        vec![false; n],
+                        codes,
+                        0,
+                        false,
+                        None,
+                        0,
+                    );
+                }
+                let mut trunc = job;
+                trunc.keys.truncate(k);
+                trunc.slots.truncate(k);
+                trunc.meta.truncate(k);
+                let mut comp =
+                    run_put_job_inner(inner.clone(), trunc, Some(k as u64 * row as u64)).await;
+                comp.ok.extend(std::iter::repeat_n(false, n - k));
+                comp.failures
+                    .extend(std::iter::repeat_n(FAIL_SKIPPED, n - k));
+                comp.outcome = classify(JobKind::Store, &comp.failures, false, None);
+                inner.metrics.write_rows("budget", (n - k) as u64);
+                return comp;
+            }
+            return run_put_job_inner(inner, job, Some(n as u64 * row as u64)).await;
+        }
+    }
+    run_put_job_inner(inner, job, None).await
+}
+
+async fn run_put_job_inner(
+    inner: Arc<EngineInner>,
+    job: PutJob,
+    prepaid_budget: Option<u64>,
+) -> CompletionData {
     let started = Instant::now();
     let job = Arc::new(job);
     let n = job.keys.len();
@@ -1234,7 +1352,7 @@ pub(crate) async fn run_put_job(inner: Arc<EngineInner>, job: PutJob) -> Complet
         || inner.draining.load(std::sync::atomic::Ordering::Relaxed)
     {
         Some(FAIL_CANCELLED)
-    } else if !inner.is_write_ready() {
+    } else if prepaid_budget.is_none() && !inner.is_write_ready() {
         Some(FAIL_SKIPPED)
     } else {
         None
@@ -1272,7 +1390,9 @@ pub(crate) async fn run_put_job(inner: Arc<EngineInner>, job: PutJob) -> Complet
     // token not consumed by successfully written objects on any exit path.
     let mut budget_guard: Option<WriteBudgetGuard> = None;
     if inner.cfg.write_policy.enforce_write_budget {
-        if !inner.try_take_write_bytes(job_bytes) {
+        if let Some(prepaid) = prepaid_budget {
+            budget_guard = Some(WriteBudgetGuard::new(inner.clone(), prepaid.min(job_bytes)));
+        } else if !inner.try_take_write_bytes(job_bytes) {
             let mut out = vec![FAIL_SKIPPED; n];
             for (i, kid) in kids.iter().enumerate() {
                 if kid.is_none() {
@@ -1299,16 +1419,19 @@ pub(crate) async fn run_put_job(inner: Arc<EngineInner>, job: PutJob) -> Complet
                 0,
             );
             return comp;
+        } else {
+            budget_guard = Some(WriteBudgetGuard::new(inner.clone(), job_bytes));
         }
-        budget_guard = Some(WriteBudgetGuard::new(inner.clone(), job_bytes));
     }
 
     // W3: advisory claim mode starts the claim RPC (if kvcat is available)
     // concurrently with the upload path and reconciles afterwards.
     if inner.cfg.write_policy.claim_mode == "advisory" {
+        let est_ms = claim_est_ms(&inner, job_bytes, claim_ttl_s);
         let claim_task = get_kvcat(&inner).ok().map(|kvcat| {
             let ns = ns_id.clone();
             let owner = inner.cfg.instance_id.clone();
+            let boot_id = inner.boot_id.clone();
             let keys = key_ids.clone();
             let deadline = job_deadline;
             tokio::spawn(async move {
@@ -1318,8 +1441,11 @@ pub(crate) async fn run_put_job(inner: Arc<EngineInner>, job: PutJob) -> Complet
                 if claim_wait.is_zero() {
                     return None;
                 }
-                match tokio::time::timeout(claim_wait, kvcat.claim(&ns, &owner, claim_ttl_s, &keys))
-                    .await
+                match tokio::time::timeout(
+                    claim_wait,
+                    kvcat.claim_with(&ns, &owner, &boot_id, est_ms, claim_ttl_s, &keys),
+                )
+                .await
                 {
                     Ok(Ok(res)) if res.len() == keys.len() => Some(res),
                     _ => None,
@@ -1338,7 +1464,7 @@ pub(crate) async fn run_put_job(inner: Arc<EngineInner>, job: PutJob) -> Complet
             let present = inner
                 .presence
                 .read()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .maybe_present_raw(&job.keys[i], mono_now_ms());
             if present {
                 outcomes[i] = FAIL_SKIPPED;
@@ -1454,7 +1580,7 @@ pub(crate) async fn run_put_job(inner: Arc<EngineInner>, job: PutJob) -> Complet
         let written_count = final_success_indices.len() as u64;
         let bytes = written_count * inner.row_bytes as u64;
         {
-            let mut p = inner.presence.write().unwrap();
+            let mut p = inner.presence.write().unwrap_or_else(|e| e.into_inner());
             for idx in &final_success_indices {
                 p.add_own_write_raw(&job.keys[*idx]);
             }
@@ -1505,21 +1631,46 @@ pub(crate) async fn run_put_job(inner: Arc<EngineInner>, job: PutJob) -> Complet
 
     let mut claimed: Option<Vec<ClaimStatus>> = None;
     let mut claim_failed = false;
+    let est_ms = claim_est_ms(&inner, job_bytes, claim_ttl_s);
     if let Ok(kvcat) = get_kvcat(&inner) {
-        let claim_wait = job_deadline
-            .saturating_duration_since(Instant::now())
-            .min(Duration::from_millis(1000));
-        if claim_wait.is_zero() {
-            claim_failed = true;
-        } else {
+        // Claim retry once after timeout/5xx per DP-14 (1 s then 2 s cap).
+        for (limit_ms, backoff) in [(1_000u64, Some(200u64)), (2_000, None)] {
+            let now = Instant::now();
+            let left = job_deadline.saturating_duration_since(now);
+            if left.is_zero() {
+                break;
+            }
+            let wait = left.min(Duration::from_millis(limit_ms));
             match tokio::time::timeout(
-                claim_wait,
-                kvcat.claim(&ns_id, &inner.cfg.instance_id, claim_ttl_s, &key_ids),
+                wait,
+                kvcat.claim_with(
+                    &ns_id,
+                    &inner.cfg.instance_id,
+                    &inner.boot_id,
+                    est_ms,
+                    claim_ttl_s,
+                    &key_ids,
+                ),
             )
             .await
             {
-                Ok(Ok(res)) if res.len() == key_ids.len() => claimed = Some(res),
-                _ => claim_failed = true,
+                Ok(Ok(res)) if res.len() == key_ids.len() => {
+                    claimed = Some(res);
+                    claim_failed = false;
+                    break;
+                }
+                Ok(Err(_)) | Err(_) => {
+                    claim_failed = true;
+                    if let Some(p) = backoff {
+                        tokio::time::sleep(Duration::from_millis(p)).await;
+                    }
+                }
+                Ok(Ok(_)) => claim_failed = true,
+            }
+        }
+        if let Some(res) = claimed.as_ref() {
+            if res.len() == key_ids.len() {
+                claim_failed = false;
             }
         }
     } else {
@@ -1609,7 +1760,7 @@ pub(crate) async fn run_put_job(inner: Arc<EngineInner>, job: PutJob) -> Complet
             let present = inner
                 .presence
                 .read()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .maybe_present_raw(&job.keys[i], mono_now_ms());
             if present {
                 outcomes[i] = FAIL_SKIPPED;
@@ -1632,7 +1783,7 @@ pub(crate) async fn run_put_job(inner: Arc<EngineInner>, job: PutJob) -> Complet
         // Batch one presence write lock for own-write insertion and
         // pending-write cleanup before completing the job.
         {
-            let mut p = inner.presence.write().unwrap();
+            let mut p = inner.presence.write().unwrap_or_else(|e| e.into_inner());
             for idx in &success_indices {
                 p.add_own_write_raw(&job.keys[*idx]);
             }

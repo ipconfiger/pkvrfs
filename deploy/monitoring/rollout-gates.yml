@@ -1,0 +1,57 @@
+groups:
+  - name: kvs3-rollout-gates
+    rules:
+      - alert: Kvs3RollbackRequestFailures
+        expr: "increase(vllm:kv_offload_rustfs_panics_total[5m]) > 0 or increase(vllm:request_success_total{finished_reason=\"error\"}[5m]) > 0"
+        for: "1m"
+        labels:
+          severity: "P1"
+          gate: "rollback"
+        annotations:
+          summary: "Kvs3RollbackRequestFailures"
+          runbook_url: "docs/ops-runbook.md#rb-alert-kvs3slo-requestfailures"
+      - alert: Kvs3RollbackVerifyFail
+        expr: "increase(vllm:kv_offload_rustfs_verify_fail_total[5m]) > 0"
+        for: "1m"
+        labels:
+          severity: "P1"
+          gate: "rollback"
+        annotations:
+          summary: "Kvs3RollbackVerifyFail"
+          runbook_url: "docs/ops-runbook.md#rb-alert-kvs3verifyfail"
+      - alert: Kvs3RollbackDeleteMismatch
+        expr: "increase(kvs3_kvcat_delete_audit_mismatch_total[5m]) > 0"
+        for: "1m"
+        labels:
+          severity: "P1"
+          gate: "rollback"
+        annotations:
+          summary: "Kvs3RollbackDeleteMismatch"
+          runbook_url: "docs/ops-runbook.md#rb-alert-kvs3deletemismatch"
+      - alert: Kvs3RollbackRssGrowth
+        expr: "deriv(kvs3_kvcat_process_resident_bytes[1h]) * 3600 / max_over_time(kvs3_kvcat_process_resident_bytes[1h]) > 0.01"
+        for: "1m"
+        labels:
+          severity: "P1"
+          gate: "rollback"
+        annotations:
+          summary: "Kvs3RollbackRssGrowth"
+          runbook_url: "docs/ops-runbook.md#rb-alert-kvs3rssgrowth"
+      - alert: Kvs3RollbackLatency
+        expr: "histogram_quantile(0.99, sum(rate(kvs3_kvcat_http_request_seconds_bucket{route=\"/v1/ns/{ns}/claim\"}[5m])) by (le)) > 0.010"
+        for: "1m"
+        labels:
+          severity: "P1"
+          gate: "rollback"
+        annotations:
+          summary: "Kvs3RollbackLatency"
+          runbook_url: "docs/ops-runbook.md#rb-alert-kvs3latency"
+      - alert: Kvs3RollbackNoWriter
+        expr: "group by (bucket) (last_over_time(kvs3_kvcat_lease_state[1d])) unless on (bucket) (kvs3_kvcat_lease_state == 2)"
+        for: "1m"
+        labels:
+          severity: "P1"
+          gate: "rollback"
+        annotations:
+          summary: "Kvs3RollbackNoWriter"
+          runbook_url: "docs/ops-runbook.md#rb-alert-kvs3nowriter"

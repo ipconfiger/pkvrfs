@@ -1,4 +1,7 @@
 use super::*;
+
+#[path = "read_exec.rs"]
+mod read_exec_tests;
 use kvs3_common::proto::Snapshot;
 use kvs3_common::s3::sigv4::Credentials;
 use kvs3_common::s3::GetSpec;

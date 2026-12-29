@@ -16,6 +16,7 @@ tokio.workspace = true
 axum.workspace = true
 base64.workspace = true
 quick-xml.workspace = true
+futures.workspace = true
 
 [dev-dependencies]
 tower.workspace = true

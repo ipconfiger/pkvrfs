@@ -22,6 +22,7 @@ crc32fast.workspace = true
 rand.workspace = true
 quick-xml.workspace = true
 libc.workspace = true
+futures.workspace = true
 
 [lints]
 workspace = true

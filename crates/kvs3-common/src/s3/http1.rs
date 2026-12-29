@@ -9,8 +9,10 @@ use serde::Deserialize;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::Mutex;
 
+use super::endpoints::{
+    normalize_authority, EndpointLease, EndpointSet, EpEvent, Mode, ProbeErr, Prober, Timing,
+};
 use super::sigv4::{self, build_query, Credentials};
 use super::{
     DeleteResult, GetIntoOutcome, GetObject, GetSpec, IntoResponse, ListEntry, ListResult,
@@ -115,13 +117,13 @@ impl Default for HttpConfig {
 /// responses are far below this limit.
 pub const MAX_RESPONSE_BODY: usize = 64 * 1024 * 1024;
 
-struct PooledConn {
+pub(crate) struct PooledConn {
     stream: TcpStream,
     idle_since: std::time::Instant,
 }
 
 pub struct HttpClient {
-    pool: Mutex<BTreeMap<String, Vec<PooledConn>>>,
+    pool: std::sync::Mutex<BTreeMap<String, Vec<PooledConn>>>,
     config: HttpConfig,
 }
 
@@ -141,7 +143,7 @@ impl HttpClient {
 
     pub fn with_config(config: HttpConfig) -> Self {
         Self {
-            pool: Mutex::new(BTreeMap::new()),
+            pool: std::sync::Mutex::new(BTreeMap::new()),
             config,
         }
     }
@@ -150,9 +152,21 @@ impl HttpClient {
         &self.config
     }
 
-    async fn pop_pooled(&self, authority: &str) -> Option<TcpStream> {
+    /// Drop every idle connection to one endpoint (DP-06: called when an
+    /// endpoint is ejected so stale sockets cannot be reused on recovery).
+    pub fn clear_pool(&self, authority: &str) {
+        let mut pool = self.pool.lock().unwrap_or_else(|p| p.into_inner());
+        pool.remove(authority);
+    }
+
+    pub fn clear_all_pools(&self) {
+        let mut pool = self.pool.lock().unwrap_or_else(|p| p.into_inner());
+        pool.clear();
+    }
+
+    pub(crate) async fn pop_pooled(&self, authority: &str) -> Option<TcpStream> {
         let now = std::time::Instant::now();
-        let mut pool = self.pool.lock().await;
+        let mut pool = self.pool.lock().unwrap_or_else(|p| p.into_inner());
         let mut expired = false;
         while let Some(entry) = pool.get_mut(authority) {
             match entry.pop() {
@@ -172,11 +186,27 @@ impl HttpClient {
         None
     }
 
-    async fn return_pooled(&self, authority: &str, stream: TcpStream) {
+    pub(crate) async fn return_pooled(&self, authority: &str, stream: TcpStream) {
+        self.return_pooled_lowat(authority, stream, 1).await;
+    }
+
+    /// Return a connection to the pool; a connection whose SO_RCVLOWAT was not
+    /// reset to 1 must be closed instead (DP-12: otherwise small responses
+    /// become unreadable on reuse).
+    pub(crate) async fn return_pooled_lowat(
+        &self,
+        authority: &str,
+        stream: TcpStream,
+        lowat: usize,
+    ) {
+        if lowat != 1 {
+            // Never pool a connection with a non-default low-water mark.
+            return;
+        }
         if self.config.max_idle_per_host == 0 {
             return;
         }
-        let mut pool = self.pool.lock().await;
+        let mut pool = self.pool.lock().unwrap_or_else(|p| p.into_inner());
         if !pool.contains_key(authority) && pool.len() >= self.config.max_hosts.max(1) {
             if let Some(k) = pool.keys().next().cloned() {
                 pool.remove(&k);
@@ -202,7 +232,7 @@ impl HttpClient {
         Ok(stream)
     }
 
-    async fn acquire(
+    pub(crate) async fn acquire(
         &self,
         authority: &str,
         force_fresh: bool,
@@ -215,7 +245,7 @@ impl HttpClient {
         Ok((self.connect(authority).await?, false))
     }
 
-    async fn write_request(
+    pub(crate) async fn write_request(
         &self,
         stream: &mut TcpStream,
         head: &str,
@@ -475,7 +505,7 @@ impl HttpClient {
     }
 }
 
-fn build_head(
+pub(crate) fn build_head(
     method: &str,
     path: &str,
     query: &str,
@@ -599,17 +629,17 @@ async fn read_timeout<S: AsyncRead + Unpin>(
     }
 }
 
-struct HeadRead {
+pub(crate) struct HeadRead {
     /// The single header/prefix read buffer; bytes after `body_start` are the
     /// beginning of the response body (copied directly into dst by
     /// `perform_into`, avoiding an extra prefix Vec allocation).
-    buf: Vec<u8>,
+    pub(crate) buf: Vec<u8>,
     /// End of the HTTP head including the terminating CRLFCRLF.
-    header_len: usize,
-    body_start: usize,
+    pub(crate) header_len: usize,
+    pub(crate) body_start: usize,
 }
 
-async fn read_head<S: AsyncRead + Unpin>(
+pub(crate) async fn read_head<S: AsyncRead + Unpin>(
     stream: &mut S,
     timeout: Duration,
 ) -> Result<HeadRead, HttpError> {
@@ -680,17 +710,23 @@ fn trim_http_ws(mut b: &[u8]) -> &[u8] {
     b
 }
 
-fn raw_header_value<'a>(headers: &'a [httparse::Header<'a>], name: &str) -> Option<&'a [u8]> {
+pub(crate) fn raw_header_value<'a>(
+    headers: &'a [httparse::Header<'a>],
+    name: &str,
+) -> Option<&'a [u8]> {
     raw_header(headers, name).map(trim_http_ws)
 }
 
-fn raw_header_str<'a>(headers: &'a [httparse::Header<'a>], name: &str) -> Option<&'a str> {
+pub(crate) fn raw_header_str<'a>(
+    headers: &'a [httparse::Header<'a>],
+    name: &str,
+) -> Option<&'a str> {
     raw_header(headers, name)
         .and_then(|v| std::str::from_utf8(v).ok())
         .map(str::trim)
 }
 
-fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+pub(crate) fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
     if needle.is_empty() {
         return true;
     }
@@ -709,7 +745,7 @@ fn build_headers_map(raw: &[httparse::Header<'_>]) -> BTreeMap<String, String> {
     headers
 }
 
-fn validate_kv_headers(
+pub(crate) fn validate_kv_headers(
     raw: &[httparse::Header<'_>],
     spec: &GetSpec<'_>,
 ) -> Result<[u8; 16], HttpError> {
@@ -749,7 +785,7 @@ fn validate_kv_headers(
     Ok(header_xxh3)
 }
 
-fn headers_request_close(raw: &[httparse::Header<'_>]) -> bool {
+pub(crate) fn headers_request_close(raw: &[httparse::Header<'_>]) -> bool {
     raw_header_value(raw, "connection")
         .map(|v| contains_ascii_ci(v, b"close"))
         .unwrap_or(false)
@@ -1074,7 +1110,7 @@ impl<'a, S: AsyncRead + Unpin> RangeBody<'a, S> {
     }
 }
 
-fn parse_content_range(v: &str) -> Option<(u64, u64, Option<u64>)> {
+pub(crate) fn parse_content_range(v: &str) -> Option<(u64, u64, Option<u64>)> {
     let rest = v.trim().strip_prefix("bytes ")?;
     let (range, total) = rest.split_once('/')?;
     let total_t = total.trim();
@@ -1545,16 +1581,60 @@ fn parse_last_modified_ms(s: &str) -> Option<u64> {
 }
 
 /// S3 client over the minimal HTTP/1.1 transport with SigV4 signing.
+fn now_ms_common() -> u64 {
+    use std::time::Instant;
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+fn note_store_err(lease: &Option<EndpointLease>, idx: usize, start_ms: u64, e: &StoreError) {
+    let Some(l) = lease else { return };
+    let set = l.set();
+    let now = now_ms_common();
+    match e {
+        StoreError::Http(m) if m.to_ascii_lowercase().contains("connect") => {
+            set.on_connect_fail(idx, now, probe_err(m) == ProbeErr::Refused)
+        }
+        _ => set.on_idle(idx, start_ms, now, true),
+    }
+}
+
+fn probe_err(msg: &str) -> ProbeErr {
+    if msg.to_ascii_lowercase().contains("refused")
+        || msg.to_ascii_lowercase().contains("unreachable")
+    {
+        ProbeErr::Refused
+    } else {
+        ProbeErr::NoReply
+    }
+}
+
+struct S3Prober {
+    s3: std::sync::Weak<S3Store>,
+}
+
+#[async_trait]
+impl Prober for S3Prober {
+    async fn probe(&self, authority: &str, get: bool) -> Result<u16, ProbeErr> {
+        let Some(s3) = self.s3.upgrade() else {
+            return Err(ProbeErr::NoReply);
+        };
+        s3.probe_endpoint(authority, get).await
+    }
+}
+
 pub struct S3Store {
-    client: Arc<HttpClient>,
-    endpoints: Vec<String>,
+    pub(crate) client: Arc<HttpClient>,
+    pub(crate) endpoints: Vec<String>,
     region: String,
     creds: Credentials,
     rr: AtomicUsize,
-    request_timeout: Option<Duration>,
+    pub(crate) request_timeout: Option<Duration>,
     /// Cached SigV4 signing key for the current amz date (credentials are
     /// immutable per S3Store instance; credential reload builds a new store).
     sign_key_cache: std::sync::Mutex<Option<(String, [u8; 32])>>,
+    endpoint_set: std::sync::Mutex<Option<Arc<EndpointSet>>>,
+    probe_target: std::sync::Mutex<Option<(String, String)>>,
 }
 
 impl S3Store {
@@ -1584,6 +1664,156 @@ impl S3Store {
             rr: AtomicUsize::new(0),
             request_timeout,
             sign_key_cache: std::sync::Mutex::new(None),
+            endpoint_set: std::sync::Mutex::new(None),
+            probe_target: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Install DP-06 endpoint health on this store. Requires the store to be
+    /// in an Arc because the recovery prober holds a weak reference to it.
+    /// `recovery_get` selects GET (engine) vs HEAD (kvcat) recovery probes.
+    pub fn install_endpoint_health(self: &Arc<Self>, mode: Mode, recovery_get: bool) {
+        let client = self.client.clone();
+        let endpoints = self.endpoints.clone();
+        let hook = move |ev: EpEvent| match ev {
+            EpEvent::Ejected(i) => {
+                if let Some(ep) = endpoints.get(i) {
+                    client.clear_pool(normalize_authority(ep));
+                }
+            }
+            EpEvent::AllDown => client.clear_all_pools(),
+            _ => {}
+        };
+        let prober = Arc::new(S3Prober {
+            s3: Arc::downgrade(self),
+        });
+        let set = EndpointSet::with_timing(
+            &self.endpoints,
+            mode,
+            prober,
+            Box::new(hook),
+            Timing::design(),
+            recovery_get,
+        );
+        *self.endpoint_set.lock().unwrap_or_else(|p| p.into_inner()) = Some(set);
+    }
+
+    pub fn set_probe_target(&self, bucket: impl Into<String>, key: impl Into<String>) {
+        *self.probe_target.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some((bucket.into(), key.into()));
+    }
+
+    pub fn endpoint_set(&self) -> Option<Arc<EndpointSet>> {
+        self.endpoint_set
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    fn pick_endpoint(
+        &self,
+        avoid: Option<usize>,
+    ) -> Option<(usize, String, Option<EndpointLease>)> {
+        let set = self
+            .endpoint_set
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(set) = set {
+            let lease = set.pick(avoid)?;
+            let idx = lease.index();
+            let ep = self.endpoints.get(idx)?.trim_end_matches('/').to_string();
+            Some((idx, ep, Some(lease)))
+        } else {
+            if self.endpoints.is_empty() {
+                return None;
+            }
+            let n = self.endpoints.len();
+            let i = self.rr.fetch_add(1, Ordering::Relaxed) % n;
+            Some((i, self.endpoints[i].trim_end_matches('/').to_string(), None))
+        }
+    }
+
+    /// Signed single-endpoint probe used by DP-06 recovery (engine GET must
+    /// return 200 with a 16-byte body; HEAD accepts 200/404 as alive).
+    pub(crate) async fn probe_endpoint(&self, authority: &str, get: bool) -> Result<u16, ProbeErr> {
+        let (bucket, key) = match self
+            .probe_target
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        {
+            Some(v) => v,
+            None => return Err(ProbeErr::NoReply),
+        };
+        let raw_path = format!("/{}/{}", bucket, key);
+        let endpoint = format!("http://{}", authority);
+        if !get {
+            let extra = BTreeMap::new();
+            let headers = self.signed_headers("HEAD", &raw_path, "", &endpoint, extra);
+            let encoded = sigv4::canonical_uri(&raw_path);
+            let fut = self
+                .client
+                .request_parts_inner("HEAD", authority, &encoded, "", &headers, None, false, 64);
+            let r = await_http(Some(Duration::from_millis(350)), fut).await;
+            return match r {
+                Ok(resp) => Ok(resp.status),
+                Err(StoreError::Http(m)) => Err(probe_err(&m)),
+                Err(_) => Err(ProbeErr::NoReply),
+            };
+        }
+        // Recovery GET, with PUT-then-GET when the probe object is missing.
+        let get_once = || async {
+            let extra = BTreeMap::new();
+            let headers = self.signed_headers("GET", &raw_path, "", &endpoint, extra);
+            let encoded = sigv4::canonical_uri(&raw_path);
+            let fut = self
+                .client
+                .request_parts_inner("GET", authority, &encoded, "", &headers, None, false, 64);
+            await_http(Some(Duration::from_millis(350)), fut).await
+        };
+        let r = match get_once().await {
+            Ok(resp) => resp,
+            Err(StoreError::Http(m)) => return Err(probe_err(&m)),
+            Err(_) => return Err(ProbeErr::NoReply),
+        };
+        if r.status == 404 {
+            let body = b"kvs3-probe-00001";
+            let extra = BTreeMap::new();
+            let headers = self.signed_headers("PUT", &raw_path, "", &endpoint, extra);
+            let encoded = sigv4::canonical_uri(&raw_path);
+            let fut = self.client.request_parts_inner(
+                "PUT",
+                authority,
+                &encoded,
+                "",
+                &headers,
+                Some(body),
+                false,
+                64,
+            );
+            let put = await_http(Some(Duration::from_millis(350)), fut).await;
+            match put {
+                Ok(p) if (200..300).contains(&p.status) => {
+                    let r2 = match get_once().await {
+                        Ok(resp) => resp,
+                        Err(StoreError::Http(m)) => return Err(probe_err(&m)),
+                        Err(_) => return Err(ProbeErr::NoReply),
+                    };
+                    if r2.status == 200 && r2.body.len() == 16 {
+                        return Ok(200);
+                    }
+                    return Ok(r2.status);
+                }
+                Ok(p) => return Ok(p.status),
+                Err(StoreError::Http(m)) => return Err(probe_err(&m)),
+                Err(_) => return Err(ProbeErr::NoReply),
+            }
+        }
+        if r.status == 200 && r.body.len() == 16 {
+            Ok(200)
+        } else {
+            Ok(r.status)
         }
     }
 
@@ -1604,13 +1834,7 @@ impl S3Store {
         self.client.config()
     }
 
-    fn endpoint(&self) -> &str {
-        let n = self.endpoints.len();
-        let i = self.rr.fetch_add(1, Ordering::Relaxed) % n;
-        self.endpoints[i].trim_end_matches('/')
-    }
-
-    fn signed_headers(
+    pub(crate) fn signed_headers(
         &self,
         method: &str,
         raw_path: &str,
@@ -1676,16 +1900,14 @@ impl S3Store {
         let encoded = sigv4::canonical_uri(raw_path);
         let mut last_err = None;
         let attempts = self.endpoints.len();
-        let mut extra = Some(extra);
-        for attempt in 0..attempts {
-            let endpoint = self.endpoint();
-            let authority = endpoint.strip_prefix("http://").unwrap_or(endpoint);
-            let extra_i = if attempt + 1 == attempts {
-                extra.take().unwrap_or_default()
-            } else {
-                extra.clone().unwrap_or_default()
+        let mut avoid: Option<usize> = None;
+        for _ in 0..attempts {
+            let Some((idx, endpoint, lease)) = self.pick_endpoint(avoid) else {
+                break;
             };
-            let headers = self.signed_headers(method, raw_path, query, endpoint, extra_i);
+            let authority = endpoint.strip_prefix("http://").unwrap_or(&endpoint);
+            let headers = self.signed_headers(method, raw_path, query, &endpoint, extra.clone());
+            let start = now_ms_common();
             let fut = self.client.request_parts_inner(
                 method,
                 authority,
@@ -1697,9 +1919,21 @@ impl S3Store {
                 max_body,
             );
             let res = await_http(timeout.or(self.request_timeout), fut).await;
+            match &res {
+                Ok(resp) => {
+                    if let Some(lease) = &lease {
+                        lease.set().on_status(idx, resp.status, now_ms_common());
+                    }
+                }
+                Err(e) => note_store_err(&lease, idx, start, e),
+            }
+            drop(lease);
             match res {
                 Ok(resp) => return Ok(resp),
-                Err(e) => last_err = Some(e),
+                Err(e) => {
+                    last_err = Some(e);
+                    avoid = Some(idx);
+                }
             }
         }
         Err(last_err.unwrap_or_else(|| StoreError::Http("no endpoint".into())))
@@ -1795,16 +2029,20 @@ impl S3Store {
         let encoded = sigv4::canonical_uri(&raw_path);
         let mut last_outcome: Option<GetIntoOutcome> = None;
         let attempts = self.endpoints.len();
+        let mut avoid: Option<usize> = None;
         for _ in 0..attempts {
-            let endpoint = self.endpoint();
+            let Some((idx, endpoint, lease)) = self.pick_endpoint(avoid) else {
+                break;
+            };
             let mut extra = BTreeMap::new();
             if let Some(h) = rdma {
                 extra.insert("x-rustfs-nixl-agent".to_string(), h.agent.clone());
                 extra.insert("x-rustfs-nixl-metadata".to_string(), h.metadata.clone());
                 extra.insert("x-rustfs-nixl-buffer".to_string(), h.buffer.clone());
             }
-            let headers = self.signed_headers("GET", &raw_path, "", endpoint, extra);
-            let authority = endpoint.strip_prefix("http://").unwrap_or(endpoint);
+            let headers = self.signed_headers("GET", &raw_path, "", &endpoint, extra);
+            let authority = endpoint.strip_prefix("http://").unwrap_or(&endpoint);
+            let start = now_ms_common();
             let fut = self.client.request_into_parts_rdma(
                 "GET",
                 authority,
@@ -1817,6 +2055,20 @@ impl S3Store {
                 rdma.is_some(),
             );
             let res = await_http(self.request_timeout, fut).await;
+            match &res {
+                Ok(r) => {
+                    if let Some(lease) = &lease {
+                        let set = lease.set();
+                        if r.status >= 500 {
+                            set.on_status(idx, r.status, now_ms_common());
+                        } else {
+                            set.on_success(idx, now_ms_common());
+                        }
+                    }
+                }
+                Err(e) => note_store_err(&lease, idx, start, e),
+            }
+            drop(lease);
             let outcome = classify_rdma_outcome(res, rdma.is_some());
             if outcome.uncertain {
                 // A native transfer may still land in dst; do not fail over to
@@ -1827,6 +2079,7 @@ impl S3Store {
                 return outcome;
             }
             last_outcome = Some(outcome);
+            avoid = Some(idx);
         }
         last_outcome.unwrap_or_else(|| GetIntoOutcome {
             result: Err(StoreError::Http("no endpoint".into())),
@@ -1900,12 +2153,16 @@ impl S3Store {
             total
         };
         let mut last_err: Option<StoreError> = None;
+        let mut avoid: Option<usize> = None;
         for _ in 0..attempts {
-            let endpoint = self.endpoint().to_string();
+            let Some((idx, endpoint, lease)) = self.pick_endpoint(avoid) else {
+                break;
+            };
             let authority = endpoint.strip_prefix("http://").unwrap_or(&endpoint);
             let mut extra = BTreeMap::new();
             extra.insert("range".to_string(), format!("bytes={start}-{end}"));
             let headers = self.signed_headers("GET", &raw_path, "", &endpoint, extra);
+            let start_ms = now_ms_common();
             let fut = self.client.request_range_parts(
                 "GET",
                 authority,
@@ -1917,13 +2174,37 @@ impl S3Store {
                 rows.as_mut_slice(),
             );
             let res = match tokio::time::timeout(total, fut).await {
-                Ok(Ok(r)) => return Ok(r),
-                Ok(Err(e)) => http_err_to_store(e),
+                Ok(Ok(r)) => {
+                    if let Some(lease) = &lease {
+                        lease.set().on_status(idx, r.status, now_ms_common());
+                    }
+                    drop(lease);
+                    return Ok(r);
+                }
+                Ok(Err(e)) => {
+                    if let Some(lease) = &lease {
+                        let set = lease.set();
+                        match &e {
+                            HttpError::Connect(m) => set.on_connect_fail(
+                                idx,
+                                now_ms_common(),
+                                probe_err(m) == ProbeErr::Refused,
+                            ),
+                            _ => set.on_idle(idx, start_ms, now_ms_common(), true),
+                        }
+                    }
+                    http_err_to_store(e)
+                }
                 Err(_) => {
+                    if let Some(lease) = &lease {
+                        lease.set().on_idle(idx, start_ms, now_ms_common(), true);
+                    }
                     StoreError::Timeout(format!("range get timeout after {}ms", total.as_millis()))
                 }
             };
+            drop(lease);
             last_err = Some(res);
+            avoid = Some(idx);
         }
         Err(last_err.unwrap_or_else(|| StoreError::Http("no endpoint".into())))
     }
@@ -1986,7 +2267,9 @@ impl S3Store {
             ("partNumber", part_number.to_string()),
             ("uploadId", upload_id.to_string()),
         ]);
-        let endpoint = self.endpoint().to_string();
+        let Some((idx, endpoint, lease)) = self.pick_endpoint(None) else {
+            return Err(StoreError::Http("no endpoint".into()));
+        };
         let authority = endpoint.strip_prefix("http://").unwrap_or(&endpoint);
         let mut extra = BTreeMap::new();
         extra.insert(
@@ -2012,14 +2295,22 @@ impl S3Store {
             true,
             MAX_RESPONSE_BODY,
         );
+        let start_ms = now_ms_common();
         let resp = match await_http(self.request_timeout, fut).await {
-            Ok(r) => r,
+            Ok(r) => {
+                if let Some(l) = &lease {
+                    l.set().on_status(idx, r.status, now_ms_common());
+                }
+                r
+            }
             Err(e) => {
+                note_store_err(&lease, idx, start_ms, &e);
                 return Ok(super::UploadPartRdmaResult::Uncertain {
                     reason: e.to_string(),
-                })
+                });
             }
         };
+        drop(lease);
         if resp.status != 200 {
             if resp.status >= 500 {
                 return Ok(super::UploadPartRdmaResult::Uncertain {
@@ -2105,6 +2396,111 @@ impl S3Store {
             .call("DELETE", bucket, key, &query, BTreeMap::new(), Some(&[]))
             .await?;
         Ok(resp.status)
+    }
+}
+
+impl S3Store {
+    /// AV-02 conditional PUT primitive. Sends exactly one precondition header
+    /// (If-Match or If-None-Match: *) and maps responses per the contract;
+    /// never degrades to an unconditional write.
+    #[allow(clippy::too_many_arguments)]
+    async fn cond_put(
+        &self,
+        bucket: &str,
+        key: &str,
+        body: &[u8],
+        meta: &BTreeMap<String, String>,
+        if_match: Option<&str>,
+        if_absent: bool,
+        opts: &super::CallOpts,
+    ) -> Result<super::CondPut, StoreError> {
+        if body.len() > opts.max_body {
+            return Err(StoreError::TooLarge(body.len()));
+        }
+        let mut extra = BTreeMap::new();
+        for (k, v) in meta {
+            let name = if k.starts_with("x-amz-meta-") {
+                k.to_ascii_lowercase()
+            } else {
+                format!("x-amz-meta-{}", k.to_ascii_lowercase())
+            };
+            extra.insert(name, v.clone());
+        }
+        extra.insert("content-type".into(), "application/octet-stream".into());
+        if let Some(etag) = if_match {
+            extra.insert("if-match".into(), etag.to_string());
+        }
+        if if_absent {
+            extra.insert("if-none-match".into(), "*".into());
+        }
+        let raw_path = format!("/{bucket}/{key}");
+        let parsed = self
+            .send_raw_opts(
+                "PUT",
+                &raw_path,
+                "",
+                extra,
+                Some(body),
+                true,
+                opts.max_body,
+                opts.timeout,
+            )
+            .await?;
+        let code_from_body = || {
+            let text = String::from_utf8_lossy(&parsed.body);
+            text.find("<Code>")
+                .and_then(|s| {
+                    let rest = &text[s + 6..];
+                    rest.find("</Code>").map(|e| rest[..e].trim().to_string())
+                })
+                .unwrap_or_default()
+        };
+        match parsed.status {
+            200 | 201 | 204 => {
+                let etag = parsed
+                    .headers
+                    .get("etag")
+                    .or(parsed.etag.as_ref())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                match etag {
+                    Some(etag) => Ok(super::CondPut::Written { etag }),
+                    // Without an ETag the result is unknown: do not guess with
+                    // a follow-up HEAD (it may see another writer's ETag).
+                    None => Err(StoreError::Status {
+                        status: parsed.status,
+                        code: "missing_etag".into(),
+                    }),
+                }
+            }
+            412 => Ok(super::CondPut::Conflict),
+            404 if if_match.is_some() => {
+                let code = code_from_body();
+                if code.is_empty() || code.eq_ignore_ascii_case("NoSuchKey") {
+                    Ok(super::CondPut::Missing)
+                } else {
+                    Err(StoreError::Status { status: 404, code })
+                }
+            }
+            501 => Err(StoreError::Unsupported(format!(
+                "conditional PUT status 501 {}",
+                code_from_body()
+            ))),
+            other => {
+                let code = code_from_body();
+                if code.eq_ignore_ascii_case("NotImplemented")
+                    || code.eq_ignore_ascii_case("NotSupported")
+                {
+                    return Err(StoreError::Unsupported(format!(
+                        "conditional PUT {other} {code}"
+                    )));
+                }
+                Err(StoreError::Status {
+                    status: other,
+                    code,
+                })
+            }
+        }
     }
 }
 
@@ -2221,6 +2617,31 @@ impl ObjectStore for S3Store {
             status: resp.status,
             etag: resp.etag,
         })
+    }
+
+    async fn put_if_match(
+        &self,
+        bucket: &str,
+        key: &str,
+        body: &[u8],
+        meta: &BTreeMap<String, String>,
+        etag: &str,
+        opts: &super::CallOpts,
+    ) -> Result<super::CondPut, StoreError> {
+        self.cond_put(bucket, key, body, meta, Some(etag), false, opts)
+            .await
+    }
+
+    async fn put_if_absent(
+        &self,
+        bucket: &str,
+        key: &str,
+        body: &[u8],
+        meta: &BTreeMap<String, String>,
+        opts: &super::CallOpts,
+    ) -> Result<super::CondPut, StoreError> {
+        self.cond_put(bucket, key, body, meta, None, true, opts)
+            .await
     }
 
     async fn head(&self, bucket: &str, key: &str) -> Result<GetObject, StoreError> {

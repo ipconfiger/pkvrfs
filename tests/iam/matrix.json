@@ -1,0 +1,1286 @@
+{
+  "cells": [
+    {
+      "account": "engine",
+      "action": "Get",
+      "allowed": true,
+      "expected": true,
+      "family": "row",
+      "resource": "arn:aws:s3:::kv-tier1/kv/0123456789abcdef/00/00/0000000000000000000000000000000000000000000000000000000000000000-g0.kv"
+    },
+    {
+      "account": "engine",
+      "action": "Put",
+      "allowed": true,
+      "expected": true,
+      "family": "row",
+      "resource": "arn:aws:s3:::kv-tier1/kv/0123456789abcdef/00/00/0000000000000000000000000000000000000000000000000000000000000000-g0.kv"
+    },
+    {
+      "account": "engine",
+      "action": "Delete",
+      "allowed": false,
+      "expected": false,
+      "family": "row",
+      "resource": "arn:aws:s3:::kv-tier1/kv/0123456789abcdef/00/00/0000000000000000000000000000000000000000000000000000000000000000-g0.kv"
+    },
+    {
+      "account": "engine",
+      "action": "List",
+      "allowed": true,
+      "expected": true,
+      "family": "row",
+      "resource": "arn:aws:s3:::kv-tier1"
+    },
+    {
+      "account": "engine",
+      "action": "Abort",
+      "allowed": false,
+      "expected": false,
+      "family": "row",
+      "resource": "arn:aws:s3:::kv-tier1/kv/0123456789abcdef/00/00/0000000000000000000000000000000000000000000000000000000000000000-g0.kv"
+    },
+    {
+      "account": "engine",
+      "action": "Get",
+      "allowed": true,
+      "expected": true,
+      "family": "probe",
+      "resource": "arn:aws:s3:::kv-tier1/kv/_kvs3_probe/0123456789abcdef"
+    },
+    {
+      "account": "engine",
+      "action": "Put",
+      "allowed": true,
+      "expected": true,
+      "family": "probe",
+      "resource": "arn:aws:s3:::kv-tier1/kv/_kvs3_probe/0123456789abcdef"
+    },
+    {
+      "account": "engine",
+      "action": "Delete",
+      "allowed": false,
+      "expected": false,
+      "family": "probe",
+      "resource": "arn:aws:s3:::kv-tier1/kv/_kvs3_probe/0123456789abcdef"
+    },
+    {
+      "account": "engine",
+      "action": "List",
+      "allowed": true,
+      "expected": true,
+      "family": "probe",
+      "resource": "arn:aws:s3:::kv-tier1"
+    },
+    {
+      "account": "engine",
+      "action": "Abort",
+      "allowed": false,
+      "expected": false,
+      "family": "probe",
+      "resource": "arn:aws:s3:::kv-tier1/kv/_kvs3_probe/0123456789abcdef"
+    },
+    {
+      "account": "engine",
+      "action": "Get",
+      "allowed": true,
+      "expected": true,
+      "family": "ns-descriptor",
+      "resource": "arn:aws:s3:::kv-tier1/_ns/0123456789abcdef.json"
+    },
+    {
+      "account": "engine",
+      "action": "Put",
+      "allowed": true,
+      "expected": true,
+      "family": "ns-descriptor",
+      "resource": "arn:aws:s3:::kv-tier1/_ns/0123456789abcdef.json"
+    },
+    {
+      "account": "engine",
+      "action": "Delete",
+      "allowed": false,
+      "expected": false,
+      "family": "ns-descriptor",
+      "resource": "arn:aws:s3:::kv-tier1/_ns/0123456789abcdef.json"
+    },
+    {
+      "account": "engine",
+      "action": "List",
+      "allowed": true,
+      "expected": true,
+      "family": "ns-descriptor",
+      "resource": "arn:aws:s3:::kv-tier1"
+    },
+    {
+      "account": "engine",
+      "action": "Abort",
+      "allowed": false,
+      "expected": false,
+      "family": "ns-descriptor",
+      "resource": "arn:aws:s3:::kv-tier1/_ns/0123456789abcdef.json"
+    },
+    {
+      "account": "engine",
+      "action": "Get",
+      "allowed": false,
+      "expected": false,
+      "family": "epoch",
+      "resource": "arn:aws:s3:::kvcat-meta/_epoch/kv-*.json"
+    },
+    {
+      "account": "engine",
+      "action": "Put",
+      "allowed": false,
+      "expected": false,
+      "family": "epoch",
+      "resource": "arn:aws:s3:::kvcat-meta/_epoch/kv-*.json"
+    },
+    {
+      "account": "engine",
+      "action": "Delete",
+      "allowed": false,
+      "expected": false,
+      "family": "epoch",
+      "resource": "arn:aws:s3:::kvcat-meta/_epoch/kv-*.json"
+    },
+    {
+      "account": "engine",
+      "action": "List",
+      "allowed": false,
+      "expected": false,
+      "family": "epoch",
+      "resource": "arn:aws:s3:::kvcat-meta"
+    },
+    {
+      "account": "engine",
+      "action": "Abort",
+      "allowed": false,
+      "expected": false,
+      "family": "epoch",
+      "resource": "arn:aws:s3:::kvcat-meta/_epoch/kv-*.json"
+    },
+    {
+      "account": "engine",
+      "action": "Get",
+      "allowed": false,
+      "expected": false,
+      "family": "epoch-legacy",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/_epoch.json"
+    },
+    {
+      "account": "engine",
+      "action": "Put",
+      "allowed": false,
+      "expected": false,
+      "family": "epoch-legacy",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/_epoch.json"
+    },
+    {
+      "account": "engine",
+      "action": "Delete",
+      "allowed": false,
+      "expected": false,
+      "family": "epoch-legacy",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/_epoch.json"
+    },
+    {
+      "account": "engine",
+      "action": "List",
+      "allowed": false,
+      "expected": false,
+      "family": "epoch-legacy",
+      "resource": "arn:aws:s3:::kvcat-meta"
+    },
+    {
+      "account": "engine",
+      "action": "Abort",
+      "allowed": false,
+      "expected": false,
+      "family": "epoch-legacy",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/_epoch.json"
+    },
+    {
+      "account": "engine",
+      "action": "Get",
+      "allowed": false,
+      "expected": false,
+      "family": "meta-state-v1",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/0123456789abcdef/state-latest.zst"
+    },
+    {
+      "account": "engine",
+      "action": "Put",
+      "allowed": false,
+      "expected": false,
+      "family": "meta-state-v1",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/0123456789abcdef/state-latest.zst"
+    },
+    {
+      "account": "engine",
+      "action": "Delete",
+      "allowed": false,
+      "expected": false,
+      "family": "meta-state-v1",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/0123456789abcdef/state-latest.zst"
+    },
+    {
+      "account": "engine",
+      "action": "List",
+      "allowed": false,
+      "expected": false,
+      "family": "meta-state-v1",
+      "resource": "arn:aws:s3:::kvcat-meta"
+    },
+    {
+      "account": "engine",
+      "action": "Abort",
+      "allowed": false,
+      "expected": false,
+      "family": "meta-state-v1",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/0123456789abcdef/state-latest.zst"
+    },
+    {
+      "account": "engine",
+      "action": "Get",
+      "allowed": false,
+      "expected": false,
+      "family": "meta-wal-v1",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/0123456789abcdef/wal/000001.zst"
+    },
+    {
+      "account": "engine",
+      "action": "Put",
+      "allowed": false,
+      "expected": false,
+      "family": "meta-wal-v1",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/0123456789abcdef/wal/000001.zst"
+    },
+    {
+      "account": "engine",
+      "action": "Delete",
+      "allowed": false,
+      "expected": false,
+      "family": "meta-wal-v1",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/0123456789abcdef/wal/000001.zst"
+    },
+    {
+      "account": "engine",
+      "action": "List",
+      "allowed": false,
+      "expected": false,
+      "family": "meta-wal-v1",
+      "resource": "arn:aws:s3:::kvcat-meta"
+    },
+    {
+      "account": "engine",
+      "action": "Abort",
+      "allowed": false,
+      "expected": false,
+      "family": "meta-wal-v1",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/0123456789abcdef/wal/000001.zst"
+    },
+    {
+      "account": "engine",
+      "action": "Get",
+      "allowed": true,
+      "expected": true,
+      "family": "meta-snap-v1",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/0123456789abcdef/snap-latest"
+    },
+    {
+      "account": "engine",
+      "action": "Put",
+      "allowed": false,
+      "expected": false,
+      "family": "meta-snap-v1",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/0123456789abcdef/snap-latest"
+    },
+    {
+      "account": "engine",
+      "action": "Delete",
+      "allowed": false,
+      "expected": false,
+      "family": "meta-snap-v1",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/0123456789abcdef/snap-latest"
+    },
+    {
+      "account": "engine",
+      "action": "List",
+      "allowed": false,
+      "expected": false,
+      "family": "meta-snap-v1",
+      "resource": "arn:aws:s3:::kvcat-meta"
+    },
+    {
+      "account": "engine",
+      "action": "Abort",
+      "allowed": false,
+      "expected": false,
+      "family": "meta-snap-v1",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/0123456789abcdef/snap-latest"
+    },
+    {
+      "account": "engine",
+      "action": "Get",
+      "allowed": false,
+      "expected": false,
+      "family": "meta-v2-state",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/0123456789abcdef/v2/state-latest.zst"
+    },
+    {
+      "account": "engine",
+      "action": "Put",
+      "allowed": false,
+      "expected": false,
+      "family": "meta-v2-state",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/0123456789abcdef/v2/state-latest.zst"
+    },
+    {
+      "account": "engine",
+      "action": "Delete",
+      "allowed": false,
+      "expected": false,
+      "family": "meta-v2-state",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/0123456789abcdef/v2/state-latest.zst"
+    },
+    {
+      "account": "engine",
+      "action": "List",
+      "allowed": false,
+      "expected": false,
+      "family": "meta-v2-state",
+      "resource": "arn:aws:s3:::kvcat-meta"
+    },
+    {
+      "account": "engine",
+      "action": "Abort",
+      "allowed": false,
+      "expected": false,
+      "family": "meta-v2-state",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/0123456789abcdef/v2/state-latest.zst"
+    },
+    {
+      "account": "engine",
+      "action": "Get",
+      "allowed": true,
+      "expected": true,
+      "family": "meta-v2-snap",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/0123456789abcdef/v2/snap-latest"
+    },
+    {
+      "account": "engine",
+      "action": "Put",
+      "allowed": false,
+      "expected": false,
+      "family": "meta-v2-snap",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/0123456789abcdef/v2/snap-latest"
+    },
+    {
+      "account": "engine",
+      "action": "Delete",
+      "allowed": false,
+      "expected": false,
+      "family": "meta-v2-snap",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/0123456789abcdef/v2/snap-latest"
+    },
+    {
+      "account": "engine",
+      "action": "List",
+      "allowed": false,
+      "expected": false,
+      "family": "meta-v2-snap",
+      "resource": "arn:aws:s3:::kvcat-meta"
+    },
+    {
+      "account": "engine",
+      "action": "Abort",
+      "allowed": false,
+      "expected": false,
+      "family": "meta-v2-snap",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/0123456789abcdef/v2/snap-latest"
+    },
+    {
+      "account": "engine",
+      "action": "Get",
+      "allowed": false,
+      "expected": false,
+      "family": "lease",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/LEASE"
+    },
+    {
+      "account": "engine",
+      "action": "Put",
+      "allowed": false,
+      "expected": false,
+      "family": "lease",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/LEASE"
+    },
+    {
+      "account": "engine",
+      "action": "Delete",
+      "allowed": false,
+      "expected": false,
+      "family": "lease",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/LEASE"
+    },
+    {
+      "account": "engine",
+      "action": "List",
+      "allowed": false,
+      "expected": false,
+      "family": "lease",
+      "resource": "arn:aws:s3:::kvcat-meta"
+    },
+    {
+      "account": "engine",
+      "action": "Abort",
+      "allowed": false,
+      "expected": false,
+      "family": "lease",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/LEASE"
+    },
+    {
+      "account": "engine",
+      "action": "Get",
+      "allowed": false,
+      "expected": false,
+      "family": "rules",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/RULES"
+    },
+    {
+      "account": "engine",
+      "action": "Put",
+      "allowed": false,
+      "expected": false,
+      "family": "rules",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/RULES"
+    },
+    {
+      "account": "engine",
+      "action": "Delete",
+      "allowed": false,
+      "expected": false,
+      "family": "rules",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/RULES"
+    },
+    {
+      "account": "engine",
+      "action": "List",
+      "allowed": false,
+      "expected": false,
+      "family": "rules",
+      "resource": "arn:aws:s3:::kvcat-meta"
+    },
+    {
+      "account": "engine",
+      "action": "Abort",
+      "allowed": false,
+      "expected": false,
+      "family": "rules",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/RULES"
+    },
+    {
+      "account": "engine",
+      "action": "Get",
+      "allowed": false,
+      "expected": false,
+      "family": "meta-probe",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/_probe/0123456789abcdef"
+    },
+    {
+      "account": "engine",
+      "action": "Put",
+      "allowed": false,
+      "expected": false,
+      "family": "meta-probe",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/_probe/0123456789abcdef"
+    },
+    {
+      "account": "engine",
+      "action": "Delete",
+      "allowed": false,
+      "expected": false,
+      "family": "meta-probe",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/_probe/0123456789abcdef"
+    },
+    {
+      "account": "engine",
+      "action": "List",
+      "allowed": false,
+      "expected": false,
+      "family": "meta-probe",
+      "resource": "arn:aws:s3:::kvcat-meta"
+    },
+    {
+      "account": "engine",
+      "action": "Abort",
+      "allowed": false,
+      "expected": false,
+      "family": "meta-probe",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/_probe/0123456789abcdef"
+    },
+    {
+      "account": "engine",
+      "action": "Get",
+      "allowed": false,
+      "expected": false,
+      "family": "v1-frozen",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/v1-frozen/0123456789abcdef/state-latest.zst"
+    },
+    {
+      "account": "engine",
+      "action": "Put",
+      "allowed": false,
+      "expected": false,
+      "family": "v1-frozen",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/v1-frozen/0123456789abcdef/state-latest.zst"
+    },
+    {
+      "account": "engine",
+      "action": "Delete",
+      "allowed": false,
+      "expected": false,
+      "family": "v1-frozen",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/v1-frozen/0123456789abcdef/state-latest.zst"
+    },
+    {
+      "account": "engine",
+      "action": "List",
+      "allowed": false,
+      "expected": false,
+      "family": "v1-frozen",
+      "resource": "arn:aws:s3:::kvcat-meta"
+    },
+    {
+      "account": "engine",
+      "action": "Abort",
+      "allowed": false,
+      "expected": false,
+      "family": "v1-frozen",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/v1-frozen/0123456789abcdef/state-latest.zst"
+    },
+    {
+      "account": "engine",
+      "action": "Get",
+      "allowed": false,
+      "expected": false,
+      "family": "seg2",
+      "resource": "arn:aws:s3:::kv-tier1/seg2/0123456789abcdef/00/00/1700000000000-0123456789abcdef-00000000-1.seg"
+    },
+    {
+      "account": "engine",
+      "action": "Put",
+      "allowed": false,
+      "expected": false,
+      "family": "seg2",
+      "resource": "arn:aws:s3:::kv-tier1/seg2/0123456789abcdef/00/00/1700000000000-0123456789abcdef-00000000-1.seg"
+    },
+    {
+      "account": "engine",
+      "action": "Delete",
+      "allowed": false,
+      "expected": false,
+      "family": "seg2",
+      "resource": "arn:aws:s3:::kv-tier1/seg2/0123456789abcdef/00/00/1700000000000-0123456789abcdef-00000000-1.seg"
+    },
+    {
+      "account": "engine",
+      "action": "List",
+      "allowed": true,
+      "expected": true,
+      "family": "seg2",
+      "resource": "arn:aws:s3:::kv-tier1"
+    },
+    {
+      "account": "engine",
+      "action": "Abort",
+      "allowed": false,
+      "expected": false,
+      "family": "seg2",
+      "resource": "arn:aws:s3:::kv-tier1/seg2/0123456789abcdef/00/00/1700000000000-0123456789abcdef-00000000-1.seg"
+    },
+    {
+      "account": "engine",
+      "action": "Get",
+      "allowed": false,
+      "expected": false,
+      "family": "seg-v1",
+      "resource": "arn:aws:s3:::kv-tier1/seg/0123456789abcdef/00/00/1700000000000-0123456789abcdef-00000000-1.seg"
+    },
+    {
+      "account": "engine",
+      "action": "Put",
+      "allowed": false,
+      "expected": false,
+      "family": "seg-v1",
+      "resource": "arn:aws:s3:::kv-tier1/seg/0123456789abcdef/00/00/1700000000000-0123456789abcdef-00000000-1.seg"
+    },
+    {
+      "account": "engine",
+      "action": "Delete",
+      "allowed": false,
+      "expected": false,
+      "family": "seg-v1",
+      "resource": "arn:aws:s3:::kv-tier1/seg/0123456789abcdef/00/00/1700000000000-0123456789abcdef-00000000-1.seg"
+    },
+    {
+      "account": "engine",
+      "action": "List",
+      "allowed": true,
+      "expected": true,
+      "family": "seg-v1",
+      "resource": "arn:aws:s3:::kv-tier1"
+    },
+    {
+      "account": "engine",
+      "action": "Abort",
+      "allowed": false,
+      "expected": false,
+      "family": "seg-v1",
+      "resource": "arn:aws:s3:::kv-tier1/seg/0123456789abcdef/00/00/1700000000000-0123456789abcdef-00000000-1.seg"
+    },
+    {
+      "account": "kvcat",
+      "action": "Get",
+      "allowed": true,
+      "expected": true,
+      "family": "row",
+      "resource": "arn:aws:s3:::kv-tier1/kv/0123456789abcdef/00/00/0000000000000000000000000000000000000000000000000000000000000000-g0.kv"
+    },
+    {
+      "account": "kvcat",
+      "action": "Put",
+      "allowed": false,
+      "expected": false,
+      "family": "row",
+      "resource": "arn:aws:s3:::kv-tier1/kv/0123456789abcdef/00/00/0000000000000000000000000000000000000000000000000000000000000000-g0.kv"
+    },
+    {
+      "account": "kvcat",
+      "action": "Delete",
+      "allowed": true,
+      "expected": true,
+      "family": "row",
+      "resource": "arn:aws:s3:::kv-tier1/kv/0123456789abcdef/00/00/0000000000000000000000000000000000000000000000000000000000000000-g0.kv"
+    },
+    {
+      "account": "kvcat",
+      "action": "List",
+      "allowed": true,
+      "expected": true,
+      "family": "row",
+      "resource": "arn:aws:s3:::kv-tier1"
+    },
+    {
+      "account": "kvcat",
+      "action": "Abort",
+      "allowed": false,
+      "expected": false,
+      "family": "row",
+      "resource": "arn:aws:s3:::kv-tier1/kv/0123456789abcdef/00/00/0000000000000000000000000000000000000000000000000000000000000000-g0.kv"
+    },
+    {
+      "account": "kvcat",
+      "action": "Get",
+      "allowed": true,
+      "expected": true,
+      "family": "probe",
+      "resource": "arn:aws:s3:::kv-tier1/kv/_kvs3_probe/0123456789abcdef"
+    },
+    {
+      "account": "kvcat",
+      "action": "Put",
+      "allowed": false,
+      "expected": false,
+      "family": "probe",
+      "resource": "arn:aws:s3:::kv-tier1/kv/_kvs3_probe/0123456789abcdef"
+    },
+    {
+      "account": "kvcat",
+      "action": "Delete",
+      "allowed": true,
+      "expected": true,
+      "family": "probe",
+      "resource": "arn:aws:s3:::kv-tier1/kv/_kvs3_probe/0123456789abcdef"
+    },
+    {
+      "account": "kvcat",
+      "action": "List",
+      "allowed": true,
+      "expected": true,
+      "family": "probe",
+      "resource": "arn:aws:s3:::kv-tier1"
+    },
+    {
+      "account": "kvcat",
+      "action": "Abort",
+      "allowed": false,
+      "expected": false,
+      "family": "probe",
+      "resource": "arn:aws:s3:::kv-tier1/kv/_kvs3_probe/0123456789abcdef"
+    },
+    {
+      "account": "kvcat",
+      "action": "Get",
+      "allowed": true,
+      "expected": true,
+      "family": "ns-descriptor",
+      "resource": "arn:aws:s3:::kv-tier1/_ns/0123456789abcdef.json"
+    },
+    {
+      "account": "kvcat",
+      "action": "Put",
+      "allowed": false,
+      "expected": false,
+      "family": "ns-descriptor",
+      "resource": "arn:aws:s3:::kv-tier1/_ns/0123456789abcdef.json"
+    },
+    {
+      "account": "kvcat",
+      "action": "Delete",
+      "allowed": false,
+      "expected": false,
+      "family": "ns-descriptor",
+      "resource": "arn:aws:s3:::kv-tier1/_ns/0123456789abcdef.json"
+    },
+    {
+      "account": "kvcat",
+      "action": "List",
+      "allowed": true,
+      "expected": true,
+      "family": "ns-descriptor",
+      "resource": "arn:aws:s3:::kv-tier1"
+    },
+    {
+      "account": "kvcat",
+      "action": "Abort",
+      "allowed": false,
+      "expected": false,
+      "family": "ns-descriptor",
+      "resource": "arn:aws:s3:::kv-tier1/_ns/0123456789abcdef.json"
+    },
+    {
+      "account": "kvcat",
+      "action": "Get",
+      "allowed": true,
+      "expected": true,
+      "family": "epoch",
+      "resource": "arn:aws:s3:::kvcat-meta/_epoch/kv-*.json"
+    },
+    {
+      "account": "kvcat",
+      "action": "Put",
+      "allowed": true,
+      "expected": true,
+      "family": "epoch",
+      "resource": "arn:aws:s3:::kvcat-meta/_epoch/kv-*.json"
+    },
+    {
+      "account": "kvcat",
+      "action": "Delete",
+      "allowed": false,
+      "expected": false,
+      "family": "epoch",
+      "resource": "arn:aws:s3:::kvcat-meta/_epoch/kv-*.json"
+    },
+    {
+      "account": "kvcat",
+      "action": "List",
+      "allowed": true,
+      "expected": true,
+      "family": "epoch",
+      "resource": "arn:aws:s3:::kvcat-meta"
+    },
+    {
+      "account": "kvcat",
+      "action": "Abort",
+      "allowed": false,
+      "expected": false,
+      "family": "epoch",
+      "resource": "arn:aws:s3:::kvcat-meta/_epoch/kv-*.json"
+    },
+    {
+      "account": "kvcat",
+      "action": "Get",
+      "allowed": false,
+      "expected": false,
+      "family": "epoch-legacy",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/_epoch.json"
+    },
+    {
+      "account": "kvcat",
+      "action": "Put",
+      "allowed": false,
+      "expected": false,
+      "family": "epoch-legacy",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/_epoch.json"
+    },
+    {
+      "account": "kvcat",
+      "action": "Delete",
+      "allowed": false,
+      "expected": false,
+      "family": "epoch-legacy",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/_epoch.json"
+    },
+    {
+      "account": "kvcat",
+      "action": "List",
+      "allowed": true,
+      "expected": true,
+      "family": "epoch-legacy",
+      "resource": "arn:aws:s3:::kvcat-meta"
+    },
+    {
+      "account": "kvcat",
+      "action": "Abort",
+      "allowed": false,
+      "expected": false,
+      "family": "epoch-legacy",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/_epoch.json"
+    },
+    {
+      "account": "kvcat",
+      "action": "Get",
+      "allowed": true,
+      "expected": true,
+      "family": "meta-state-v1",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/0123456789abcdef/state-latest.zst"
+    },
+    {
+      "account": "kvcat",
+      "action": "Put",
+      "allowed": true,
+      "expected": true,
+      "family": "meta-state-v1",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/0123456789abcdef/state-latest.zst"
+    },
+    {
+      "account": "kvcat",
+      "action": "Delete",
+      "allowed": true,
+      "expected": true,
+      "family": "meta-state-v1",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/0123456789abcdef/state-latest.zst"
+    },
+    {
+      "account": "kvcat",
+      "action": "List",
+      "allowed": true,
+      "expected": true,
+      "family": "meta-state-v1",
+      "resource": "arn:aws:s3:::kvcat-meta"
+    },
+    {
+      "account": "kvcat",
+      "action": "Abort",
+      "allowed": false,
+      "expected": false,
+      "family": "meta-state-v1",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/0123456789abcdef/state-latest.zst"
+    },
+    {
+      "account": "kvcat",
+      "action": "Get",
+      "allowed": true,
+      "expected": true,
+      "family": "meta-wal-v1",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/0123456789abcdef/wal/000001.zst"
+    },
+    {
+      "account": "kvcat",
+      "action": "Put",
+      "allowed": true,
+      "expected": true,
+      "family": "meta-wal-v1",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/0123456789abcdef/wal/000001.zst"
+    },
+    {
+      "account": "kvcat",
+      "action": "Delete",
+      "allowed": true,
+      "expected": true,
+      "family": "meta-wal-v1",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/0123456789abcdef/wal/000001.zst"
+    },
+    {
+      "account": "kvcat",
+      "action": "List",
+      "allowed": true,
+      "expected": true,
+      "family": "meta-wal-v1",
+      "resource": "arn:aws:s3:::kvcat-meta"
+    },
+    {
+      "account": "kvcat",
+      "action": "Abort",
+      "allowed": false,
+      "expected": false,
+      "family": "meta-wal-v1",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/0123456789abcdef/wal/000001.zst"
+    },
+    {
+      "account": "kvcat",
+      "action": "Get",
+      "allowed": true,
+      "expected": true,
+      "family": "meta-snap-v1",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/0123456789abcdef/snap-latest"
+    },
+    {
+      "account": "kvcat",
+      "action": "Put",
+      "allowed": true,
+      "expected": true,
+      "family": "meta-snap-v1",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/0123456789abcdef/snap-latest"
+    },
+    {
+      "account": "kvcat",
+      "action": "Delete",
+      "allowed": true,
+      "expected": true,
+      "family": "meta-snap-v1",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/0123456789abcdef/snap-latest"
+    },
+    {
+      "account": "kvcat",
+      "action": "List",
+      "allowed": true,
+      "expected": true,
+      "family": "meta-snap-v1",
+      "resource": "arn:aws:s3:::kvcat-meta"
+    },
+    {
+      "account": "kvcat",
+      "action": "Abort",
+      "allowed": false,
+      "expected": false,
+      "family": "meta-snap-v1",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/0123456789abcdef/snap-latest"
+    },
+    {
+      "account": "kvcat",
+      "action": "Get",
+      "allowed": true,
+      "expected": true,
+      "family": "meta-v2-state",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/0123456789abcdef/v2/state-latest.zst"
+    },
+    {
+      "account": "kvcat",
+      "action": "Put",
+      "allowed": true,
+      "expected": true,
+      "family": "meta-v2-state",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/0123456789abcdef/v2/state-latest.zst"
+    },
+    {
+      "account": "kvcat",
+      "action": "Delete",
+      "allowed": true,
+      "expected": true,
+      "family": "meta-v2-state",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/0123456789abcdef/v2/state-latest.zst"
+    },
+    {
+      "account": "kvcat",
+      "action": "List",
+      "allowed": true,
+      "expected": true,
+      "family": "meta-v2-state",
+      "resource": "arn:aws:s3:::kvcat-meta"
+    },
+    {
+      "account": "kvcat",
+      "action": "Abort",
+      "allowed": false,
+      "expected": false,
+      "family": "meta-v2-state",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/0123456789abcdef/v2/state-latest.zst"
+    },
+    {
+      "account": "kvcat",
+      "action": "Get",
+      "allowed": true,
+      "expected": true,
+      "family": "meta-v2-snap",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/0123456789abcdef/v2/snap-latest"
+    },
+    {
+      "account": "kvcat",
+      "action": "Put",
+      "allowed": true,
+      "expected": true,
+      "family": "meta-v2-snap",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/0123456789abcdef/v2/snap-latest"
+    },
+    {
+      "account": "kvcat",
+      "action": "Delete",
+      "allowed": true,
+      "expected": true,
+      "family": "meta-v2-snap",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/0123456789abcdef/v2/snap-latest"
+    },
+    {
+      "account": "kvcat",
+      "action": "List",
+      "allowed": true,
+      "expected": true,
+      "family": "meta-v2-snap",
+      "resource": "arn:aws:s3:::kvcat-meta"
+    },
+    {
+      "account": "kvcat",
+      "action": "Abort",
+      "allowed": false,
+      "expected": false,
+      "family": "meta-v2-snap",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/0123456789abcdef/v2/snap-latest"
+    },
+    {
+      "account": "kvcat",
+      "action": "Get",
+      "allowed": true,
+      "expected": true,
+      "family": "lease",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/LEASE"
+    },
+    {
+      "account": "kvcat",
+      "action": "Put",
+      "allowed": true,
+      "expected": true,
+      "family": "lease",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/LEASE"
+    },
+    {
+      "account": "kvcat",
+      "action": "Delete",
+      "allowed": false,
+      "expected": false,
+      "family": "lease",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/LEASE"
+    },
+    {
+      "account": "kvcat",
+      "action": "List",
+      "allowed": true,
+      "expected": true,
+      "family": "lease",
+      "resource": "arn:aws:s3:::kvcat-meta"
+    },
+    {
+      "account": "kvcat",
+      "action": "Abort",
+      "allowed": false,
+      "expected": false,
+      "family": "lease",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/LEASE"
+    },
+    {
+      "account": "kvcat",
+      "action": "Get",
+      "allowed": true,
+      "expected": true,
+      "family": "rules",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/RULES"
+    },
+    {
+      "account": "kvcat",
+      "action": "Put",
+      "allowed": true,
+      "expected": true,
+      "family": "rules",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/RULES"
+    },
+    {
+      "account": "kvcat",
+      "action": "Delete",
+      "allowed": false,
+      "expected": false,
+      "family": "rules",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/RULES"
+    },
+    {
+      "account": "kvcat",
+      "action": "List",
+      "allowed": true,
+      "expected": true,
+      "family": "rules",
+      "resource": "arn:aws:s3:::kvcat-meta"
+    },
+    {
+      "account": "kvcat",
+      "action": "Abort",
+      "allowed": false,
+      "expected": false,
+      "family": "rules",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/RULES"
+    },
+    {
+      "account": "kvcat",
+      "action": "Get",
+      "allowed": true,
+      "expected": true,
+      "family": "meta-probe",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/_probe/0123456789abcdef"
+    },
+    {
+      "account": "kvcat",
+      "action": "Put",
+      "allowed": true,
+      "expected": true,
+      "family": "meta-probe",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/_probe/0123456789abcdef"
+    },
+    {
+      "account": "kvcat",
+      "action": "Delete",
+      "allowed": true,
+      "expected": true,
+      "family": "meta-probe",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/_probe/0123456789abcdef"
+    },
+    {
+      "account": "kvcat",
+      "action": "List",
+      "allowed": true,
+      "expected": true,
+      "family": "meta-probe",
+      "resource": "arn:aws:s3:::kvcat-meta"
+    },
+    {
+      "account": "kvcat",
+      "action": "Abort",
+      "allowed": false,
+      "expected": false,
+      "family": "meta-probe",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/_probe/0123456789abcdef"
+    },
+    {
+      "account": "kvcat",
+      "action": "Get",
+      "allowed": true,
+      "expected": true,
+      "family": "v1-frozen",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/v1-frozen/0123456789abcdef/state-latest.zst"
+    },
+    {
+      "account": "kvcat",
+      "action": "Put",
+      "allowed": true,
+      "expected": true,
+      "family": "v1-frozen",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/v1-frozen/0123456789abcdef/state-latest.zst"
+    },
+    {
+      "account": "kvcat",
+      "action": "Delete",
+      "allowed": true,
+      "expected": true,
+      "family": "v1-frozen",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/v1-frozen/0123456789abcdef/state-latest.zst"
+    },
+    {
+      "account": "kvcat",
+      "action": "List",
+      "allowed": true,
+      "expected": true,
+      "family": "v1-frozen",
+      "resource": "arn:aws:s3:::kvcat-meta"
+    },
+    {
+      "account": "kvcat",
+      "action": "Abort",
+      "allowed": false,
+      "expected": false,
+      "family": "v1-frozen",
+      "resource": "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/v1-frozen/0123456789abcdef/state-latest.zst"
+    },
+    {
+      "account": "kvcat",
+      "action": "Get",
+      "allowed": false,
+      "expected": false,
+      "family": "seg2",
+      "resource": "arn:aws:s3:::kv-tier1/seg2/0123456789abcdef/00/00/1700000000000-0123456789abcdef-00000000-1.seg"
+    },
+    {
+      "account": "kvcat",
+      "action": "Put",
+      "allowed": false,
+      "expected": false,
+      "family": "seg2",
+      "resource": "arn:aws:s3:::kv-tier1/seg2/0123456789abcdef/00/00/1700000000000-0123456789abcdef-00000000-1.seg"
+    },
+    {
+      "account": "kvcat",
+      "action": "Delete",
+      "allowed": false,
+      "expected": false,
+      "family": "seg2",
+      "resource": "arn:aws:s3:::kv-tier1/seg2/0123456789abcdef/00/00/1700000000000-0123456789abcdef-00000000-1.seg"
+    },
+    {
+      "account": "kvcat",
+      "action": "List",
+      "allowed": true,
+      "expected": true,
+      "family": "seg2",
+      "resource": "arn:aws:s3:::kv-tier1"
+    },
+    {
+      "account": "kvcat",
+      "action": "Abort",
+      "allowed": false,
+      "expected": false,
+      "family": "seg2",
+      "resource": "arn:aws:s3:::kv-tier1/seg2/0123456789abcdef/00/00/1700000000000-0123456789abcdef-00000000-1.seg"
+    },
+    {
+      "account": "kvcat",
+      "action": "Get",
+      "allowed": false,
+      "expected": false,
+      "family": "seg-v1",
+      "resource": "arn:aws:s3:::kv-tier1/seg/0123456789abcdef/00/00/1700000000000-0123456789abcdef-00000000-1.seg"
+    },
+    {
+      "account": "kvcat",
+      "action": "Put",
+      "allowed": false,
+      "expected": false,
+      "family": "seg-v1",
+      "resource": "arn:aws:s3:::kv-tier1/seg/0123456789abcdef/00/00/1700000000000-0123456789abcdef-00000000-1.seg"
+    },
+    {
+      "account": "kvcat",
+      "action": "Delete",
+      "allowed": false,
+      "expected": false,
+      "family": "seg-v1",
+      "resource": "arn:aws:s3:::kv-tier1/seg/0123456789abcdef/00/00/1700000000000-0123456789abcdef-00000000-1.seg"
+    },
+    {
+      "account": "kvcat",
+      "action": "List",
+      "allowed": true,
+      "expected": true,
+      "family": "seg-v1",
+      "resource": "arn:aws:s3:::kv-tier1"
+    },
+    {
+      "account": "kvcat",
+      "action": "Abort",
+      "allowed": false,
+      "expected": false,
+      "family": "seg-v1",
+      "resource": "arn:aws:s3:::kv-tier1/seg/0123456789abcdef/00/00/1700000000000-0123456789abcdef-00000000-1.seg"
+    }
+  ],
+  "release": "R5.0",
+  "schema": 1
+}

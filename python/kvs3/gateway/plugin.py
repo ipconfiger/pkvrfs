@@ -58,12 +58,20 @@ def rewrite(body: dict, tenant: str, *, headers: Optional[dict] = None,
             hmac_key: Optional[bytes] = None,
             trusted_source: bool = False,
             now: Optional[float] = None,
-            nonce: Optional[str] = None) -> dict:
+            nonce: Optional[str] = None,
+            rid: Optional[str] = None) -> dict:
     key = _resolve_hmac_key(hmac_key)
     client = _accept_client_hints(body, tenant, key, trusted_source, now)
     body.pop("cache_salt", None)
     body.pop("kv_transfer_params", None)
+    body.pop("request_id", None)
     body["cache_salt"] = _salt_for(tenant, tenant_keys)
+    rid = rid if rid is not None else secrets.token_hex(16)
+    if isinstance(headers, dict):
+        for k in list(headers):
+            if str(k).lower() == "x-request-id":
+                headers.pop(k, None)
+        headers["X-Request-Id"] = rid
     session_id = _session_header(headers)
     cls, shared_len, persist = _classify_full(body, registry, tokenizer, min_load_tokens, session_id)
     max_off: Optional[int] = None
@@ -82,6 +90,7 @@ def rewrite(body: dict, tenant: str, *, headers: Optional[dict] = None,
         kvp["max_offload_tokens"] = max_off
     if key is not None:
         signed = {
+            "v": 2,
             "class": cls,
             "tenant": tenant,
             "persist": persist,
@@ -89,15 +98,24 @@ def rewrite(body: dict, tenant: str, *, headers: Optional[dict] = None,
             "ts": int(time.time() if now is None else now),
             "nonce": nonce if nonce is not None else secrets.token_hex(8),
             "digest": hints.request_digest(tenant, _body_text(body)),
+            "rid": rid,
         }
         kvp["kvs3"] = hints.sign_hint(signed, key)
     body["kv_transfer_params"] = kvp
     return body
 
 
-def choose_instance(session_id: str, instances: list[str]) -> str:
+def choose_instance(session_id: str, instances: list[str],
+                    loads: Optional[dict[str, int]] = None) -> str:
     if not instances:
         raise ValueError("no instances available")
-    digest = hashlib.sha256(session_id.encode("utf-8")).digest()
-    idx = int.from_bytes(digest[:8], "big") % len(instances)
-    return instances[idx]
+    def score(inst: str) -> int:
+        d = hashlib.sha256((session_id + "\x00" + inst).encode("utf-8")).digest()
+        return int.from_bytes(d[:8], "big")
+    ranked = sorted(instances, key=score, reverse=True)
+    if loads and len(ranked) > 1:
+        vals = [int(loads.get(x, 0)) for x in ranked]
+        avg = sum(vals) / len(vals)
+        if vals[0] > avg * 1.25:
+            return ranked[1]
+    return ranked[0]

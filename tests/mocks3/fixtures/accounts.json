@@ -1,0 +1,19 @@
+{
+  "accounts": [
+    {
+      "access_key": "kvs3tier1",
+      "secret_key": "kvs3tier1secret",
+      "policy_file": "../../../deploy/iam/instance-policy.json"
+    },
+    {
+      "access_key": "kvs3kvcat",
+      "secret_key": "kvs3kvcatsecret",
+      "policy_file": "../../../deploy/iam/kvcat-policy.json"
+    },
+    {
+      "access_key": "mocks3admin",
+      "secret_key": "mocks3adminsecret",
+      "policy_file": "admin-policy.json"
+    }
+  ]
+}

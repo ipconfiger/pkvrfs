@@ -1,5 +1,8 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc as StdArc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axum::extract::{MatchedPath, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -11,7 +14,7 @@ use kvs3_common::ns::Descriptor;
 use kvs3_common::proto::*;
 use serde_json::{json, Value};
 
-use crate::state::{real_now_ms, KvcatState};
+use crate::state::{real_now_ms, HeartbeatExt, HeartbeatReply, KvcatState};
 
 pub struct AppState {
     pub state: Arc<KvcatState>,
@@ -34,11 +37,74 @@ pub fn router(state: Shared) -> Router {
         .route("/v1/ns/{ns}/register", post(register))
         .route("/v1/instances/{id}/heartbeat", post(heartbeat))
         .route("/v1/epoch", get(epoch_info))
+        .route("/v1/admin/instances", get(admin_instances))
+        .route("/v1/admin/rules", get(admin_get_rules).put(admin_put_rules))
         .route("/v1/admin/instances/{id}/flags", post(set_flags))
         .route("/v1/admin/epoch/bump", post(bump_epoch))
         .route("/v1/admin/ns/{ns}/retire", post(retire))
+        .route("/v1/admin/ns/{ns}/restore", post(restore_ns))
+        .route("/v1/admin/gc/retry", post(gc_retry))
         .with_state(state.clone())
+        .layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024))
+        .layer(middleware::from_fn_with_state(state.clone(), role_mw))
         .layer(middleware::from_fn_with_state(state, metrics_mw))
+}
+
+/// Admin-only router for a separate `admin_listen` socket (SE-03).
+pub fn admin_router(state: Shared) -> Router {
+    Router::new()
+        .route("/v1/healthz", get(healthz))
+        .route("/v1/readyz", get(readyz))
+        .route("/metrics", get(metrics))
+        .route("/v1/epoch", get(epoch_info))
+        .route("/v1/admin/instances", get(admin_instances))
+        .route("/v1/admin/rules", get(admin_get_rules).put(admin_put_rules))
+        .route("/v1/admin/instances/{id}/flags", post(set_flags))
+        .route("/v1/admin/epoch/bump", post(bump_epoch))
+        .route("/v1/admin/ns/{ns}/retire", post(retire))
+        .route("/v1/admin/ns/{ns}/restore", post(restore_ns))
+        .route("/v1/admin/gc/retry", post(gc_retry))
+        .with_state(state)
+}
+
+async fn role_mw(State(st): State<Shared>, req: Request, next: Next) -> Response {
+    use crate::lease::Role;
+    let route = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map(|p| p.as_str().to_string())
+        .unwrap_or_else(|| "other".to_string());
+    if matches!(route.as_str(), "/v1/healthz" | "/v1/readyz" | "/metrics") {
+        return next.run(req).await;
+    }
+    let is_read = matches!(
+        route.as_str(),
+        "/v1/ns/{ns}/snapshot" | "/v1/ns/{ns}/delta" | "/v1/ns/{ns}/segmap" | "/v1/epoch"
+    );
+    let role = st.state.lease_state.role();
+    match role {
+        Role::Active => next.run(req).await,
+        Role::Loading => gate_error((503, "loading")),
+        Role::Standby => {
+            let body = json!({
+                "error": "not_leader",
+                "leader": st.state.lease_state.addr(),
+                "holder": st.state.lease_state.holder(),
+            });
+            let mut resp = (StatusCode::MISDIRECTED_REQUEST, Json(body)).into_response();
+            resp.headers_mut()
+                .insert("retry-after", HeaderValue::from_static("1"));
+            resp
+        }
+        Role::Suspended => {
+            if is_read {
+                next.run(req).await
+            } else {
+                gate_error((503, "lease_expired"))
+            }
+        }
+        Role::Draining => gate_error((503, "draining")),
+    }
 }
 
 async fn metrics_mw(State(st): State<Shared>, req: Request, next: Next) -> Response {
@@ -87,28 +153,104 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
         .and_then(|s| s.strip_prefix("Bearer "))
 }
 
-fn check_token(expected: Option<&str>, headers: &HeaderMap) -> Result<(), Response> {
-    if let Some(tok) = expected {
-        let ok = bearer_token(headers)
-            .map(|got| constant_time_eq(got.as_bytes(), tok.as_bytes()))
-            .unwrap_or(false);
-        if !ok {
-            return Err(json_error(
-                401,
-                "unauthorized",
-                "missing or invalid bearer token",
-            ));
-        }
+fn check_token_any(expected: &[Option<&str>], headers: &HeaderMap) -> Result<(), Response> {
+    let active: Vec<&str> = expected.iter().filter_map(|t| *t).collect();
+    if active.is_empty() {
+        return Ok(());
+    }
+    let ok = bearer_token(headers)
+        .map(|got| {
+            active
+                .iter()
+                .any(|tok| constant_time_eq(got.as_bytes(), tok.as_bytes()))
+        })
+        .unwrap_or(false);
+    if !ok {
+        return Err(json_error(
+            401,
+            "unauthorized",
+            "missing or invalid bearer token",
+        ));
     }
     Ok(())
 }
 
+fn instance_token_expected(key: &[u8], instance: &str) -> String {
+    use base64::Engine as _;
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    type H = Hmac<Sha256>;
+    let mut mac = H::new_from_slice(key).expect("hmac key");
+    mac.update(b"kvs3-inst-v1\0");
+    mac.update(instance.as_bytes());
+    let tag = mac.finalize().into_bytes();
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(tag)
+}
+
 fn check_auth(st: &Shared, headers: &HeaderMap) -> Result<(), Response> {
-    check_token(st.state.cfg.auth_token.as_deref(), headers)
+    let mode = st.state.cfg.parsed_features.instance_tokens.as_str();
+    let got = bearer_token(headers);
+    let active: Vec<&str> = [
+        st.state.cfg.auth_token.as_deref(),
+        st.state.cfg.auth_token_prev.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let shared_ok = if active.is_empty() {
+        mode != "require"
+    } else {
+        got.map(|g| {
+            active
+                .iter()
+                .any(|tok| constant_time_eq(g.as_bytes(), tok.as_bytes()))
+        })
+        .unwrap_or(false)
+    };
+    if shared_ok && mode != "require" {
+        return Ok(());
+    }
+    if mode != "off" {
+        let inst = headers
+            .get("x-kvs3-instance")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if !inst.is_empty() {
+            let keys: Vec<&str> = [
+                st.state.cfg.fleet_key.as_deref(),
+                st.state.cfg.fleet_key_prev.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            if let Some(g) = got {
+                for k in keys {
+                    let exp = instance_token_expected(k.as_bytes(), inst);
+                    if constant_time_eq(g.as_bytes(), exp.as_bytes()) {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+    if shared_ok {
+        return Ok(());
+    }
+    Err(json_error(
+        401,
+        "unauthorized",
+        "missing or invalid bearer token",
+    ))
 }
 
 fn check_admin_auth(st: &Shared, headers: &HeaderMap) -> Result<(), Response> {
-    check_token(st.state.cfg.admin_token.as_deref(), headers)
+    check_token_any(
+        &[
+            st.state.cfg.admin_token.as_deref(),
+            st.state.cfg.admin_token_prev.as_deref(),
+        ],
+        headers,
+    )
 }
 
 async fn healthz() -> Json<Value> {
@@ -133,6 +275,30 @@ async fn metrics(State(st): State<Shared>) -> Response {
     resp
 }
 
+async fn admit_lane(st: &Shared, lane: &str) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    match lane {
+        "write" => st.state.lanes.write.enter().await,
+        "read" => st.state.lanes.read.enter().await,
+        "bulk" => st.state.lanes.bulk.enter().await,
+        _ => st.state.lanes.admin.enter().await,
+    }
+}
+
+fn overload_resp(st: &Shared, lane: &str) -> Response {
+    st.state.note_overload(lane);
+    let mut resp = json_error(503, "overloaded", "kvcat overloaded");
+    resp.headers_mut()
+        .insert("retry-after", HeaderValue::from_static("1"));
+    resp
+}
+
+fn check_strict_ns(st: &Shared, ns: &str) -> Result<(), Response> {
+    if st.state.cfg.parsed_features.strict_ns && !st.state.knows_ns(ns) {
+        return Err(json_error(404, "unknown_ns", "namespace is not registered"));
+    }
+    Ok(())
+}
+
 async fn snapshot(
     State(st): State<Shared>,
     Path(ns): Path<String>,
@@ -142,11 +308,43 @@ async fn snapshot(
     if let Err(r) = check_auth(&st, &headers) {
         return r;
     }
+    let _lane = match admit_lane(&st, "bulk").await {
+        Some(p) => p,
+        None => return overload_resp(&st, "bulk"),
+    };
     if let Err(e) = st.state.boot.check_read(&ns) {
         return gate_error(e);
     }
+    if let Err(r) = check_strict_ns(&st, &ns) {
+        return r;
+    }
     let now = real_now_ms();
     st.state.ensure_ns_rotated(&ns, now);
+    let newer_than = q
+        .get("newer_than")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    if newer_than > 0 {
+        if let Some(c) = st.state.snapshot_cache_hit(&ns) {
+            if c.seq <= newer_than {
+                return StatusCode::NOT_MODIFIED.into_response();
+            }
+        }
+    }
+    let want_bf16 = q.get("filter").map(|s| s.as_str()) == Some("bf16")
+        && st.state.cfg.parsed_features.filter_bf16
+        && q.get("format").map(|s| s.as_str()) != Some("json");
+    if want_bf16 {
+        return match st.state.snapshot_binary_bf16(&ns, now).await {
+            Ok(binary) => {
+                let mut resp = Response::new(axum::body::Body::from(binary));
+                resp.headers_mut()
+                    .insert("content-type", "application/octet-stream".parse().unwrap());
+                resp
+            }
+            Err(e) => json_error(503, "snapshot_failed", &e),
+        };
+    }
     if q.get("format").map(|s| s.as_str()) == Some("json") {
         match st.state.snapshot_json(&ns, now).await {
             Ok(bytes) => {
@@ -171,6 +369,32 @@ async fn snapshot(
     }
 }
 
+fn parse_u64_param(
+    q: &HashMap<String, String>,
+    name: &str,
+    code: &str,
+) -> Result<Option<u64>, Response> {
+    match q.get(name) {
+        Some(v) => v
+            .parse::<u64>()
+            .map(Some)
+            .map_err(|_| json_error(400, code, &format!("{name} must be an unsigned integer"))),
+        None => Ok(None),
+    }
+}
+
+static ANON_POLL: AtomicU64 = AtomicU64::new(0);
+
+struct PollGuard {
+    state: StdArc<KvcatState>,
+    key: String,
+}
+impl Drop for PollGuard {
+    fn drop(&mut self) {
+        self.state.release_poll_slot(&self.key);
+    }
+}
+
 async fn delta(
     State(st): State<Shared>,
     Path(ns): Path<String>,
@@ -180,20 +404,114 @@ async fn delta(
     if let Err(r) = check_auth(&st, &headers) {
         return r;
     }
+    let _lane = match admit_lane(&st, "read").await {
+        Some(p) => p,
+        None => return overload_resp(&st, "read"),
+    };
     if let Err(e) = st.state.boot.check_read(&ns) {
         return gate_error(e);
     }
-    st.state.ensure_ns_rotated(&ns, real_now_ms());
-    let since = match q.get("since") {
-        Some(v) => match v.parse::<u64>() {
-            Ok(n) => n,
-            Err(_) => return json_error(400, "invalid_since", "since must be an unsigned integer"),
-        },
-        None => 0,
+    if let Err(r) = check_strict_ns(&st, &ns) {
+        return r;
+    }
+    let now = real_now_ms();
+    st.state.ensure_ns_rotated(&ns, now);
+    let since = match parse_u64_param(&q, "since", "invalid_since") {
+        Ok(Some(v)) => v,
+        Ok(None) => 0,
+        Err(r) => return r,
     };
-    match st.state.delta(&ns, since) {
-        Ok(d) => Json(d).into_response(),
+    let timeline_q = match parse_u64_param(&q, "timeline", "invalid_param") {
+        Ok(v) => v.unwrap_or(0),
+        Err(r) => return r,
+    };
+    let instance = q.get("instance").cloned().unwrap_or_default();
+    let wait_ms = q
+        .get("wait_ms")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0)
+        .min(1000);
+    let cur_tl = st.state.timeline.load(Ordering::Relaxed);
+    if timeline_q != 0 && timeline_q != cur_tl && !st.state.timeline_acceptable(timeline_q) {
+        return (
+            StatusCode::GONE,
+            Json(TooFarBehind {
+                error: "timeline_changed".to_string(),
+                oldest_seq: 0,
+            }),
+        )
+            .into_response();
+    }
+    let meta = st.state.ensure_ns_meta(&ns, now);
+    let mut rx = meta.wake.subscribe();
+    let v0 = *rx.borrow_and_update();
+    let inst_ref = if instance.is_empty() {
+        None
+    } else {
+        Some(instance.as_str())
+    };
+    let d = match st.state.delta_wire(&ns, since, inst_ref, now) {
+        Ok(d) => d,
+        Err(t) => return (StatusCode::GONE, Json(t)).into_response(),
+    };
+    if wait_ms == 0 || d.seq > since {
+        return Json(d).into_response();
+    }
+    let slot_key = if instance.is_empty() {
+        format!("anon-{}", ANON_POLL.fetch_add(1, Ordering::Relaxed))
+    } else {
+        instance.clone()
+    };
+    if !st.state.acquire_poll_slot(&slot_key) {
+        return Json(d).into_response();
+    }
+    let _guard = PollGuard {
+        state: st.state.clone(),
+        key: slot_key,
+    };
+    let end = Instant::now() + Duration::from_millis(wait_ms);
+    loop {
+        let changed = tokio::select! {
+            r = rx.changed() => r.is_ok(),
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(end)) => false,
+        };
+        if !changed {
+            break;
+        }
+        let v = *rx.borrow_and_update();
+        if v.seq > since || v.gone != v0.gone || v.timeline != v0.timeline {
+            let coalesce = Instant::now() + Duration::from_millis(100);
+            let until = end.min(coalesce);
+            let _ =
+                tokio::time::timeout_at(tokio::time::Instant::from_std(until), rx.changed()).await;
+            break;
+        }
+    }
+    let now2 = real_now_ms();
+    match st.state.delta_wire(&ns, since, inst_ref, now2) {
+        Ok(d2) => Json(d2).into_response(),
         Err(t) => (StatusCode::GONE, Json(t)).into_response(),
+    }
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(default)]
+struct ClaimExt {
+    boot_id: String,
+    est_ms: u64,
+}
+
+fn validate_key_strict(st: &Shared, key: &str, parent_ok: bool) -> Result<(), Response> {
+    if !st.state.cfg.parsed_features.strict_parse {
+        return Ok(());
+    }
+    if parent_ok && (key == "-" || kvs3_common::key::parse_key_id(key).is_ok()) {
+        return Ok(());
+    }
+    if kvs3_common::key::parse_key_id(key).is_ok() {
+        Ok(())
+    } else {
+        Err(json_error(400, "invalid_key", "non-canonical key id"))
     }
 }
 
@@ -201,18 +519,45 @@ async fn claim(
     State(st): State<Shared>,
     Path(ns): Path<String>,
     headers: HeaderMap,
-    Json(req): Json<ClaimRequest>,
+    Json(v): Json<Value>,
 ) -> Response {
     if let Err(r) = check_auth(&st, &headers) {
         return r;
     }
+    let _lane = match admit_lane(&st, "write").await {
+        Some(p) => p,
+        None => return overload_resp(&st, "write"),
+    };
     if let Err(e) = st.state.boot.check_write(&ns) {
         return gate_error(e);
     }
+    let req: ClaimRequest = match serde_json::from_value(v.clone()) {
+        Ok(r) => r,
+        Err(e) => return json_error(400, "invalid_claim", &e.to_string()),
+    };
+    let ext: ClaimExt = serde_json::from_value(v).unwrap_or_default();
+    if req.keys.len() > 65_536 {
+        return json_error(400, "too_many_keys", "claim supports at most 65536 keys");
+    }
+    for k in &req.keys {
+        if let Err(r) = validate_key_strict(&st, k, false) {
+            return r;
+        }
+    }
     st.state.ensure_ns_rotated(&ns, real_now_ms());
-    let results = st
-        .state
-        .claim(&ns, &req.owner, req.ttl_s, &req.keys, real_now_ms());
+    let results = if st.state.write_gate_bits() != 0 {
+        vec!["busy".to_string(); req.keys.len()]
+    } else {
+        st.state.claim_full(
+            &ns,
+            &req.owner,
+            &ext.boot_id,
+            req.ttl_s,
+            ext.est_ms,
+            &req.keys,
+            real_now_ms(),
+        )
+    };
     Json(ClaimResponse { results }).into_response()
 }
 
@@ -225,6 +570,10 @@ async fn release_claim(
     if let Err(r) = check_auth(&st, &headers) {
         return r;
     }
+    let _lane = match admit_lane(&st, "write").await {
+        Some(p) => p,
+        None => return overload_resp(&st, "write"),
+    };
     if let Err(e) = st.state.boot.check_write(&ns) {
         return gate_error(e);
     }
@@ -237,6 +586,10 @@ async fn epoch_info(State(st): State<Shared>, headers: HeaderMap) -> Response {
     if let Err(r) = check_auth(&st, &headers) {
         return r;
     }
+    let _lane = match admit_lane(&st, "read").await {
+        Some(p) => p,
+        None => return overload_resp(&st, "read"),
+    };
     if let Err(e) = st.state.boot.check_epoch() {
         return gate_error(e);
     }
@@ -253,12 +606,41 @@ async fn publish(
     if let Err(r) = check_auth(&st, &headers) {
         return r;
     }
+    let _lane = match admit_lane(&st, "write").await {
+        Some(p) => p,
+        None => return overload_resp(&st, "write"),
+    };
     if let Err(e) = st.state.boot.check_write(&ns) {
         return gate_error(e);
     }
-    st.state.ensure_ns_rotated(&ns, real_now_ms());
-    let (published, skipped) = st.state.publish(&ns, &req.owner, &req.objs, real_now_ms());
-    Json(PublishResponse { published, skipped }).into_response()
+    if req.objs.len() > 4_096 {
+        return json_error(
+            400,
+            "too_many_objs",
+            "publish supports at most 4096 objects",
+        );
+    }
+    for o in &req.objs {
+        if let Err(r) = validate_key_strict(&st, &o.key, false) {
+            return r;
+        }
+        if !o.parent.is_empty() {
+            if let Err(r) = validate_key_strict(&st, &o.parent, true) {
+                return r;
+            }
+        }
+    }
+    let now = real_now_ms();
+    st.state.ensure_ns_rotated(&ns, now);
+    let (published, skipped, seq) = st.state.publish_with_seq(&ns, &req.owner, &req.objs, now);
+    let timeline = st.state.timeline.load(Ordering::Relaxed);
+    Json(crate::state::PublishReply {
+        published,
+        skipped,
+        seq,
+        timeline,
+    })
+    .into_response()
 }
 
 async fn segmap(
@@ -270,6 +652,10 @@ async fn segmap(
     if let Err(r) = check_auth(&st, &headers) {
         return r;
     }
+    let _lane = match admit_lane(&st, "read").await {
+        Some(p) => p,
+        None => return overload_resp(&st, "read"),
+    };
     if let Err(e) = st.state.boot.check_read(&ns) {
         return gate_error(e);
     }
@@ -286,6 +672,10 @@ async fn report(
     if let Err(r) = check_auth(&st, &headers) {
         return r;
     }
+    let _lane = match admit_lane(&st, "write").await {
+        Some(p) => p,
+        None => return overload_resp(&st, "write"),
+    };
     if let Err(e) = st.state.boot.check_read(&ns) {
         return gate_error(e);
     }
@@ -301,14 +691,18 @@ async fn register(
     if let Err(r) = check_auth(&st, &headers) {
         return r;
     }
-    let desc: Descriptor = match serde_json::from_value(req.descriptor) {
+    let _lane = match admit_lane(&st, "write").await {
+        Some(p) => p,
+        None => return overload_resp(&st, "write"),
+    };
+    let desc: Descriptor = match serde_json::from_value(req.descriptor.clone()) {
         Ok(d) => d,
         Err(e) => return json_error(400, "invalid_descriptor", &e.to_string()),
     };
     if let Err(e) = st.state.boot.check_write(&ns) {
         return gate_error(e);
     }
-    let resp = st.state.register(&ns, &req.instance, &desc);
+    let resp = st.state.register_with(&ns, &req, &desc);
     if resp.status == "mismatch" {
         (StatusCode::CONFLICT, Json(resp)).into_response()
     } else {
@@ -320,14 +714,23 @@ async fn heartbeat(
     State(st): State<Shared>,
     Path(id): Path<String>,
     headers: HeaderMap,
-    Json(req): Json<HeartbeatRequest>,
+    Json(v): Json<Value>,
 ) -> Response {
     if let Err(r) = check_auth(&st, &headers) {
         return r;
     }
+    let _lane = match admit_lane(&st, "read").await {
+        Some(p) => p,
+        None => return overload_resp(&st, "read"),
+    };
     if let Err(e) = st.state.boot.check_epoch() {
         return gate_error(e);
     }
+    let req: HeartbeatRequest = match serde_json::from_value(v.clone()) {
+        Ok(r) => r,
+        Err(e) => return json_error(400, "invalid_heartbeat", &e.to_string()),
+    };
+    let ext: HeartbeatExt = serde_json::from_value(v).unwrap_or_default();
     let ns = if req.ns.is_empty() {
         "default"
     } else {
@@ -336,14 +739,159 @@ async fn heartbeat(
     if matches!(st.state.boot.gate_for(ns), crate::boot::Gate::Loading) {
         return gate_error((503, "loading"));
     }
-    let mut resp = st.state.heartbeat(&id, &req, real_now_ms());
+    let mut resp: HeartbeatReply = st.state.heartbeat_ext(&id, &req, &ext, real_now_ms());
     if matches!(
         st.state.boot.gate_for(ns),
         crate::boot::Gate::Failed | crate::boot::Gate::ReadOnly(_)
     ) {
-        resp.write_enabled = false;
+        resp.base.write_enabled = false;
     }
     Json(resp).into_response()
+}
+
+async fn admin_instances(State(st): State<Shared>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_admin_auth(&st, &headers) {
+        return r;
+    }
+    let _lane = match admit_lane(&st, "admin").await {
+        Some(p) => p,
+        None => return overload_resp(&st, "admin"),
+    };
+    let arb = st.state.arbiter.lock().unwrap();
+    let now = real_now_ms();
+    let mut out: Vec<Value> = Vec::new();
+    let map = st.state.instances.read().unwrap();
+    let mut ids: Vec<&String> = map.keys().collect();
+    ids.sort();
+    for id in ids {
+        let i = &map[id];
+        let (r, w, matched) = st.state.eval_rules(id, &st.state.cfg.s3_bucket, &i.ns, now);
+        let m = arb.members.get(id);
+        out.push(json!({
+            "instance_id": id,
+            "boot_id": i.boot_id,
+            "ns": i.ns,
+            "bucket": st.state.cfg.s3_bucket,
+            "caps": i.caps,
+            "last_heartbeat_ms": i.last_heartbeat_ms,
+            "applied_seq": i.applied_seq,
+            "read_offer_bytes_per_s": m.map(|x| x.offer).unwrap_or(0.0),
+            "get_permits": m.map(|x| x.last_get_give).unwrap_or(None),
+            "put_permits": m.map(|x| x.last_put_give).unwrap_or(None),
+            "read_enabled": i.read_enabled && r,
+            "write_enabled": i.write_enabled && w,
+            "rules": matched,
+        }));
+    }
+    Json(json!({"instances": out, "total": out.len()})).into_response()
+}
+
+async fn admin_get_rules(State(st): State<Shared>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_admin_auth(&st, &headers) {
+        return r;
+    }
+    let _lane = match admit_lane(&st, "admin").await {
+        Some(p) => p,
+        None => return overload_resp(&st, "admin"),
+    };
+    Json(st.state.rules_snapshot()).into_response()
+}
+
+async fn admin_put_rules(
+    State(st): State<Shared>,
+    headers: HeaderMap,
+    Json(v): Json<Value>,
+) -> Response {
+    if let Err(r) = check_admin_auth(&st, &headers) {
+        return r;
+    }
+    let _lane = match admit_lane(&st, "admin").await {
+        Some(p) => p,
+        None => return overload_resp(&st, "admin"),
+    };
+    let expect_rev = v.get("expect_rev").and_then(|x| x.as_u64()).unwrap_or(0);
+    let rules_val = match v.get("rules") {
+        Some(r) => r.clone(),
+        None => return json_error(400, "invalid_rules", "rules array required"),
+    };
+    let rules: Vec<crate::rules::Rule> = match serde_json::from_value(rules_val) {
+        Ok(r) => r,
+        Err(e) => return json_error(400, "invalid_rules", &e.to_string()),
+    };
+    let _guard = st.state.rules_lock.lock().await;
+    let cur = st.state.rules_snapshot();
+    if cur.rev != expect_rev {
+        return json_error(409, "rev_mismatch", "expect_rev does not match");
+    }
+    let mut next = crate::rules::RuleSet {
+        format: 1,
+        rev: cur.rev.saturating_add(1),
+        rules,
+    };
+    if let Err(e) = next.validate() {
+        return json_error(400, "invalid_rules", &e);
+    }
+    let mut persisted = true;
+    if let Some(store) = st.state.store.clone() {
+        let meta_etag = crate::rules::RuleSet::load(
+            &store,
+            &st.state.cfg.kvcat_meta_bucket,
+            &st.state.cfg.s3_bucket,
+        )
+        .await
+        .ok()
+        .flatten()
+        .map(|(_, etag)| etag)
+        .filter(|e| !e.is_empty());
+        match next
+            .store(
+                &store,
+                &st.state.cfg.kvcat_meta_bucket,
+                &st.state.cfg.s3_bucket,
+                meta_etag.as_deref(),
+            )
+            .await
+        {
+            Ok(kvs3_common::s3::CondPut::Written { .. }) => {}
+            Ok(kvs3_common::s3::CondPut::Conflict) => {
+                return json_error(409, "conflict", "RULES changed concurrently");
+            }
+            Ok(kvs3_common::s3::CondPut::Missing) => {
+                if let Ok(kvs3_common::s3::CondPut::Written { .. }) = next
+                    .store(
+                        &store,
+                        &st.state.cfg.kvcat_meta_bucket,
+                        &st.state.cfg.s3_bucket,
+                        None,
+                    )
+                    .await
+                {
+                } else {
+                    return json_error(409, "conflict", "RULES create conflict");
+                }
+            }
+            Err(_) => persisted = false,
+        }
+    }
+    // Count matching active instances before swapping in (force guard is
+    // advisory; response reports matched count).
+    let now = real_now_ms();
+    let active = st.state.instances.read().unwrap().len();
+    let matched = {
+        let imap = st.state.instances.read().unwrap();
+        imap.iter()
+            .filter(|(id, i)| {
+                !next
+                    .eval(id, &st.state.cfg.s3_bucket, &i.ns, now)
+                    .2
+                    .is_empty()
+            })
+            .count()
+    };
+    next.rev = cur.rev.saturating_add(1);
+    st.state.replace_rules(next);
+    Json(json!({"rev": cur.rev + 1, "matched": matched, "active": active, "persisted": persisted}))
+        .into_response()
 }
 
 async fn set_flags(
@@ -355,6 +903,10 @@ async fn set_flags(
     if let Err(r) = check_admin_auth(&st, &headers) {
         return r;
     }
+    let _lane = match admit_lane(&st, "admin").await {
+        Some(p) => p,
+        None => return overload_resp(&st, "admin"),
+    };
     match crate::admin::set_instance_flags(&st.state, &id, &req) {
         Ok((read_enabled, write_enabled)) => Json(
             json!({"status": "ok", "read_enabled": read_enabled, "write_enabled": write_enabled}),
@@ -368,6 +920,10 @@ async fn bump_epoch(State(st): State<Shared>, headers: HeaderMap) -> Response {
     if let Err(r) = check_admin_auth(&st, &headers) {
         return r;
     }
+    let _lane = match admit_lane(&st, "admin").await {
+        Some(p) => p,
+        None => return overload_resp(&st, "admin"),
+    };
     match crate::admin::bump_epoch(&st.state).await {
         Ok(epoch) => {
             let (_, generation) = st.state.epoch_info();
@@ -377,11 +933,77 @@ async fn bump_epoch(State(st): State<Shared>, headers: HeaderMap) -> Response {
     }
 }
 
+async fn restore_ns(
+    State(st): State<Shared>,
+    Path(ns): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_admin_auth(&st, &headers) {
+        return r;
+    }
+    let _lane = match admit_lane(&st, "admin").await {
+        Some(p) => p,
+        None => return overload_resp(&st, "admin"),
+    };
+    if !st.state.knows_ns(&ns) {
+        return json_error(404, "unknown_ns", "unknown namespace");
+    }
+    st.state.clear_ns_failed(&ns);
+    if let Some(st_ns) = st.state.namespaces.write().unwrap().get_mut(&ns) {
+        st_ns.truncated = None;
+        st_ns.read_enabled = true;
+        st_ns.write_enabled = true;
+    }
+    st.state.boot.put_ns(
+        &ns,
+        crate::boot::NsLoad {
+            gate: crate::boot::Gate::Ready,
+            truncated: None,
+            attempts: 1,
+            next_at_ms: 0,
+            first_at_ms: real_now_ms(),
+        },
+        Some(&st.state.ns_stat(&ns)),
+    );
+    Json(json!({"status": "restored", "ns": ns})).into_response()
+}
+
+async fn gc_retry(State(st): State<Shared>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_admin_auth(&st, &headers) {
+        return r;
+    }
+    let _lane = match admit_lane(&st, "admin").await {
+        Some(p) => p,
+        None => return overload_resp(&st, "admin"),
+    };
+    // Re-schedule any poisoned GC retries by clearing the in-memory retry
+    // state; GC will retry due tombstones on its next tick.
+    let mut cleared = 0u64;
+    let mut map = st.state.namespaces.write().unwrap();
+    for s in map.values_mut() {
+        cleared += s.gc_retry.len() as u64;
+        s.gc_retry.clear();
+        s.gc_retry_due.clear();
+    }
+    Json(json!({"status": "ok", "retried": cleared})).into_response()
+}
+
 async fn retire(State(st): State<Shared>, Path(ns): Path<String>, headers: HeaderMap) -> Response {
     if let Err(r) = check_admin_auth(&st, &headers) {
         return r;
     }
-    Json(crate::admin::retire_ns(&st.state, &ns, real_now_ms())).into_response()
+    let _lane = match admit_lane(&st, "admin").await {
+        Some(p) => p,
+        None => return overload_resp(&st, "admin"),
+    };
+    let now = real_now_ms();
+    let (tombstoned, seq) = st.state.retire_with_seq(&ns, now);
+    let durable = st
+        .state
+        .persisted_state_seq(&ns)
+        .map(|p| p >= seq)
+        .unwrap_or(false);
+    Json(json!({"tombstoned": tombstoned, "seq": seq, "durable": durable})).into_response()
 }
 
 #[cfg(test)]

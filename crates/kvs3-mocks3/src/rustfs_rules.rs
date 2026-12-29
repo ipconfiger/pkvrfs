@@ -1,12 +1,15 @@
 //! RustFS-compatible object name validation and error response shapes.
 pub fn validate_object_name(key: &str) -> Result<(), (u16, String)> {
-    if key.is_empty() {
+    if key.is_empty() || key.len() > 1024 {
         return Err((400, "InvalidObjectName".to_string()));
     }
     if key.starts_with('/') || key.contains("//") {
         return Err((400, "InvalidObjectName".to_string()));
     }
     if key.contains('\0') {
+        return Err((400, "InvalidObjectName".to_string()));
+    }
+    if key.split('/').any(|seg| seg == "." || seg == "..") {
         return Err((400, "InvalidObjectName".to_string()));
     }
     Ok(())
@@ -18,7 +21,9 @@ pub fn error_code_for_status(status: u16) -> &'static str {
         403 => "AccessDenied",
         404 => "NoSuchKey",
         409 => "Conflict",
+        412 => "PreconditionFailed",
         500 => "InternalError",
+        501 => "NotImplemented",
         503 => "SlowDown",
         _ => "Error",
     }
@@ -27,10 +32,17 @@ pub fn error_code_for_status(status: u16) -> &'static str {
 pub fn error_message(code: &str, _key: &str) -> String {
     match code {
         "NoSuchKey" => "The specified key does not exist.".to_string(),
+        "NoSuchBucket" => "The specified bucket does not exist.".to_string(),
+        "NoSuchUpload" => "The specified multipart upload does not exist.".to_string(),
         "InvalidObjectName" => "The object name is invalid.".to_string(),
         "AccessDenied" => "Access Denied".to_string(),
+        "PreconditionFailed" => "At least one of the pre-conditions you specified did not hold.".to_string(),
+        "NotImplemented" => "A header you provided implies functionality that is not implemented.".to_string(),
+        "InvalidPart" => "One or more of the specified parts could not be found.".to_string(),
+        "InvalidRange" => "The requested range is not satisfiable.".to_string(),
         "SlowDown" => "Please reduce your request rate.".to_string(),
         "InvalidRequest" => "Invalid Request".to_string(),
+        "MalformedXML" => "The XML you provided was not well-formed or did not validate against our published schema.".to_string(),
         other => format!("Error: {other}"),
     }
 }
@@ -91,9 +103,33 @@ pub fn list_xml(
 }
 
 pub fn delete_result_xml(deleted: &[String]) -> String {
+    delete_result_xml_entries(deleted, &[], false)
+}
+
+pub struct DeleteError {
+    pub key: String,
+    pub code: String,
+    pub message: String,
+}
+
+pub fn delete_result_xml_entries(
+    deleted: &[String],
+    errors: &[DeleteError],
+    quiet: bool,
+) -> String {
     let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?><DeleteResult>");
-    for k in deleted {
-        out.push_str(&format!("<Deleted><Key>{}</Key></Deleted>", xml_escape(k)));
+    if !quiet {
+        for k in deleted {
+            out.push_str(&format!("<Deleted><Key>{}</Key></Deleted>", xml_escape(k)));
+        }
+    }
+    for e in errors {
+        out.push_str(&format!(
+            "<Error><Key>{}</Key><Code>{}</Code><Message>{}</Message></Error>",
+            xml_escape(&e.key),
+            xml_escape(&e.code),
+            xml_escape(&e.message)
+        ));
     }
     out.push_str("</DeleteResult>");
     out
@@ -131,6 +167,20 @@ mod tests {
             validate_object_name(""),
             Err((400, "InvalidObjectName".into()))
         );
+        assert!(validate_object_name(&"a".repeat(1024)).is_ok());
+        assert_eq!(
+            validate_object_name(&"a".repeat(1025)),
+            Err((400, "InvalidObjectName".into()))
+        );
+        assert_eq!(
+            validate_object_name("a/./b"),
+            Err((400, "InvalidObjectName".into()))
+        );
+        assert_eq!(
+            validate_object_name("a/../b"),
+            Err((400, "InvalidObjectName".into()))
+        );
+        assert!(validate_object_name("a/.hidden/b").is_ok());
     }
 
     #[test]

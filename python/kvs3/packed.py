@@ -16,6 +16,24 @@ def encode_keys(keys: list[bytes]) -> tuple[bytes, list[int]]:
     return blob, offsets
 
 
+def offsets_bytes(offsets: list[int]) -> bytes:
+    import struct
+    return struct.pack("<" + "I" * len(offsets), *[int(x) for x in offsets])
+
+
+def decode_offsets(offsets: Any) -> list[int]:
+    if isinstance(offsets, (bytes, bytearray, memoryview)):
+        import array
+        raw = bytes(offsets)
+        return list(array.array("I", raw))
+    return [int(x) for x in offsets]
+
+
+def encode_keys_bytes(keys: list[bytes]) -> tuple[bytes, bytes]:
+    blob, offsets = encode_keys(keys)
+    return blob, offsets_bytes(offsets)
+
+
 def _has_packed(engine: Any, name: str) -> bool:
     return hasattr(engine, name)
 

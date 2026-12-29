@@ -12,6 +12,15 @@ pub enum FuseError {
     BuildFailed,
 }
 
+/// Precomputed filter positions for one key (DP-08).
+#[derive(Clone, Copy, Debug)]
+pub struct Loc {
+    pub fp: u16,
+    pub i0: usize,
+    pub i1: usize,
+    pub i2: usize,
+}
+
 /// Wire format used by kvcat snapshot and kvcat-meta snap-latest.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FilterSnapshot {
@@ -37,12 +46,61 @@ impl Fuse16 {
         (h, fold)
     }
 
+    #[inline(always)]
+    fn mod_l(x: u64, l: u32) -> usize {
+        if l.is_power_of_two() {
+            (x & (l as u64 - 1)) as usize
+        } else {
+            (x % l as u64) as usize
+        }
+    }
+
     fn indices(h: u64, l: u32) -> [usize; 3] {
-        let l64 = l as u64;
-        let i0 = (h % l64) as usize;
-        let i1 = ((h >> 21) % l64) as usize + l as usize;
-        let i2 = ((h >> 42) % l64) as usize + 2 * l as usize;
+        let i0 = Self::mod_l(h, l);
+        let i1 = Self::mod_l(h >> 21, l) + l as usize;
+        let i2 = Self::mod_l(h >> 42, l) + 2 * l as usize;
         [i0, i1, i2]
+    }
+
+    /// Located filter slots for one key; prefetch the three fingerprints
+    /// before the call to overlap memory latency (DP-08).
+    pub fn locate(&self, key: &[u8]) -> Loc {
+        let (h, fp) = Self::fingerprint(self.seed, key);
+        let [i0, i1, i2] = Self::indices(h, self.segment_length);
+        Loc { fp, i0, i1, i2 }
+    }
+
+    pub fn prefetch(&self, loc: &Loc) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            // Prefetch the three 16-bit fingerprint slots into cache.
+            if loc.i2 < self.fingerprints.len() {
+                unsafe {
+                    std::arch::x86_64::_mm_prefetch(
+                        self.fingerprints.as_ptr().add(loc.i0) as *const i8,
+                        std::arch::x86_64::_MM_HINT_T0,
+                    );
+                    std::arch::x86_64::_mm_prefetch(
+                        self.fingerprints.as_ptr().add(loc.i1) as *const i8,
+                        std::arch::x86_64::_MM_HINT_T0,
+                    );
+                    std::arch::x86_64::_mm_prefetch(
+                        self.fingerprints.as_ptr().add(loc.i2) as *const i8,
+                        std::arch::x86_64::_MM_HINT_T0,
+                    );
+                }
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = loc;
+    }
+
+    pub fn contains_loc(&self, loc: &Loc) -> bool {
+        if loc.i2 >= self.fingerprints.len() {
+            return false;
+        }
+        (self.fingerprints[loc.i0] ^ self.fingerprints[loc.i1] ^ self.fingerprints[loc.i2])
+            == loc.fp
     }
 
     pub fn segment_for_keys(n: usize) -> u32 {
@@ -149,12 +207,8 @@ impl Fuse16 {
     }
 
     pub fn contains(&self, key: &[u8]) -> bool {
-        let (h, fp) = Self::fingerprint(self.seed, key);
-        let [i0, i1, i2] = Self::indices(h, self.segment_length);
-        if i2 >= self.fingerprints.len() {
-            return false;
-        }
-        (self.fingerprints[i0] ^ self.fingerprints[i1] ^ self.fingerprints[i2]) == fp
+        let loc = self.locate(key);
+        self.contains_loc(&loc)
     }
 
     pub fn to_snapshot(&self) -> FilterSnapshot {

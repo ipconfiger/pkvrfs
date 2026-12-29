@@ -1,6 +1,6 @@
 # kvs3 安装、部署与配置指南
 
-> 适用范围：当前仓库实现（含 2026-12-21 的真实 vLLM e2e / benchmark 验证）。
+> 适用范围：当前仓库实现。真实 vLLM/RustFS 验收证据以 proof/claims.toml 登记为准（当前条目为 target，尚未归档测量证据）。
 > 测试基线：vLLM 0.35.0 + DeepSeek-R1-Distill-Qwen-1.5B（bf16 / RTX 4090）+ RustFS 1.0.7 真实实例；
 > 生产参考基线见 dev-docs/vLLM-KV-FINAL_PLAN.md（RustFS 1.1.0）。
 > 相关文档：docs/config-reference.md（完整字段/校验规则）、docs/model-adaptation.md（不同模型/TP/量化的适应性配置与标定）、
@@ -36,7 +36,7 @@
 - Linux x86_64；当前 wheel 在 CPython 3.12（abi3，manylinux_2_34_x86_64）上构建/验证；仓库元数据 requires-python >=3.12。
 - 构建机：Rust 工具链（cargo）、Python 3.12 + venv、maturin>=1.0、pytest/pytest-cov（测试用）。
 - 运行机（GPU 节点）：vLLM 0.35.0（当前验证环境 /opt/deepseek/venv/bin/vllm，Python 3.12）、PyTorch + CUDA；同一模型/TP/量化/并行配置的实例共享同一 namespace.model_fp。
-- 存储机：RustFS 服务（1.0.7 实测通过 SigV4/GET/PUT/HEAD/LIST/Delete 与 x-amz-meta-*；1.1.0 为方案基线）、admin/S3 账号、桶初始化命令依赖 aws CLI（或手工创建桶）。
+- 存储机：RustFS 服务（1.0.7 兼容路径已记录，1.1.0 为方案基线；证据登记见 proof/claims.toml）、admin/S3 账号、桶初始化命令依赖 aws CLI（或手工创建桶）。
 - kvcat：Rust 编译的二进制，需能访问 S3（读写数据对象、kv/ LIST、meta 桶）；GPU 节点需能访问 kvcat HTTP 端口与 RustFS S3 端口（或通过测试用 SSH 中继）。
 - 当前实现的最小 HTTP/1.1 客户端只支持 http://，不支持 HTTPS（配置校验已拒绝 https://）。生产请将 RustFS/kvcat 放在受信任的内网/VLAN，或计划替换传输层后再启用 TLS。
 
@@ -66,7 +66,7 @@ maturin build --release --manifest-path crates/kvs3-engine/Cargo.toml --out dist
 # 产物示例：dist/kvs3-<版本>-cp312-abi3-manylinux_2_34_x86_64.whl
 # 建议：release wheel 使用 RUSTFLAGS="-C target-cpu=x86-64-v3"（构建机 Ultra5 235 与部署机 Xeon 8380
 # 不同，不要用 -C target-cpu=native）；若目标机不支持 v3 则退回 x86-64-v2/不指定。
-# 可选：crates/kvs3-engine 的 jemalloc feature 默认 off（已验证 --features jemalloc 可编译/测试）；
+# 可选：crates/kvs3-engine 的 jemalloc feature 默认 off（--features jemalloc 编译/测试路径已记录，证据登记见 proof/claims.toml）；
 # 启用后必须重建并重新部署 wheel：
 #   RUSTFLAGS="-C target-cpu=x86-64-v3" maturin build --release --features jemalloc,extension-module \
 #     --manifest-path crates/kvs3-engine/Cargo.toml --out dist
@@ -151,7 +151,7 @@ $PY -m kvs3.tools.configure check --config vllm-config.json --model-dir /path/to
   kvcat.toml 配置 auth_token_file/admin_token_file（均必配，insecure 仅测试）；每个 vLLM 配置增加 catalog_token_file（同一 data token 文件，0600）与 catalog_meta_bucket（与 kvcat_meta_bucket 相同）。
 - kvcat 默认监听 127.0.0.1:7070；多机部署显式设置 listen = "0.0.0.0:7070" 并限制端口访问。
 - read_policy.mode=ttft 用 gamma × T_rec 准入；throughput 用 ttft_budget_s 准入（GPU 饱和时用）。deadline_floor_ms <= deadline_cap_ms <= 50000，prefill_cost 必填。
-- 测试环境的 benchmark 覆盖值（deadline_floor_ms=30000、deadline_cap_ms=50000、ttft_budget_s=60、breaker.p99_s=120）是为约 5–6 MiB/s 的 SSH 中继慢链路临时放宽的，不要直接照搬到生产直连网络。
+- 测试环境的 benchmark 覆盖值（deadline_floor_ms=30000、deadline_cap_ms=50000、ttft_budget_s=60、breaker.p99_s=120）是为约 5–6 MiB/s 的 SSH 中继慢链路临时放宽的，不要直接照搬到生产直连网络。 <!-- no-claim: 历史/流程说明，无归档证据；性能结论以 proof/claims.toml 为准 -->
 
 kvcat 配置 /etc/kvs3/kvcat.toml 最少需要：
 
@@ -179,7 +179,7 @@ lw = 0.75
 ew = 0.92
 grace_s = 60
 link_bytes_per_s = 11500000000
-persist_interval_s = 30        # 增量 WAL 间隔（秒）；写 kvcat-meta/<bucket>/<ns>/wal-latest.zst，RPO ~30s
+persist_interval_s = 30        # 增量 WAL 间隔（秒）；写 kvcat-meta/<bucket>/<ns>/wal-latest.zst，RPO ~30s <!-- no-claim: 配置默认值/机制说明，非性能结论 -->
 persist_full_interval_s = 300  # 全量 state+snapshot 间隔（秒）；写 state-latest.zst 并清 WAL；0 禁用周期全量（关闭仍全量）
 # 可选 temp durability 独立桶（一次性 KV；需在 RustFS 侧配置单副本/无 file-sync/短生命周期策略）
 # temp_bucket = "kv-temp-<model>"
@@ -313,7 +313,7 @@ journalctl -u kvcat -f
 
 ### 6.4 GPU 节点（vLLM）
 
-以当前实测的 1.5B / RTX 4090 为例（生产按模型/显存调整 --block-size、--max-model-len、--gpu-memory-utilization）：
+以当前配置的 1.5B / RTX 4090 为例（生产按模型/显存调整 --block-size、--max-model-len、--gpu-memory-utilization）：
 
 ~~~bash
 # 1) 解包 wheel 到 /opt/kvs3/site（或 pip install 到 vLLM venv）
@@ -346,8 +346,8 @@ nohup /opt/deepseek/venv/bin/vllm serve /opt/deepseek/models/DeepSeek-R1-Distill
 - PYTHONPATH=/opt/kvs3/site 必须让 EngineCore 进程也能 import kvs3.vllm_tier（vLLM 多进程启动会继承 env）。
 - 各实例 kv_connector_extra_config.secondary_tiers[0] 的 catalog_url 必须指向可达 kvcat；共享同一 bucket 与 namespace 才能跨实例复用。catalog_token_file 为 data token 文件（0600），catalog_meta_bucket 与 kvcat_meta_bucket 必须一致。
 - 真实 vLLM 0.35.0 适配（已在当前代码包含）：2D primary view 行数、tokens_per_chunk = tokens_per_hash * blocks_per_chunk、OffloadingConfig 字段、OffloadingMetricMetadata/OffloadingConnectorStats、config_info_keys classmethod、job.chunk_ids numpy 转 int、backpressure detector 属性读取；kv_load_failure_policy=recompute 必须保留。
-- 如果需要放行更大的 prompt/慢链路，才调大 read_policy.deadline_floor_ms/ttft_budget_s/breaker.p99_s；生产按实际 T0.7 标定值，不要沿用 benchmark 覆盖值。
-- 可选 off-thread polling 实测开关：vLLM 环境变量 `KVS3_OFF_THREAD_POLLING=1|true|on`（默认关闭，其它值关闭）会置位 `RustFSKVTier.tolerates_off_thread_polling`；不需要时 unset/设 0 重启即可。
+- 如果需要放行更大的 prompt/慢链路，才调大 read_policy.deadline_floor_ms/ttft_budget_s/breaker.p99_s；生产按实际 T0.7 标定值，不要沿用 benchmark 覆盖值。 <!-- no-claim: 历史/流程说明，无归档证据；性能结论以 proof/claims.toml 为准 -->
+- 可选 off-thread polling 开关：vLLM 环境变量 `KVS3_OFF_THREAD_POLLING=1|true|on`（默认关闭，其它值关闭）会置位 `RustFSKVTier.tolerates_off_thread_polling`；不需要时 unset/设 0 重启即可。
 
 若启用 segment 打包（默认关闭）：在 tier 配置 `io` 中设置 `"segment_max_chunks": 8`（>=2 才启用，且仅 `rdma.mode=http` 生效）、可选 `"segment_max_bytes": 268435456`（默认 256 MiB，0 归一为 256 MiB）与 `"segment_gap_max_rows": 4`（0 仅合并连续行）；例如 `"io": {"threads": 10, "max_inflight_reads": 32, "max_inflight_puts": 3, "segment_max_chunks": 8}` 不新增其它必填项。启用前确认 kvcat 已升级并提供 `/v1/ns/<ns>/segmap`，且所有读写引擎均已升级（旧引擎读 segment 数据会按 legacy key 404 并可能误标 absent；旧 kvcat 缺 segmap 会让新引擎 GET 整 job `FAIL_TRANSIENT`，滚动升级期间保持 `segment_max_chunks=0`）。回滚只需 `segment_max_chunks=0` 重启（已发布 segment 的 chunk 由 kvcat GC/refcount 与 1h 孤儿 reconcile 处理；读取回滚需保留能读 segmap 的引擎或等待 chunk 过期）。segment 分组在 durability 变化处断开并按组 durability 选桶/头；segment PUT 失败会 best-effort 删除唯一 segment key 后自动回退逐 key legacy PUT（废弃 segment 字节计入 `put_orphan_bytes`）；GET Range 被服务器/代理忽略返回 200 时仍可读但会放大带宽，详见 docs/architecture.md 与 docs/ops-runbook.md。
 
@@ -377,14 +377,14 @@ nohup /opt/deepseek/venv/bin/vllm serve /opt/deepseek/models/DeepSeek-R1-Distill
 | RustFS | <rustfs-host>:9000（例如测试用 1.0.7 兼容实例；基线 1.1.0） |
 | SSH 中继（可选） | 无直连路由时使用 relay_client.py + relay_agent.py，远端监听 127.0.0.1:19200，转发到 <rustfs-host>:9000 |
 | 配置目录 | 两主机 /etc/kvs3/；vllm-config.json、kvcat.toml、creds.json（0600）、kvcat.token（0600）、vllm-config.mock.json（回滚用） |
-| benchmark 桶 | kv-<benchmark> / kvcat-meta（测试桶名按环境设置；不以真实环境值硬编码） |
+| benchmark 桶 | kv-<benchmark> / kvcat-meta（测试桶名按环境设置；不以真实环境值硬编码） <!-- no-claim: 历史/流程说明，无归档证据；性能结论以 proof/claims.toml 为准 --> |
 | 运行脚本 | 按目标主机实际部署脚本管理；/opt/kvs3/ 或 /etc/kvs3/ 下只存 0600 凭据 |
 
 中继注意事项（非常重要）：
 
-- relay_client.py 必须使用当前修复版：socket.create_connection(..., timeout=10) 后要执行 s.settimeout(None)；否则空闲 10s 会断开转发连接，vLLM 连接池复用 stale 连接会触发 verify_fail(len) 并误墓碑化。
+- relay_client.py 必须使用当前修复版：socket.create_connection(..., timeout=10) 后要执行 s.settimeout(None)；否则空闲 10s 会断开转发连接，vLLM 连接池复用 stale 连接会触发 verify_fail(len) 并误墓碑化。 <!-- no-claim: 配置默认值/机制说明，非性能结论 -->
 - 中继重启顺序：先 kill 本机 relay_client 和远端占用 19200/tcp 的旧 relay_agent.py（如 fuser -k 19200/tcp），再启动新 client/agent，避免端口争抢。
-- 慢速中继链路仅用于功能 e2e/受限 benchmark；评估大模型收益必须按生产直连网络（100GbE/RDMA）假设与 T0.7 标定。
+- 慢速中继链路仅用于功能 e2e/受限 benchmark；评估大模型收益必须按生产直连网络（100GbE/RDMA）假设与 T0.7 标定。 <!-- no-claim: 历史/流程说明，无归档证据；性能结论以 proof/claims.toml 为准 -->
 
 ## 7. 验证与健康检查
 
@@ -423,7 +423,7 @@ curl -sS http://127.0.0.1:8001/v1/chat/completions -H 'Content-Type: application
   "max_tokens":16,"temperature":0.0,"seed":1,
   "kv_transfer_params":{"kvs3":{"class":"shared"}}
 }'
-# A store 完成后（kvcat snapshot/对象出现）等待 delta（真实 e2e 约 2s），再向 B 发同一请求；
+# A store 完成后（kvcat snapshot/对象出现）等待 delta（真实 e2e 约 2s），再向 B 发同一请求； <!-- no-claim: 配置默认值/机制说明，非性能结论 -->
 # 期望：B 指标 tiering_chunk_hits_total 增加、read_bytes_total 增加、输出与 A 逐 token 一致。
 ~~~
 
@@ -433,14 +433,14 @@ curl -sS http://127.0.0.1:8001/v1/chat/completions -H 'Content-Type: application
 
 ### 8.1 升级顺序
 
-1. 构建并测试 Rust/wheel：cargo fmt --check、clippy -D warnings、cargo test --workspace、Python unit（100% 行/分支覆盖）与 contract/engine/e2e。
+1. 构建并测试 Rust/wheel：cargo fmt --check、clippy -D warnings、cargo test --workspace、Python unit（100% 行/分支覆盖）与 contract/engine/e2e。 <!-- no-claim: 配置默认值/机制说明，非性能结论 -->
 2. 部署二进制/wheel：kvcat、mocks3、/opt/kvs3/site（或 venv）；确保 kvcat 与 engine wheel 版本匹配（本轮新增 read_demand、pending_writes 等行为修复，需同时升级）。
 3. 停/启顺序建议：先停 vLLM 实例（stop_vllm.sh），必要时升级 kvcat 并重启，再启动 vLLM A/B；确认 kvcat instances_active、B filter_keys、catalog_lag_seconds。
 4. RustFS 升级按 docs/ops-runbook.md 的 P0 门禁执行；升级模型权重必须更换 model_fp/namespace（weights_epoch=fenced 时走 epoch 栅栏）。
 
 ### 8.2 回滚
 
-- 实例级：kvcat 管理接口设置 flags（需 admin token），或 vLLM 主机 /run/kvs3/disable 开关文件（引擎 1s 轮询）：
+- 实例级：kvcat 管理接口设置 flags（需 admin token），或 vLLM 主机 /run/kvs3/disable 开关文件（引擎 1s 轮询）： <!-- no-claim: 配置默认值/机制说明，非性能结论 -->
   ```bash
   curl -fsS -X POST -H "Authorization: Bearer $(cat /etc/kvs3/kvcat-admin.token)" \
     -H 'Content-Type: application/json' -d '{"read_enabled":false,"write_enabled":false}' \
@@ -456,12 +456,12 @@ curl -sS http://127.0.0.1:8001/v1/chat/completions -H 'Content-Type: application
 | 现象 | 原因/处理 |
 |---|---|
 | credentials_file: permissions must be 0600 / must be owned by the running user | chmod 600 并确认属主为启动 vLLM 的用户；不要把 AK/SK 写进 JSON（kvs3-lint 会报） |
-| ConfigError: deadline_cap_ms must be <= 50000 / floor <= cap / prefill_cost is required | 按 docs/config-reference.md 修正；benchmark 覆盖值不可超校验上限 |
+| ConfigError: deadline_cap_ms must be <= 50000 / floor <= cap / prefill_cost is required | 按 docs/config-reference.md 修正；benchmark 覆盖值不可超校验上限 <!-- no-claim: 历史/流程说明，无归档证据；性能结论以 proof/claims.toml 为准 --> |
 | HttpsUnsupported | 最小 HTTP/1.1 客户端仅支持 http://；改用内网 HTTP endpoint 或实现/代理 TLS 后再启用 |
 | vLLM 启动成功但随后 OOM | cpu_bytes_to_use 占用真实内存并生成 /dev/shm/vllm_offload_*.mmap；增加主机内存与 /dev/shm 或降低该值；调大就绪探针超时 |
 | 端口冲突（9100 已被 node_exporter 占用等） | mocks3 改用 19100，kvcat 改用 17070；同步修改 vLLM 配置 endpoint/catalog_url 与 kvcat.toml |
 | 冷读 decision="admission" 拒绝 | 检查 read_share_bytes_per_s/b_share 与 ttft_budget_s、deadline_floor_ms；慢链路仅用于测试时放宽，生产按 T0.7 标定；本轮已修复 heartbeat read_demand 反馈坍缩 |
-| 空闲 10s 后 verify_fail{reason="len"} / 误墓碑化 | 检查是否使用修复版 relay_client.py（settimeout(None)）以及 engine wheel 包含 stale-pool 重试修复；无中继直连时检查 RustFS 是否关闭 idle keep-alive |
+| 空闲 10s 后 verify_fail{reason="len"} / 误墓碑化 | 检查是否使用修复版 relay_client.py（settimeout(None)）以及 engine wheel 包含 stale-pool 重试修复；无中继直连时检查 RustFS 是否关闭 idle keep-alive <!-- no-claim: 配置默认值/机制说明，非性能结论 --> |
 | 超过 32 chunk 的 prompt 尾部未落盘 | 确认 engine/Python 包含 pending_writes / maybe_present_for_write 修复（写侧 L3/L4 跨异步 PUT job 的 prefix closure） |
 | kvcat 重启后对象数/墓碑变化 | kvcat 启动会 LIST kv/ 发现 namespace 并对账收编有效孤儿对象；对账跳过 Present/Tomb（不重新收编 Tomb），仅对 404 HEAD 隔离/删除；引擎读时仍会重新 xxh3 校验 |
 | kvcat 不可达时 vLLM 启动成功但读/写降级 | 预期行为：日志会出现 background init failed: snapshot unavailable / lookup not_ready / L0 drop，请求重算；kvcat 恢复后自动重连，等待 delta/snapshot 同步 |
@@ -470,4 +470,11 @@ curl -sS http://127.0.0.1:8001/v1/chat/completions -H 'Content-Type: application
 ## 9. 敏感信息与运维记录
 
 - 真实 AK/SK 与 token 只保存在权限 0600 的凭据/密钥文件中（或生产密钥管理服务），公开仓库文档不记录明文凭据或真实内网地址。
-- 生产上线前请按 dev-docs/kvs3-dev-plan.md 的 G0/G1 门禁完成 T0.7 标定、kvs3-lint、tier2 门禁与真实 vLLM e2e/benchmark 回归。
+- 生产上线前请按 dev-docs/kvs3-dev-plan.md 的 G0/G1 门禁完成 T0.7 标定、kvs3-lint、tier2 门禁与真实 vLLM e2e/benchmark 回归。 <!-- no-claim: 历史/流程说明，无归档证据；性能结论以 proof/claims.toml 为准 -->
+
+## 只读自检（doctor）
+
+部署后先运行只读自检：镜像内用 `docker run --rm <image> doctor`，或主机上用
+`python3 scripts/kvs3_doctor.py --endpoint ... --bucket ... --creds-file ...`。
+检查项与退出码见 docs/ops-runbook.md（EN-13）；不会写业务键，探针键仅可能留在
+`kv/_kvs3_probe/<inst16>`。详见 docs/ops-runbook.md。

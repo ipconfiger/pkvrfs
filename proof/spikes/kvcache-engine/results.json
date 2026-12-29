@@ -1,0 +1,15 @@
+{
+  "schema": "kvs3-en16-results/1",
+  "status": "static-analysis-only",
+  "measured": false,
+  "rustfs_version": "1.1.0",
+  "decision": "not-adopted",
+  "notes": "No load was run in this change; every threshold has measured=null and rounds=[]. Fill from the experiment cluster before citing as measured evidence.",
+  "thresholds": {
+    "T5": {"name": "checksum metadata", "pass_condition": "no extra round trip/copy; 5 tamper cases detected", "predicted": "fail", "measured": null, "verdict": "not-run", "rounds": []},
+    "T4": {"name": "hot prefix survival", "pass_condition": "hot set hit rate >= 0.95 after 2x capacity writes", "predicted": "fail", "measured": null, "verdict": "not-run", "rounds": []},
+    "T3": {"name": "reclaim rate", "pass_condition": "bytes/s ratio >= 10", "predicted": "likely-pass", "measured": null, "verdict": "not-run", "rounds": []},
+    "T1": {"name": "GET throughput", "pass_condition": "median ratio >= 0.95", "predicted": "uncertain", "measured": null, "verdict": "not-run", "rounds": []},
+    "T2": {"name": "GET p99", "pass_condition": "<= EC p99 * 1.05", "predicted": "uncertain", "measured": null, "verdict": "not-run", "rounds": []}
+  }
+}

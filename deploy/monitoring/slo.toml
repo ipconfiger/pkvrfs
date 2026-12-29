@@ -1,0 +1,273 @@
+# Single source of truth for kvs3 SLOs, alerts and rollout gates (EN-23).
+# ci/gen_slo_rules.py generates deploy/monitoring/{rules,alerts,rollout-gates}.yml
+# and deploy/monitoring/dashboards/*.json; check_monitoring.py enforces parity.
+schema = 1
+write_budget_bytes_30d = 3230000000000000
+scrape_interval_s = 5
+
+[burn]
+fast_rate = 14.4
+medium_rate = 6.0
+slow_rate = 1.0
+fast_long = "1h"
+fast_short = "5m"
+medium_long = "6h"
+medium_short = "30m"
+slow_long = "3d"
+slow_short = "6h"
+fast_for = "2m"
+medium_for = "15m"
+slow_for = "30m"
+
+[[slo]]
+name = "cold_hit_ttft"
+title = "cold hit TTFT <= 1.05x recompute, >=99%"
+kind = "event_ratio"
+target = 0.99
+event_counter = "vllm:kv_offload_rustfs_cold_hit_requests_total"
+bad_expr = 'sum(rate(vllm:kv_offload_rustfs_cold_hit_requests_total{result="bad"}[1m])) / sum(rate(vllm:kv_offload_rustfs_cold_hit_requests_total[1m])) > bool 0.01'
+runbook = "rb-slo-cold-hit-ttft"
+
+[[slo]]
+name = "engine_readable"
+title = "engine readable, >=99.9%"
+kind = "time_ratio"
+target = 0.999
+bad_expr = '(min by (instance) (vllm:kv_offload_rustfs_ready) < bool 1 or max by (instance) (vllm:kv_offload_rustfs_endpoint_state) == bool 2) and on (instance) (rate(vllm:prompt_tokens_total[1m]) > 0)'
+runbook = "rb-slo-engine-readable"
+
+[[slo]]
+name = "claim_latency"
+title = "claim p99 < 10 ms, >=99% of minutes"
+kind = "time_ratio"
+target = 0.99
+bad_expr = 'sum by (instance) (rate(kvs3_kvcat_http_request_seconds_bucket{route="/v1/ns/{ns}/claim",le="0.01"}[1m])) / sum by (instance) (rate(kvs3_kvcat_http_request_seconds_count{route="/v1/ns/{ns}/claim"}[1m])) < bool 0.99'
+runbook = "rb-slo-claim-latency"
+
+[[slo]]
+name = "catalog_lag"
+title = "delta lag <= 2 s, >=99% of minutes"
+kind = "time_ratio"
+target = 0.99
+bad_expr = 'max_over_time(vllm:kv_offload_rustfs_catalog_lag_seconds[1m]) > bool 2 and on (instance) (rate(vllm:prompt_tokens_total[1m]) > 0)'
+runbook = "rb-slo-catalog-lag"
+
+[[slo]]
+name = "write_budget"
+title = "monthly write bytes <= budget, 100%"
+kind = "budget"
+target = 1.0
+bad_expr = 'increase(kvs3_kvcat_write_bytes_total[6h]) * 120 > bool 1.2 * 3230000000000000'
+runbook = "rb-slo-write-budget"
+
+[[slo]]
+name = "request_failures"
+title = "request failures caused by this tier, 0"
+kind = "failures"
+target = 1.0
+bad_expr = 'increase(vllm:kv_offload_rustfs_panics_total[5m]) > 0 or increase(vllm:request_success_total{finished_reason="error"}[5m]) > 0'
+runbook = "rb-slo-request-failures"
+
+[[alert]]
+name = "Kvs3NoWriter"
+severity = "P1"
+for = "30s"
+expr = 'group by (bucket) (last_over_time(kvs3_kvcat_lease_state[1d])) unless on (bucket) (kvs3_kvcat_lease_state == 2)'
+runbook = "rb-alert-kvs3nowriter"
+
+[[alert]]
+name = "Kvs3MeterBlind"
+severity = "P1"
+for = "1m"
+expr = 'floor(kvs3_kvcat_write_gate / 2) % 4 > 0'
+runbook = "rb-alert-kvs3meterblind"
+
+[[alert]]
+name = "Kvs3MeterDegraded"
+severity = "P2"
+for = "2m"
+expr = 'increase(kvs3_kvcat_meter_failures_total[5m]) > 0'
+runbook = "rb-alert-kvs3meterdegraded"
+
+[[alert]]
+name = "Kvs3DeleteMismatch"
+severity = "P1"
+for = "1m"
+expr = 'increase(kvs3_kvcat_delete_audit_mismatch_total[5m]) > 0'
+runbook = "rb-alert-kvs3deletemismatch"
+
+[[alert]]
+name = "Kvs3DiskEmergency"
+severity = "P1"
+for = "30s"
+expr = 'kvs3_kvcat_usage_ratio >= 0.92'
+runbook = "rb-alert-kvs3diskemergency"
+
+[[alert]]
+name = "Kvs3VerifyFail"
+severity = "P1"
+for = "1m"
+expr = 'increase(vllm:kv_offload_rustfs_verify_fail_total[5m]) > 0'
+runbook = "rb-alert-kvs3verifyfail"
+
+[[alert]]
+name = "Kvs3NoneHashMismatch"
+severity = "P1"
+for = "1m"
+expr = 'vllm:kv_offload_rustfs_none_hash_mismatch == 1'
+runbook = "rb-alert-kvs3nonehashmismatch"
+
+[[alert]]
+name = "Kvs3UnitFailed"
+severity = "P1"
+for = "1m"
+expr = 'node_systemd_unit_state{state="failed",name=~"rustfs|kvcat|kvs3-vllm.*"} == 1'
+runbook = "rb-alert-kvs3unitfailed"
+
+[[alert]]
+name = "Kvs3InstanceMissOnly"
+severity = "P1"
+for = "5m"
+expr = 'vllm:kv_offload_rustfs_miss_only == 1'
+runbook = "rb-alert-kvs3instancemissonly"
+
+[[alert]]
+name = "Kvs3WeightsMismatch"
+severity = "P1"
+for = "1m"
+expr = 'vllm:kv_offload_rustfs_weights_state == 2'
+runbook = "rb-alert-kvs3weightsmismatch"
+
+[[alert]]
+name = "Kvs3WeightsUnverified"
+severity = "P2"
+for = "10m"
+expr = 'vllm:kv_offload_rustfs_weights_state == 3'
+runbook = "rb-alert-kvs3weightsunverified"
+
+[[alert]]
+name = "Kvs3WeightsStalled"
+severity = "P2"
+for = "10m"
+expr = 'vllm:kv_offload_rustfs_weights_state == 5'
+runbook = "rb-alert-kvs3weightsstalled"
+
+[[alert]]
+name = "Kvs3EngineStalled"
+severity = "P1"
+for = "3m"
+expr = 'increase(vllm:prompt_tokens_total[3m]) == 0 and vllm:num_requests_running > 0'
+runbook = "rb-alert-kvs3enginestalled"
+
+[[alert]]
+name = "Kvs3BreakerOpen"
+severity = "P2"
+for = "2m"
+expr = 'vllm:kv_offload_rustfs_breaker_state == 1'
+runbook = "rb-alert-kvs3breakeropen"
+
+[[alert]]
+name = "Kvs3EndpointEjected"
+severity = "P2"
+for = "2m"
+expr = 'vllm:kv_offload_rustfs_endpoint_state == 2'
+runbook = "rb-alert-kvs3endpointejected"
+
+[[alert]]
+name = "Kvs3ReadRetries"
+severity = "P2"
+for = "10m"
+expr = 'rate(vllm:kv_offload_rustfs_get_retries_total[5m]) > 0.01 * rate(vllm:kv_offload_rustfs_requests_total{op="get",result="ok"}[5m])'
+runbook = "rb-alert-kvs3readretries"
+
+[[alert]]
+name = "Kvs3WalLag"
+severity = "P2"
+for = "1m"
+expr = 'kvs3_kvcat_wal_unflushed_records > 0 and increase(kvs3_kvcat_wal_flush_seconds_count[1m]) == 0'
+runbook = "rb-alert-kvs3wallag"
+
+[[alert]]
+name = "Kvs3GcParked"
+severity = "P2"
+for = "5m"
+expr = 'kvs3_kvcat_gc_parked_keys > 0'
+runbook = "rb-alert-kvs3gcparked"
+
+[[alert]]
+name = "Kvs3SnapshotFailing"
+severity = "P2"
+for = "10m"
+expr = 'sum(rate(kvs3_kvcat_snapshot_requests_total{outcome=~"building|stale"}[5m])) / sum(rate(kvs3_kvcat_snapshot_requests_total[5m])) > 0.01'
+runbook = "rb-alert-kvs3snapshotfailing"
+
+[[alert]]
+name = "Kvs3GraceViolation"
+severity = "P2"
+for = "1m"
+expr = 'increase(kvs3_kvcat_grace_violation_total[5m]) > 0'
+runbook = "rb-alert-kvs3graceviolation"
+
+[[alert]]
+name = "Kvs3FencingDegraded"
+severity = "P2"
+for = "2m"
+expr = 'kvs3_kvcat_fencing_mode == 0'
+runbook = "rb-alert-kvs3fencingdegraded"
+
+[[alert]]
+name = "Kvs3VersionSkew"
+severity = "P2"
+for = "24h"
+expr = 'count(count by (build_id) (kvs3_kvcat_build_info)) >= 2'
+runbook = "rb-alert-kvs3versionskew"
+
+[[alert]]
+name = "Kvs3ConfigDrift"
+severity = "P2"
+for = "5m"
+expr = 'increase(vllm:kv_offload_rustfs_config_unknown_total[5m]) > 0 or increase(vllm:kv_offload_rustfs_config_clamped_total[5m]) > 0 or increase(kvs3_kvcat_config_unknown_total[5m]) > 0'
+runbook = "rb-alert-kvs3configdrift"
+
+[[alert]]
+name = "Kvs3LogDropped"
+severity = "P2"
+for = "5m"
+expr = 'increase(vllm:kv_offload_rustfs_log_dropped_total[5m]) > 0 or increase(kvs3_kvcat_log_dropped_total[5m]) > 0'
+runbook = "rb-alert-kvs3logdropped"
+
+[[rollout_gate]]
+name = "Kvs3RollbackRequestFailures"
+expr = 'increase(vllm:kv_offload_rustfs_panics_total[5m]) > 0 or increase(vllm:request_success_total{finished_reason="error"}[5m]) > 0'
+runbook = "rb-alert-kvs3slo-requestfailures"
+severity = "P1"
+
+[[rollout_gate]]
+name = "Kvs3RollbackVerifyFail"
+expr = 'increase(vllm:kv_offload_rustfs_verify_fail_total[5m]) > 0'
+runbook = "rb-alert-kvs3verifyfail"
+severity = "P1"
+
+[[rollout_gate]]
+name = "Kvs3RollbackDeleteMismatch"
+expr = 'increase(kvs3_kvcat_delete_audit_mismatch_total[5m]) > 0'
+runbook = "rb-alert-kvs3deletemismatch"
+severity = "P1"
+
+[[rollout_gate]]
+name = "Kvs3RollbackRssGrowth"
+expr = 'deriv(kvs3_kvcat_process_resident_bytes[1h]) * 3600 / max_over_time(kvs3_kvcat_process_resident_bytes[1h]) > 0.01'
+runbook = "rb-alert-kvs3rssgrowth"
+severity = "P1"
+
+[[rollout_gate]]
+name = "Kvs3RollbackLatency"
+expr = 'histogram_quantile(0.99, sum(rate(kvs3_kvcat_http_request_seconds_bucket{route="/v1/ns/{ns}/claim"}[5m])) by (le)) > 0.010'
+runbook = "rb-alert-kvs3latency"
+severity = "P1"
+
+[[rollout_gate]]
+name = "Kvs3RollbackNoWriter"
+expr = 'group by (bucket) (last_over_time(kvs3_kvcat_lease_state[1d])) unless on (bucket) (kvs3_kvcat_lease_state == 2)'
+runbook = "rb-alert-kvs3nowriter"
+severity = "P1"

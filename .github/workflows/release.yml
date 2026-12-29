@@ -1,0 +1,216 @@
+name: release
+
+# Tag-triggered release pipeline (EN-30): preflight, two independent builds,
+# byte comparison, image GN-09 build, attest/sign, publish.
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.14"
+      - name: Fetch GP-03 artifacts for the tagged commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist release-pf
+          run_id="$(gh run list --workflow ci.yml --commit "${GITHUB_SHA}" --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')"
+          [ -n "$run_id" ] || { echo "no successful ci.yml artifact run for ${GITHUB_SHA}" >&2; exit 1; }
+          gh run download "$run_id" -n kvs3-artifacts -D release-pf
+          tar -xf release-pf/kvs3-artifacts.tar -C release-pf
+      - name: Release preflight
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          branch="$(git branch -r --contains "${GITHUB_SHA}" | sed 's#^[* ]*origin/##' | grep -E '^(main|release/0\.5)' | head -1 || true)"
+          [ -n "$branch" ] || branch="none"
+          python3 ci/release_preflight.py --tag "${TAG}" --commit "${GITHUB_SHA}" \
+            --branch "$branch" --version "$version" \
+            --changelog CHANGELOG.md --artifact-manifest release-pf/MANIFEST.json
+
+  build-a:
+    needs: preflight
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    container: quay.io/pypa/manylinux_2_34_x86_64@sha256:648de44f9eb166d6289cc411c16a8a23d7d138ddafac71c1e265cd6ac6459156
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+      - name: Build artifacts (runner A)
+        env:
+          KVS3_BUILD_ID: "${{ github.sha }}"
+        run: deploy/docker/scripts/build-artifacts.sh out-a
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-artifacts-a
+          path: out-a
+          if-no-files-found: error
+
+  build-b:
+    needs: preflight
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    container: quay.io/pypa/manylinux_2_34_x86_64@sha256:648de44f9eb166d6289cc411c16a8a23d7d138ddafac71c1e265cd6ac6459156
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+      - name: Build artifacts (runner B)
+        env:
+          KVS3_BUILD_ID: "${{ github.sha }}"
+        run: deploy/docker/scripts/build-artifacts.sh out-b
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-artifacts-b
+          path: out-b
+          if-no-files-found: error
+
+  compare:
+    needs: [build-a, build-b]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.14"
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: release-artifacts-a
+          path: out-a
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: release-artifacts-b
+          path: out-b
+      - name: Compare SHA256SUMS byte-for-byte
+        run: |
+          set -euo pipefail
+          python3 ci/compare_artifacts.py out-a/SHA256SUMS out-b/SHA256SUMS
+          cmp out-a/SHA256SUMS out-b/SHA256SUMS
+
+  image:
+    needs: compare
+    runs-on: [self-hosted, kvs3-cpu]
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: release-artifacts-a
+          path: out-a
+      - name: Build release image with verified artifacts
+        env:
+          TAG: kvs3:release-${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          python3 ci/check_prebuilt.py --dir out-a --build-id "${GITHUB_SHA}" --version "$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          deploy/docker/build-image.sh --prebuilt out-a --no-save --test-image
+
+  attest:
+    needs: [compare, image]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.14"
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: release-artifacts-a
+          path: release
+      - name: Assemble SBOM and provenance
+        run: |
+          set -euo pipefail
+          mkdir -p release/sbom
+          cargo metadata --locked --format-version 1 > out-metadata.json
+          for pkg in kvs3-kvcat kvs3-mocks3; do
+            python3 ci/check_sbom.py generate out-metadata.json --package "$pkg" \
+              --build-id "${GITHUB_SHA}" --out "release/sbom/${pkg}.cdx.json"
+          done
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          Path("release/provenance.json").write_text(json.dumps({
+              "build_id": os.environ["GITHUB_SHA"],
+              "repository": os.environ.get("GITHUB_REPOSITORY", ""),
+              "workflow": "release.yml",
+              "ref": os.environ.get("GITHUB_REF", ""),
+          }, indent=2) + "\n")
+          PY
+          python3 scripts/generate_legal.py --metadata out-metadata.json --out release/NOTICE
+          (cd release && find . -type f ! -name SHA256SUMS ! -name 'SHA256SUMS.*' | sed 's#^\./##' | sort | xargs sha256sum > SHA256SUMS)
+      - name: Keyless sign SHA256SUMS
+        run: |
+          set -euo pipefail
+          command -v cosign >/dev/null 2>&1 || { echo "cosign is required for release signing; aborting" >&2; exit 1; }
+          cosign sign-blob --yes --output-signature release/SHA256SUMS.sig \
+            --output-certificate release/SHA256SUMS.pem release/SHA256SUMS
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-signed
+          path: release
+          if-no-files-found: error
+
+  publish:
+    needs: attest
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: release-signed
+          path: release
+      - name: Verify local release bundle before publish
+        run: |
+          set -euo pipefail
+          command -v cosign >/dev/null 2>&1 || { echo "cosign is required to verify before publish" >&2; exit 1; }
+          deploy/verify-release.sh release
+      - name: Publish attachments and read back hashes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" release/* --verify-tag --title "kvs3 $TAG" --notes "See CHANGELOG.md"
+          gh release download "$TAG" -D readback
+          for f in release/*; do
+            [ -f "$f" ] || continue
+            cmp "$f" "readback/$(basename "$f")"
+          done

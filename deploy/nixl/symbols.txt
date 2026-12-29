@@ -1,0 +1,21 @@
+# NIXL C ABI symbols loaded by crates/kvs3-engine/src/rdma.rs (20 symbols).
+nixl_capi_create_configured_agent
+nixl_capi_destroy_agent
+nixl_capi_get_available_plugins
+nixl_capi_destroy_string_list
+nixl_capi_string_list_size
+nixl_capi_string_list_get
+nixl_capi_get_local_md
+nixl_capi_get_plugin_params
+nixl_capi_destroy_mem_list
+nixl_capi_destroy_params
+nixl_capi_create_backend
+nixl_capi_destroy_backend
+nixl_capi_create_opt_args
+nixl_capi_destroy_opt_args
+nixl_capi_opt_args_add_backend
+nixl_capi_create_reg_dlist
+nixl_capi_destroy_reg_dlist
+nixl_capi_reg_dlist_add_desc
+nixl_capi_register_mem
+nixl_capi_deregister_mem

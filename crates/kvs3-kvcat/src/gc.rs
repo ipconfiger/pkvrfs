@@ -318,6 +318,7 @@ async fn reclaim_namespaces(state: &KvcatState, now_ms: u64) -> u64 {
         map.iter()
             .filter(|(ns, st)| {
                 st.objs.is_empty()
+                    && st.claim_table.is_empty()
                     && st.claims.is_empty()
                     && st.truncated.is_none()
                     && st.last_active_ms > 0
@@ -615,6 +616,7 @@ pub async fn gc_tick(state: &KvcatState, now_ms: u64) -> GcReport {
         let mut map = state.namespaces.write().unwrap();
         for st in map.values_mut() {
             st.claims.retain(|_, c| c.exp_ms > now_ms);
+            st.claim_table.expire(now_ms);
             // child_count entries are removed by parent_dec when they reach 0,
             // so no O(children) retain scan is needed here.
         }

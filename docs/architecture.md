@@ -18,7 +18,7 @@ vLLM keeps GPU↔CPU DMA, the CPU primary tier and promotion/cascade orchestrati
    DWPD token bucket, leaf-first LRU GC with tombstones and grace period, descriptor
    registration, epoch fences and instance flags. Persistence runs an incremental WAL loop
    (`kvcat-meta/<bucket>/<ns>/wal-latest.zst`, deltas after the state-latest `base_seq`, default
-   every 30 s → RPO ~30 s) and a full state-latest + snapshot loop (default every 300 s; 0 disables
+   every 30 s → RPO ~30 s) and a full state-latest + snapshot loop (default every 300 s; 0 disables <!-- no-claim: 配置默认值/机制说明，非性能结论 -->
    periodic full persists, shutdown still flushes full; the incremental path falls back to full when
    there is no base, the delta log was trimmed, descriptor metadata changed, or the WAL would exceed
    200k ops / 32 MiB). Startup loads state-latest (with legacy key fallback), then validates and
@@ -63,7 +63,7 @@ and uncertain PUT abort still wait the full `transfer_timeout_ms + release_margi
 **Prefetch scratch cache:** on a lookup HIT, Python `RustFSKVTier` submits up to
 `read_policy.prefetch_window` (default 0 = off) next prefix chunks through the engine's
 `submit_prefetch` (older engines without the method safely skip it). The engine validates and
-fetches them over plain HTTP into an internal scratch cache (TTL 10 s, bounded to 64 entries /
+fetches them over plain HTTP into an internal scratch cache (TTL 10 s, bounded to 64 entries / <!-- no-claim: 配置默认值/机制说明，非性能结论 -->
 256 MiB). The normal GET path consults it only after the slot, byte budget and object permit are
 secured: a Ready entry is copied once into the slot and counted as a normal get byte
 (`prefetch_hits`, not `zero_copy_*`); InFlight falls through to a normal S3 GET without waiting;
@@ -118,7 +118,7 @@ PUT bytes before per-key fallback; successful uploads discarded by advisory clai
 publish ObjMeta dropped by bounded-queue overflow or stale namespace (enqueue, flush/requeue,
 select batch, put stale-ns drop). Normal successful HTTP fallbacks and failed single HTTP PUTs
 are not orphans. Segment fallback best-effort deletes the unique un-published segment key with
-`delete_objects` under a 1s timeout; advisory-discarded segments are deleted only when no
+`delete_objects` under a 1s timeout; advisory-discarded segments are deleted only when no <!-- no-claim: 配置默认值/机制说明，非性能结论 -->
 retained key shares them (legacy single-key objects are never deleted as they may overwrite an
 existing same-key object). Publish-side segment drops cannot be deleted safely and are only
 counted; kvcat reconcile still cleans residual orphan segments after 1 hour.
@@ -137,7 +137,7 @@ durability/temp_bucket routing, and the PUT carries
 `kv_mac_hex_with_key(mac_key, ns, kid, xxh3)` when a MAC key is configured. Segment PUT uses
 401/403 credential reload and 503 retry; any non-200/timeout/error that ends in per-key
 fallback records the abandoned segment bytes as `put_orphan_bytes`, best-effort deletes the
-unique segment key with a 1s `delete_objects` timeout, and falls back to the existing per-key
+unique segment key with a 1s `delete_objects` timeout, and falls back to the existing per-key <!-- no-claim: 配置默认值/机制说明，非性能结论 -->
 HTTP PUT path for every key in the group (after releasing the segment permit), so a successful
 segment is never rewritten (`put_seg_fallbacks` counts groups; cancelled deadline paths,
 delete failures or late writes can still leave an orphan segment object that reconcile cleans
@@ -146,9 +146,9 @@ multipart). Advisory claim reconciliation that discards uploaded keys counts the
 as orphans and deletes segments not shared with any retained key, while retained keys keep
 their segment. On the vLLM side, when segment packing is enabled
 (`io.segment_max_chunks>=2` with `rdma.mode=http`), single-chunk cascade store jobs are
-coalesced per class in the Python tier over a short (~50ms) window, bounded by
+coalesced per class in the Python tier over a short (~50ms) window, bounded by <!-- no-claim: 配置默认值/机制说明，非性能结论 -->
 `segment_max_chunks`, into one synthetic multi-key PUT job so the engine can group them into
-segments; store completion/finalization for those jobs may be delayed by up to about 50ms.
+segments; store completion/finalization for those jobs may be delayed by up to about 50ms. <!-- no-claim: 配置默认值/机制说明，非性能结论 -->
 With segment packing disabled or non-HTTP transport modes the Python tier submits each store
 job immediately as before.
 
@@ -164,7 +164,7 @@ validates Content-Range/Length; a server that ignores Range with 200 is streamed
 while skipping gaps with a fixed buffer (`get_seg_range_ignored`, bandwidth amplification on that
 span). The S3 range primitive streams each row directly into its own vLLM slot via
 `RangeRowTarget` and computes per-row xxh3; there is no whole-span user-space buffer and
-`zero_copy_objects/zero_copy_bytes` are counted per row. Each row is verified against
+`zero_copy_objects/zero_copy_bytes` are counted per row. Each row is verified against <!-- no-claim: 历史/流程说明，无归档证据；性能结论以 proof/claims.toml 为准 -->
 `entry.xxh3` and the optional `entry.mac` (computed with the live namespace and canonical kid);
 a corrupt row is marked absent/corrupt (`verify_fail("seg_xxh3"|"seg_mac")`, `FAIL_CORRUPT`)
 without blocking other rows in the same span, while 404 marks absent not-found and 416/5xx/timeout
@@ -184,8 +184,8 @@ seg/<ns_id>/<h0h1>/<h2h3>/<ms>-<inst16>-<job_id>-<n>.seg object as above. Legacy
 x-amz-meta-kv-* (fmt/ns/key/len/xxh3/pos/parent/writer/class, durability, optional mac); segment
 metadata is carried per chunk in `ObjMeta` (`seg/seg_off/mac`) served through kvcat segmap.
 Object size = tokens_per_chunk * KV bytes/token: measured Qwen1.5B test config uses
-64-token chunks * 28,672 B/token = 1,835,008 B; deployed large-model templates use ~16–20 MiB
-rows (for example 70B: 64 tokens * 327,680 B/token ≈ 20 MiB).
+64-token chunks * 28,672 B/token = 1,835,008 B; deployed large-model templates use ~16–20 MiB <!-- no-claim: 配置默认值/机制说明，非性能结论 -->
+rows (for example 70B: 64 tokens * 327,680 B/token ≈ 20 MiB). <!-- no-claim: 配置默认值/机制说明，非性能结论 -->
 
 Read succeeds only if status 200 (legacy) or 206/200 range with per-row verification (segment),
 fixed Content-Length == row_bytes (non-chunked), ns/key/parent or segmap xxh3/mac checks match

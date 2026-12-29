@@ -1291,3 +1291,164 @@ fn segment_refcounts_segmap_and_legacy_obj_serde() {
     assert_eq!(old.seg_off, 0);
     assert!(old.mac.is_empty());
 }
+
+#[test]
+fn claim_reaper_revokes_lost_writer_and_boot_change() {
+    let s = state();
+    let _ = s.heartbeat("owner", &heartbeat("n", 0.0, 0.0, 1.0, 1.0), 1000);
+    let r = s.claim_full("n", "owner", "bootA", 60, 5000, &["k1".into()], 1000);
+    assert_eq!(r, vec!["granted"]);
+    // Still alive at 4 s -> no revoke.
+    assert_eq!(s.claim_reaper_tick(4000), 0);
+    // Heartbeat stopped: by 5001 the batch is 4 s old and owner not alive.
+    assert_eq!(s.claim_reaper_tick(5001), 1);
+    let r = s.claim_full("n", "other", "b", 60, 0, &["k1".into()], 5002);
+    assert_eq!(r, vec!["granted"]);
+    // New boot id revokes the old boot's claims.
+    let s2 = state();
+    let _ = s2.heartbeat_ext(
+        "i",
+        &heartbeat("n", 0.0, 0.0, 1.0, 1.0),
+        &crate::state::HeartbeatExt {
+            boot_id: "old".into(),
+            ..Default::default()
+        },
+        10,
+    );
+    assert_eq!(
+        s2.claim_full("n", "i", "old", 60, 0, &["k".into()], 10),
+        vec!["granted"]
+    );
+    let _ = s2.heartbeat_ext(
+        "i",
+        &heartbeat("n", 0.0, 0.0, 1.0, 1.0),
+        &crate::state::HeartbeatExt {
+            boot_id: "new".into(),
+            ..Default::default()
+        },
+        20,
+    );
+    assert_eq!(
+        s2.claim_full("n", "j", "b", 60, 0, &["k".into()], 21),
+        vec!["granted"]
+    );
+}
+
+#[test]
+fn delta_wire_segments_and_long_poll_timeline() {
+    let s = state();
+    s.ensure_ns("n");
+    let r = s.claim_full(
+        "n",
+        "iid",
+        "boot",
+        60,
+        10_000,
+        &["aa-g0".into(), "bb-g0".into()],
+        1000,
+    );
+    assert_eq!(r, vec!["granted", "granted"]);
+    let d = s.delta_wire("n", 0, Some("reader"), 1000).unwrap();
+    assert_eq!(d.tentative.len(), 1);
+    assert_eq!(d.tentative[0].rows, 2);
+    assert_eq!(d.tentative[0].owner16.len(), 16);
+    // HEAD shape (no instance param) still returns per-key entries.
+    let dh = s.delta_wire("n", 0, None, 1000).unwrap();
+    assert_eq!(dh.tentative.len(), 2);
+    // Boot change heartbeat timestamp in ms space: claim TTL clamp.
+    let r = s.claim_full("n", "z", "", 9999, 0, &["cc-g0".into()], 1000);
+    assert_eq!(r, vec!["granted"]);
+    let exp = s.namespaces.read().unwrap()["n"]
+        .claim_table
+        .batches
+        .values()
+        .last()
+        .unwrap()
+        .exp_ms;
+    assert!(exp <= 1000 + 600_000);
+}
+
+#[test]
+fn takeover_quarantine_blocks_tomb_claim_until_expiry() {
+    let s = state();
+    s.claim("n", "i", 60, &["k".into()], 0);
+    s.publish("n", "i", &[meta("k", "-")], 10);
+    s.report(
+        "n",
+        &ReportRequest {
+            absent: vec![AbsentReport {
+                key: "k".into(),
+                reason: "404".into(),
+            }],
+            ..Default::default()
+        },
+        20,
+    );
+    s.start_takeover_quarantine(1000);
+    assert!(!s.deletes_allowed(1000));
+    assert!(s.deletes_allowed(1000 + crate::fence::TAKEOVER_QUARANTINE_MS));
+    assert_eq!(
+        s.claim_full("n", "j", "b", 60, 0, &["k".into()], 1500),
+        vec!["busy"]
+    );
+    // After quarantine expiry, tombstoned verdict returns.
+    assert_eq!(
+        s.claim_full(
+            "n",
+            "j",
+            "b",
+            60,
+            0,
+            &["k".into()],
+            1000 + crate::fence::TAKEOVER_QUARANTINE_MS
+        ),
+        vec!["tombstoned"]
+    );
+}
+
+#[test]
+fn timeline_history_and_safe_seq() {
+    let s = state();
+    s.timeline.store(5, Ordering::Relaxed);
+    s.record_timeline(5, 10);
+    s.record_timeline(7, 30);
+    assert_eq!(s.safe_seq_for(5), 30);
+    assert!(s.timeline_acceptable(5));
+    assert!(!s.timeline_acceptable(1));
+    assert!(s.timeline_acceptable(7));
+}
+
+#[test]
+fn duplicate_boot_id_disables_heartbeat_rw() {
+    let s = state();
+    let hb = heartbeat("n", 0.0, 0.0, 1.0, 1.0);
+    let _ = s.heartbeat_ext(
+        "i1",
+        &hb,
+        &crate::state::HeartbeatExt {
+            boot_id: "sameboot".into(),
+            ..Default::default()
+        },
+        100,
+    );
+    let r2 = s.heartbeat_ext(
+        "i2",
+        &hb,
+        &crate::state::HeartbeatExt {
+            boot_id: "sameboot".into(),
+            ..Default::default()
+        },
+        110,
+    );
+    assert!(!r2.base.read_enabled && !r2.base.write_enabled);
+    let r3 = s.heartbeat_ext(
+        "i2",
+        &hb,
+        &crate::state::HeartbeatExt {
+            boot_id: "otherboot".into(),
+            ..Default::default()
+        },
+        120,
+    );
+    assert!(r3.base.read_enabled && r3.base.write_enabled);
+}

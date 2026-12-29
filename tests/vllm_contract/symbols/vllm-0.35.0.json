@@ -1,0 +1,884 @@
+{
+  "symbols": {
+    "vllm": {
+      "kind": "module"
+    },
+    "vllm._private.NONE_HASH": {
+      "kind": "private-dependency",
+      "purpose": "vLLM none-hash constant for empty/absent keys"
+    },
+    "vllm._private._VllmReqContext": {
+      "kind": "private-dependency",
+      "purpose": "request state used by the scheduler adapter"
+    },
+    "vllm._private._maximal_prefix_lookup": {
+      "kind": "private-dependency",
+      "purpose": "prefix scan entry point on the manager"
+    },
+    "vllm._private._offload_key_positions": {
+      "kind": "private-dependency",
+      "purpose": "per-block positions stored on the request context"
+    },
+    "vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics.OffloadingConnectorStats": {
+      "fields": [
+        [
+          "data",
+          "dict",
+          false
+        ]
+      ],
+      "frozen": false,
+      "kind": "dataclass",
+      "slots": false
+    },
+    "vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector.OffloadingConnector": {
+      "abstract": [],
+      "init": {
+        "params": [
+          {
+            "default": false,
+            "kind": "positional_or_keyword",
+            "name": "vllm_config"
+          },
+          {
+            "default": false,
+            "kind": "positional_or_keyword",
+            "name": "role"
+          },
+          {
+            "default": false,
+            "kind": "positional_or_keyword",
+            "name": "kv_cache_config"
+          }
+        ]
+      },
+      "kind": "class",
+      "methods": {
+        "_max_loadable_tokens": {
+          "params": [
+            {
+              "default": false,
+              "kind": "positional_or_keyword",
+              "name": "request"
+            },
+            {
+              "default": false,
+              "kind": "positional_or_keyword",
+              "name": "num_computed_tokens"
+            }
+          ]
+        },
+        "build_connector_meta": {
+          "params": [
+            {
+              "default": false,
+              "kind": "positional_or_keyword",
+              "name": "scheduler_output"
+            }
+          ]
+        },
+        "build_connector_worker_meta": {
+          "params": []
+        },
+        "get_external_cache_hit_sources": {
+          "params": [
+            {
+              "default": false,
+              "kind": "positional_or_keyword",
+              "name": "request"
+            },
+            {
+              "default": false,
+              "kind": "positional_or_keyword",
+              "name": "num_external_tokens"
+            }
+          ]
+        },
+        "get_finished": {
+          "params": [
+            {
+              "default": false,
+              "kind": "positional_or_keyword",
+              "name": "finished_req_ids"
+            }
+          ]
+        },
+        "get_kv_connector_stats": {
+          "params": []
+        },
+        "get_num_new_matched_tokens": {
+          "params": [
+            {
+              "default": false,
+              "kind": "positional_or_keyword",
+              "name": "request"
+            },
+            {
+              "default": false,
+              "kind": "positional_or_keyword",
+              "name": "num_computed_tokens"
+            }
+          ]
+        },
+        "get_transfer_results": {
+          "params": [
+            {
+              "default": false,
+              "kind": "positional_or_keyword",
+              "name": "finished_req_ids"
+            }
+          ]
+        },
+        "handle_preemptions": {
+          "params": [
+            {
+              "default": false,
+              "kind": "positional_or_keyword",
+              "name": "kv_connector_metadata"
+            }
+          ]
+        },
+        "has_pending_push_work": {
+          "params": []
+        },
+        "on_new_request": {
+          "params": [
+            {
+              "default": false,
+              "kind": "positional_or_keyword",
+              "name": "request"
+            }
+          ]
+        },
+        "register_kv_caches": {
+          "params": [
+            {
+              "default": false,
+              "kind": "positional_or_keyword",
+              "name": "kv_caches"
+            }
+          ]
+        },
+        "request_finished": {
+          "params": [
+            {
+              "default": false,
+              "kind": "positional_or_keyword",
+              "name": "request"
+            },
+            {
+              "default": false,
+              "kind": "positional_or_keyword",
+              "name": "block_ids"
+            }
+          ]
+        },
+        "request_finished_all_groups": {
+          "params": [
+            {
+              "default": false,
+              "kind": "positional_or_keyword",
+              "name": "request"
+            },
+            {
+              "default": false,
+              "kind": "positional_or_keyword",
+              "name": "block_ids"
+            }
+          ]
+        },
+        "reset_cache": {
+          "params": []
+        },
+        "save_kv_layer": {
+          "params": [
+            {
+              "default": false,
+              "kind": "positional_or_keyword",
+              "name": "layer_name"
+            },
+            {
+              "default": false,
+              "kind": "positional_or_keyword",
+              "name": "kv_layer"
+            },
+            {
+              "default": false,
+              "kind": "positional_or_keyword",
+              "name": "attn_metadata"
+            }
+          ]
+        },
+        "shutdown": {
+          "params": []
+        },
+        "start_load_kv": {
+          "params": [
+            {
+              "default": false,
+              "kind": "positional_or_keyword",
+              "name": "forward_context"
+            }
+          ]
+        },
+        "take_events": {
+          "params": []
+        },
+        "update_connector_output": {
+          "params": [
+            {
+              "default": false,
+              "kind": "positional_or_keyword",
+              "name": "connector_output"
+            }
+          ]
+        },
+        "update_state_after_alloc": {
+          "params": [
+            {
+              "default": false,
+              "kind": "positional_or_keyword",
+              "name": "request"
+            },
+            {
+              "default": false,
+              "kind": "positional_or_keyword",
+              "name": "blocks"
+            },
+            {
+              "default": false,
+              "kind": "positional_or_keyword",
+              "name": "num_external_tokens"
+            }
+          ]
+        },
+        "wait_for_layer_load": {
+          "params": [
+            {
+              "default": false,
+              "kind": "positional_or_keyword",
+              "name": "layer_name"
+            }
+          ]
+        },
+        "wait_for_save": {
+          "params": []
+        }
+      },
+      "slots": true
+    },
+    "vllm.utils.hashing.sha256_cbor": {
+      "kind": "function",
+      "signature": {
+        "params": [
+          {
+            "default": false,
+            "kind": "positional_or_keyword",
+            "name": "input"
+          }
+        ]
+      }
+    },
+    "vllm.v1.core.kv_cache_utils": {
+      "kind": "module"
+    },
+    "vllm.v1.core.kv_cache_utils.init_none_hash": {
+      "kind": "function",
+      "signature": {
+        "params": [
+          {
+            "default": false,
+            "kind": "positional_or_keyword",
+            "name": "hash_fn"
+          }
+        ]
+      }
+    },
+    "vllm.v1.kv_offload.base.Locality": {
+      "kind": "enum",
+      "members": [
+        "LOCAL",
+        "REMOTE"
+      ]
+    },
+    "vllm.v1.kv_offload.base.LookupResult": {
+      "kind": "enum",
+      "members": [
+        "MISS",
+        "HIT",
+        "HIT_PENDING",
+        "RETRY"
+      ]
+    },
+    "vllm.v1.kv_offload.base.Medium": {
+      "kind": "enum",
+      "members": [
+        "CPU",
+        "STORAGE"
+      ]
+    },
+    "vllm.v1.kv_offload.base.OffloadPolicy": {
+      "kind": "enum",
+      "members": [
+        "CHUNK_LEVEL",
+        "REQUEST_LEVEL"
+      ]
+    },
+    "vllm.v1.kv_offload.base.OffloadingEvent": {
+      "fields": [
+        [
+          "keys",
+          "list",
+          false
+        ],
+        [
+          "medium",
+          "Medium",
+          false
+        ],
+        [
+          "removed",
+          "bool",
+          false
+        ],
+        [
+          "locality",
+          "vllm.v1.kv_offload.base.Locality | None",
+          true
+        ],
+        [
+          "ownership",
+          "str | None",
+          true
+        ],
+        [
+          "removal_expected",
+          "bool",
+          true
+        ],
+        [
+          "metadata_only",
+          "bool",
+          true
+        ],
+        [
+          "req_context",
+          "vllm.v1.kv_offload.base.ReqContext | None",
+          true
+        ]
+      ],
+      "frozen": false,
+      "kind": "dataclass",
+      "slots": true
+    },
+    "vllm.v1.kv_offload.file_mapper.FileMapper": {
+      "abstract": [],
+      "init": {
+        "params": [
+          {
+            "default": false,
+            "kind": "positional_or_keyword",
+            "name": "root_dir"
+          },
+          {
+            "default": false,
+            "kind": "positional_or_keyword",
+            "name": "model_name"
+          },
+          {
+            "default": false,
+            "kind": "positional_or_keyword",
+            "name": "tokens_per_hash"
+          },
+          {
+            "default": false,
+            "kind": "positional_or_keyword",
+            "name": "blocks_per_file"
+          },
+          {
+            "default": false,
+            "kind": "positional_or_keyword",
+            "name": "tp_size"
+          },
+          {
+            "default": false,
+            "kind": "positional_or_keyword",
+            "name": "pp_size"
+          },
+          {
+            "default": false,
+            "kind": "positional_or_keyword",
+            "name": "pcp_size"
+          },
+          {
+            "default": false,
+            "kind": "positional_or_keyword",
+            "name": "dcp_size"
+          },
+          {
+            "default": false,
+            "kind": "positional_or_keyword",
+            "name": "rank"
+          },
+          {
+            "default": false,
+            "kind": "positional_or_keyword",
+            "name": "dtype"
+          },
+          {
+            "default": true,
+            "kind": "positional_or_keyword",
+            "name": "kv_cache_groups"
+          },
+          {
+            "default": true,
+            "kind": "positional_or_keyword",
+            "name": "inference_engine"
+          },
+          {
+            "default": true,
+            "kind": "positional_or_keyword",
+            "name": "parallel_agnostic"
+          },
+          {
+            "default": true,
+            "kind": "positional_or_keyword",
+            "name": "replicated_layout"
+          },
+          {
+            "default": true,
+            "kind": "positional_or_keyword",
+            "name": "canonical_format"
+          }
+        ]
+      },
+      "kind": "class",
+      "methods": {
+        "_compute_base_path": {
+          "params": [
+            {
+              "default": false,
+              "kind": "positional_or_keyword",
+              "name": "root_dir"
+            },
+            {
+              "default": false,
+              "kind": "positional_or_keyword",
+              "name": "fields"
+            }
+          ]
+        },
+        "get_config_file_path": {
+          "params": []
+        },
+        "get_file_name": {
+          "params": [
+            {
+              "default": false,
+              "kind": "positional_or_keyword",
+              "name": "key"
+            }
+          ]
+        },
+        "get_run_config": {
+          "params": []
+        }
+      },
+      "slots": false
+    },
+    "vllm.v1.kv_offload.tiering.base.JobResult": {
+      "fields": [
+        [
+          "job_id",
+          "int",
+          false
+        ],
+        [
+          "success",
+          "bool",
+          false
+        ],
+        [
+          "successful_keys",
+          "collections.abc.Collection[vllm.v1.kv_offload.base.OffloadKey] | None",
+          true
+        ],
+        [
+          "transfer_time",
+          "float | None",
+          true
+        ],
+        [
+          "transfer_bytes",
+          "int | None",
+          true
+        ],
+        [
+          "deferred_release",
+          "threading.Event | None",
+          true
+        ]
+      ],
+      "frozen": false,
+      "kind": "dataclass",
+      "slots": true
+    },
+    "vllm.v1.kv_offload.tiering.base.ReqContext": {
+      "fields": [
+        [
+          "req_id",
+          "str",
+          false
+        ],
+        [
+          "kv_transfer_params",
+          "dict[str, Any] | None",
+          true
+        ],
+        [
+          "kv_hints",
+          "vllm.v1.kv_hints.protocol.KvHintsEnvelope | None",
+          true
+        ],
+        [
+          "load_tier_filter",
+          "TierFilter",
+          true
+        ],
+        [
+          "_state",
+          "dict",
+          false
+        ],
+        [
+          "_offload_key_positions",
+          "dict",
+          false
+        ]
+      ],
+      "frozen": false,
+      "kind": "dataclass",
+      "slots": true
+    },
+    "vllm.v1.kv_offload.tiering.base.SecondaryTierManager": {
+      "abstract": [
+        "drain_jobs",
+        "get_finished_jobs",
+        "lookup",
+        "submit_load",
+        "submit_store"
+      ],
+      "init": {
+        "params": [
+          {
+            "default": false,
+            "kind": "positional_or_keyword",
+            "name": "offloading_spec"
+          },
+          {
+            "default": false,
+            "kind": "positional_or_keyword",
+            "name": "primary_kv_view"
+          },
+          {
+            "default": false,
+            "kind": "positional_or_keyword",
+            "name": "tier_type"
+          },
+          {
+            "default": true,
+            "kind": "positional_or_keyword",
+            "name": "backpressure_detector"
+          },
+          {
+            "default": true,
+            "kind": "positional_or_keyword",
+            "name": "access_mode"
+          }
+        ]
+      },
+      "kind": "class",
+      "methods": {
+        "config_info": {
+          "params": []
+        },
+        "drain_jobs": {
+          "params": []
+        },
+        "get_finished_jobs": {
+          "params": []
+        },
+        "get_stats": {
+          "params": []
+        },
+        "has_pending_work": {
+          "params": []
+        },
+        "lookup": {
+          "params": [
+            {
+              "default": false,
+              "kind": "positional_or_keyword",
+              "name": "key"
+            },
+            {
+              "default": false,
+              "kind": "positional_or_keyword",
+              "name": "req_context"
+            }
+          ]
+        },
+        "on_new_request": {
+          "params": [
+            {
+              "default": false,
+              "kind": "positional_or_keyword",
+              "name": "req_context"
+            }
+          ]
+        },
+        "on_request_finished": {
+          "params": [
+            {
+              "default": false,
+              "kind": "positional_or_keyword",
+              "name": "req_context"
+            }
+          ]
+        },
+        "on_schedule_end": {
+          "params": [
+            {
+              "default": false,
+              "kind": "positional_or_keyword",
+              "name": "context"
+            }
+          ]
+        },
+        "report_demand": {
+          "params": [
+            {
+              "default": false,
+              "kind": "positional_or_keyword",
+              "name": "parent"
+            }
+          ]
+        },
+        "serve_external_requests": {
+          "params": [
+            {
+              "default": false,
+              "kind": "positional_or_keyword",
+              "name": "parent"
+            }
+          ]
+        },
+        "shutdown": {
+          "params": []
+        },
+        "submit_load": {
+          "params": [
+            {
+              "default": false,
+              "kind": "positional_or_keyword",
+              "name": "job_metadata"
+            }
+          ]
+        },
+        "submit_store": {
+          "params": [
+            {
+              "default": false,
+              "kind": "positional_or_keyword",
+              "name": "job_metadata"
+            }
+          ]
+        },
+        "take_events": {
+          "params": []
+        }
+      },
+      "slots": true
+    },
+    "vllm.v1.kv_offload.tiering.base.SecondaryTierRequestContext": {
+      "fields": [
+        [
+          "policy",
+          "OffloadPolicy",
+          true
+        ],
+        [
+          "receives_stores",
+          "bool",
+          true
+        ]
+      ],
+      "frozen": false,
+      "kind": "dataclass",
+      "slots": true
+    },
+    "vllm.v1.kv_offload.tiering.obj.manager.ObjectStoreSecondaryTierManager": {
+      "abstract": [],
+      "init": {
+        "params": [
+          {
+            "default": false,
+            "kind": "positional_or_keyword",
+            "name": "offloading_spec"
+          },
+          {
+            "default": false,
+            "kind": "positional_or_keyword",
+            "name": "primary_kv_view"
+          },
+          {
+            "default": false,
+            "kind": "positional_or_keyword",
+            "name": "tier_type"
+          },
+          {
+            "default": false,
+            "kind": "positional_or_keyword",
+            "name": "store_config"
+          },
+          {
+            "default": true,
+            "kind": "positional_or_keyword",
+            "name": "prefix"
+          },
+          {
+            "default": true,
+            "kind": "positional_or_keyword",
+            "name": "io_threads"
+          },
+          {
+            "default": true,
+            "kind": "positional_or_keyword",
+            "name": "enable_kv_events"
+          },
+          {
+            "default": true,
+            "kind": "positional_or_keyword",
+            "name": "locality"
+          },
+          {
+            "default": true,
+            "kind": "positional_or_keyword",
+            "name": "backpressure_detector"
+          },
+          {
+            "default": true,
+            "kind": "positional_or_keyword",
+            "name": "access_mode"
+          }
+        ]
+      },
+      "kind": "class",
+      "methods": {
+        "_exists": {
+          "params": [
+            {
+              "default": false,
+              "kind": "positional_or_keyword",
+              "name": "obj_key"
+            }
+          ]
+        },
+        "_poll_active_transfers": {
+          "params": []
+        },
+        "_probe_connectivity": {
+          "params": []
+        },
+        "_submit_transfer": {
+          "params": [
+            {
+              "default": false,
+              "kind": "positional_or_keyword",
+              "name": "job_id"
+            },
+            {
+              "default": false,
+              "kind": "positional_or_keyword",
+              "name": "block_ids"
+            },
+            {
+              "default": false,
+              "kind": "positional_or_keyword",
+              "name": "obj_keys"
+            },
+            {
+              "default": false,
+              "kind": "positional_or_keyword",
+              "name": "op"
+            }
+          ]
+        },
+        "drain_jobs": {
+          "params": []
+        },
+        "get_finished_jobs": {
+          "params": []
+        },
+        "lookup": {
+          "params": [
+            {
+              "default": false,
+              "kind": "positional_or_keyword",
+              "name": "key"
+            },
+            {
+              "default": false,
+              "kind": "positional_or_keyword",
+              "name": "req_context"
+            }
+          ]
+        },
+        "on_request_finished": {
+          "params": [
+            {
+              "default": false,
+              "kind": "positional_or_keyword",
+              "name": "req_context"
+            }
+          ]
+        },
+        "on_schedule_end": {
+          "params": [
+            {
+              "default": false,
+              "kind": "positional_or_keyword",
+              "name": "context"
+            }
+          ]
+        },
+        "shutdown": {
+          "params": []
+        },
+        "submit_load": {
+          "params": [
+            {
+              "default": false,
+              "kind": "positional_or_keyword",
+              "name": "job_metadata"
+            }
+          ]
+        },
+        "submit_store": {
+          "params": [
+            {
+              "default": false,
+              "kind": "positional_or_keyword",
+              "name": "job_metadata"
+            }
+          ]
+        },
+        "take_events": {
+          "params": []
+        }
+      },
+      "slots": true
+    }
+  },
+  "vllm": "0.35.0"
+}

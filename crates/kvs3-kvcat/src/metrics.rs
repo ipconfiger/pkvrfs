@@ -296,6 +296,19 @@ impl<T: Default> TimedRwLock<T> {
 }
 
 impl<T> TimedRwLock<T> {
+    pub fn try_read(&self) -> Option<std::sync::RwLockReadGuard<'_, T>> {
+        self.inner.try_read().ok()
+    }
+
+    pub fn try_write(&self) -> Option<TimedWriteGuard<'_, T>> {
+        let hist = lock_hist(self.write_name);
+        let start = Instant::now();
+        self.inner
+            .try_write()
+            .ok()
+            .map(|guard| TimedWriteGuard { guard, start, hist })
+    }
+
     pub fn new_with(value: T, name: &'static str) -> Self {
         Self {
             inner: RwLock::new(value),

@@ -5,11 +5,45 @@ Wants=network-online.target rustfs.service
 StartLimitIntervalSec=0
 
 [Service]
+User=kvs3-kvcat
+Group=kvs3-kvcat
+EnvironmentFile=/etc/kvs3/kvcat.env
 ExecStart=/usr/local/bin/kvcat --config /etc/kvs3/kvcat.toml
-EnvironmentFile=-/etc/kvs3/kvcat.env
 Restart=always
-RestartSec=5
+RestartSec=1
+RestartPreventExitStatus=78
+TimeoutStopSec=90
+RuntimeDirectory=kvcat
+RuntimeDirectoryPreserve=yes
 LimitNOFILE=65536
+MemoryHigh=4G
+MemoryMax=6G
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+IPAddressDeny=any
+IPAddressAllow=localhost 10.10.0.0/16
+ReadWritePaths=-/var/lib/kvs3 -/var/log/kvs3
 
 [Install]
 WantedBy=multi-user.target

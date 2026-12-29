@@ -1,0 +1,26 @@
+{
+  "panels": [
+    {
+      "expr": "histogram_quantile(0.99, sum by (le, lock) (rate(kvs3_kvcat_lock_hold_seconds_bucket[5m])))",
+      "title": "lock hold"
+    },
+    {
+      "expr": "kvs3_kvcat_wal_unflushed_records",
+      "title": "wal unflushed"
+    },
+    {
+      "expr": "kvs3_kvcat_persist_lag_ms",
+      "title": "persist lag"
+    },
+    {
+      "expr": "kvs3_kvcat_gc_due_backlog",
+      "title": "gc backlog"
+    },
+    {
+      "expr": "kvs3_kvcat_process_resident_bytes",
+      "title": "rss"
+    }
+  ],
+  "schema": "kvs3-dashboard/1",
+  "title": "kvs3 health"
+}

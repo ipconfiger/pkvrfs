@@ -1,0 +1,65 @@
+name: dependency-gate
+
+# GP-08: cargo-deny (advisories/licenses/bans/sources) and pip-audit over the
+# hash-locked requirements files (EN-15).  Runs daily and on demand.
+on:
+  schedule:
+    - cron: "31 5 * * *"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - Cargo.lock
+      - Cargo.toml
+      - deny.toml
+      - ci/exceptions.toml
+      - ci/requirements-*.txt
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  exceptions:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.14"
+      - name: Check exception registry outputs
+        run: python ci/gen_exceptions.py --check
+
+  cargo-deny:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+      - name: Install pinned cargo-deny
+        run: cargo install cargo-deny --locked --version 0.19.4
+      - name: cargo deny check
+        run: cargo deny --locked check advisories licenses bans sources
+
+  pip-audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.14"
+      - name: Install pip-audit
+        run: python -m pip install "pip-audit==2.9.0"
+      - name: Audit contract and bench requirements
+        run: |
+          set -euo pipefail
+          for f in ci/requirements-contract.txt ci/requirements-bench.txt; do
+            [ -f "$f" ] || continue
+            python -m pip_audit -r "$f"
+          done

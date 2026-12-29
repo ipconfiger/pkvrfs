@@ -1,4 +1,4 @@
-"""Optional P3 prefetch connector (gated by rollout policy)."""
+"""Optional P3 prefetch connector: queued-request load probe (DP-17)."""
 from __future__ import annotations
 
 from typing import Any
@@ -13,7 +13,16 @@ class KvS3OffloadingConnector(OffloadingConnector):
         tier = registry.get_tier()
         if tier is None:
             return False
+        kcm = getattr(self, "_kv_cache_manager", None)
+        if kcm is None:
+            return False
+        getter = getattr(kcm, "get_num_cached_tokens", None)
+        if getter is None:
+            return False
+        fn = getattr(tier, "may_load_cold", None)
+        if fn is None:
+            return False
         try:
-            return bool(tier.likely_cold_hit(request.block_hashes, request.num_prompt_tokens))
-        except AttributeError:
+            return bool(fn(request, getter))
+        except Exception:  # noqa: BLE001
             return False

@@ -1,0 +1,11 @@
+# Paths whose PRs require a perf/abba commit status (EN-10).
+crates/kvs3-engine/src/
+crates/kvs3-common/src/s3/
+crates/kvs3-common/src/xxh3.rs
+crates/kvs3-kvcat/src/state.rs
+crates/kvs3-kvcat/src/snapshot.rs
+crates/kvs3-kvcat/src/api.rs
+python/kvs3/vllm_tier.py
+python/kvs3/policies.py
+python/kvs3/packed.py
+# Test directories are excluded by ci/perf_guard.py.

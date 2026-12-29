@@ -1,0 +1,94 @@
+# EN-28 Kubernetes reference manifest for supervised kvs3 vLLM (R5.3+ image).
+# Replace placeholders: image digest, model paths, credentials secret, storage.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: kvs3-vllm
+spec:
+  serviceName: kvs3-vllm
+  replicas: 1
+  podManagementPolicy: Parallel
+  template:
+    metadata:
+      labels:
+        app: kvs3-vllm
+    spec:
+      terminationGracePeriodSeconds: 240
+      securityContext:
+        runAsUser: 2000
+        runAsGroup: 0
+        fsGroup: 0
+        fsGroupChangePolicy: OnRootMismatch
+      containers:
+        - name: vllm
+          image: "kvs3:<版本>-vllm0.35.0"
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+              add: ["SYS_NICE"]
+            readOnlyRootFilesystem: false
+          env:
+            - name: KVS3_ENGINE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS
+              value: "150"
+            - name: KVS3_AUTO_KV_CONFIG
+              value: "1"
+          command: ["kvs3"]
+          args: ["serve", "--model", "/models", "--port", "8000"]
+          ports:
+            - name: http
+              containerPort: 8000
+          startupProbe:
+            exec:
+              command: ["/bin/sh", "-c", "kvs3 probe live; [ $? -ne 10 ]"]
+            failureThreshold: 30
+            periodSeconds: 60
+          livenessProbe:
+            exec:
+              command: ["/bin/sh", "-c", "kvs3 probe live; [ $? -ne 10 ]"]
+            periodSeconds: 60
+            failureThreshold: 3
+          readinessProbe:
+            exec:
+              command: ["kvs3", "probe", "ready"]
+            periodSeconds: 10
+          lifecycle:
+            preStop:
+              exec:
+                command: ["kvs3", "drain"]
+          resources:
+            limits:
+              memory: "200Gi"
+          volumeMounts:
+            - name: shm
+              mountPath: /dev/shm
+            - name: run-kvs3-serve
+              mountPath: /run/kvs3-serve
+            - name: models
+              mountPath: /models
+              readOnly: true
+            - name: etc
+              mountPath: /etc/kvs3
+              readOnly: true
+      volumes:
+        - name: shm
+          emptyDir:
+            medium: Memory
+            sizeLimit: "160Gi"
+        - name: run-kvs3-serve
+          emptyDir: {}
+        - name: models
+          hostPath:
+            path: /srv/models
+            type: Directory
+        - name: etc
+          projected:
+            sources:
+              - secret:
+                  name: kvs3-vllm-config
+                  defaultMode: 0440

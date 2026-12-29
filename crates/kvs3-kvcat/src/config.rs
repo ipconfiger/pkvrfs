@@ -115,7 +115,30 @@ fn d_persist_full_interval_s() -> u64 {
     300
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct BucketCfg {
+    pub name: String,
+    #[serde(deserialize_with = "deserialize_temp_bucket")]
+    pub temp_bucket: Option<String>,
+    pub row_bytes: u64,
+    pub weight: f64,
+    pub min_share: f64,
+}
+
+impl Default for BucketCfg {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            temp_bucket: None,
+            row_bytes: 0,
+            weight: 1.0,
+            min_share: 0.05,
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub listen: String,
@@ -142,8 +165,16 @@ pub struct Config {
     pub link_bytes_per_s: u64,
     pub auth_token: Option<String>,
     pub auth_token_file: Option<String>,
+    #[serde(skip)]
+    pub auth_token_prev: Option<String>,
     pub admin_token: Option<String>,
     pub admin_token_file: Option<String>,
+    #[serde(skip)]
+    pub admin_token_prev: Option<String>,
+    #[serde(skip)]
+    pub fleet_key_prev: Option<String>,
+    #[serde(skip)]
+    pub fleet_key: Option<String>,
     #[serde(default)]
     pub insecure: bool,
     pub region: String,
@@ -221,6 +252,30 @@ pub struct Config {
     pub feature_warnings: Vec<String>,
 }
 
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("listen", &self.listen)
+            .field("s3_endpoint", &self.s3_endpoint)
+            .field("s3_bucket", &self.s3_bucket)
+            .field("kvcat_meta_bucket", &self.kvcat_meta_bucket)
+            .field(
+                "auth_token",
+                &self.auth_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "admin_token",
+                &self.admin_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "secret_key",
+                &self.secret_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("access_key", &self.access_key)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -241,8 +296,12 @@ impl Default for Config {
             link_bytes_per_s: d_link(),
             auth_token: None,
             auth_token_file: None,
+            auth_token_prev: None,
             admin_token: None,
             admin_token_file: None,
+            admin_token_prev: None,
+            fleet_key_prev: None,
+            fleet_key: None,
             insecure: false,
             region: d_region(),
             access_key: None,
@@ -305,6 +364,38 @@ impl Config {
             .count()
     }
 
+    /// Effective bucket list (AV-08). Empty `features.buckets` yields the
+    /// single-bucket legacy layout from `s3_bucket` / `temp_bucket`.
+    pub fn buckets(&self) -> Vec<BucketCfg> {
+        if !self.parsed_features.buckets.is_empty() {
+            self.parsed_features.buckets.clone()
+        } else {
+            vec![BucketCfg {
+                name: self.s3_bucket.clone(),
+                temp_bucket: self.temp_bucket.clone(),
+                row_bytes: 0,
+                weight: 1.0,
+                min_share: 1.0,
+            }]
+        }
+    }
+
+    pub fn usage_volumes(&self) -> Vec<String> {
+        if !self.parsed_features.usage_volumes.is_empty() {
+            self.parsed_features.usage_volumes.clone()
+        } else {
+            self.volumes.clone()
+        }
+    }
+
+    pub fn effective_usage_source(&self) -> String {
+        if !self.parsed_features.usage_source.is_empty() {
+            self.parsed_features.usage_source.clone()
+        } else {
+            self.usage_source.clone()
+        }
+    }
+
     pub fn total_capacity_bytes(&self) -> u64 {
         self.total_bytes.unwrap_or(20 * 7_680_000_000_000u64)
     }
@@ -337,10 +428,19 @@ impl Config {
     /// Load token files into memory (called by main before serving).
     pub fn load_token_files(&mut self) -> Result<(), String> {
         if let Some(path) = self.auth_token_file.clone() {
-            self.auth_token = Some(read_token_file(&path)?);
+            let (cur, prev) = read_token_file(&path)?;
+            self.auth_token = Some(cur);
+            self.auth_token_prev = prev;
         }
         if let Some(path) = self.admin_token_file.clone() {
-            self.admin_token = Some(read_token_file(&path)?);
+            let (cur, prev) = read_token_file(&path)?;
+            self.admin_token = Some(cur);
+            self.admin_token_prev = prev;
+        }
+        if !self.parsed_features.fleet_key_file.is_empty() {
+            let (cur, prev) = read_token_file(&self.parsed_features.fleet_key_file)?;
+            self.fleet_key = Some(cur);
+            self.fleet_key_prev = prev;
         }
         Ok(())
     }
@@ -374,6 +474,22 @@ impl Config {
                     return Err("admin token must differ from data token".into());
                 }
             }
+        }
+        let tls_cert = !self.parsed_features.tls_cert.is_empty();
+        let tls_key = !self.parsed_features.tls_key.is_empty();
+        if tls_cert != tls_key {
+            return Err("features.tls_cert and tls_key must be set together".into());
+        }
+        if tls_cert {
+            if !std::path::Path::new(&self.parsed_features.tls_cert).exists() {
+                return Err("features.tls_cert file does not exist".into());
+            }
+            if !std::path::Path::new(&self.parsed_features.tls_key).exists() {
+                return Err("features.tls_key file does not exist".into());
+            }
+        }
+        if self.parsed_features.control_tls == "on" && !tls_cert {
+            return Err("features.control_tls=on requires tls_cert and tls_key".into());
         }
         if self.s3_endpoint.is_empty() {
             return Err("s3_endpoint is required".into());
@@ -419,6 +535,30 @@ impl Config {
         if self.s3_timeout_ms == 0 {
             return Err("s3_timeout_ms must be > 0".into());
         }
+        let bcs = self.buckets();
+        if bcs.len() > 16 {
+            return Err("at most 16 buckets".into());
+        }
+        let mut names = std::collections::HashSet::new();
+        let mut min_sum = 0.0;
+        for b in &bcs {
+            if b.name.is_empty() {
+                return Err("bucket name must not be empty".into());
+            }
+            if !names.insert(b.name.clone()) {
+                return Err(format!("duplicate bucket {}", b.name));
+            }
+            if !b.weight.is_finite() || b.weight <= 0.0 {
+                return Err("bucket weight must be > 0".into());
+            }
+            if !(0.0..=1.0).contains(&b.min_share) {
+                return Err("bucket min_share must be in [0,1]".into());
+            }
+            min_sum += b.min_share;
+        }
+        if min_sum > 1.0 + 1e-9 {
+            return Err("sum of bucket min_share must be <= 1".into());
+        }
         if self.delta_log_capacity == 0 {
             return Err("delta_log_capacity must be > 0".into());
         }
@@ -456,7 +596,7 @@ impl Config {
     }
 }
 
-fn read_token_file(path: &str) -> Result<String, String> {
+fn read_token_file(path: &str) -> Result<(String, Option<String>), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -469,11 +609,20 @@ fn read_token_file(path: &str) -> Result<String, String> {
         }
     }
     let text = std::fs::read_to_string(path).map_err(|e| format!("token file {path}: {e}"))?;
-    let tok = text.trim().to_string();
-    if tok.is_empty() {
+    let lines: Vec<String> = text
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.is_empty() {
         return Err(format!("token file {path}: empty token"));
     }
-    Ok(tok)
+    if lines.len() > 2 {
+        return Err(format!("token file {path}: at most two token lines"));
+    }
+    let cur = lines[0].clone();
+    let prev = lines.get(1).cloned();
+    Ok((cur, prev))
 }
 
 #[cfg(test)]

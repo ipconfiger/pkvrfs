@@ -1,0 +1,32 @@
+# EN-21 NIXL stub delivery simulation rules (mocks3 side; stub crate unowned).
+schema = 1
+
+[[rule]]
+name = "deliver"
+behavior = "write target region, return 200 with x-amz-rdma-reply: 200 and bytes-transferred, empty body"
+engine_expect = "success with zero-copy"
+
+[[rule]]
+name = "ignore"
+behavior = "omit RDMA reply headers, stream normal HTTP body"
+engine_expect = "success, rdma_fallback incremented"
+
+[[rule]]
+name = "refuse"
+behavior = "return 403 or 404"
+engine_expect = "settled, slot immediately reusable"
+
+[[rule]]
+name = "late_write"
+behavior = "no reply; write at T+1s"
+engine_expect = "row uncertain and isolated until timeout"
+
+[[rule]]
+name = "partial_500"
+behavior = "write half then return 500"
+engine_expect = "quarantine per ADR-16 rule 3"
+
+[[rule]]
+name = "short"
+behavior = "bytes-transferred fewer than expected"
+engine_expect = "verification failure, not success"

@@ -175,18 +175,40 @@ def wait_http(url: str, timeout: float = 10.0, headers: dict | None = None):
 
 class MockS3:
     def __init__(self, data_dir: str | None = None, no_sigv4: bool = False,
-                 access_key: str = TEST_AK, secret_key: str = TEST_SK):
+                 access_key: str = TEST_AK, secret_key: str = TEST_SK,
+                 accounts: str | None = None, strict_buckets: bool = False,
+                 read_permits: int = 0, buckets: list[str] | None = None):
         self.port = free_port()
         self.url = f"http://127.0.0.1:{self.port}"
         self.data_dir = data_dir
-        cmd = [str(MOCKS3), "--listen", f"127.0.0.1:{self.port}",
-               "--access-key", access_key, "--secret-key", secret_key]
+        if accounts:
+            cmd = [str(MOCKS3), "--listen", f"127.0.0.1:{self.port}",
+                   "--accounts", str(accounts)]
+        else:
+            cmd = [str(MOCKS3), "--listen", f"127.0.0.1:{self.port}",
+                   "--access-key", access_key, "--secret-key", secret_key]
         if data_dir:
             cmd += ["--data-dir", data_dir]
         if no_sigv4:
             cmd += ["--no-sigv4"]
+        if strict_buckets:
+            cmd += ["--strict-buckets"]
+        if read_permits:
+            cmd += ["--read-permits", str(read_permits)]
+        self.cmd = cmd
         self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         wait_http(self.url + "/_mock/healthz")
+        for b in buckets or []:
+            self.create_bucket(b)
+
+    def create_bucket(self, bucket: str):
+        return http_post_json(self.url + "/_mock/buckets", {"bucket": bucket})
+
+    def buckets(self):
+        return http_get_json(self.url + "/_mock/buckets")["buckets"]
+
+    def reset(self):
+        http_post_json(self.url + "/_mock/reset", {})
 
     def set_faults(self, rules):
         http_post_json(self.url + "/_mock/faults", {"rules": rules})

@@ -1,0 +1,13 @@
+# Central exception registry (EN-15).  Shared by cargo-deny, pip-audit and image
+# vulnerability scanning.  Every entry requires id, scope, package, reason,
+# owner and expires (ISO date, at most 90 days ahead).  Expired, over-long, or
+# no-longer-matching entries fail ci/gen_exceptions.py --check.
+schema = 1
+# Scope values: cargo, pip, image, image-base
+# [[exception]]
+# id = "RUSTSEC-0000-0000"
+# scope = "cargo"
+# package = "example"
+# reason = "affected function is not called"
+# owner = "platform"
+# expires = "2027-01-31"

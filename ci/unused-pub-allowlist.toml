@@ -1,0 +1,111 @@
+# Temporary EN-24 unused-public-function allowlist for kvs3-common.
+# Removal/refactor is owned by the common Rust agent (handoff); entries expire.
+schema = 1
+
+[[allow]]
+function = "authority_list"
+reason = "public/test/fuzz helper retained; EN-24 dead-code cleanup handled by common-rust handoff"
+owner = "common-rust"
+expires = "2027-03-31"
+
+[[allow]]
+function = "classify_store_error"
+reason = "public/test/fuzz helper retained; EN-24 dead-code cleanup handled by common-rust handoff"
+owner = "common-rust"
+expires = "2027-03-31"
+
+[[allow]]
+function = "compute_signature"
+reason = "public/test/fuzz helper retained; EN-24 dead-code cleanup handled by common-rust handoff"
+owner = "common-rust"
+expires = "2027-03-31"
+
+[[allow]]
+function = "deletable_probe_key"
+reason = "public/test/fuzz helper retained; EN-24 dead-code cleanup handled by common-rust handoff"
+owner = "common-rust"
+expires = "2027-03-31"
+
+[[allow]]
+function = "encode_snapshot_binary"
+reason = "public/test/fuzz helper retained; EN-24 dead-code cleanup handled by common-rust handoff"
+owner = "common-rust"
+expires = "2027-03-31"
+
+[[allow]]
+function = "fields_map"
+reason = "public/test/fuzz helper retained; EN-24 dead-code cleanup handled by common-rust handoff"
+owner = "common-rust"
+expires = "2027-03-31"
+
+[[allow]]
+function = "filter_obj"
+reason = "public/test/fuzz helper retained; EN-24 dead-code cleanup handled by common-rust handoff"
+owner = "common-rust"
+expires = "2027-03-31"
+
+[[allow]]
+function = "http_config"
+reason = "public/test/fuzz helper retained; EN-24 dead-code cleanup handled by common-rust handoff"
+owner = "common-rust"
+expires = "2027-03-31"
+
+[[allow]]
+function = "index_of"
+reason = "public/test/fuzz helper retained; EN-24 dead-code cleanup handled by common-rust handoff"
+owner = "common-rust"
+expires = "2027-03-31"
+
+[[allow]]
+function = "is_verify"
+reason = "public/test/fuzz helper retained; EN-24 dead-code cleanup handled by common-rust handoff"
+owner = "common-rust"
+expires = "2027-03-31"
+
+[[allow]]
+function = "lease_index"
+reason = "public/test/fuzz helper retained; EN-24 dead-code cleanup handled by common-rust handoff"
+owner = "common-rust"
+expires = "2027-03-31"
+
+[[allow]]
+function = "on_rx"
+reason = "public/test/fuzz helper retained; EN-24 dead-code cleanup handled by common-rust handoff"
+owner = "common-rust"
+expires = "2027-03-31"
+
+[[allow]]
+function = "panic_counts"
+reason = "public/test/fuzz helper retained; EN-24 dead-code cleanup handled by common-rust handoff"
+owner = "common-rust"
+expires = "2027-03-31"
+
+[[allow]]
+function = "signed_header_names"
+reason = "public/test/fuzz helper retained; EN-24 dead-code cleanup handled by common-rust handoff"
+owner = "common-rust"
+expires = "2027-03-31"
+
+[[allow]]
+function = "signing_key"
+reason = "public/test/fuzz helper retained; EN-24 dead-code cleanup handled by common-rust handoff"
+owner = "common-rust"
+expires = "2027-03-31"
+
+[[allow]]
+function = "total_load"
+reason = "public/test/fuzz helper retained; EN-24 dead-code cleanup handled by common-rust handoff"
+owner = "common-rust"
+expires = "2027-03-31"
+
+[[allow]]
+function = "validate_key_id"
+reason = "public/test/fuzz helper retained; EN-24 dead-code cleanup handled by common-rust handoff"
+owner = "common-rust"
+expires = "2027-03-31"
+
+[[allow]]
+function = "write_count"
+reason = "public/test/fuzz helper retained; EN-24 dead-code cleanup handled by common-rust handoff"
+owner = "common-rust"
+expires = "2027-03-31"

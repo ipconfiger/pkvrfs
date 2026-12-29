@@ -68,7 +68,7 @@ def test_coalesce_window_parts_results_metrics_and_events(monkeypatch, creds_fil
     assert call.pos == [4, 4, 4]
     assert call.parents == [b"", b"", b""]
     assert call.cls == "shared"
-    assert tier._metrics.gauges[("inflight", (("op", "put"),))] == 1
+    assert tier._count_inflight(False) == 1
 
     # Split completion across three original jobs: ok / skipped / corrupt failure.
     eng.puts_typed.clear()
@@ -87,7 +87,7 @@ def test_coalesce_window_parts_results_metrics_and_events(monkeypatch, creds_fil
     assert tier._metrics.histograms[("request_seconds", (("op", "put"),))] == [0.3, 0.3, 0.3]
     assert tier._metrics.histograms[("queue_seconds", (("op", "put"),))] == [0.0, 0.0, 0.0]
     assert tier._metrics.histograms[("service_seconds", (("op", "put"),))] == [0.3, 0.3, 0.3]
-    assert tier._metrics.gauges[("inflight", (("op", "put"),))] == 0
+    assert tier._count_inflight(False) == 0
     events = tier.take_events()
     assert len(events) == 1
     assert events[0].keys == [keys[0]]
@@ -258,7 +258,7 @@ def test_coalesce_submit_exception_produces_failures(monkeypatch, creds_file):
     assert all(r.success is False and r.transfer_bytes == 0 for r in done)
     assert tier._metrics.counters[("store_jobs_total", (("result", "failed"),))] == 2
     assert tier._metrics.counters[("bytes_total", (("op", "put"),))] == 0
-    assert tier._metrics.gauges[("inflight", (("op", "put"),))] == 0
+    assert tier._count_inflight(False) == 0
     assert tier.has_pending_work() is False
 
 

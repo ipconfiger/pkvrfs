@@ -1,0 +1,71 @@
+# EN-33 CH-18 mixed-fleet configuration (not run in this change).
+schema = 1
+status = "not-run"
+duration_s = 1800
+restart_every_s = 300
+min_new_segments = 1000
+
+[[instance]]
+id = 1
+release = "R5.5"
+seg2_read = true
+seg2_write = false
+transport = "http"
+mac_v2 = "off"
+
+[[instance]]
+id = 2
+release = "R5.5"
+seg2_read = true
+seg2_write = false
+transport = "http"
+mac_v2 = "off"
+
+[[instance]]
+id = 3
+release = "R5.5"
+seg2_read = true
+seg2_write = true
+transport = "http"
+mac_v2 = "write"
+
+[[instance]]
+id = 4
+release = "R5.5"
+seg2_read = true
+seg2_write = true
+transport = "http"
+mac_v2 = "write"
+
+[[instance]]
+id = 5
+release = "R5.5"
+seg2_read = true
+seg2_write = true
+transport = "rdma"
+mac_v2 = "write"
+
+[[instance]]
+id = 6
+release = "R5.5"
+seg2_read = true
+seg2_write = true
+transport = "rdma"
+mac_v2 = "write"
+
+[[instance]]
+id = 7
+release = "R5.5"
+seg2_read = true
+seg2_write = false
+transport = "http"
+mac_v2 = "require"
+
+[[instance]]
+id = 8
+release = "R5.4"
+seg2_read = false
+seg2_write = false
+transport = "http"
+mac_v2 = "unsupported"
+start_after_first_segment = true

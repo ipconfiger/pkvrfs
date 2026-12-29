@@ -1,0 +1,74 @@
+name: nightly-image
+
+# GN-09: clean-checkout image pipeline gate (EN-17).  Builds production and
+# test images from the repo-root allowlisted context, asserts production
+# content, and records image digest/layer sizes.
+on:
+  schedule:
+    - cron: "41 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-image
+  cancel-in-progress: false
+
+jobs:
+  gn09-image:
+    runs-on: [self-hosted, kvs3-cpu]
+    timeout-minutes: 90
+    env:
+      KVS3_BUILD_ID: "${{ github.sha }}"
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.14"
+      - name: Build production and -test images from clean checkout
+        env:
+          TAG: kvs3:gn09-prod
+          TEST_TAG: kvs3:gn09-prod-test
+        run: |
+          set -euo pipefail
+          deploy/docker/build-image.sh --no-save --test-image
+      - name: Generate base package/setuid manifests and assert image contents
+        env:
+          BASE_IMAGE: vllm/vllm-openai:v0.35.0@sha256:626d4b152473e627bf5e90e91e4e37a654e9e3701c27926e89acec55a6cc3c56
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          docker run --rm --entrypoint dpkg-query "$BASE_IMAGE" -W -f='\${binary:Package}=\${Version}\n' | sort > out/base-packages.txt
+          docker run --rm --entrypoint sh "$BASE_IMAGE" -c 'find / -xdev -type f \( -perm -4000 -o -perm -2000 \) 2>/dev/null | sort' > out/base-setuid.txt
+          docker run --rm --network none -v "$PWD/out:/out:ro" --entrypoint /opt/kvs3/assert_image.sh \
+            kvs3:gn09-prod --base-packages /out/base-packages.txt --base-setuid /out/base-setuid.txt --expect-user 2000
+          if docker run --rm --network none -v "$PWD/out:/out:ro" --entrypoint /opt/kvs3/assert_image.sh \
+            kvs3:gn09-prod-test --base-packages /out/base-packages.txt --base-setuid /out/base-setuid.txt --expect-user 2000 >/dev/null 2>&1; then
+            echo "production assertion unexpectedly passed on test image" >&2
+            exit 1
+          fi
+          docker run --rm --entrypoint /opt/kvs3/bin/mocks3 kvs3:gn09-prod-test --build-id | grep -qx "${KVS3_BUILD_ID}"
+      - name: Record image digest, layers and artifact SBOM
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          docker image inspect kvs3:gn09-prod kvs3:gn09-prod-test > out/images.json
+          cargo metadata --locked --format-version 1 > out/cargo-metadata.json
+          python3 ci/check_sbom.py generate out/cargo-metadata.json --package kvs3-kvcat --build-id "${KVS3_BUILD_ID}" --out out/kvcat.sbom.json
+          python3 ci/check_sbom.py check out/kvcat.sbom.json out/cargo-metadata.json --package kvs3-kvcat --build-id "${KVS3_BUILD_ID}"
+          # Full image-layer vulnerability scan/SBOM requires the scanner pinned
+          # on the runner; record that it was not run instead of inventing data.
+          if command -v syft >/dev/null 2>&1; then
+            syft kvs3:gn09-prod -o cyclonedx-json=out/image.sbom.json
+          else
+            echo "syft not installed on runner; image SBOM/scan not run" > out/image-scan-not-run.txt
+          fi
+      - if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: gn09-image
+          path: out
+          if-no-files-found: ignore

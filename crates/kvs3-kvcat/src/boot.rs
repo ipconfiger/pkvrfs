@@ -144,6 +144,18 @@ pub struct ReadyBody {
     pub ready: bool,
     pub reasons: Vec<String>,
     pub degraded: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub holder: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub addr: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub writer_epoch: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub writes: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub buckets: Option<Vec<String>>,
 }
 
 use std::sync::Arc;
@@ -331,6 +343,9 @@ pub async fn run_boot(state: Arc<KvcatState>) {
             .put_ns(ns, NsLoad::loading(now), Some(&state.ns_stat(ns)));
     }
     println!("kvcat listed {} persisted namespace(s)", namespaces.len());
+    if let Err(e) = state.load_rules().await {
+        eprintln!("kvs3-kvcat warning: RULES load failed: {e}");
+    }
     let sem = Arc::new(tokio::sync::Semaphore::new(4));
     for ns in namespaces {
         let st = state.clone();
@@ -454,6 +469,21 @@ impl Boot {
         if st.cfg.unknown_feature_warnings() > 0 {
             degraded.push("config_unknown".to_string());
         }
+        let lease_role = st.lease_state.role();
+        match lease_role {
+            crate::lease::Role::Loading => reasons.push("loading".to_string()),
+            crate::lease::Role::Standby => reasons.push("standby".to_string()),
+            crate::lease::Role::Suspended => reasons.push("lease_expired".to_string()),
+            crate::lease::Role::Draining => reasons.push("draining".to_string()),
+            crate::lease::Role::Active => {}
+        }
+        let gate = st.write_gate_bits();
+        if gate & crate::state::WRITE_GATE_METER_USAGE != 0 {
+            degraded.push("meter_usage".to_string());
+        }
+        if gate & crate::state::WRITE_GATE_METER_WRITE != 0 {
+            degraded.push("meter_write".to_string());
+        }
         // Persist stall: oldest unpersisted change age exceeds threshold.
         let persist_s = st.cfg.persist_interval_secs();
         let base_threshold = (persist_s.saturating_mul(1500)).max(45_000);
@@ -481,10 +511,22 @@ impl Boot {
         reasons.dedup();
         degraded.sort();
         degraded.dedup();
+        let holder = st.lease_state.holder();
+        let addr = st.lease_state.addr();
         ReadyBody {
             ready: reasons.is_empty(),
             reasons,
             degraded,
+            role: Some(st.lease_state.role_name().to_string()),
+            holder: if holder.is_empty() {
+                None
+            } else {
+                Some(holder)
+            },
+            addr: if addr.is_empty() { None } else { Some(addr) },
+            writer_epoch: Some(st.lease_state.epoch()),
+            writes: Some(st.write_gate_bits() == 0),
+            buckets: None,
         }
     }
 }

@@ -1,0 +1,19 @@
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+rule_files:
+  - rules.yml
+  - alerts.yml
+  - rollout-gates.yml
+
+scrape_configs:
+  - job_name: kvcat
+    static_configs:
+      - targets: ["kvcat-host:7070"]
+  - job_name: vllm-kvs3
+    static_configs:
+      - targets: ["vllm-host:8000"]
+  - job_name: node
+    static_configs:
+      - targets: ["kvcat-host:9100"]

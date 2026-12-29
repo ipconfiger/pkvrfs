@@ -42,8 +42,8 @@ pytest tests/contract tests/engine tests/e2e
 ~~~
 
 vLLM is mocked by tests/mock_vllm (v0.35.0 shape) for unit/contract/CI tests; both
-real vLLM 0.35.0 e2e (Qwen1.5B on RTX 4090) and real RustFS deployment (tested 1.0.7,
-baseline 1.1.0) paths are documented in docs/install-deploy.md.
+real vLLM 0.35.0 e2e (Qwen1.5B on RTX 4090) and RustFS deployment paths are documented
+in docs/install-deploy.md; measured evidence is tracked in proof/claims.toml.
 
 **Transport scope / deployment switch:** all kvcat control traffic always uses HTTP/1.1 over
 TCP. Data path defaults to HTTP/1.1 and can be switched per deployment with `rdma.mode`
@@ -82,7 +82,8 @@ deploy/docker/build-image.sh --prebuilt --offline \
 ~~~
 
 The image runs as an idle toolbox (kvs3 hold), and all model operations are direct
-docker exec commands: kvs3 configure plan, kvs3 configure generate --out /etc/kvs3/vllm-config.json,
+docker exec commands. A read-only deployment self-check is available with
+`docker run --rm <image> doctor` (or `kvs3 doctor` for the standalone script): kvs3 configure plan, kvs3 configure generate --out /etc/kvs3/vllm-config.json,
 kvs3 serve <vllm serve args>, kvs3 configure check --runtime-log /var/log/kvs3/vllm.log
 (or convenience kvs3 check). See deploy/docker/README.md for two-host runbook.
 

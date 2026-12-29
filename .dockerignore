@@ -1,19 +1,29 @@
-# never send credentials, local artifacts, caches, or build outputs to a Docker context
-.git
-.build
-.coverage
-.pytest_cache
-__pycache__
-*.pyc
-*.whl
-python/kvs3/_native*.so
-target
-dist
-dev-docs
-tests/env
-tests/unit
-tests/contract
-tests/engine
-tests/e2e
-tests/mock_vllm
-benches
+# EN-17 allowlist: the repository root is the Docker build context.
+# Everything is excluded first, then only required inputs are re-included.
+# Later rules win, so credential-like files are denied even inside included dirs.
+*
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!pyproject.toml
+!LICENSE
+!NOTICE
+!crates/**
+!python/**
+!third_party/**
+!deploy/vllm/*.json
+!deploy/kvcat/kvcat.toml
+!deploy/docker/rootfs/**
+!deploy/docker/scripts/**
+!deploy/docker/fixtures/**
+!ci/versions.env
+!ci/tool-versions.toml
+!ci/normalize_wheel.py
+!scripts/kvs3_doctor.py
+**/__pycache__
+**/*.pyc
+**/*.so
+**/creds*.json
+**/*.token
+**/*.pem
+**/*.key

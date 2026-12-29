@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -156,6 +156,21 @@ impl<'a> Drop for InflightGuard<'a> {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct Upload {
+    pub bucket: String,
+    pub key: String,
+    pub meta: BTreeMap<String, String>,
+    pub parts: BTreeMap<u32, Vec<u8>>,
+}
+
+/// Failure modes for conditional writes (RustFS 1.1.0 semantics).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CondFail {
+    NoSuchKey,
+    Precondition,
+}
+
 pub struct MockStore {
     pub memory: Arc<MemoryStore>,
     pub data_dir: Option<PathBuf>,
@@ -163,10 +178,35 @@ pub struct MockStore {
     pub write_bytes: Mutex<Vec<u64>>,
     pub stats: Stats,
     pub faults: Arc<FaultEngine>,
+    /// Serialises all writes so conditional writes are atomic within mocks3.
+    cond_lock: Mutex<()>,
+    buckets: Mutex<BTreeSet<String>>,
+    pub strict_buckets: bool,
+    pub uploads: Mutex<HashMap<String, Upload>>,
+    upload_seq: Mutex<u64>,
+}
+
+pub fn etag_matches(want: &str, etag: &str) -> bool {
+    let want = want.trim().trim_matches('&').trim();
+    if want == "*" {
+        return true;
+    }
+    want.split(',').any(|part| {
+        let part = part.trim().trim_matches('"').trim_matches('\"');
+        part == etag || part == format!("\"{etag}\"")
+    })
 }
 
 impl MockStore {
     pub fn new(data_dir: Option<PathBuf>, faults: Arc<FaultEngine>) -> Self {
+        Self::with_strict(data_dir, faults, false)
+    }
+
+    pub fn with_strict(
+        data_dir: Option<PathBuf>,
+        faults: Arc<FaultEngine>,
+        strict_buckets: bool,
+    ) -> Self {
         let store = Self {
             memory: Arc::new(MemoryStore::new()),
             data_dir,
@@ -174,13 +214,44 @@ impl MockStore {
             write_bytes: Mutex::new(vec![0; 20]),
             stats: Stats::default(),
             faults,
+            cond_lock: Mutex::new(()),
+            buckets: Mutex::new(BTreeSet::new()),
+            strict_buckets,
+            uploads: Mutex::new(HashMap::new()),
+            upload_seq: Mutex::new(0),
         };
         if let Some(dir) = &store.data_dir {
             if let Some(snap) = persist::load_snapshot(dir) {
                 store.memory.import_snapshot(&snap);
+                let mut buckets = store.buckets.lock().unwrap();
+                for (b, _, _) in &snap.objects {
+                    buckets.insert(b.clone());
+                }
             }
         }
         store
+    }
+
+    pub fn create_bucket(&self, bucket: &str) {
+        self.buckets.lock().unwrap().insert(bucket.to_string());
+    }
+
+    pub fn bucket_exists(&self, bucket: &str) -> bool {
+        !self.strict_buckets || self.buckets.lock().unwrap().contains(bucket)
+    }
+
+    pub fn buckets(&self) -> Vec<String> {
+        self.buckets.lock().unwrap().iter().cloned().collect()
+    }
+
+    pub fn new_upload_id(&self) -> String {
+        let mut seq = self.upload_seq.lock().unwrap();
+        *seq += 1;
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        format!("{:016x}{:08x}", t, *seq)
     }
 
     pub fn save(&self) {
@@ -196,9 +267,76 @@ impl MockStore {
         body: Vec<u8>,
         meta: BTreeMap<String, String>,
     ) -> StoredObject {
+        let _guard = self.cond_lock.lock().unwrap();
+        if !self.strict_buckets {
+            self.buckets.lock().unwrap().insert(bucket.to_string());
+        }
         let obj = self.memory.put_sync(bucket, key, body, meta);
         self.save();
         obj
+    }
+
+    /// Atomic conditional write. `if_none_match` must already be validated
+    /// as `*` by the HTTP layer (RustFS returns 501 for other values).
+    pub fn put_cond(
+        &self,
+        bucket: &str,
+        key: &str,
+        body: Vec<u8>,
+        meta: BTreeMap<String, String>,
+        if_match: Option<&str>,
+        if_none_match_star: bool,
+    ) -> Result<StoredObject, CondFail> {
+        let _guard = self.cond_lock.lock().unwrap();
+        let existing = self.memory.get_sync(bucket, key);
+        if let Some(want) = if_match {
+            match &existing {
+                None => return Err(CondFail::NoSuchKey),
+                Some(o) => {
+                    if !etag_matches(want, &o.etag) {
+                        return Err(CondFail::Precondition);
+                    }
+                }
+            }
+        }
+        if if_none_match_star && existing.is_some() {
+            return Err(CondFail::Precondition);
+        }
+        if !self.strict_buckets {
+            self.buckets.lock().unwrap().insert(bucket.to_string());
+        }
+        let obj = self.memory.put_sync(bucket, key, body, meta);
+        self.save();
+        Ok(obj)
+    }
+
+    /// Delete one key, optionally requiring an ETag match. Returns `Err` on
+    /// ETag mismatch; missing keys succeed (idempotent delete).
+    pub fn delete_one(
+        &self,
+        bucket: &str,
+        key: &str,
+        if_match: Option<&str>,
+    ) -> Result<bool, CondFail> {
+        let _guard = self.cond_lock.lock().unwrap();
+        let existing = self.memory.get_sync(bucket, key);
+        if let Some(want) = if_match {
+            if let Some(o) = &existing {
+                if !etag_matches(want, &o.etag) {
+                    return Err(CondFail::Precondition);
+                }
+            }
+        }
+        let existed = existing.is_some();
+        if existed {
+            self.memory.delete_sync(bucket, &[key.to_string()]);
+        }
+        Ok(existed)
+    }
+
+    pub fn remove_bucket(&self, bucket: &str) {
+        self.buckets.lock().unwrap().remove(bucket);
+        self.save();
     }
 
     pub fn get(&self, bucket: &str, key: &str) -> Option<StoredObject> {
@@ -223,12 +361,19 @@ impl MockStore {
 
     pub fn import_snapshot(&self, snap: &MemorySnapshot) {
         self.memory.import_snapshot(snap);
+        let mut buckets = self.buckets.lock().unwrap();
+        buckets.clear();
+        for (b, _, _) in &snap.objects {
+            buckets.insert(b.clone());
+        }
         self.save();
     }
 
     pub fn reset(&self) {
         self.memory.clear();
         self.faults.clear();
+        self.buckets.lock().unwrap().clear();
+        self.uploads.lock().unwrap().clear();
         *self.usage_ratio.lock().unwrap() = 0.0;
         *self.write_bytes.lock().unwrap() = vec![0; 20];
         self.stats.reset();

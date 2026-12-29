@@ -537,6 +537,61 @@ impl Presence {
         self.tentative.len()
     }
 
+    fn readable_key(&self, key: &PresKey, now_ms: u64) -> bool {
+        self.maybe_present_key(key, now_ms) && !self.in_cooldown_key(key, now_ms)
+    }
+
+    /// Contiguous readable run from the first key: (rows, is_next_tentative).
+    /// DP-08: avoids formatting kid strings and takes the read lock once.
+    pub fn run_from_raw(&self, keys: &[&[u8]], now_ms: u64) -> (usize, bool) {
+        for (i, k) in keys.iter().enumerate() {
+            let Some(pk) = PresKey::from_raw(k) else {
+                return (i, false);
+            };
+            if !self.readable_key(&pk, now_ms) {
+                return (i, self.is_tentative_key(&pk, now_ms));
+            }
+        }
+        (keys.len(), false)
+    }
+
+    /// Contiguous run of present-or-tentative keys starting at `start`, and
+    /// the maximum remaining ETA in ms (None when unknown). DP-10.
+    pub fn tentative_run_from_raw(
+        &self,
+        keys: &[&[u8]],
+        start: usize,
+        now_ms: u64,
+    ) -> (usize, Option<i64>) {
+        let mut rows = 0usize;
+        let mut max_eta: Option<i64> = Some(0);
+        for k in keys.iter().skip(start) {
+            let Some(pk) = PresKey::from_raw(k) else {
+                break;
+            };
+            if self.readable_key(&pk, now_ms) {
+                rows += 1;
+                continue;
+            }
+            if self.is_tentative_key(&pk, now_ms) {
+                rows += 1;
+                match self.tentative.get(&pk) {
+                    Some(exp) => {
+                        let eta = exp.saturating_sub(now_ms) as i64;
+                        max_eta = Some(max_eta.unwrap_or(0).max(eta));
+                    }
+                    None => max_eta = None,
+                }
+                continue;
+            }
+            break;
+        }
+        if rows == 0 {
+            max_eta = None;
+        }
+        (rows, max_eta)
+    }
+
     pub fn filter_keys(&self) -> u64 {
         self.snapshot_keys
     }

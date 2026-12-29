@@ -101,3 +101,171 @@ fn read_shares_proportional_and_anti_starve() {
         Vec::<f64>::new()
     );
 }
+
+#[test]
+fn read_offers_matches_bisection_small() {
+    let d = [10.0, 0.0, 30.0, 5.0];
+    let w = [1.0, 1.0, 2.0, 0.5];
+    let cap = 20.0;
+    let offers = read_offers(&d, &w, cap);
+    // Reference: each i has infinite demand, solve water level by bisection.
+    for i in 0..d.len() {
+        let f = |theta: f64| -> f64 {
+            let mut sum = 0.0;
+            for j in 0..d.len() {
+                if j == i {
+                    sum += w[j] * theta;
+                } else {
+                    sum += d[j].min(w[j] * theta);
+                }
+            }
+            sum
+        };
+        let (mut lo, mut hi) = (0.0f64, cap / w[i]);
+        for _ in 0..200 {
+            let mid = (lo + hi) / 2.0;
+            if f(mid) > cap {
+                hi = mid
+            } else {
+                lo = mid
+            }
+        }
+        let expect = w[i] * lo;
+        assert!(
+            (offers[i] - expect).abs() < 1e-7,
+            "{i}: {} vs {expect}",
+            offers[i]
+        );
+    }
+}
+
+#[test]
+fn read_offers_full_and_idle_properties() {
+    let mut d = vec![0.0; 8];
+    d[3] = 50e9;
+    let w = vec![1.0; 8];
+    let o = read_offers(&d, &w, 11.5e9);
+    approx(o[3], 11.5e9);
+    let d2 = vec![50e9; 4];
+    let o2 = read_offers(&d2, &[1.0; 4], 11.5e9);
+    for v in &o2 {
+        approx(*v, 11.5e9 / 4.0);
+    }
+    assert!(o2.iter().sum::<f64>() <= 11.5e9 + 1.0);
+}
+
+#[test]
+fn alloc_floor_and_fair_remainder() {
+    assert_eq!(alloc(&[], 10), Vec::<u32>::new());
+    assert_eq!(alloc(&[5, 5], 0), vec![0, 0]);
+    assert_eq!(alloc(&[5, 5, 0], 10), vec![5, 5, 0]);
+    assert_eq!(alloc(&[10, 10], 3), vec![2, 1]);
+    let r = alloc(&[100, 1, 100], 10);
+    assert!(r[1] == 1);
+    assert_eq!(r.iter().sum::<u32>(), 10);
+    assert!((r[0] as i32 - r[2] as i32).abs() <= 1);
+}
+
+#[test]
+fn arbiter_permits_cap_and_ledger_bounds() {
+    let cfg = ArbCfg {
+        link: 10.0,
+        write_rate: 5.0,
+        get_total: 56,
+        put_total: 28,
+    };
+    let mut a = Arbiter::new(cfg);
+    let hb = |id: &str, seq: u64, held: Option<u32>, cap: Option<u32>, backlog: u64| HbIn {
+        id: id.into(),
+        ns: "n".into(),
+        boot: "b".into(),
+        hb_seq: seq,
+        row_bytes: 1024,
+        demand: 100.0,
+        write_demand: 0.0,
+        read_weight: 1.0,
+        write_weight: 1.0,
+        read_used: 0.0,
+        read_backlog: backlog,
+        put_backlog: 0,
+        tentative_waiters: 0,
+        get_held: held,
+        get_cap: cap,
+        put_held: held.map(|h| h.min(28)),
+        put_cap: cap.map(|c| c.min(28)),
+        timeline: 0,
+    };
+    let o1 = a.on_heartbeat(&hb("i1", 1, Some(0), Some(56), 100_000), 1000);
+    assert_eq!(o1.get_permits, Some(56));
+    let o2 = a.on_heartbeat(&hb("i2", 1, Some(0), Some(56), 100_000), 1001);
+    // sum of grants must stay <= 56
+    let g1 = a.members["i1"].last_get_give.unwrap();
+    let g2 = o2.get_permits.unwrap();
+    assert!(g1 + g2 <= 56, "{g1}+{g2}");
+    assert!(o1.read_offer > 0.0 && o2.read_offer > 0.0);
+    // Stale heartbeat does not change the ledger.
+    let before = a.members["i1"].get.committed;
+    let _ = a.on_heartbeat(&hb("i1", 1, Some(50), Some(56), 100_000), 1100);
+    assert_eq!(a.members["i1"].get.committed, before);
+    // Shrink is immediate; held bound is respected.
+    let o3 = a.on_heartbeat(&hb("i2", 2, Some(2), Some(2), 100_000), 1200);
+    assert_eq!(o3.get_permits, Some(2));
+}
+
+#[test]
+fn arbiter_rotation_over_28_readers() {
+    let cfg = ArbCfg {
+        link: 10.0,
+        write_rate: 5.0,
+        get_total: 56,
+        put_total: 28,
+    };
+    let mut a = Arbiter::new(cfg);
+    for i in 0..30u32 {
+        let hb = HbIn {
+            id: format!("i{i}"),
+            ns: "n".into(),
+            boot: "b".into(),
+            hb_seq: 1,
+            row_bytes: 1024,
+            demand: 1.0,
+            write_demand: 0.0,
+            read_weight: 1.0,
+            write_weight: 1.0,
+            read_used: 0.0,
+            read_backlog: 100_000,
+            put_backlog: 0,
+            tentative_waiters: 0,
+            get_held: Some(0),
+            get_cap: Some(56),
+            put_held: Some(0),
+            put_cap: Some(28),
+            timeline: 0,
+        };
+        a.on_heartbeat(&hb, 1000);
+    }
+    let gives: Vec<u32> = (0..30)
+        .map(|i| a.members[&format!("i{i}")].last_get_give.unwrap())
+        .collect();
+    let nz = gives.iter().filter(|&&g| g == 2).count();
+    let zero = gives.iter().filter(|&&g| g == 0).count();
+    assert_eq!(nz, 28);
+    assert_eq!(zero, 2);
+}
+
+#[test]
+fn hier_share_respects_floors_and_cap() {
+    let out = hier_share(
+        &[100.0, 100.0, 100.0],
+        &[1.0, 1.0, 1.0],
+        &[0.1, 0.05, 0.05],
+        100.0,
+    );
+    assert!(out.iter().sum::<f64>() <= 100.0 + 1e-6);
+    assert!(out[0] >= 10.0 && out[1] >= 5.0 && out[2] >= 5.0);
+    // Idle buckets do not waste capacity.
+    let out2 = hier_share(&[0.0, 100.0], &[1.0, 1.0], &[0.1, 0.1], 100.0);
+    approx(out2[0], 0.0);
+    approx(out2[1], 100.0);
+    assert_eq!(hier_share(&[], &[], &[], 10.0), Vec::<f64>::new());
+}

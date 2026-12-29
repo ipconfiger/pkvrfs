@@ -417,6 +417,7 @@ def check_config(root: Path, today: dt.date) -> list[str]:
             "KVS3_NUMPY_VERSION": "numpy",
             "KVS3_MANYLINUX_IMAGE": "manylinux_image",
             "KVS3_MANYLINUX_DIGEST": "manylinux_digest",
+            "KVS3_RUSTUP_INIT_SHA256": "rustup_init_sha256",
         }
         for key, field in mapping.items():
             if str(tv.get(field, "")) != str(env.get(key, "")):

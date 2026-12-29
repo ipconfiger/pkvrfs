@@ -190,11 +190,15 @@ impl FrontierState {
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.inner.lock().unwrap().table.len()
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .table
+            .len()
     }
 
     pub(crate) fn clear(&self, metrics: &EngineMetrics) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.table.clear();
         g.outbox.clear();
         metrics.frontier_len.store(0, Ordering::Relaxed);
@@ -204,7 +208,7 @@ impl FrontierState {
         let req = xxh3_u64(req_tag.as_bytes()) as u32;
         let now_min = (mono_now_ms() / 60_000) as u32;
         let count = {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let count = g.table.note(key, req, now_min);
             metrics
                 .frontier_len
@@ -226,7 +230,7 @@ impl FrontierState {
 
     pub(crate) fn receipt(&self, key: &[u8; 36], count: u32, metrics: &EngineMetrics) {
         let now_min = (mono_now_ms() / 60_000) as u32;
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.table.receipt(key, count, now_min);
         metrics
             .frontier_len
@@ -235,7 +239,7 @@ impl FrontierState {
 
     pub(crate) fn count(&self, key: &[u8; 36]) -> u32 {
         let now_min = (mono_now_ms() / 60_000) as u32;
-        let g = self.inner.lock().unwrap();
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.table.count(key, now_min) as u32
     }
 
@@ -245,7 +249,7 @@ impl FrontierState {
         ttl: Duration,
         metrics: &EngineMetrics,
     ) -> Vec<FrontierEntry> {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut batch = Vec::new();
         while batch.len() < max {
             let Some(e) = g.outbox.pop_front() else {
@@ -261,7 +265,7 @@ impl FrontierState {
     }
 
     pub(crate) fn requeue(&self, batch: Vec<FrontierEntry>, metrics: &EngineMetrics) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         for e in batch.into_iter().rev() {
             if e.at.elapsed() > FRONTIER_REPORT_EXPIRY || g.outbox.len() >= FRONTIER_OUTBOX_CAP {
                 metrics.frontier_dropped.fetch_add(1, Ordering::Relaxed);
@@ -272,7 +276,12 @@ impl FrontierState {
     }
 
     pub(crate) fn has_more(&self) -> bool {
-        !self.inner.lock().unwrap().outbox.is_empty()
+        !self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .outbox
+            .is_empty()
     }
 
     pub(crate) fn apply(&self, counts: Vec<FrontierCount>, metrics: &EngineMetrics) {

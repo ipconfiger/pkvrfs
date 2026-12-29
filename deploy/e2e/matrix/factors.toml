@@ -1,0 +1,23 @@
+# EN-21 cross-component e2e matrix factors.
+schema = 1
+row_bytes = [1835008, 16777216, 20971520]
+class = ["auto", "session", "shared"]
+durability = ["template", "temp", "durable"]
+mac = ["off", "v1"]
+groups = [1, 2]
+backend = ["mocks3", "rustfs"]
+transport = ["http", "rdma-stub"]
+version = ["N/N", "N/N-1", "N-1/N"]
+restart = ["term", "kill9"]
+
+[[forbid]]
+transport = "rdma-stub"
+backend = "rustfs"
+
+[[forbid]]
+transport = "rdma-stub"
+version = "N/N-1"
+
+[pr_subset]
+backend = "mocks3"
+version = "N/N"

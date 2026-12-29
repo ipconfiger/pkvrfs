@@ -1,0 +1,26 @@
+# promtool unit tests for EN-23; run with: promtool test rules tests/slo.test.yml
+rule_files:
+  - ../rules.yml
+  - ../alerts.yml
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'vllm:kv_offload_rustfs_cold_hit_requests_total{result="bad"}'
+        values: '10+10x60'
+      - series: 'vllm:kv_offload_rustfs_cold_hit_requests_total{result="good"}'
+        values: '1000+0x60'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: Kvs3SloBurnFast
+        exp_alerts: []
+  - interval: 1m
+    input_series:
+      - series: 'kvs3_kvcat_http_request_seconds_bucket{route="/v1/ns/{ns}/claim",le="0.01"}'
+        values: '100+0x60'
+      - series: 'kvs3_kvcat_http_request_seconds_count{route="/v1/ns/{ns}/claim"}'
+        values: '100+0x60'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: Kvs3SloBurnFast
+        exp_alerts: []

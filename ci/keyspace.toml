@@ -1,0 +1,159 @@
+# Key layout registry (EN-25).  Single source for IAM generation and doc checks.
+schema = 1
+
+[bucket]
+data = "kv-*"            # data + temp buckets; iam-init.sh replaces with concrete names
+meta = "kvcat-meta"
+
+[[family]]
+id = "row"
+bucket = "data"
+pattern = "kv/{ns16}/{h0h1}/{h2h3}/{hash64}-g{group}.kv"
+grant = "kv/*"
+engine = ["Get", "Put"]
+kvcat = ["Get", "Delete"]
+ctor = "kvs3_common::key::object_key"
+since = "R5.0"
+
+[[family]]
+id = "probe"
+bucket = "data"
+pattern = "kv/_kvs3_probe/{inst16}"
+grant = "kv/*"
+engine = ["Get", "Put"]
+kvcat = ["Get", "Delete"]
+ctor = "kvs3_common::key::probe_key"
+since = "R5.0"
+
+[[family]]
+id = "ns-descriptor"
+bucket = "data"
+pattern = "_ns/{ns16}.json"
+grant = "_ns/*"
+engine = ["Get", "Put"]
+kvcat = ["Get"]
+ctor = "kvs3_common::key::snap_key"
+since = "R5.0"
+
+[[family]]
+id = "epoch"
+bucket = "meta"
+pattern = "_epoch/{bucket}.json"
+grant = "_epoch/*"
+engine = []
+kvcat = ["Get", "Put"]
+since = "R5.0"
+
+[[family]]
+id = "epoch-legacy"
+bucket = "meta"
+pattern = "kvcat-meta/_epoch.json"
+grant = "kvcat-meta/_epoch.json"
+engine = []
+kvcat = []
+since = "R5.0"
+
+[[family]]
+id = "meta-state-v1"
+bucket = "meta"
+pattern = "kvcat-meta/{bucket}/{ns16}/state-latest.zst"
+grant = "kvcat-meta/kv-*/*"
+engine = []
+kvcat = ["Get", "Put", "Delete"]
+since = "R5.0"
+
+[[family]]
+id = "meta-wal-v1"
+bucket = "meta"
+pattern = "kvcat-meta/{bucket}/{ns16}/wal/{seq}.zst"
+grant = "kvcat-meta/kv-*/*"
+engine = []
+kvcat = ["Get", "Put", "Delete"]
+since = "R5.0"
+
+[[family]]
+id = "meta-snap-v1"
+bucket = "meta"
+pattern = "kvcat-meta/{bucket}/{ns16}/snap-latest"
+grant = "kvcat-meta/kv-*/*/snap-latest"
+engine = ["Get"]
+kvcat = ["Get", "Put", "Delete"]
+since = "R5.0"
+
+[[family]]
+id = "meta-v2-state"
+bucket = "meta"
+pattern = "kvcat-meta/{bucket}/{ns16}/v2/state-latest.zst"
+grant = "kvcat-meta/kv-*/*"
+engine = []
+kvcat = ["Get", "Put", "Delete"]
+since = "R5.0"
+
+[[family]]
+id = "meta-v2-snap"
+bucket = "meta"
+pattern = "kvcat-meta/{bucket}/{ns16}/v2/snap-latest"
+grant = "kvcat-meta/kv-*/*/snap-latest"
+engine = ["Get"]
+kvcat = ["Get", "Put", "Delete"]
+since = "R5.0"
+
+[[family]]
+id = "lease"
+bucket = "meta"
+pattern = "kvcat-meta/{bucket}/LEASE"
+grant = "kvcat-meta/kv-*/*"
+engine = []
+kvcat = ["Get", "Put"]
+since = "R5.0"
+
+[[family]]
+id = "rules"
+bucket = "meta"
+pattern = "kvcat-meta/{bucket}/RULES"
+grant = "kvcat-meta/kv-*/*"
+engine = []
+kvcat = ["Get", "Put"]
+since = "R5.0"
+
+[[family]]
+id = "meta-probe"
+bucket = "meta"
+pattern = "kvcat-meta/{bucket}/_probe/{inst16}"
+grant = "kvcat-meta/kv-*/*"
+engine = []
+kvcat = ["Get", "Put", "Delete"]
+since = "R5.0"
+
+[[family]]
+id = "v1-frozen"
+bucket = "meta"
+pattern = "kvcat-meta/{bucket}/v1-frozen/{ns16}/state-latest.zst"
+grant = "kvcat-meta/kv-*/*"
+engine = []
+kvcat = ["Get", "Put", "Delete"]
+since = "R5.0"
+
+[[family]]
+id = "seg2"
+bucket = "data"
+pattern = "seg2/{ns16}/{h0h1}/{h2h3}/{ms}-{inst16}-{job8}-{part}.seg"
+grant = "seg2/*"
+engine = []
+kvcat = []
+since = "R5.1"
+
+[[family]]
+id = "seg-v1"
+bucket = "data"
+pattern = "seg/{ns16}/{h0h1}/{h2h3}/{ms}-{inst16}-{job8}-{part}.seg"
+grant = "seg/*"
+engine = []
+kvcat = []
+since = "R5.1"
+
+[ports]
+rustfs_s3 = 9000
+kvcat = 7070
+kvcat_admin = 7071
+mocks3 = 9100
