@@ -102,3 +102,44 @@ pub fn encode_wal_header(
 #[cfg(test)]
 #[path = "../tests/persist2_fence.rs"]
 mod tests;
+
+/// Append a FENCE record for a new writer epoch and commit the MANIFEST
+/// (AV-04). Returns the new writer_epoch/timeline.
+pub async fn fence_ns(
+    rt: &mut super::runtime::V2Runtime,
+    holder: &str,
+    at_ms: u64,
+) -> Result<u64, String> {
+    let new_epoch = rt
+        .manifest
+        .writer_epoch
+        .max(rt.manifest.timeline)
+        .saturating_add(1)
+        .max(1);
+    let mut payload = Vec::with_capacity(16 + holder.len().min(256));
+    payload.extend_from_slice(&new_epoch.to_le_bytes());
+    payload.extend_from_slice(&rt.nonce.to_le_bytes());
+    payload.extend_from_slice(&holder.as_bytes()[..holder.len().min(256)]);
+    let rec = super::wal::WalRecord {
+        kind: super::wal::REC_FENCE,
+        flags: 0,
+        seq: rt.manifest.fork_seq,
+        at_ms,
+        payload,
+    };
+    rt.append_wal(&[rec], at_ms).await?;
+    rt.manifest.writer_epoch = new_epoch;
+    rt.manifest.timeline = new_epoch;
+    if !rt.manifest.history.iter().any(|h| h.t == new_epoch) {
+        rt.manifest.history.push(super::format::HistoryEntry {
+            t: new_epoch,
+            f: rt.manifest.fork_seq,
+        });
+        if rt.manifest.history.len() > super::format::HISTORY_MAX {
+            let d = rt.manifest.history.len() - super::format::HISTORY_MAX;
+            rt.manifest.history.drain(0..d);
+        }
+    }
+    rt.commit_manifest(at_ms).await?;
+    Ok(new_epoch)
+}

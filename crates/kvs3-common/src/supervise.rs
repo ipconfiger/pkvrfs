@@ -51,7 +51,8 @@ pub fn note_panic(component: &'static str) {
         c.total = c.total.saturating_add(1);
         *c.by_component.entry(component).or_insert(0) += 1;
     }
-    eprintln!("kvs3: {{\"event\":\"panic\",\"component\":\"{component}\"}}");
+    let ctx = crate::obs::LogCtx::default();
+    crate::obs::log_event("panic", "error", &ctx, component, &[]);
 }
 
 /// Total panics recorded in this process.

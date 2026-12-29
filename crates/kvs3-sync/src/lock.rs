@@ -9,12 +9,18 @@ use crate::shim::atomic::{AtomicU64, Ordering};
 /// Number of times a poisoned lock was recovered (process-wide diagnostic).
 pub static POISONED_TOTAL: AtomicU64 = AtomicU64::new(0);
 
+/// Record one poisoned-lock recovery by engine/kvcat raw `unwrap_or_else`
+/// sites so the diagnostic counter includes them (AV-06).
+pub fn note_poison() -> u64 {
+    POISONED_TOTAL.fetch_add(1, Ordering::Relaxed) + 1
+}
+
 /// Free helper for locks that have not been migrated to `Lock` yet.
 pub fn lock_or_recover<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     match m.lock() {
         Ok(g) => g,
         Err(p) => {
-            POISONED_TOTAL.fetch_add(1, Ordering::Relaxed);
+            note_poison();
             p.into_inner()
         }
     }

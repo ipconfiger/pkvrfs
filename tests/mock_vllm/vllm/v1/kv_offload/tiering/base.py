@@ -38,20 +38,20 @@ class AccessMode:
         return f"AccessMode({self.value!r})"
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(slots=True)
 class JobResult:
     job_id: int
     success: bool
-    transfer_time: float = 0.0
-    transfer_bytes: int = 0
-    successful_keys: Optional[tuple] = None
-    deferred_release: Optional[Any] = None
+    successful_keys: collections.abc.Collection[vllm.v1.kv_offload.base.OffloadKey] | None = None
+    transfer_time: float | None = 0.0
+    transfer_bytes: int | None = 0
+    deferred_release: threading.Event | None = None
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(slots=True)
 class SecondaryTierRequestContext:
-    receives_stores: bool
-    policy: Any
+    policy: OffloadPolicy = None
+    receives_stores: bool = False
 
 
 @dataclasses.dataclass
@@ -116,21 +116,29 @@ class Completion:
 @dataclass(slots=True, init=False)
 class ReqContext:
     req_id: str
-    _offload_key_positions: dict
-    kv_transfer_params: Optional[dict]
-    _num_prompt_tokens: Optional[int]
+    kv_transfer_params: dict[str, Any] | None = None
+    kv_hints: vllm.v1.kv_hints.protocol.KvHintsEnvelope | None = None
+    load_tier_filter: TierFilter = None
+    _state: dict = dataclasses.field(default_factory=dict)
+    _offload_key_positions: dict = dataclasses.field(default_factory=dict)
 
-    def __init__(self, req_id: str, *, positions: Optional[dict] = None,
-                 kv_transfer_params: Optional[dict] = None,
+    def __init__(self, req_id: str, kv_transfer_params: Optional[dict] = None,
+                 kv_hints: Any = None, load_tier_filter: Any = None, *,
+                 positions: Optional[dict] = None,
                  num_prompt_tokens: Optional[int] = None):
         self.req_id = req_id
-        self._offload_key_positions = dict(positions or {})
         self.kv_transfer_params = kv_transfer_params
-        self._num_prompt_tokens = num_prompt_tokens
+        self.kv_hints = kv_hints
+        self.load_tier_filter = load_tier_filter
+        self._state = {"num_prompt_tokens": num_prompt_tokens}
+        self._offload_key_positions = dict(positions or {})
+
+    def set_offload_key_position(self, key, pos: int) -> None:
+        self._offload_key_positions[key] = int(pos)
 
     @property
     def num_prompt_tokens(self) -> Optional[int]:
-        return self._num_prompt_tokens
+        return self._state.get("num_prompt_tokens")
 
     def get_offload_key_position(self, key) -> Optional[int]:
         return self._offload_key_positions.get(key)
@@ -162,44 +170,84 @@ class MainReqContext:
 class SecondaryTierManager:
     """Mock base class mirroring vLLM 0.35.0 SecondaryTierManager."""
 
-    def __init__(self, offloading_spec, tier_type=None, *, primary_kv_view=None,
-                 parent_ctx=None, backpressure_detector=None, access_mode="readwrite"):
+    __slots__ = ("offloading_spec", "tier_type", "backpressure_detector",
+                 "access_mode", "parent_ctx", "_primary_kv_view")
+    __abstractmethods__ = frozenset({"drain_jobs", "get_finished_jobs", "lookup",
+                                     "submit_load", "submit_store"})
+
+    def __init__(self, offloading_spec, primary_kv_view, tier_type,
+                 backpressure_detector=None, access_mode="readwrite", **kwargs):
         self.offloading_spec = offloading_spec
         self.tier_type = tier_type
         self.backpressure_detector = backpressure_detector
         self.access_mode = AccessMode(access_mode)
-        self.parent_ctx = parent_ctx
+        self.parent_ctx = kwargs.get("parent_ctx")
         if primary_kv_view is not None:
             self._primary_kv_view = primary_kv_view
 
-    def _view(self):
-        if hasattr(self, "_primary_kv_view"):
-            return self._primary_kv_view
-        parent = self.parent_ctx
-        if parent is not None:
-            for attr in ("primary_kv_view", "view", "kv_view"):
-                v = getattr(parent, attr, None)
-                if v is not None:
-                    return v
-        raise RuntimeError("SecondaryTierManager has no primary_kv_view")
-
     @property
     def block_size_bytes(self) -> int:
-        view = self._view()
+        view = getattr(self, "_primary_kv_view", None)
+        if view is None:
+            parent = self.parent_ctx
+            if parent is not None:
+                for attr in ("primary_kv_view", "view", "kv_view"):
+                    v = getattr(parent, attr, None)
+                    if v is not None:
+                        view = v
+                        break
+        if view is None:
+            raise RuntimeError("SecondaryTierManager has no primary_kv_view")
         strides = getattr(view, "strides", None)
         shape = getattr(view, "shape", None)
         if strides is not None and shape is not None and len(shape) >= 2:
             return int(strides[0])
         raise RuntimeError("primary_kv_view must be a 2D memoryview with row stride")
 
-    def start_background_init(self):
-        return None
-
-    def build_metric_definitions(self):
+    def config_info(self):
         return {}
+
+    def drain_jobs(self):
+        raise NotImplementedError
+
+    def get_finished_jobs(self):
+        raise NotImplementedError
 
     def get_stats(self):
         return OffloadingConnectorStats()
+
+    def has_pending_work(self):
+        return False
+
+    def lookup(self, key, req_context):
+        raise NotImplementedError
+
+    def on_new_request(self, req_context):
+        return None
+
+    def on_request_finished(self, req_context):
+        return None
+
+    def on_schedule_end(self, context):
+        return None
+
+    def report_demand(self, parent):
+        return None
+
+    def serve_external_requests(self, parent):
+        return False
+
+    def shutdown(self):
+        return None
+
+    def submit_load(self, job_metadata):
+        raise NotImplementedError
+
+    def submit_store(self, job_metadata):
+        raise NotImplementedError
+
+    def take_events(self):
+        return ()
 
 
 @dataclass

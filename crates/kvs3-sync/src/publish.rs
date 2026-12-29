@@ -87,18 +87,42 @@ impl<K: Hash + Eq + Clone, V, S: BuildHasher + Default> PublishQueue<K, V, S> {
     /// Failed batch is older than anything currently queued: entries whose key
     /// already has a newer value are discarded, the rest go back to the front
     /// in their original order.
-    pub fn requeue(&mut self, batch: Vec<(K, V)>) {
+    pub fn requeue(&mut self, batch: Vec<(K, V)>) -> Vec<(K, V)> {
+        let mut dropped = Vec::new();
         for (k, m) in batch.into_iter().rev() {
             if self.idx.contains_key(&k) {
+                continue;
+            }
+            if self.q.len() >= self.cap {
+                dropped.push((k, m));
                 continue;
             }
             self.head -= 1;
             self.idx.insert(k.clone(), self.head);
             self.q.push_front((k, m));
         }
+        dropped
     }
 
     pub fn contains(&self, k: &K) -> bool {
         self.idx.contains_key(k)
+    }
+
+    /// Iterate queued pairs in FIFO order (diagnostics/tests).
+    pub fn iter(&self) -> impl Iterator<Item = &(K, V)> {
+        self.q.iter()
+    }
+
+    /// Peek one queued pair by queue position (diagnostics/tests).
+    pub fn get(&self, index: usize) -> Option<&(K, V)> {
+        self.q.get(index)
+    }
+
+    /// Remove and return all entries in FIFO order.
+    pub fn drain_all(&mut self) -> Vec<(K, V)> {
+        let out: Vec<(K, V)> = self.q.drain(..).collect();
+        self.head = self.head.saturating_add(out.len() as u64);
+        self.idx.clear();
+        out
     }
 }

@@ -1273,7 +1273,11 @@ async fn dp11_publish_batch_cap_32_in_row_mode() {
 fn se03_control_tls_and_catalog_urls_config_gates() {
     let mut cfg = base_cfg();
     cfg["features"] = json!({"control_tls": "on"});
-    assert!(EngineConfig::parse(&cfg.to_string(), 8).is_err());
+    assert!(EngineConfig::parse(&cfg.to_string(), 8).is_ok());
+    let mut cfg_tls_off = base_cfg();
+    cfg_tls_off["catalog_url"] = json!("https://127.0.0.1:7070");
+    cfg_tls_off["features"] = json!({"control_tls": "off"});
+    assert!(EngineConfig::parse(&cfg_tls_off.to_string(), 8).is_err());
     let mut cfg2 = base_cfg();
     cfg2["features"] = json!({"catalog_urls": ["http://127.0.0.1:1", "http://127.0.0.1:1/"]});
     assert!(EngineConfig::parse(&cfg2.to_string(), 8).is_err());
@@ -1284,4 +1288,199 @@ fn se03_control_tls_and_catalog_urls_config_gates() {
     let mut cfg4 = base_cfg();
     cfg4["features"] = json!({"catalog_urls": ["http://a:1","http://a:2","http://a:3","http://a:4","http://a:5","http://a:6","http://a:7","http://a:8","http://a:9"]});
     assert!(EngineConfig::parse(&cfg4.to_string(), 8).is_err());
+}
+
+#[tokio::test]
+async fn se03_control_tls_roundtrip_with_custom_ca_and_reject_unknown_ca() {
+    use crate::kvcat_client::KvcatClient;
+    use std::process::Command;
+    let dir = std::env::temp_dir().join(format!("kvs3-tls-test-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let ca_cert = dir.join("ca.pem");
+    let ca_key = dir.join("ca.key");
+    let cert = dir.join("cert.pem");
+    let key = dir.join("key.pem");
+    let csr = dir.join("req.csr");
+    let run = |args: &[&str]| {
+        Command::new("openssl")
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    };
+    let mut ok = run(&[
+        "req",
+        "-x509",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-keyout",
+        ca_key.to_str().unwrap(),
+        "-out",
+        ca_cert.to_str().unwrap(),
+        "-days",
+        "2",
+        "-subj",
+        "/CN=kvs3-test-ca",
+        "-addext",
+        "basicConstraints=critical,CA:TRUE",
+    ]);
+    if ok {
+        ok = run(&[
+            "req",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            key.to_str().unwrap(),
+            "-out",
+            csr.to_str().unwrap(),
+            "-subj",
+            "/CN=localhost",
+            "-addext",
+            "subjectAltName=DNS:localhost,IP:127.0.0.1",
+        ]) && run(&[
+            "x509",
+            "-req",
+            "-in",
+            csr.to_str().unwrap(),
+            "-CA",
+            ca_cert.to_str().unwrap(),
+            "-CAkey",
+            ca_key.to_str().unwrap(),
+            "-CAcreateserial",
+            "-out",
+            cert.to_str().unwrap(),
+            "-days",
+            "2",
+            "-copy_extensions",
+            "copy",
+        ]);
+    }
+    if !ok {
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    let cert_pem = std::fs::read(&cert).unwrap();
+    let key_pem = std::fs::read(&key).unwrap();
+    // Server config uses the same self-signed cert as its root.
+    let certs: Vec<_> = rustls_pemfile::certs(&mut &cert_pem[..])
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let key_der = rustls_pemfile::private_key(&mut &key_pem[..])
+        .unwrap()
+        .unwrap();
+    #[allow(deprecated)]
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let server_cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(certs, key_der)
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(server_cfg));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                break;
+            };
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let Ok(mut s) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let body = br#"{"read_grant_bytes_per_s":1.0,"write_grant_bytes_per_s":1.0,"read_enabled":true,"write_enabled":true,"epoch":1,"epoch_ok":true,"share_ttl_s":5}"#;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(head.as_bytes()).await;
+                let _ = s.write_all(body).await;
+            });
+        }
+    });
+    let base = format!("https://localhost:{}", addr.port());
+    let c = KvcatClient::with_endpoints_tls(
+        vec![base.clone()],
+        None,
+        2000,
+        Some(ca_cert.to_str().unwrap()),
+    )
+    .unwrap();
+    let r = c
+        .heartbeat_meta("i", &HeartbeatRequest::default())
+        .await
+        .unwrap();
+    assert!(r.resp.read_enabled);
+    // Unknown CA (system roots) must reject the self-signed server.
+    let bad = KvcatClient::with_endpoints_tls(vec![base], None, 2000, None).unwrap();
+    assert!(bad
+        .heartbeat_meta("i", &HeartbeatRequest::default())
+        .await
+        .is_err());
+    // Config gate: https requires control_tls=on.
+    let mut cfg = base_cfg();
+    cfg["catalog_url"] = json!("https://localhost:7270");
+    cfg["features"] = json!({"control_tls": "off"});
+    assert!(EngineConfig::parse(&cfg.to_string(), 8).is_err());
+    cfg["features"] = json!({"control_tls": "on"});
+    assert!(EngineConfig::parse(&cfg.to_string(), 8).is_ok());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn en25_key_constructors_describe_match_registry_families() {
+    use kvs3_common::key::{describe_key, probe_key, snap_key};
+    let p = probe_key("inst-1");
+    assert_eq!(
+        p,
+        format!("kv/_kvs3_probe/{}", kvs3_common::key::inst16("inst-1"))
+    );
+    assert_eq!(describe_key(&p), Some("probe"));
+    let s = snap_key("3f9a000000000000").unwrap();
+    assert_eq!(s, "_ns/3f9a000000000000.json");
+    assert_eq!(describe_key(&s), Some("ns-descriptor"));
+    assert!(snap_key("").is_err());
+    assert!(snap_key("a//b").is_err());
+    assert_eq!(describe_key("seg2/ns/aa/bb/x.seg"), Some("seg2"));
+    assert_eq!(describe_key("seg/ns/aa/bb/x.seg"), Some("seg-v1"));
+    assert_eq!(describe_key("kvcat-meta/kv-x/LEASE"), Some("lease"));
+    assert_eq!(describe_key("kvcat-meta/kv-x/RULES"), Some("rules"));
+    assert_eq!(
+        describe_key("kvcat-meta/kv-x/abc/v2/snap-latest"),
+        Some("meta-v2-snap")
+    );
+    assert_eq!(
+        describe_key("kvcat-meta/kv-x/abc/v2/state-latest.zst"),
+        Some("meta-v2-state")
+    );
+    assert_eq!(describe_key("unrelated/key"), None);
+}
+
+#[test]
+fn dp15_write_ok_atomic_updated_without_refresh() {
+    let mut cfg = base_cfg();
+    cfg["features"] = json!({"hot_ready": true});
+    cfg["write_policy"]["static_rate_bytes_s"] = json!(1);
+    cfg["write_policy"]["write_burst_bytes"] = json!(8);
+    let engine = make_engine_v(cfg);
+    let inner = engine.inner.clone();
+    inner.ready.store(true, Ordering::SeqCst);
+    inner.refresh_hot();
+    assert!(inner.is_write_ready());
+    // Exhaust the bucket via the budget mutation itself: the shared atomic
+    // timestamp must update immediately (no refresh_hot call).
+    let ok = inner.try_take_write_bytes(8);
+    assert!(ok);
+    // tokens = 0, still > -8 overdraft; take the rest of overdraft.
+    let _ = inner.try_take_write_bytes(8);
+    assert!(!inner.is_write_ready());
+    assert_eq!(inner.hot.load(Ordering::Acquire) & HOT_FAILED, 0);
 }

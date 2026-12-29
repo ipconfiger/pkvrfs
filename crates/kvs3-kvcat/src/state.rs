@@ -1610,6 +1610,7 @@ pub struct KvcatState {
     pub timeline_history: Mutex<Vec<(u64, u64)>>,
     pub rules: Mutex<crate::rules::RuleSet>,
     pub rules_lock: tokio::sync::Mutex<()>,
+    pub usage_tracker: Mutex<crate::dwpd::UsageTracker>,
     pub lanes: crate::overload::Lanes,
     pub overload_rejected: Mutex<HashMap<String, u64>>,
     pub reporters: Mutex<HashMap<String, crate::verify::Reporter>>,
@@ -1657,6 +1658,7 @@ impl KvcatState {
                 raw
             }
         });
+        let usage_tracker = crate::dwpd::UsageTracker::new(&cfg.usage_volumes());
         let arb = Arbiter::new(ArbCfg {
             link: cfg.link_bytes_per_s as f64,
             write_rate: cfg.w_avg(),
@@ -1715,6 +1717,7 @@ impl KvcatState {
             timeline_history: Mutex::new(Vec::new()),
             rules: Mutex::new(crate::rules::RuleSet::default()),
             rules_lock: tokio::sync::Mutex::new(()),
+            usage_tracker: Mutex::new(usage_tracker),
             lanes: crate::overload::Lanes::default(),
             overload_rejected: Mutex::new(HashMap::new()),
             reporters: Mutex::new(HashMap::new()),
@@ -1880,6 +1883,19 @@ impl KvcatState {
         map.entry(instance.to_string())
             .or_default()
             .on_verdict(rejected, now_ms)
+    }
+
+    pub fn bucket_for_ns(&self, ns: &str) -> String {
+        let map = self.namespaces.read().unwrap();
+        map.get(ns)
+            .and_then(|s| s.descriptor.as_ref())
+            .map(|d| d.bucket.clone())
+            .filter(|b| !b.is_empty())
+            .unwrap_or_else(|| self.cfg.s3_bucket.clone())
+    }
+
+    pub fn allowed_bucket(&self, bucket: &str) -> bool {
+        self.cfg.buckets().iter().any(|b| b.name == bucket)
     }
 
     pub fn knows_ns(&self, ns: &str) -> bool {
@@ -3167,7 +3183,7 @@ impl KvcatState {
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
         };
-        if !declared.is_empty() && declared != self.cfg.s3_bucket {
+        if !declared.is_empty() && !self.allowed_bucket(declared) {
             eprintln!(
                 "kvs3-kvcat warning: register_rejected ns={ns} fields=[bucket] want_bucket={} got_bucket={declared}",
                 self.cfg.s3_bucket
@@ -3197,7 +3213,15 @@ impl KvcatState {
                 ("ok", Vec::new())
             }
             Some(existing) => {
-                let diff = existing.diff_fields(descriptor);
+                let mut diff = existing.diff_fields(descriptor);
+                if !existing.bucket.is_empty()
+                    && !descriptor.bucket.is_empty()
+                    && existing.bucket != descriptor.bucket
+                {
+                    diff.push("bucket".to_string());
+                    diff.sort();
+                    diff.dedup();
+                }
                 if !diff.is_empty() {
                     if diff.iter().any(|f| f == "none_hash_fp") {
                         eprintln!(
@@ -3338,7 +3362,16 @@ impl KvcatState {
             };
             (judge(0, 0, stale), 0usize)
         } else {
-            match crate::dwpd::read_usage(&self.cfg).await {
+            let tracked_ok = {
+                let tr = self.usage_tracker.lock().unwrap();
+                vols.iter().all(|v| tr.devs.is_empty() || tr.check(v))
+            };
+            let read_res = if tracked_ok {
+                crate::dwpd::read_usage(&self.cfg).await
+            } else {
+                Err("volume st_dev changed or unmounted".to_string())
+            };
+            match read_res {
                 Ok(ratio) => {
                     *self.metrics.usage_ratio.lock().unwrap() = ratio;
                     (MeterState::Ok, 0usize)

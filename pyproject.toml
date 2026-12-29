@@ -7,6 +7,15 @@ name = "kvs3"
 dynamic = ["version"]
 description = "RustFS(S3) cold KV tier for vLLM multi-instance deployments"
 requires-python = ">=3.12"
+license = { text = "Apache-2.0" }
+classifiers = [
+  "License :: OSI Approved :: Apache Software License",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Rust",
+  "Topic :: System :: Distributed Computing",
+]
 
 [project.optional-dependencies]
 # Engine benchmark driver uses these hashes; keep versions in sync with

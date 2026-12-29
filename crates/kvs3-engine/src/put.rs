@@ -38,7 +38,10 @@ struct WriteBytesGuard {
 
 impl Drop for WriteBytesGuard {
     fn drop(&mut self) {
-        let mut b = self.inner.budget.lock().unwrap_or_else(|e| e.into_inner());
+        let mut b = self.inner.budget.lock().unwrap_or_else(|e| {
+            kvs3_sync::lock::note_poison();
+            e.into_inner()
+        });
         b.inflight_write_bytes = b.inflight_write_bytes.saturating_sub(self.bytes);
     }
 }
@@ -74,7 +77,10 @@ impl Drop for WriteBudgetGuard {
             return;
         }
         {
-            let mut b = self.inner.budget.lock().unwrap_or_else(|e| e.into_inner());
+            let mut b = self.inner.budget.lock().unwrap_or_else(|e| {
+                kvs3_sync::lock::note_poison();
+                e.into_inner()
+            });
             b.refund_write(refund, mono_now_ms());
         }
         self.inner.metrics.add_write_budget_refunded(refund);
@@ -82,7 +88,10 @@ impl Drop for WriteBudgetGuard {
 }
 
 fn remove_pending(inner: &Arc<EngineInner>, keys: &[Vec<u8>]) {
-    let mut p = inner.presence.write().unwrap_or_else(|e| e.into_inner());
+    let mut p = inner.presence.write().unwrap_or_else(|e| {
+        kvs3_sync::lock::note_poison();
+        e.into_inner()
+    });
     for key in keys {
         p.remove_pending_write_raw(key);
     }
@@ -449,10 +458,10 @@ async fn upload_segment_group(task: SegmentTask) -> Vec<KeyResult> {
             }
             Ok(Ok(r)) if (r.status == 401 || r.status == 403) && !refreshed && attempt < 3 => {
                 refreshed = true;
-                eprintln!(
+                crate::logging::log_raw(format!(
                     "kvs3-engine: segment PUT status {}; reloading credentials and retrying once",
                     r.status
-                );
+                ));
                 if refresh_s3_credentials(&inner).is_ok() {
                     if let Ok(s3b) = get_s3(&inner) {
                         current_s3 = s3b;
@@ -518,9 +527,9 @@ async fn upload_segment_group(task: SegmentTask) -> Vec<KeyResult> {
         note_put(&inner, FAIL_CANCELLED, key_count as u64, last_elapsed);
         return fail_results(&members, FAIL_CANCELLED);
     }
-    eprintln!(
+    crate::logging::log_raw(format!(
         "kvs3-engine: segment PUT failed (status {last_status}) for bucket {bucket}; falling back to per-key HTTP PUTs"
-    );
+    ));
     inner.metrics.inc_put_seg_fallback();
     inner.metrics.add_put_orphan_bytes(total_bytes);
     delete_object_best_effort(&current_s3, &bucket, &seg_key).await;
@@ -601,7 +610,9 @@ async fn try_rdma_put(
             buffer: h.buffer,
         },
         Err(e) => {
-            eprintln!("kvs3-engine: RDMA PUT headers unavailable ({e}); using HTTP PUT");
+            crate::logging::log_raw(format!(
+                "kvs3-engine: RDMA PUT headers unavailable ({e}); using HTTP PUT"
+            ));
             inner.metrics.inc_rdma_put_fallback();
             inner.note_rdma_failure();
             return RdmaPutAction::Fallback;
@@ -621,9 +632,9 @@ async fn try_rdma_put(
             upload_id: Some(id),
         })) => id,
         Ok(Ok(CreateMultipartResult { status, .. })) => {
-            eprintln!(
+            crate::logging::log_raw(format!(
                 "kvs3-engine: RDMA CreateMultipartUpload status {status} for bucket {bucket}; falling back to HTTP PUT"
-            );
+            ));
             if rdma_put_cancelled(inner, job_deadline) {
                 return RdmaPutAction::Cancelled;
             }
@@ -632,9 +643,9 @@ async fn try_rdma_put(
             return RdmaPutAction::Fallback;
         }
         Ok(Err(e)) => {
-            eprintln!(
+            crate::logging::log_raw(format!(
                 "kvs3-engine: RDMA CreateMultipartUpload error ({e}) for bucket {bucket}; falling back to HTTP PUT"
-            );
+            ));
             if rdma_put_cancelled(inner, job_deadline) {
                 return RdmaPutAction::Cancelled;
             }
@@ -643,9 +654,9 @@ async fn try_rdma_put(
             return RdmaPutAction::Fallback;
         }
         Err(_) => {
-            eprintln!(
+            crate::logging::log_raw(format!(
                 "kvs3-engine: RDMA CreateMultipartUpload timeout for bucket {bucket}; falling back to HTTP PUT"
-            );
+            ));
             if rdma_put_cancelled(inner, job_deadline) {
                 return RdmaPutAction::Cancelled;
             }
@@ -679,9 +690,9 @@ async fn try_rdma_put(
     let etag = match part_res {
         UploadPartRdmaResult::RdmaPartOk { etag } => etag,
         UploadPartRdmaResult::Declined { status } => {
-            eprintln!(
+            crate::logging::log_raw(format!(
                 "kvs3-engine: RDMA UploadPart declined (status {status}) for bucket {bucket}; aborting multipart and falling back to HTTP PUT"
-            );
+            ));
             inner.metrics.inc_rdma_put_decline();
             inner.metrics.inc_rdma_put_fallback();
             inner.note_rdma_failure();
@@ -692,9 +703,9 @@ async fn try_rdma_put(
             inner.metrics.inc_rdma_put_uncertain();
             inner.note_rdma_failure();
             let wait_ms = crate::rdma_uncertain_wait_ms(&inner.cfg);
-            eprintln!(
+            crate::logging::log_raw(format!(
                 "kvs3-engine: RDMA UploadPart uncertain ({reason}) for bucket {bucket}; waiting {wait_ms}ms for source buffer window before abort/fallback"
-            );
+            ));
             // The server/NIC may still be reading the slot buffer. RustFS
             // NIXL S3-over-RDMA is server-initiated and the client has no
             // NIXL transfer descriptor/batch completion to submit, so wait
@@ -733,9 +744,9 @@ async fn try_rdma_put(
         Ok(status) if (400..500).contains(&status) && status != 408 && status != 429 => {
             // CompleteMultipartUpload rejected the completion: the object key
             // is confirmed not created, so an HTTP PUT fallback is safe.
-            eprintln!(
+            crate::logging::log_raw(format!(
                 "kvs3-engine: RDMA CompleteMultipartUpload status {status} for bucket {bucket}; aborting and falling back to HTTP PUT"
-            );
+            ));
             abort_best_effort(s3, bucket, obj_key, &upload_id).await;
             if rdma_put_cancelled(inner, job_deadline) {
                 return RdmaPutAction::Cancelled;
@@ -747,9 +758,9 @@ async fn try_rdma_put(
         Ok(status) => {
             // 5xx/408/429 or unexpected status: the server may have created
             // the object; do not issue a second PUT. Abort best-effort and fail.
-            eprintln!(
+            crate::logging::log_raw(format!(
                 "kvs3-engine: RDMA CompleteMultipartUpload uncertain status {status} for bucket {bucket}; not falling back"
-            );
+            ));
             abort_best_effort(s3, bucket, obj_key, &upload_id).await;
             inner.metrics.inc_rdma_put_uncertain();
             inner.note_rdma_failure();
@@ -762,9 +773,9 @@ async fn try_rdma_put(
         Err(reason) => {
             // Timeout/IO/incomplete response: the completion outcome is
             // ambiguous, so never fall back to a duplicate HTTP PUT.
-            eprintln!(
+            crate::logging::log_raw(format!(
                 "kvs3-engine: RDMA CompleteMultipartUpload uncertain error ({reason}) for bucket {bucket}; not falling back"
-            );
+            ));
             abort_best_effort(s3, bucket, obj_key, &upload_id).await;
             inner.metrics.inc_rdma_put_uncertain();
             inner.note_rdma_failure();
@@ -918,7 +929,14 @@ async fn upload_one(task: UploadTask) -> KeyResult {
     // plain HTTP PUT loop below (the object key is never created by RDMA
     // except on CompleteMultipartUpload 200).
     let rdma_transport = if inner.rdma_put_enabled() {
-        inner.rdma.read().unwrap_or_else(|e| e.into_inner()).clone()
+        inner
+            .rdma
+            .read()
+            .unwrap_or_else(|e| {
+                kvs3_sync::lock::note_poison();
+                e.into_inner()
+            })
+            .clone()
     } else {
         None
     };
@@ -982,10 +1000,10 @@ async fn upload_one(task: UploadTask) -> KeyResult {
                 Ok(Ok(r)) if (r.status == 401 || r.status == 403) && !refreshed && attempt < 3 => {
                     // C-2 residual: reload creds once and retry safe request.
                     refreshed = true;
-                    eprintln!(
+                    crate::logging::log_raw(format!(
                         "kvs3-engine: PUT status {}; reloading credentials and retrying once",
                         r.status
-                    );
+                    ));
                     if refresh_s3_credentials(&inner).is_ok() {
                         if let Ok(s3b) = get_s3(&inner) {
                             current_s3 = s3b;
@@ -1101,7 +1119,10 @@ async fn perform_uploads(
     let region = inner
         .slot_region
         .read()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(|e| {
+            kvs3_sync::lock::note_poison();
+            e.into_inner()
+        })
         .clone();
     let Some(region) = region else {
         for &i in upload_indices {
@@ -1125,7 +1146,10 @@ async fn perform_uploads(
     let mac_key = inner
         .control
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(|e| {
+            kvs3_sync::lock::note_poison();
+            e.into_inner()
+        })
         .mac_key
         .as_deref()
         .map(kv_mac_key_from_secret);
@@ -1236,7 +1260,10 @@ fn claim_est_ms(inner: &EngineInner, bytes: u64, ttl_s: u64) -> u64 {
     let rate = inner
         .budget
         .lock()
-        .unwrap_or_else(|p| p.into_inner())
+        .unwrap_or_else(|p| {
+            kvs3_sync::lock::note_poison();
+            p.into_inner()
+        })
         .write_grant
         .unwrap_or(inner.cfg.write_policy.static_rate_bytes_s as f64)
         .max(50_000_000.0);
@@ -1259,18 +1286,27 @@ pub(crate) async fn run_put_job(inner: Arc<EngineInner>, job: PutJob) -> Complet
             let k = inner
                 .budget
                 .lock()
-                .unwrap_or_else(|p| p.into_inner())
+                .unwrap_or_else(|p| {
+                    kvs3_sync::lock::note_poison();
+                    p.into_inner()
+                })
                 .take_rows(n, row, mono_now_ms());
             if k < n {
                 let suffix_bytes = (n - k).saturating_mul(row) as u64;
                 {
-                    let mut p = inner.presence.write().unwrap_or_else(|e| e.into_inner());
+                    let mut p = inner.presence.write().unwrap_or_else(|e| {
+                        kvs3_sync::lock::note_poison();
+                        e.into_inner()
+                    });
                     for key in &job.keys[k..] {
                         p.remove_pending_write_raw(key);
                     }
                 }
                 {
-                    let mut b = inner.budget.lock().unwrap_or_else(|p| p.into_inner());
+                    let mut b = inner.budget.lock().unwrap_or_else(|p| {
+                        kvs3_sync::lock::note_poison();
+                        p.into_inner()
+                    });
                     b.inflight_write_bytes = b.inflight_write_bytes.saturating_sub(suffix_bytes);
                 }
                 if k == 0 {
@@ -1428,11 +1464,16 @@ async fn run_put_job_inner(
     // concurrently with the upload path and reconciles afterwards.
     if inner.cfg.write_policy.claim_mode == "advisory" {
         let est_ms = claim_est_ms(&inner, job_bytes, claim_ttl_s);
+        let trace = kvs3_common::obs::trace_header(
+            &kvs3_common::key::inst16(&inner.cfg.instance_id),
+            job.job_id,
+        );
         let claim_task = get_kvcat(&inner).ok().map(|kvcat| {
             let ns = ns_id.clone();
             let owner = inner.cfg.instance_id.clone();
             let boot_id = inner.boot_id.clone();
             let keys = key_ids.clone();
+            let trace = trace.clone();
             let deadline = job_deadline;
             tokio::spawn(async move {
                 let claim_wait = deadline
@@ -1443,7 +1484,15 @@ async fn run_put_job_inner(
                 }
                 match tokio::time::timeout(
                     claim_wait,
-                    kvcat.claim_with(&ns, &owner, &boot_id, est_ms, claim_ttl_s, &keys),
+                    kvcat.claim_with_trace(
+                        &ns,
+                        &owner,
+                        &boot_id,
+                        est_ms,
+                        claim_ttl_s,
+                        &keys,
+                        Some(&trace),
+                    ),
                 )
                 .await
                 {
@@ -1464,7 +1513,10 @@ async fn run_put_job_inner(
             let present = inner
                 .presence
                 .read()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(|e| {
+                    kvs3_sync::lock::note_poison();
+                    e.into_inner()
+                })
                 .maybe_present_raw(&job.keys[i], mono_now_ms());
             if present {
                 outcomes[i] = FAIL_SKIPPED;
@@ -1580,7 +1632,10 @@ async fn run_put_job_inner(
         let written_count = final_success_indices.len() as u64;
         let bytes = written_count * inner.row_bytes as u64;
         {
-            let mut p = inner.presence.write().unwrap_or_else(|e| e.into_inner());
+            let mut p = inner.presence.write().unwrap_or_else(|e| {
+                kvs3_sync::lock::note_poison();
+                e.into_inner()
+            });
             for idx in &final_success_indices {
                 p.add_own_write_raw(&job.keys[*idx]);
             }
@@ -1607,10 +1662,10 @@ async fn run_put_job_inner(
         if !final_publish.is_empty() {
             let ns_now = inner.current_ns_id();
             if ns_now != ns_id {
-                eprintln!(
+                crate::logging::log_raw(format!(
                     "kvs3-engine: dropping {} publish(es) from stale epoch ns",
                     final_publish.len()
-                );
+                ));
                 inner
                     .metrics
                     .dropped_publish_stale_ns(final_publish.len() as u64);
@@ -1643,13 +1698,17 @@ async fn run_put_job_inner(
             let wait = left.min(Duration::from_millis(limit_ms));
             match tokio::time::timeout(
                 wait,
-                kvcat.claim_with(
+                kvcat.claim_with_trace(
                     &ns_id,
                     &inner.cfg.instance_id,
                     &inner.boot_id,
                     est_ms,
                     claim_ttl_s,
                     &key_ids,
+                    Some(&kvs3_common::obs::trace_header(
+                        &kvs3_common::key::inst16(&inner.cfg.instance_id),
+                        job.job_id,
+                    )),
                 ),
             )
             .await
@@ -1760,7 +1819,10 @@ async fn run_put_job_inner(
             let present = inner
                 .presence
                 .read()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(|e| {
+                    kvs3_sync::lock::note_poison();
+                    e.into_inner()
+                })
                 .maybe_present_raw(&job.keys[i], mono_now_ms());
             if present {
                 outcomes[i] = FAIL_SKIPPED;
@@ -1783,7 +1845,10 @@ async fn run_put_job_inner(
         // Batch one presence write lock for own-write insertion and
         // pending-write cleanup before completing the job.
         {
-            let mut p = inner.presence.write().unwrap_or_else(|e| e.into_inner());
+            let mut p = inner.presence.write().unwrap_or_else(|e| {
+                kvs3_sync::lock::note_poison();
+                e.into_inner()
+            });
             for idx in &success_indices {
                 p.add_own_write_raw(&job.keys[*idx]);
             }
@@ -1815,10 +1880,10 @@ async fn run_put_job_inner(
         if !published.is_empty() {
             let ns_now = inner.current_ns_id();
             if ns_now != ns_id {
-                eprintln!(
+                crate::logging::log_raw(format!(
                     "kvs3-engine: dropping {} publish(es) from stale epoch ns",
                     published.len()
-                );
+                ));
                 inner
                     .metrics
                     .dropped_publish_stale_ns(published.len() as u64);

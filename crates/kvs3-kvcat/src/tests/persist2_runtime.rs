@@ -109,3 +109,55 @@ async fn v2_journal_flush_groups_records() {
     assert_eq!(segs.len(), 1);
     assert_eq!(segs[0].1.len(), 3);
 }
+
+#[tokio::test]
+async fn v2_live_persist_and_load_paths() {
+    use crate::config::Config;
+    use crate::snapshot::{load_all_persisted_checked, persist_all};
+    use crate::state::{KvcatState, ObjState};
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let mut cfg = Config {
+        s3_endpoint: "http://127.0.0.1:9100".into(),
+        s3_bucket: "kv".into(),
+        kvcat_meta_bucket: "meta".into(),
+        ..Default::default()
+    };
+    cfg.parsed_features.state_format = "v2".into();
+    let state = Arc::new(KvcatState::new(cfg.clone(), Some(store.clone())));
+    state.ensure_ns("ns1");
+    let meta = kvs3_common::proto::ObjMeta {
+        key: format!("{}-g1", "ab".repeat(32)),
+        len: 64,
+        pos: 0,
+        parent: "-".into(),
+        class: "auto".into(),
+        xxh3: "00000000000000aa".into(),
+        durability: String::new(),
+        seg: String::new(),
+        seg_off: 0,
+        mac: String::new(),
+    };
+    let (pubn, _) = state.publish("ns1", "i", std::slice::from_ref(&meta), 100);
+    assert_eq!(pubn, 1);
+    let errs = persist_all(&state, 200).await;
+    assert!(errs.is_empty(), "{errs:?}");
+    // v2 MANIFEST and shard exist; recovery path works.
+    let loaded = recover_v2(store.clone(), "meta", "kv", "ns1", 300)
+        .await
+        .unwrap();
+    assert_eq!(loaded.last_seq, state.namespaces.read().unwrap()["ns1"].seq);
+    let recs = loaded.records.len();
+    assert_eq!(recs, 1);
+    // Boot/list finds v2 namespace and loads it.
+    let loader = Arc::new(KvcatState::new(cfg, Some(store.clone())));
+    let n = load_all_persisted_checked(&loader).await.unwrap();
+    assert_eq!(n, 1);
+    let map = loader.namespaces.read().unwrap();
+    let st = &map["ns1"];
+    assert!(st.objs.contains_key(&meta.key));
+    match &st.objs[&meta.key].state {
+        ObjState::Present => {}
+        _ => panic!("expected present"),
+    }
+    assert_eq!(st.seq, loaded.last_seq);
+}

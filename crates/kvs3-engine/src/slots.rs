@@ -147,7 +147,10 @@ impl SlotGuard {
     }
 
     pub fn configure(&self, rows: usize) {
-        let mut st = self.st.lock().unwrap_or_else(|p| p.into_inner());
+        let mut st = self.st.lock().unwrap_or_else(|p| {
+            kvs3_sync::lock::note_poison();
+            p.into_inner()
+        });
         if st.rows != rows {
             st.rows = rows;
             st.bits = words_for(rows);
@@ -155,13 +158,22 @@ impl SlotGuard {
     }
 
     pub fn rows(&self) -> usize {
-        self.st.lock().unwrap_or_else(|p| p.into_inner()).rows
+        self.st
+            .lock()
+            .unwrap_or_else(|p| {
+                kvs3_sync::lock::note_poison();
+                p.into_inner()
+            })
+            .rows
     }
 
     /// Atomically claim all slots of a job. Returns the first conflict without
     /// leaving any slot claimed.
     pub fn acquire_all(&self, slots: &[i32]) -> Result<(), SlotGuardError> {
-        let st = self.st.lock().unwrap_or_else(|p| p.into_inner());
+        let st = self.st.lock().unwrap_or_else(|p| {
+            kvs3_sync::lock::note_poison();
+            p.into_inner()
+        });
         let rows = st.rows;
         let mut seen: Vec<usize> = Vec::with_capacity(slots.len());
         for &s in slots {
@@ -190,7 +202,10 @@ impl SlotGuard {
     }
 
     pub fn release_all(&self, slots: &[i32]) {
-        let st = self.st.lock().unwrap_or_else(|p| p.into_inner());
+        let st = self.st.lock().unwrap_or_else(|p| {
+            kvs3_sync::lock::note_poison();
+            p.into_inner()
+        });
         let rows = st.rows;
         for &s in slots {
             if s < 0 || s as usize >= rows {
@@ -207,7 +222,10 @@ impl SlotGuard {
         if slot < 0 {
             return false;
         }
-        let st = self.st.lock().unwrap_or_else(|p| p.into_inner());
+        let st = self.st.lock().unwrap_or_else(|p| {
+            kvs3_sync::lock::note_poison();
+            p.into_inner()
+        });
         let u = slot as usize;
         if u >= st.rows {
             return false;

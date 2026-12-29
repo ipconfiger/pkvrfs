@@ -70,6 +70,10 @@ pub async fn delete_checked(
     if keys.is_empty() {
         return Vec::new();
     }
+    // CP-12 audit mode computes and records but never deletes data objects.
+    if st.cfg.parsed_features.delete_mode == "audit" {
+        return vec![KeyOutcome::Denied("delete_mode=audit".into()); keys.len()];
+    }
     // AV-04: no data-bucket deletions during the 20 s takeover quarantine.
     if !st.deletes_allowed(crate::state::real_now_ms()) {
         return vec![KeyOutcome::Unknown; keys.len()];

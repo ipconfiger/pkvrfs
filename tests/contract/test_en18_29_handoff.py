@@ -78,6 +78,11 @@ def test_en21_nixl_symbols_match_engine_readonly_and_rules():
     }
     for r in rules["rule"]:
         assert r["behavior"] and r["engine_expect"]
+    stub = (ROOT / "crates" / "kvs3-nixl-stub" / "src" / "lib.rs").read_text(encoding="utf-8")
+    for sym in symbols:
+        assert f"fn {sym}(" in stub, sym
+    cargo = (ROOT / "crates" / "kvs3-nixl-stub" / "Cargo.toml").read_text(encoding="utf-8")
+    assert "cdylib" in cargo and "kvs3-nixl-stub" in cargo
 
 
 def test_handoff_notes_cover_unowned_items_and_no_fabricated_evidence():

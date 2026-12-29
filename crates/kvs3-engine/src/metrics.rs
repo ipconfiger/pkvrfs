@@ -115,14 +115,20 @@ impl EngineMetrics {
     }
 
     pub fn verify_fail(&self, reason: &str) {
-        let mut m = self.verify_fail.lock().unwrap_or_else(|e| e.into_inner());
+        let mut m = self.verify_fail.lock().unwrap_or_else(|e| {
+            kvs3_sync::lock::note_poison();
+            e.into_inner()
+        });
         *m.entry(reason.to_string()).or_insert(0) += 1;
     }
 
     pub fn verify_fail_count(&self, reason: &str) -> u64 {
         self.verify_fail
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(|e| {
+                kvs3_sync::lock::note_poison();
+                e.into_inner()
+            })
             .get(reason)
             .copied()
             .unwrap_or(0)
@@ -131,7 +137,10 @@ impl EngineMetrics {
     pub fn total_verify_fail(&self) -> u64 {
         self.verify_fail
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(|e| {
+                kvs3_sync::lock::note_poison();
+                e.into_inner()
+            })
             .values()
             .sum()
     }
@@ -139,7 +148,10 @@ impl EngineMetrics {
     pub fn verify_fail_snapshot(&self) -> HashMap<String, u64> {
         self.verify_fail
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(|e| {
+                kvs3_sync::lock::note_poison();
+                e.into_inner()
+            })
             .clone()
     }
 
@@ -311,30 +323,39 @@ impl EngineMetrics {
 
     /// Count load job outcomes (DP-01 load_outcome_total{outcome}).
     pub fn note_load_outcome(&self, outcome: &str) {
-        let mut m = self.load_outcomes.lock().unwrap_or_else(|e| e.into_inner());
+        let mut m = self.load_outcomes.lock().unwrap_or_else(|e| {
+            kvs3_sync::lock::note_poison();
+            e.into_inner()
+        });
         *m.entry(outcome.to_string()).or_insert(0) += 1;
     }
 
     pub fn load_outcome_snapshot(&self) -> HashMap<String, u64> {
         self.load_outcomes
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(|e| {
+                kvs3_sync::lock::note_poison();
+                e.into_inner()
+            })
             .clone()
     }
 
     /// Count rejected registrations by reason (AV-01 register_rejected_total{reason}).
     pub fn inc_register_rejected(&self, reason: &str) {
-        let mut m = self
-            .register_rejected
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut m = self.register_rejected.lock().unwrap_or_else(|e| {
+            kvs3_sync::lock::note_poison();
+            e.into_inner()
+        });
         *m.entry(reason.to_string()).or_insert(0) += 1;
     }
 
     pub fn register_rejected_snapshot(&self) -> HashMap<String, u64> {
         self.register_rejected
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(|e| {
+                kvs3_sync::lock::note_poison();
+                e.into_inner()
+            })
             .clone()
     }
 }

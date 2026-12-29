@@ -109,3 +109,15 @@ function = "write_count"
 reason = "public/test/fuzz helper retained; EN-24 dead-code cleanup handled by common-rust handoff"
 owner = "common-rust"
 expires = "2027-03-31"
+
+[[allow]]
+function = "describe_key"
+reason = "new common helper pending caller merge (common-rust unowned handoff)"
+owner = "common-rust"
+expires = "2027-03-31"
+
+[[allow]]
+function = "should_retry_credentials"
+reason = "new common helper pending caller merge (common-rust unowned handoff)"
+owner = "common-rust"
+expires = "2027-03-31"

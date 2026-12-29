@@ -64,8 +64,3 @@ owner = "kvcat/EN-22"
 reason = "kvcat structured-log dropped counter not exported yet"
 work_item = "EN-22"
 
-[[pending]]
-metric = "vllm:kv_offload_rustfs_log_dropped_total"
-owner = "engine/EN-22"
-reason = "engine structured-log dropped counter not exported yet"
-work_item = "EN-22"

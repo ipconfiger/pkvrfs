@@ -545,14 +545,26 @@ impl EngineConfig {
         if cfg.catalog_meta_bucket.is_empty() {
             cfg.catalog_meta_bucket = "kvcat-meta".into();
         }
-        if !cfg.catalog_url.is_empty() && !cfg.catalog_url.starts_with("http://") {
+        let tls_on = match cfg.features.control_tls.as_deref() {
+            None | Some("off") => false,
+            Some("on") => true,
+            Some(other) => {
+                crate::logging::log_raw(format!(
+                    "kvs3-engine: unknown features.control_tls '{other}', treating as off"
+                ));
+                false
+            }
+        };
+        let allowed_url =
+            |u: &str| u.starts_with("http://") || (tls_on && u.starts_with("https://"));
+        if !cfg.catalog_url.is_empty() && !allowed_url(&cfg.catalog_url) {
             if cfg.catalog_url.starts_with("https://") {
                 return Err(
-                    "catalog_url uses https:// but this build has no TLS control client; terminate TLS at a local proxy or use http://"
+                    "catalog_url uses https:// but features.control_tls is off; set control_tls=on"
                         .into(),
                 );
             }
-            return Err("catalog_url must use http:// (TLS is not supported)".into());
+            return Err("catalog_url must use http:// or https://".into());
         }
         if let Some(urls) = &cfg.features.catalog_urls {
             if urls.len() > 8 {
@@ -560,10 +572,9 @@ impl EngineConfig {
             }
             let mut seen = std::collections::BTreeSet::new();
             for u in urls {
-                if !u.starts_with("http://") {
+                if !allowed_url(u) {
                     return Err(format!(
-                        "features.catalog_urls entries must use http:// ({}); TLS is unavailable in this build",
-                        u
+                        "features.catalog_urls entry {u} requires http:// or https:// with control_tls=on"
                     ));
                 }
                 if !seen.insert(u.trim_end_matches('/').to_string()) {
@@ -571,16 +582,11 @@ impl EngineConfig {
                 }
             }
         }
-        match cfg.features.control_tls.as_deref() {
-            None | Some("off") => {}
-            Some("on") => {
-                return Err(
-                    "features.control_tls=on requires a TLS control client, which is not available in this build; terminate TLS at a local proxy or set control_tls=off"
-                        .into(),
-                );
-            }
-            Some(other) => {
-                eprintln!("kvs3-engine: unknown features.control_tls '{other}', treating as off");
+        if tls_on {
+            if let Some(ca) = cfg.features.control_tls_ca.as_deref() {
+                if !ca.trim().is_empty() && std::fs::read(ca).is_err() {
+                    return Err(format!("features.control_tls_ca {ca} is not readable"));
+                }
             }
         }
         if cfg.endpoints.iter().any(|e| !e.starts_with("http://")) {

@@ -165,8 +165,11 @@ def make_req_ctx(req_id, positions=None, kv_transfer_params=None, num_prompt_tok
                  keys_positions=None):
     from vllm.v1.kv_offload.tiering.base import ReqContext
     pos = dict(positions if positions is not None else (keys_positions or {}))
-    return ReqContext(req_id, positions=pos, kv_transfer_params=kv_transfer_params,
-                      num_prompt_tokens=num_prompt_tokens)
+    ctx = ReqContext(req_id, kv_transfer_params=kv_transfer_params)
+    for key, value in pos.items():
+        ctx.set_offload_key_position(key, value)
+    ctx._state["num_prompt_tokens"] = num_prompt_tokens
+    return ctx
 
 
 def make_job(job_id, keys, chunk_ids=None, ctx=None, materialized=True):

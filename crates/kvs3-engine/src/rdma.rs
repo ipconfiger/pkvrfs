@@ -562,7 +562,9 @@ pub fn create_transport(
     match NixlRdmaTransport::new(&name, region_addr, region_len) {
         Ok(t) => Some(Arc::new(t)),
         Err(e) => {
-            eprintln!("kvs3-engine: NIXL RDMA unavailable ({e}); falling back to HTTP GET");
+            crate::logging::log_raw(format!(
+                "kvs3-engine: NIXL RDMA unavailable ({e}); falling back to HTTP GET"
+            ));
             None
         }
     }

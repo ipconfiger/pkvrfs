@@ -1988,7 +1988,7 @@ async fn run_put_job_partial_failure_cancel_publishes_and_releases() {
     {
         let ctrl = inner.control.lock().unwrap();
         assert_eq!(ctrl.pending_publishes.len(), 1);
-        assert_eq!(ctrl.pending_publishes[0].1.key, kids[0]);
+        assert_eq!(ctrl.pending_publishes.obj(0).unwrap().key, kids[0]);
         let rel: Vec<String> = ctrl
             .pending_releases
             .iter()
@@ -2346,7 +2346,7 @@ async fn rdma_put_multipart_happy_path_stages_part_and_publishes() {
     {
         let ctrl = inner.control.lock().unwrap();
         assert_eq!(ctrl.pending_publishes.len(), 1);
-        assert_eq!(ctrl.pending_publishes[0].1.key, kid);
+        assert_eq!(ctrl.pending_publishes.obj(0).unwrap().key, kid);
         assert!(ctrl.pending_releases.is_empty());
     }
     let ns_id = inner.current_ns_id();
@@ -2463,7 +2463,7 @@ async fn rdma_put_declined_aborts_and_falls_back_to_http() {
         {
             let ctrl = inner.control.lock().unwrap();
             assert_eq!(ctrl.pending_publishes.len(), 1);
-            assert_eq!(ctrl.pending_publishes[0].1.key, kid);
+            assert_eq!(ctrl.pending_publishes.obj(0).unwrap().key, kid);
         }
         let recs = seen.lock().unwrap();
         assert_eq!(recs.len(), 4);
@@ -3926,7 +3926,7 @@ async fn advisory_claim_status_mapping_and_local_skip_release() {
     {
         let ctrl = inner.control.lock().unwrap();
         assert_eq!(ctrl.pending_publishes.len(), 1);
-        assert_eq!(ctrl.pending_publishes[0].1.key, kids[3]);
+        assert_eq!(ctrl.pending_publishes.obj(0).unwrap().key, kids[3]);
         assert_eq!(ctrl.pending_releases.len(), 1);
         assert_eq!(ctrl.pending_releases[0].1, kids[0]);
     }
@@ -4005,7 +4005,7 @@ fn publish_queue_merge_keeps_latest_duplicate_and_capacity_semantics() {
     {
         let c = inner.control.lock().unwrap();
         assert_eq!(c.pending_publishes.len(), 1);
-        assert_eq!(c.pending_publishes[0].1.len, 16);
+        assert_eq!(c.pending_publishes.obj(0).unwrap().len, 16);
     }
     inner.enqueue_publishes(&ns, vec![mk("k1", 24), mk("k2", 8)]);
     {
@@ -5171,8 +5171,8 @@ async fn put_temp_durability_routes_http_to_temp_bucket_and_headers() {
     {
         let ctrl = inner.control.lock().unwrap();
         assert_eq!(ctrl.pending_publishes.len(), 1);
-        assert_eq!(ctrl.pending_publishes[0].1.key, kid);
-        assert_eq!(ctrl.pending_publishes[0].1.durability, "temp");
+        assert_eq!(ctrl.pending_publishes.obj(0).unwrap().key, kid);
+        assert_eq!(ctrl.pending_publishes.obj(0).unwrap().durability, "temp");
     }
     let recs = seen.lock().unwrap();
     assert_eq!(recs.len(), 1);
@@ -5219,7 +5219,7 @@ async fn put_durable_default_stays_on_main_bucket_and_sends_header() {
     {
         let ctrl = inner.control.lock().unwrap();
         assert_eq!(ctrl.pending_publishes.len(), 1);
-        assert_eq!(ctrl.pending_publishes[0].1.durability, "durable");
+        assert_eq!(ctrl.pending_publishes.obj(0).unwrap().durability, "durable");
     }
     let recs = seen.lock().unwrap();
     assert_eq!(recs.len(), 1);
@@ -5260,8 +5260,8 @@ async fn rdma_put_temp_durability_uses_temp_bucket_for_all_multipart_calls() {
     {
         let ctrl = inner.control.lock().unwrap();
         assert_eq!(ctrl.pending_publishes.len(), 1);
-        assert_eq!(ctrl.pending_publishes[0].1.key, kid);
-        assert_eq!(ctrl.pending_publishes[0].1.durability, "temp");
+        assert_eq!(ctrl.pending_publishes.obj(0).unwrap().key, kid);
+        assert_eq!(ctrl.pending_publishes.obj(0).unwrap().durability, "temp");
     }
     let recs = seen.lock().unwrap();
     assert_eq!(recs.len(), 3);
@@ -5704,8 +5704,8 @@ async fn put_segment_merges_two_keys_single_put_and_publishes_offsets() {
     {
         let ctrl = inner.control.lock().unwrap();
         assert_eq!(ctrl.pending_publishes.len(), 2);
-        let p0 = &ctrl.pending_publishes[0].1;
-        let p1 = &ctrl.pending_publishes[1].1;
+        let p0 = ctrl.pending_publishes.obj(0).unwrap();
+        let p1 = ctrl.pending_publishes.obj(1).unwrap();
         assert_eq!(p0.key, kids[0]);
         assert_eq!(p1.key, kids[1]);
         assert_eq!(p0.seg, p1.seg);
@@ -5916,9 +5916,9 @@ async fn put_segment_max_chunks_splits_three_keys_into_two_groups() {
     assert_eq!(inner.metrics.put_seg_chunks.load(Ordering::Relaxed), 2);
     let ctrl = inner.control.lock().unwrap();
     assert_eq!(ctrl.pending_publishes.len(), 3);
-    assert!(!ctrl.pending_publishes[0].1.seg.is_empty());
-    assert!(!ctrl.pending_publishes[1].1.seg.is_empty());
-    assert!(ctrl.pending_publishes[2].1.seg.is_empty());
+    assert!(!ctrl.pending_publishes.obj(0).unwrap().seg.is_empty());
+    assert!(!ctrl.pending_publishes.obj(1).unwrap().seg.is_empty());
+    assert!(ctrl.pending_publishes.obj(2).unwrap().seg.is_empty());
 }
 
 #[tokio::test]
@@ -7017,8 +7017,8 @@ async fn rdma_put_durability_by_class_routes_to_temp_bucket_and_counts() {
     {
         let ctrl = inner.control.lock().unwrap();
         assert_eq!(ctrl.pending_publishes.len(), 1);
-        assert_eq!(ctrl.pending_publishes[0].1.key, kid);
-        assert_eq!(ctrl.pending_publishes[0].1.durability, "temp");
+        assert_eq!(ctrl.pending_publishes.obj(0).unwrap().key, kid);
+        assert_eq!(ctrl.pending_publishes.obj(0).unwrap().durability, "temp");
     }
     let recs = seen.lock().unwrap();
     assert_eq!(recs.len(), 3);

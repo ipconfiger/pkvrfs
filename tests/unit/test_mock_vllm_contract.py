@@ -44,17 +44,29 @@ def test_spec_has_real_shape_without_fake_attrs():
     assert iid and len(iid) <= 64 and all(c.isalnum() or c in "._-" for c in iid)
 
 
+class _ConcreteManager(SecondaryTierManager):
+    def drain_jobs(self):
+        return None
+    def get_finished_jobs(self):
+        return []
+    def lookup(self, key, req_context):
+        return None
+    def submit_load(self, job_metadata):
+        return None
+    def submit_store(self, job_metadata):
+        return None
+
+
 def test_secondary_tier_manager_signature_and_memoryview_buffer():
     sig = inspect.signature(SecondaryTierManager.__init__)
-    assert "primary_kv_view" in sig.parameters and "parent_ctx" in sig.parameters
-    assert not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
-    assert hasattr(SecondaryTierManager, "start_background_init")
+    assert "primary_kv_view" in sig.parameters and "tier_type" in sig.parameters
+    assert "parent_ctx" not in sig.parameters
     base = bytearray(4 * 64)
     view = memoryview(base).cast("B", shape=(4, 64))
     assert isinstance(view, memoryview)
     assert view.shape == (4, 64) and view.strides == (64, 1) and view.nbytes == 256
     spec = make_spec()
-    mgr = SecondaryTierManager(spec, "RustFSKVTier", primary_kv_view=view)
+    mgr = _ConcreteManager(spec, view, "RustFSKVTier")
     assert mgr.block_size_bytes == 64
     addr = ctypes.addressof(ctypes.c_char.from_buffer(view))
     assert addr != 0
@@ -64,7 +76,7 @@ def test_secondary_tier_manager_signature_and_memoryview_buffer():
     view.release()
     base.extend(b"x")  # released view no longer exports the buffer
     # 1D view is rejected by the manager row-stride contract.
-    bad = SecondaryTierManager(spec, "RustFSKVTier", primary_kv_view=bytearray(64))
+    bad = _ConcreteManager(spec, bytearray(64), "RustFSKVTier")
     with pytest.raises(RuntimeError):
         _ = bad.block_size_bytes
 

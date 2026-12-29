@@ -16,6 +16,7 @@ use super::wal::{
     WalHeader, WalRecord, REC_DEL_INTENT, REC_DESCRIPTOR, REC_FENCE, REC_HEAT, REC_PLACE,
     REC_PURGE, REC_PUT, REC_RESET, REC_SEG_NEW, REC_TOMB,
 };
+use crate::state::{Class, Durability, NsState, Obj, ObjState};
 
 const SHARDS: usize = 256;
 
@@ -892,6 +893,146 @@ pub fn export_v1_json(loaded: &LoadedV2, now_ms: u64) -> Result<Vec<u8>, String>
         "last_active_ms": now_ms,
     });
     serde_json::to_vec(&root).map_err(|e| e.to_string())
+}
+
+pub fn key_string_to_id(s: &str) -> Option<[u8; 36]> {
+    let (hex_part, group_part) = s.rsplit_once("-g")?;
+    if hex_part.len() != 64 {
+        return None;
+    }
+    let bytes = hex::decode(hex_part).ok()?;
+    if bytes.len() != 32 {
+        return None;
+    }
+    let group: u32 = group_part.parse().ok()?;
+    let mut out = [0u8; 36];
+    out[..32].copy_from_slice(&bytes);
+    out[32..].copy_from_slice(&group.to_be_bytes());
+    Some(out)
+}
+
+pub fn obj_to_rec(key: &str, o: &Obj, mod_seq: u64) -> Option<ObjRec> {
+    let kid = key_string_to_id(key)?;
+    let parent = if o.parent.is_empty() || o.parent == "-" {
+        [0u8; 36]
+    } else {
+        key_string_to_id(&o.parent).unwrap_or([0u8; 36])
+    };
+    let xxh3 = u64::from_str_radix(&o.xxh3, 16).unwrap_or(0);
+    let state = match o.state {
+        ObjState::Present => STATE_PRESENT,
+        ObjState::Tomb { .. } => STATE_TOMB,
+    };
+    let tomb_at_s = match o.state {
+        ObjState::Tomb { at_ms } => (at_ms / 1000) as u32,
+        _ => 0,
+    };
+    let class = match o.class {
+        Class::Session => 1,
+        Class::Shared => 2,
+        _ => 0,
+    };
+    let durability = match o.durability {
+        Durability::Temp => 1,
+        Durability::Durable => 0,
+    };
+    let mut flags = 0u8;
+    if !o.seg.is_empty() {
+        flags |= FLAG_SEG_REF;
+    }
+    Some(ObjRec {
+        key: kid,
+        parent,
+        pos: o.pos,
+        len: o.len,
+        xxh3,
+        t_store_ms: o.t_store,
+        t_access_s: (o.t_access / 1000) as u32,
+        gen: 0,
+        mod_seq,
+        state,
+        class,
+        durability,
+        flags,
+        tomb_at_s,
+        seg_ref: 0,
+        seg_row: o.seg_off.min(u16::MAX as u32) as u16,
+    })
+}
+
+pub fn ns_state_to_recs(st: &NsState) -> Vec<ObjRec> {
+    let mut out = Vec::with_capacity(st.objs.len());
+    for (k, o) in &st.objs {
+        if let Some(r) = obj_to_rec(k, o, st.seq) {
+            out.push(r);
+        }
+    }
+    out
+}
+
+pub fn rec_to_obj(r: &ObjRec) -> (String, Obj) {
+    let key = key_id_string(&r.key);
+    let parent = if r.parent == [0u8; 36] {
+        "-".to_string()
+    } else {
+        key_id_string(&r.parent)
+    };
+    let state = if r.state == STATE_PRESENT {
+        ObjState::Present
+    } else {
+        ObjState::Tomb {
+            at_ms: (r.tomb_at_s as u64) * 1000,
+        }
+    };
+    let class = match r.class {
+        1 => Class::Session,
+        2 => Class::Shared,
+        _ => Class::Auto,
+    };
+    let durability = if r.durability == 1 {
+        Durability::Temp
+    } else {
+        Durability::Durable
+    };
+    let obj = Obj {
+        len: r.len,
+        pos: r.pos,
+        parent,
+        class,
+        xxh3: format!("{:016x}", r.xxh3),
+        t_store: r.t_store_ms,
+        t_access: (r.t_access_s as u64) * 1000,
+        hits: 0,
+        state,
+        durability,
+        seg: String::new(),
+        seg_off: r.seg_row as u32,
+        mac: String::new(),
+    };
+    (key, obj)
+}
+
+pub fn loaded_to_ns_state(loaded: &LoadedV2, now_ms: u64) -> NsState {
+    let mut st = NsState {
+        seq: loaded.last_seq,
+        log_floor: loaded.last_seq,
+        last_active_ms: now_ms,
+        ..NsState::default()
+    };
+    for r in loaded.records.values() {
+        if r.state == STATE_GHOST {
+            continue;
+        }
+        let (k, o) = rec_to_obj(r);
+        st.objs.insert(k, o);
+    }
+    if !loaded.manifest.descriptor.is_null() {
+        if let Ok(d) = serde_json::from_value(loaded.manifest.descriptor.clone()) {
+            st.descriptor = Some(d);
+        }
+    }
+    st.rebuild_indexes();
+    st
 }
 
 #[cfg(test)]

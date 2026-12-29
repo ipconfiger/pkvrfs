@@ -8,6 +8,7 @@ members = [
   "crates/kvs3-bench",
   "crates/kvs3-loadgen",
   "crates/kvs3-sync",
+  "crates/kvs3-nixl-stub",
 ]
 
 [workspace.package]
@@ -43,6 +44,10 @@ toml = "0.8"
 quick-xml = { version = "0.37", features = ["serialize"] }
 pyo3 = { version = "0.23", features = ["abi3-py312"] }
 futures = "0.3"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-pemfile = "2"
+webpki-roots = "0.26"
 
 [profile.release]
 opt-level = 3

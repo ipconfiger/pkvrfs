@@ -233,7 +233,7 @@ def test_ct10_construction_zero_io(tmp_path):
 def test_ct11_upgrade_sentinels():
     ctx = make_req_ctx("r", positions={make_key(1): 4})
     assert hasattr(ctx, "_offload_key_positions"), "compat layer needs update: _offload_key_positions missing"
-    mgr = ObjectStoreSecondaryTierManager(None, None)
+    mgr = ObjectStoreSecondaryTierManager(None, None, None, None)
     assert hasattr(mgr, "_file_mapper"), "compat layer needs update: _file_mapper missing"
     assert compat.HAS_BG_INIT_HOOK in (True, False)
     assert "finished_at" in compat._JR or "finished_at" not in compat._JR

@@ -30,6 +30,7 @@ pub mod shares;
 pub mod snapcache;
 pub mod snapshot;
 pub mod state;
+pub mod tls;
 pub mod verify;
 
 #[cfg(test)]

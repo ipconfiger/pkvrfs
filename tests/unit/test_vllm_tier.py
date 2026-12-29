@@ -66,10 +66,11 @@ def test_constructor_start_and_config_variants(monkeypatch, creds_file):
     assert tier.locality.value == "REMOTE"
     assert tier.ns_id and len(tier.ns_id) == 16
     assert registry.get_tier() is tier
-    # main hook path with async_init=True: no auto start; manual start works.
+    # 0.35 base has no start_background_init hook, so init always starts once;
+    # manual start remains idempotent.
     spec_async = make_spec(async_init=True)
     tier2, eng2, view2 = build_tier(monkeypatch, creds_file, spec=spec_async)
-    assert eng2.started == []
+    assert len(eng2.started) == 1
     tier2.start_background_init()
     assert len(eng2.started) == 1
     assert eng2.started[0][1] == view2.shape[0]

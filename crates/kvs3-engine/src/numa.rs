@@ -110,7 +110,7 @@ pub fn bind_current_thread(cpus: &[usize]) -> Result<(), String> {
     let res = bind_inner(cpus);
     if let Err(e) = &res {
         NUMA_BIND_FAILURES.fetch_add(1, Ordering::Relaxed);
-        eprintln!("kvs3-engine: numa thread bind failed: {e}");
+        crate::logging::log_raw(format!("kvs3-engine: numa thread bind failed: {e}"));
     }
     res
 }

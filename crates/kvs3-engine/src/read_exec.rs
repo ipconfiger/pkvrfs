@@ -723,7 +723,10 @@ impl ReadExec {
         for c in j.codes.iter() {
             c.store(code, Ordering::Relaxed);
         }
-        let started = *j.started.lock().unwrap_or_else(|p| p.into_inner());
+        let started = *j.started.lock().unwrap_or_else(|p| {
+            kvs3_sync::lock::note_poison();
+            p.into_inner()
+        });
         let comp = j.to_completion(started);
         inner.push_completion(comp);
     }
@@ -751,7 +754,10 @@ impl ReadExec {
             }
             if let Some(r) = row {
                 {
-                    let mut st = j.started.lock().unwrap_or_else(|p| p.into_inner());
+                    let mut st = j.started.lock().unwrap_or_else(|p| {
+                        kvs3_sync::lock::note_poison();
+                        p.into_inner()
+                    });
                     if st.is_none() {
                         *st = Some(now);
                     }
@@ -778,7 +784,10 @@ impl ReadExec {
                 }
             }
         }
-        let started = *j.started.lock().unwrap_or_else(|p| p.into_inner());
+        let started = *j.started.lock().unwrap_or_else(|p| {
+            kvs3_sync::lock::note_poison();
+            p.into_inner()
+        });
         let comp = j.to_completion(started);
         inner.push_completion(comp);
         // BwEstimator sample (DP-08).
@@ -790,7 +799,10 @@ impl ReadExec {
             } else {
                 0.0
             };
-            let mut b = inner.budget.lock().unwrap_or_else(|p| p.into_inner());
+            let mut b = inner.budget.lock().unwrap_or_else(|p| {
+                kvs3_sync::lock::note_poison();
+                p.into_inner()
+            });
             let offer = b.offer;
             b.bw.observe(
                 &crate::budget::Sample {
@@ -891,7 +903,10 @@ impl ReadExec {
     }
 
     fn note_status(&self, code: u16, now: u64) {
-        let mut o = self.overload.lock().unwrap_or_else(|p| p.into_inner());
+        let mut o = self.overload.lock().unwrap_or_else(|p| {
+            kvs3_sync::lock::note_poison();
+            p.into_inner()
+        });
         if now.saturating_sub(o.window_start_ms) > 1000 {
             o.window_start_ms = now;
             o.total = 0;
@@ -908,7 +923,10 @@ impl ReadExec {
         if congested != 0 && now.saturating_sub(congested) <= 1000 {
             return true;
         }
-        let o = self.overload.lock().unwrap_or_else(|p| p.into_inner());
+        let o = self.overload.lock().unwrap_or_else(|p| {
+            kvs3_sync::lock::note_poison();
+            p.into_inner()
+        });
         if now.saturating_sub(o.window_start_ms) > 1000 {
             return false;
         }
@@ -916,10 +934,10 @@ impl ReadExec {
     }
 
     fn note_retry(&self, reason: &'static str) {
-        let mut m = self
-            .get_retries_total
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let mut m = self.get_retries_total.lock().unwrap_or_else(|p| {
+            kvs3_sync::lock::note_poison();
+            p.into_inner()
+        });
         *m.entry(reason).or_insert(0) += 1;
     }
 
@@ -952,7 +970,10 @@ impl ReadExec {
     }
 
     pub(crate) fn tick_window(&self, now: u64, busy: bool, congested: bool) {
-        let mut w = self.window.lock().unwrap_or_else(|p| p.into_inner());
+        let mut w = self.window.lock().unwrap_or_else(|p| {
+            kvs3_sync::lock::note_poison();
+            p.into_inner()
+        });
         if congested || self.overloaded(now) {
             w.congested(now);
         }
@@ -1056,7 +1077,10 @@ async fn get_object(
         && inner
             .presence
             .read()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(|p| {
+                kvs3_sync::lock::note_poison();
+                p.into_inner()
+            })
             .in_cooldown_raw(key, now_ms)
     {
         return RowOut::local();
@@ -1165,13 +1189,19 @@ async fn get_object(
                     && inner
                         .presence
                         .read()
-                        .unwrap_or_else(|p| p.into_inner())
+                        .unwrap_or_else(|p| {
+                            kvs3_sync::lock::note_poison();
+                            p.into_inner()
+                        })
                         .has_cooldown_raw(key)
                 {
                     inner
                         .presence
                         .write()
-                        .unwrap_or_else(|p| p.into_inner())
+                        .unwrap_or_else(|p| {
+                            kvs3_sync::lock::note_poison();
+                            p.into_inner()
+                        })
                         .clear_cooldown_raw(key);
                 }
                 let bytes = inner.row_bytes as u64;
@@ -1179,7 +1209,10 @@ async fn get_object(
                 inner
                     .breaker
                     .lock()
-                    .unwrap_or_else(|p| p.into_inner())
+                    .unwrap_or_else(|p| {
+                        kvs3_sync::lock::note_poison();
+                        p.into_inner()
+                    })
                     .record_success(now_s, obj_start.elapsed().as_secs_f64());
                 inner.metrics.add_get_bytes(bytes);
                 inner.metrics.add_zero_copy_get(bytes);
@@ -1187,7 +1220,10 @@ async fn get_object(
                 inner
                     .budget
                     .lock()
-                    .unwrap_or_else(|p| p.into_inner())
+                    .unwrap_or_else(|p| {
+                        kvs3_sync::lock::note_poison();
+                        p.into_inner()
+                    })
                     .on_get_bytes(bytes);
                 return RowOut::code(FAIL_OK);
             }
@@ -1295,7 +1331,10 @@ async fn get_object(
                     inner
                         .breaker
                         .lock()
-                        .unwrap_or_else(|p| p.into_inner())
+                        .unwrap_or_else(|p| {
+                            kvs3_sync::lock::note_poison();
+                            p.into_inner()
+                        })
                         .record_error(now_s, obj_start.elapsed().as_secs_f64());
                 }
                 RowOut::code(FAIL_TRANSIENT)
@@ -1333,7 +1372,10 @@ async fn fetch_row(inner: &Arc<EngineInner>, j: &Arc<ReadJob>, row: usize) -> Ro
     let region = match inner
         .slot_region
         .read()
-        .unwrap_or_else(|p| p.into_inner())
+        .unwrap_or_else(|p| {
+            kvs3_sync::lock::note_poison();
+            p.into_inner()
+        })
         .clone()
     {
         Some(r) => r,
@@ -1412,7 +1454,10 @@ pub(crate) async fn ticker(inner: Arc<EngineInner>) {
         let b_admit = inner
             .budget
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(|p| {
+                kvs3_sync::lock::note_poison();
+                p.into_inner()
+            })
             .admit_rate(now_ms, inner.feat.admission_v2);
         let b = if valid && rate_b > 0.0 {
             rate_b
@@ -1455,7 +1500,10 @@ pub(crate) async fn ticker(inner: Arc<EngineInner>) {
             let readers = inner
                 .budget
                 .lock()
-                .unwrap_or_else(|p| p.into_inner())
+                .unwrap_or_else(|p| {
+                    kvs3_sync::lock::note_poison();
+                    p.into_inner()
+                })
                 .readers;
             if readers <= 28 {
                 ex.set_fleet_limit(2.min(ex.lanes as u32).max(1));
@@ -1587,7 +1635,10 @@ pub(crate) fn spawn_executor(inner: &Arc<EngineInner>) {
     let Some(handle) = inner
         .rt_handle
         .lock()
-        .unwrap_or_else(|p| p.into_inner())
+        .unwrap_or_else(|p| {
+            kvs3_sync::lock::note_poison();
+            p.into_inner()
+        })
         .clone()
     else {
         return;

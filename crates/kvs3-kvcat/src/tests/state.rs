@@ -1452,3 +1452,39 @@ fn duplicate_boot_id_disables_heartbeat_rw() {
     );
     assert!(r3.base.read_enabled && r3.base.write_enabled);
 }
+
+#[test]
+fn multi_bucket_registration_binds_namespace() {
+    let mut cfg = Config {
+        s3_endpoint: "http://127.0.0.1:9100".into(),
+        s3_bucket: "kvA".into(),
+        kvcat_meta_bucket: "meta".into(),
+        ..Default::default()
+    };
+    cfg.parsed_features.buckets = vec![
+        crate::config::BucketCfg {
+            name: "kvA".into(),
+            ..Default::default()
+        },
+        crate::config::BucketCfg {
+            name: "kvB".into(),
+            ..Default::default()
+        },
+    ];
+    let s = KvcatState::new(cfg, None);
+    let mut d = Descriptor::new("n", "i", "t", json!({"model_fp": "a"})).unwrap();
+    d.bucket = "kvB".into();
+    assert_eq!(s.register("n", "i", &d).status, "ok");
+    assert_eq!(s.bucket_for_ns("n"), "kvB");
+    // Same ns registered under another bucket is 409/mismatch.
+    let mut d2 = d.clone();
+    d2.bucket = "kvA".into();
+    let r = s.register("n", "i", &d2);
+    assert_eq!(r.status, "mismatch");
+    assert!(r.fields.contains(&"bucket".to_string()));
+    // Unknown bucket rejected for a new ns and leaves no namespace.
+    let mut d3 = Descriptor::new("n2", "i", "t", json!({"model_fp": "a"})).unwrap();
+    d3.bucket = "kvZ".into();
+    assert_eq!(s.register("n2", "i", &d3).status, "mismatch");
+    assert!(!s.knows_ns("n2"));
+}

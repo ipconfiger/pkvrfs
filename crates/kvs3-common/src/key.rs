@@ -144,6 +144,80 @@ pub fn parse_key_id(k: &str) -> Result<OffloadKey, KeyError> {
 }
 
 /// Object key: kv/<ns_id>/<hex[0..2]>/<hex[2..4]>/<hex>-g<group>.kv
+/// Authorized probe object key for an instance (keyspace family `probe`).
+pub fn probe_key(instance_id: &str) -> String {
+    format!("kv/_kvs3_probe/{}", inst16(instance_id))
+}
+
+/// Namespace descriptor object key (keyspace family `ns-descriptor`).
+pub fn snap_key(ns_id: &str) -> Result<String, KeyError> {
+    if ns_id.is_empty()
+        || ns_id.starts_with('/')
+        || ns_id.ends_with('/')
+        || ns_id.contains("//")
+        || ns_id.contains('\0')
+    {
+        return Err(KeyError::NamingRule(format!("_ns/{ns_id}.json")));
+    }
+    Ok(format!("_ns/{ns_id}.json"))
+}
+
+/// Classify an object key against the EN-25 keyspace families (the registry
+/// in `ci/keyspace.toml` names these ids; keep in sync).
+pub fn describe_key(object: &str) -> Option<&'static str> {
+    if object.starts_with("kv/_kvs3_probe/") {
+        return Some("probe");
+    }
+    if object.starts_with("seg2/") {
+        return Some("seg2");
+    }
+    if object.starts_with("seg/") {
+        return Some("seg-v1");
+    }
+    if object.starts_with("_ns/") && object.ends_with(".json") {
+        return Some("ns-descriptor");
+    }
+    if object.starts_with("kv/") {
+        return Some("row");
+    }
+    if object.starts_with("kvcat-meta/") {
+        if object.ends_with("/v2/snap-latest") {
+            return Some("meta-v2-snap");
+        }
+        if object.ends_with("/v2/state-latest.zst") {
+            return Some("meta-v2-state");
+        }
+        if object.ends_with("/snap-latest") {
+            return Some("meta-snap-v1");
+        }
+        if object.ends_with("/state-latest.zst") {
+            return Some("meta-state-v1");
+        }
+        if object.contains("/wal/") && object.ends_with(".zst") {
+            return Some("meta-wal-v1");
+        }
+        if object.ends_with("/LEASE") {
+            return Some("lease");
+        }
+        if object.ends_with("/RULES") {
+            return Some("rules");
+        }
+        if object.contains("/_probe/") {
+            return Some("meta-probe");
+        }
+        if object.contains("/v1-frozen/") {
+            return Some("v1-frozen");
+        }
+        if object.contains("/_epoch/") {
+            return Some("epoch");
+        }
+    }
+    if object.ends_with("_epoch.json") || object == "kvcat-meta/_epoch.json" {
+        return Some("epoch-legacy");
+    }
+    None
+}
+
 pub fn object_key(ns_id: &str, block_hash: &[u8], group_idx: u32) -> Result<String, KeyError> {
     let h = hex::encode(block_hash);
     if h.len() < 4 {

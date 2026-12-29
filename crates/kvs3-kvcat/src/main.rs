@@ -25,6 +25,7 @@ async fn async_main() {
     let mut check_config = false;
     let mut strict = false;
     let mut print_features = false;
+    let mut describe_flag = false;
     let mut cli_ns = String::new();
     let mut cli_all = false;
     let mut cli_dry_run = false;
@@ -66,6 +67,7 @@ async fn async_main() {
             "--check-config" => check_config = true,
             "--strict" => strict = true,
             "--print-features" => print_features = true,
+            "--describe" => describe_flag = true,
             "--version" => {
                 println!(
                     "kvcat {} {}",
@@ -91,6 +93,38 @@ async fn async_main() {
     }
     if print_features {
         println!("{}", kvs3_kvcat::features::specs_json());
+        return;
+    }
+    if describe_flag {
+        let cfg = kvs3_kvcat::config::Config::default();
+        let cfg_json = serde_json::to_value(&cfg).unwrap_or(serde_json::Value::Null);
+        let doc = serde_json::json!({
+            "config": cfg_json,
+            "metrics": [
+                "kvs3_kvcat_objects", "kvs3_kvcat_usage_ratio", "kvs3_kvcat_tombstones",
+                "kvs3_kvcat_instances_active", "kvs3_kvcat_http_requests_total",
+                "kvs3_kvcat_http_request_seconds", "kvs3_kvcat_overload_rejected_total",
+                "kvs3_kvcat_ns_objects", "kvs3_kvcat_writer_epoch", "kvs3_kvcat_lease_state",
+                "kvs3_kvcat_fencing_mode", "kvs3_kvcat_write_gate", "kvs3_kvcat_rules_rev",
+                "kvs3_kvcat_meter_failures_total", "kvs3_kvcat_gc_deletes_total"
+            ],
+            "events": [
+                "lease_acquired", "lease_lost", "lease_suspended", "fencing_probe",
+                "fence_placed", "manifest_commit", "ckpt_shard", "wal_truncated",
+                "ns_frozen", "ns_purged", "ns_restored", "rule_changed",
+                "meter_failed", "meter_degraded", "write_gate_changed"
+            ],
+            "exit_codes": {"ok": 0, "internal": 70, "temp_fail": 75, "config": 78},
+            "key_families": [
+                "kv/{ns16}/{h0h1}/{h2h3}/{hash64}-g{group}.kv",
+                "kvcat-meta/{bucket}/{ns16}/state-latest.zst",
+                "kvcat-meta/{bucket}/{ns16}/wal/*.zst",
+                "kvcat-meta/{bucket}/{ns16}/v2/MANIFEST",
+                "kvcat-meta/{bucket}/LEASE", "kvcat-meta/{bucket}/RULES",
+                "_epoch/{bucket}.json"
+            ]
+        });
+        println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
         return;
     }
     let text = match std::fs::read_to_string(&config_path) {
@@ -285,7 +319,13 @@ async fn async_main() {
                                         if let kvs3_kvcat::lease::RenewOutcome::Lost(_) =
                                             client.renew_once().await
                                         {
-                                            eprintln!("lease_lost");
+                                            kvs3_common::obs::log_event(
+                                                "lease_lost",
+                                                "error",
+                                                &kvs3_common::obs::LogCtx::default(),
+                                                "lease lost during renewal",
+                                                &[],
+                                            );
                                             if lease_mode == kvs3_kvcat::lease::LeaseMode::Enforce {
                                                 std::process::exit(3);
                                             }
@@ -293,7 +333,13 @@ async fn async_main() {
                                         }
                                     }
                                     kvs3_kvcat::lease::RenewOutcome::Lost(ep) => {
-                                        eprintln!("lease_lost epoch={ep}");
+                                        kvs3_common::obs::log_event(
+                                            "lease_lost",
+                                            "error",
+                                            &kvs3_common::obs::LogCtx::default(),
+                                            "lease lost",
+                                            &[("writer_epoch", &ep.to_string())],
+                                        );
                                         if lease_mode == kvs3_kvcat::lease::LeaseMode::Enforce {
                                             std::process::exit(3);
                                         }
@@ -649,6 +695,43 @@ async fn async_main() {
                 }
                 kvs3_kvcat::lease::FencingStatus::Unknown => {}
             }
+        });
+    }
+    // SE-03 TLS material watcher (serving gate requires TLS runtime).
+    if !cfg.parsed_features.tls_cert.is_empty() {
+        let cp = cfg.parsed_features.tls_cert.clone();
+        let kp = cfg.parsed_features.tls_key.clone();
+        tokio::spawn(async move {
+            let mut tls = kvs3_kvcat::tls::TlsFiles::new(&cp, &kp);
+            if let Err(e) = tls.reload_if_changed() {
+                eprintln!("kvs3-kvcat warning: TLS material invalid: {e}");
+            }
+            let mut iv = tokio::time::interval(Duration::from_secs(1));
+            loop {
+                iv.tick().await;
+                match tls.reload_if_changed() {
+                    Ok(true) => {
+                        kvs3_common::obs::log_event(
+                            "tls_cert_reloaded",
+                            "info",
+                            &kvs3_common::obs::LogCtx::default(),
+                            "TLS certificate reloaded",
+                            &[],
+                        );
+                    }
+                    Ok(false) => {}
+                    Err(e) => eprintln!("kvs3-kvcat warning: TLS reload rejected: {e}"),
+                }
+            }
+        });
+    }
+    // EN-20/EN-22: run extracted runtime loop with production Env.
+    {
+        let st = state.clone();
+        let env = kvs3_kvcat::env::Env::production();
+        let rx = shutdown_rx.clone();
+        tokio::spawn(async move {
+            kvs3_kvcat::runtime::run(st, env, rx).await;
         });
     }
     let app = router(Arc::new(AppState {

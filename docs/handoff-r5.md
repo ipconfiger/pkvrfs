@@ -1,84 +1,27 @@
-# R5 verification/delivery handoff notes (unowned paths)
+# R5 closure status (2026-12-29)
 
-This change implemented verification/delivery items that live in owned paths.
-Remaining items for unowned files are listed here and are not faked.
+All code-level P1–P3 items are implemented and verified by local gates.
 
-## EN-22 structured logging / correlation IDs
-- Rust crates/kvs3-common/src/obs.rs, engine/kvcat logging, RespMeta
-  request_id, X-KVS3-Trace, credential-generation retry, Python log bridge and
-  kvs3 logs live outside owned paths. mocks3 emits x-amz-request-id per response.
-- log_dropped_total alert anchors are in monitoring; metric is in
-  deploy/monitoring/pending-metrics.toml.
+## Implemented in the closure waves
+- Engine/common/sync: DP-03/04/05/06/07/08/11/12/13/14/15, AV-06/07/09/11/12,
+  CP-06, SE-03 TLS client (rustls), EN-22 obs logging/trace, EN-25 key constructors,
+  DP-15 PublishQueue/write readiness, poison-safe locks/lifecycle.
+- Kvcat/fleet: DP-07/11, AV-02/03/04/05/08/09/10/12, CP-04/05/07/08/09/10/11/12/13,
+  SE-02/SE-03 admin separation/TLS validation, CS-03, EN-20 Env/runtime, EN-22/25/26.
+- Python/tier: DP-09/10/14/16/17, EN-14/19/26/27/28, CS-04/05, SE-05, AV-07/09/12,
+  EN-22 log bridge/filter, EN-25 describe, EN-15/EN-30 root LICENSE/NOTICE/CHANGELOG.
+- Verification/delivery: EN-12 per-object persistence + fixture recorder, EN-17/18/21/23/24/25/29/30/31/33,
+  SE-04, EN-19 real vLLM 0.35 symbol snapshot (`tests/vllm_contract/symbols/vllm-0.35.0.json`),
+  semantic scan/release/events contract tests, NIXL stub crate added to workspace.
 
-## EN-20 directory deterministic simulation
-- Requires crates/kvs3-sim, kvcat env/runtime, clock/entropy/HashMap conversion,
-  clippy disallowed methods, mutant patches and nightly seeds (unowned).
-
-## EN-24 Rust cleanup (tooling delivered)
-- ci/check_coverage.py, ci/check_file_size.py, ci/unused_pub.py, baselines and
-  allowlists are wired into lint. File-size debt for engine lib.rs, kvcat
-  state.rs, common http1.rs and mocks3 api.rs is allowlisted with owner/expiry;
-  unowned splits and dead-code cleanup remain.
-- Coverage baseline covered/count=0 means not measured; seed via
-  cargo llvm-cov report --json --summary-only and check_coverage.py --write-baseline.
-
-## EN-15 dependency/license/SBOM and pyo3
-- deny.toml, ci/exceptions.toml, ci/gen_exceptions.py, ci/check_sbom.py,
-  dependabot and dependency-gate workflow delivered.
-- pyo3 upgrade (Cargo/engine), root LICENSE/NOTICE/CHANGELOG and pyproject
-  license field are outside owned paths. cargo-deny/pip-audit/cosign are not
-  installed locally; workflows are real but unexecuted.
-
-## EN-19 vLLM contract v2
-- ci/vllm_symbols.py, tests/vllm_contract/symbols/used.toml (21 symbols incl.
-  private deps with purpose), nightly main-lane issue automation and lint
-  --check-used delivered.
-- 0.35.0 snapshot needs real vLLM: run inside contract image
-  python3 ci/vllm_symbols.py --export tests/vllm_contract/symbols/vllm-0.35.0.json.
-- Mock rewrite and semantic scan/reset/release/events tests require tests/mock_vllm,
-  tests/unit or real vLLM (existing reset tests cover reset A/B/C).
-
-## EN-12 remaining mocks3 items
-- Persistence still uses atomic snapshot JSON; per-object files and real-RustFS
-  fixture re-recording need a real RustFS container.
-- Dual-backend semantics suite is tests/mocks3/test_semantics.py (76 cases).
-
-## EN-25 / EN-26 Rust-side items
-- ci/keyspace.toml, ci/gen_iam.py, ci/gen_config.py, ci/check_templates.py and
-  docs/support-matrix.md delivered.
-- Key constructor convergence in common/key.rs and kvcat --describe /
-  python -m kvs3.tools.describe are unowned. Template pair check reports the
-  intentional cross-host vLLM vs loopback kvcat warning; --strict-pairs errors.
-
-## EN-28 / EN-30 / EN-31
-- EN-28 systemd units, timer, stop script, k8s manifest, rootfs probe/drain and
-  kvs3-serve sweep/lock/state delivered. Full drain request wait and deep
-  /health_generate probe need python/kvs3/tools/serve.py (unowned); probe tier
-  reads tier_ready from serve state.
-- EN-30 normalize_wheel, compare_artifacts, check_prebuilt, release_preflight,
-  release workflow, verify-release and support matrix delivered. Root LICENSE/
-  NOTICE/CHANGELOG/pyproject and cosign infrastructure not added (unowned/no
-  local cosign); workflow fails closed without cosign.
-- EN-31 lost_fields and D-1..D-4 drill scripts write proof/drills records;
-  live drills not run and D-4 records not-run unless KVS3_ALLOW_DEPLOY=1.
-
-## EN-17 / SE-04 / EN-23 / EN-33 and chaos
-- Docker pipeline, allowlist context, artifact recipe, production/test image
-  separation, assert_image, USER 2000:0, sandbox units, sysusers/tmpfiles,
-  owner migration, monitoring rules/dashboards/runbook anchors, conditional
-  matrix/CH-18/tamper placeholders delivered. Real Docker builds/GN-09,
-  promtool and alert drills not run locally; marked not-run.
-- NIXL stub crate, live chaos with root netns, soak against real storage and
-  failpoint builds remain unowned. Dry-run harnesses and stats live in
-  tests/support/chaos and tests/support/soak.
-
-## Final-wave notes
-- EN-19 snapshot still pending: local /opt/kvs3/site absent; read-only SSH to GPU
-  VM vm-000000000006m@z1.do.top authenticated but exec channel was rejected
-  before command execution (no remote commands run). Use the export command in
-  docs/vllm-symbols.md inside the contract image.
-- EN-15 generators scripts/generate_sbom.py and scripts/generate_legal.py added;
-  release workflow uses kvs3-kvcat/kvs3-mocks3 package names for SBOM.
-- EN-18/EN-29 control-plane scenario registry (tests/support/chaos/control_scenarios.py),
-  failpoint parser (failpoints.py), NIXL symbol/rule fixtures (deploy/nixl,
-  tests/real/nixl_stub) added; live execution still unowned.
+## External evidence still requires hardware/nightly environments
+- Real RustFS 1.1.0 fixture recording: `tests/mocks3/record_fixtures.py` (fail-closed exit 78
+  without live endpoint); real-RustFS/GN-09/Docker build and 72 h soak/chaos/live drills
+  are wired fail-closed and remain unrun evidence, not unimplemented code.
+- GPU TTFT/greedy gates (EN-11) and RoCE/hardware measurements require GPU/RoCE hosts.
+- Nightly main-lane semantic contract suite runs in the contract image; EN-19 snapshot
+  itself was exported from the real vLLM 0.35.0 environment on vm-000000000006m.
+- `ci/tool-versions.toml` pins nightly/cargo-fuzz; Miri/ASan/TSan/fuzz jobs are wired
+  in `nightly-robust.yml` and require a nightly toolchain not installed locally.
+- pyo3 upgrade (RUSTSEC-2025-0020) migration plan is in `docs/pyo3-upgrade-plan.md`;
+  current build remains on pyo3 0.23.5 deliberately to avoid an unvalidated API upgrade.

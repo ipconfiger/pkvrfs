@@ -16,23 +16,27 @@ class Locality(str, Enum):
 
 
 class LookupResult(Enum):
-    HIT = "HIT"
     MISS = "MISS"
+    HIT = "HIT"
+    HIT_PENDING = "HIT_PENDING"
     RETRY = "RETRY"
 
 
 class OffloadPolicy(Enum):
-    REQUEST_LEVEL = "REQUEST_LEVEL"
     CHUNK_LEVEL = "CHUNK_LEVEL"
+    REQUEST_LEVEL = "REQUEST_LEVEL"
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(slots=True)
 class OffloadingEvent:
-    keys: tuple
-    medium: Any
+    keys: list
+    medium: Medium
     removed: bool
-    locality: Any
-    req_context: Any = None
+    locality: vllm.v1.kv_offload.base.Locality | None = None
+    ownership: str | None = None
+    removal_expected: bool = False
+    metadata_only: bool = False
+    req_context: vllm.v1.kv_offload.base.ReqContext | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -57,12 +61,15 @@ class OffloadingHistogramMetadata(OffloadingMetricMetadata):
     pass
 
 
+@dataclasses.dataclass
 class OffloadingConnectorStats:
     """Real-shaped stats collector (vLLM 0.35 OffloadingConnectorStats)."""
 
     PREFIX = "vllm:kv_offload_rustfs_"
+    data: dict = dataclasses.field(init=False)
 
     def __init__(self, metrics: Optional[dict] = None):
+        self.data = {}
         self.metrics: dict[str, float] = dict(metrics or {})
         self.counters: dict[tuple, float] = {}
         self.gauges: dict[tuple, float] = {}

@@ -56,6 +56,7 @@ _METRIC_DEFS: tuple[MetricDef, ...] = (
     MetricDef("tentative_total", "counter", ("result",), "Tentative wait results"),
     MetricDef("cold_hit_requests_total", "counter", ("result",), "Cold hit SLO by request"),
     MetricDef("write_rows_total", "counter", ("result",), "Write row outcomes"),
+    MetricDef("log_dropped_total", "counter", (), "Structured log lines dropped"),
     MetricDef("get_retries_total", "counter", (), "GET object retries"),
     MetricDef("admit_bandwidth_bytes_per_s", "gauge", (), "Admission bandwidth estimate"),
     MetricDef("read_permits", "gauge", (), "Fleet GET permits held"),

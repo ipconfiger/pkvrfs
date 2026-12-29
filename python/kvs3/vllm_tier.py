@@ -24,7 +24,7 @@ from vllm.v1.kv_offload.tiering.base import (
     SecondaryTierRequestContext,
 )
 
-from . import _native, compat, identity, packed, registry
+from . import _native, compat, identity, obslog, packed, registry
 from .config import TierConfig
 from .features import Note
 from .hints import HintKeys, ReplayTable
@@ -159,15 +159,24 @@ class RustFSKVTier(SecondaryTierManager):
                     "low_water_s": compat.DEFAULT_LOW_WATER_S,
                 }
             full["backpressure"] = bp
+        base_kwargs = compat.base_init_kwargs(
+            primary_kv_view, parent_ctx,
+            locality=locality, enable_kv_events=enable_kv_events,
+        )
+        if parent_ctx is not None and "primary_kv_view" not in base_kwargs:
+            import inspect as _inspect
+            try:
+                if "primary_kv_view" in _inspect.signature(
+                        SecondaryTierManager.__init__).parameters:
+                    base_kwargs["primary_kv_view"] = primary_kv_view
+            except (TypeError, ValueError):
+                pass
         super().__init__(
             offloading_spec,
             tier_type=tier_type,
             backpressure_detector=backpressure_detector,
             access_mode=access_mode,
-            **compat.base_init_kwargs(
-                primary_kv_view, parent_ctx,
-                locality=locality, enable_kv_events=enable_kv_events,
-            ),
+            **base_kwargs,
         )
         self.locality = Locality(locality)
         self._cfg = TierConfig.parse(full)
@@ -203,15 +212,30 @@ class RustFSKVTier(SecondaryTierManager):
             logger.warning(
                 "kvs3: multi-group/sliding model detected; running miss-only unless allow_hybrid=true"
             )
-        logger.info(
-            "event=instance_identity instance_id=%s boot_id=%s inst16=%s",
-            self._cfg.instance_id, self._boot_id, self._inst16,
+        obslog.install_logging()
+        obslog.log_event(
+            logger, "engine_start", logging.INFO,
+            msg=(f"event=instance_identity instance_id={self._cfg.instance_id} "
+                 f"boot_id={self._boot_id} inst16={self._inst16}"),
+            kv={"instance_id": self._cfg.instance_id, "boot_id": self._boot_id,
+                "inst16": self._inst16},
         )
-        logger.info(
-            "RustFSKVTier layout tokens_per_chunk=%s tokens_per_hash=%s blocks_per_chunk=%s "
-            "tp_size=%s mla_single_copy=%s row_bytes=%s instance_id=%s miss_only=%s",
-            self._cfg.tokens_per_chunk, tph, bpc, self._cfg.tp_size,
-            str(self._cfg.mla_single_copy).lower(), row_bytes, self._cfg.instance_id, self._miss_only,
+        obslog.log_event(
+            logger, "tier_layout", logging.INFO,
+            msg=(
+                f"RustFSKVTier layout tokens_per_chunk={self._cfg.tokens_per_chunk} "
+                f"tokens_per_hash={tph} blocks_per_chunk={bpc} "
+                f"tp_size={self._cfg.tp_size} "
+                f"mla_single_copy={str(self._cfg.mla_single_copy).lower()} "
+                f"row_bytes={row_bytes} instance_id={self._cfg.instance_id} "
+                f"miss_only={self._miss_only}"
+            ),
+            kv={"tokens_per_chunk": self._cfg.tokens_per_chunk,
+                "tokens_per_hash": tph, "blocks_per_chunk": bpc,
+                "tp_size": self._cfg.tp_size,
+                "mla_single_copy": bool(self._cfg.mla_single_copy),
+                "row_bytes": row_bytes, "instance_id": self._cfg.instance_id,
+                "miss_only": bool(self._miss_only)},
         )
         self._ns = Namespace.build(offloading_spec, self._cfg)
         self._metrics = Metrics()
@@ -220,14 +244,19 @@ class RustFSKVTier(SecondaryTierManager):
                 self._metrics.inc("config_unknown_total")
             elif note.kind == "clamped":
                 self._metrics.inc("config_clamped_total")
-            logger.info(
-                "event=config_note kind=%s path=%s detail=%s",
-                note.kind, note.path, note.detail,
+            obslog.log_event(
+                logger, "config_note", logging.INFO,
+                msg=f"event=config_note kind={note.kind} path={note.path} detail={note.detail}",
+                kv={"kind": note.kind, "path": note.path, "detail": note.detail},
             )
         for unsafe in ("segment_v1_unsafe", "rdma_unsafe",
                        "fenced_unversioned_unsafe"):
             if getattr(self._cfg.features, unsafe):
-                logger.warning("event=unsafe_feature_enabled feature=%s", unsafe)
+                obslog.log_event(
+                    logger, "unsafe_feature_enabled", logging.WARNING,
+                    msg=f"event=unsafe_feature_enabled feature={unsafe}",
+                    kv={"feature": unsafe},
+                )
         self._verify_fail_reported: dict[str, float] = {}
         self._api = compat.API
         self._pushes_keys = bool(getattr(self._api, "PUSHES_KEYS", False))
@@ -462,9 +491,12 @@ class RustFSKVTier(SecondaryTierManager):
             self._metrics.observe("tentative_wait_seconds", None, waited)
             self._metrics.inc("tentative_total", {"result": result})
             if result == "timeout":
-                logger.info(
-                    "event=tentative_timeout req16=%s rows=%s waited_ms=%.1f eta_ms=%s",
-                    st.req_id[:16], p.hi - p.lo, waited * 1000.0, -1,
+                obslog.log_event(
+                    logger, "tentative_timeout", logging.INFO,
+                    msg=(f"event=tentative_timeout req16={obslog.req16(st.req_id)} "
+                         f"rows={p.hi - p.lo} waited_ms={waited * 1000.0:.1f} eta_ms=-1"),
+                    req=obslog.req16(st.req_id),
+                    kv={"rows": p.hi - p.lo, "waited_ms": waited * 1000.0, "eta_ms": -1},
                 )
         elif result in ("declined", "unknown_eta"):
             if result in p.wait_reported:
@@ -620,6 +652,17 @@ class RustFSKVTier(SecondaryTierManager):
         if (flags & 4) and reason == "eta":
             reason = "eta_degraded"
         self._count_admission(st, "deny", reason, flags, 0)
+        obslog.log_event(
+            logger, "admission_deny", logging.INFO,
+            msg=(f"event=admission_deny req16={obslog.req16(st.req_id)} rows={hi - i} "
+                 f"q_bytes={int(q + self._unsub_total)} bw={bw:.3f} "
+                 f"eta_s={self._read.eta((hi - i) * self._cfg.row_bytes, q + self._unsub_total, bw, now):.6f} "
+                 f"t_rec_s={self._read.t_rec((hi - i) * self._cfg.tokens_per_chunk, i * self._cfg.tokens_per_chunk):.6f} "
+                 f"bias={self._read.bias.value(now):.3f} flags={flags}"),
+            req=obslog.req16(st.req_id),
+            kv={"rows": hi - i, "q_bytes": int(q + self._unsub_total), "bw": bw,
+                "flags": flags},
+        )
 
     def _v1_tentative(self, key, ctx, st: ReqState, probe):
         if st.v1_step != self._step:
@@ -876,7 +919,11 @@ class RustFSKVTier(SecondaryTierManager):
         global _CONTRACT_BROKEN_REPORTED
         if not _CONTRACT_BROKEN_REPORTED:
             _CONTRACT_BROKEN_REPORTED = True
-            logger.warning("event=ffi_contract_broken type=%s", type_name)
+            obslog.log_event(
+                logger, "ffi_contract_broken", logging.WARNING,
+                msg=f"event=ffi_contract_broken type={type_name}",
+                kv={"type": type_name},
+            )
 
     def _codes(self, c: Any) -> tuple[int, ...]:
         raw = getattr(c, "failures", ())
@@ -1057,10 +1104,6 @@ class RustFSKVTier(SecondaryTierManager):
     def _get_finished_jobs(self):
         self._flush_due_stores()
         self._note_ns()
-        for t in self._eng.released_tokens():
-            ev = self._rel.pop(t, None)
-            if ev is not None:
-                ev.set()
         out, self._done = self._done, []
         for c in self._eng.poll():
             j = self._jobs.pop(c.job_id, None)
@@ -1177,6 +1220,10 @@ class RustFSKVTier(SecondaryTierManager):
                     queue_s, finished_at, c.bytes,
                 )
             del op
+        for t in self._eng.released_tokens():
+            ev = self._rel.pop(t, None)
+            if ev is not None:
+                ev.set()
         return out
 
     def _record_pred_sample(self, j: _Job, outcome: str, total_s: float,

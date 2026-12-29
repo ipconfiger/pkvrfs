@@ -34,7 +34,10 @@ impl ReadGuard {
             return;
         }
         {
-            let mut b = self.inner.budget.lock().unwrap_or_else(|e| e.into_inner());
+            let mut b = self.inner.budget.lock().unwrap_or_else(|e| {
+                kvs3_sync::lock::note_poison();
+                e.into_inner()
+            });
             b.inflight_read_bytes = b.inflight_read_bytes.saturating_sub(self.bytes);
             b.on_get_bytes(bytes);
         }
@@ -49,7 +52,10 @@ impl Drop for ReadGuard {
             return;
         }
         {
-            let mut b = self.inner.budget.lock().unwrap_or_else(|e| e.into_inner());
+            let mut b = self.inner.budget.lock().unwrap_or_else(|e| {
+                kvs3_sync::lock::note_poison();
+                e.into_inner()
+            });
             b.inflight_read_bytes = b.inflight_read_bytes.saturating_sub(self.bytes);
         }
         // One release frees room for a single queued object; wake one waiter.
@@ -69,7 +75,10 @@ pub(crate) fn cooldown_key(inner: &Arc<EngineInner>, key: &[u8], reason: &str) {
     inner
         .presence
         .write()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(|e| {
+            kvs3_sync::lock::note_poison();
+            e.into_inner()
+        })
         .mark_cooldown_raw(key, mono_now_ms(), KEY_COOLDOWN_DEFAULT_MS, reason);
 }
 
@@ -156,7 +165,10 @@ pub(crate) async fn prefetch_one(
         return;
     }
     {
-        let c = inner.prefetch.lock().unwrap_or_else(|e| e.into_inner());
+        let c = inner.prefetch.lock().unwrap_or_else(|e| {
+            kvs3_sync::lock::note_poison();
+            e.into_inner()
+        });
         let live = c.epoch == epoch
             && matches!(
                 c.entries.get(&key),
@@ -323,7 +335,10 @@ async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize
     };
     let now_ms = mono_now_ms();
     let invalid_key = {
-        let p = inner.presence.read().unwrap_or_else(|e| e.into_inner());
+        let p = inner.presence.read().unwrap_or_else(|e| {
+            kvs3_sync::lock::note_poison();
+            e.into_inner()
+        });
         p.in_cooldown_raw(key, now_ms)
     };
     if invalid_key {
@@ -332,7 +347,10 @@ async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize
     let region = match inner
         .slot_region
         .read()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(|e| {
+            kvs3_sync::lock::note_poison();
+            e.into_inner()
+        })
         .clone()
     {
         Some(r) => r,
@@ -356,7 +374,10 @@ async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize
         tokio::pin!(notified);
         notified.as_mut().enable();
         let fits = {
-            let mut b = inner.budget.lock().unwrap_or_else(|e| e.into_inner());
+            let mut b = inner.budget.lock().unwrap_or_else(|e| {
+                kvs3_sync::lock::note_poison();
+                e.into_inner()
+            });
             let qmax = b.q_max().max((inner.row_bytes * K_WAY) as f64);
             let fits = (b.inflight_read_bytes as f64) + (inner.row_bytes as f64) <= qmax;
             if fits {
@@ -397,7 +418,10 @@ async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize
     // release the guard before any await) to avoid a per-object String clone.
     let mut ns_buf = [0u8; 256];
     let ns_borrow: Cow<'_, str> = {
-        let ns = inner.ns.read().unwrap_or_else(|e| e.into_inner());
+        let ns = inner.ns.read().unwrap_or_else(|e| {
+            kvs3_sync::lock::note_poison();
+            e.into_inner()
+        });
         let bytes = ns.ns_id.as_bytes();
         if bytes.len() <= ns_buf.len() {
             ns_buf[..bytes.len()].copy_from_slice(bytes);
@@ -415,7 +439,10 @@ async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize
     match inner
         .prefetch
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(|e| {
+            kvs3_sync::lock::note_poison();
+            e.into_inner()
+        })
         .take_ready(key, ns_id, Instant::now())
     {
         crate::PrefetchTake::Ready(data) => {
@@ -432,18 +459,27 @@ async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize
                 inner
                     .breaker
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or_else(|e| {
+                        kvs3_sync::lock::note_poison();
+                        e.into_inner()
+                    })
                     .record_success(now_s, elapsed);
                 if inner
                     .presence
                     .read()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or_else(|e| {
+                        kvs3_sync::lock::note_poison();
+                        e.into_inner()
+                    })
                     .has_cooldown_raw(key)
                 {
                     inner
                         .presence
                         .write()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .unwrap_or_else(|e| {
+                            kvs3_sync::lock::note_poison();
+                            e.into_inner()
+                        })
                         .clear_cooldown_raw(key);
                 }
                 let bytes = data.len() as u64;
@@ -524,7 +560,9 @@ async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize
                 buffer: h.buffer,
             }),
             Err(e) => {
-                eprintln!("kvs3-engine: RDMA headers unavailable ({e}); using HTTP GET");
+                crate::logging::log_raw(format!(
+                    "kvs3-engine: RDMA headers unavailable ({e}); using HTTP GET"
+                ));
                 inner.metrics.inc_rdma_fallback();
                 inner.note_rdma_failure();
                 None
@@ -573,10 +611,10 @@ async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize
     if let Ok(ref r) = res {
         if r.status == 401 || r.status == 403 {
             let code = s3_error_code(&r.error_body).unwrap_or_default();
-            eprintln!(
+            crate::logging::log_raw(format!(
                 "kvs3-engine: GET status {} code '{}'; reloading credentials and retrying once",
                 r.status, code
-            );
+            ));
             if refresh_s3_credentials(inner).is_ok() {
                 if let Ok(s3b) = get_s3(inner) {
                     let (r2, f2) =
@@ -661,7 +699,10 @@ async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize
             inner
                 .breaker
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(|e| {
+                    kvs3_sync::lock::note_poison();
+                    e.into_inner()
+                })
                 .record_error(now_s, elapsed);
             return (FAIL_TRANSIENT, uncertain);
         }
@@ -672,7 +713,10 @@ async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize
             inner
                 .breaker
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(|e| {
+                    kvs3_sync::lock::note_poison();
+                    e.into_inner()
+                })
                 .record_error(now_s, elapsed);
             return (FAIL_TRANSIENT, uncertain);
         }
@@ -695,7 +739,10 @@ async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize
             inner
                 .breaker
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(|e| {
+                    kvs3_sync::lock::note_poison();
+                    e.into_inner()
+                })
                 .record_error(now_s, elapsed);
             return (FAIL_TRANSIENT, uncertain);
         }
@@ -715,7 +762,10 @@ async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize
                 inner
                     .breaker
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or_else(|e| {
+                        kvs3_sync::lock::note_poison();
+                        e.into_inner()
+                    })
                     .record_error(now_s, elapsed);
                 let attempt_bucket = if temp_retried {
                     inner.get_temp_bucket().unwrap_or(main_bucket)
@@ -733,7 +783,10 @@ async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize
                 inner
                     .breaker
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or_else(|e| {
+                        kvs3_sync::lock::note_poison();
+                        e.into_inner()
+                    })
                     .record_error(now_s, elapsed);
                 return (FAIL_TRANSIENT, uncertain);
             }
@@ -745,7 +798,10 @@ async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize
         inner
             .breaker
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(|e| {
+                kvs3_sync::lock::note_poison();
+                e.into_inner()
+            })
             .record_error(now_s, elapsed);
         inner.record_config_error(&format!("GET status {} code {code}", resp.status));
         cooldown_key(inner, key, "403");
@@ -756,7 +812,10 @@ async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize
         inner
             .breaker
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(|e| {
+                kvs3_sync::lock::note_poison();
+                e.into_inner()
+            })
             .record_error(now_s, elapsed);
         if resp.status >= 500 || resp.status == 408 || resp.status == 429 {
             return (FAIL_TRANSIENT, uncertain);
@@ -769,7 +828,10 @@ async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize
         inner
             .breaker
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(|e| {
+                kvs3_sync::lock::note_poison();
+                e.into_inner()
+            })
             .record_error(now_s, elapsed);
         return (FAIL_TRANSIENT, uncertain);
     }
@@ -779,20 +841,29 @@ async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize
     inner
         .breaker
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(|e| {
+            kvs3_sync::lock::note_poison();
+            e.into_inner()
+        })
         .record_success(now_s, elapsed);
     // Only take the global presence write lock when this key actually has a
     // cooldown entry; the common success path needs a read lock only.
     if inner
         .presence
         .read()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(|e| {
+            kvs3_sync::lock::note_poison();
+            e.into_inner()
+        })
         .has_cooldown_raw(key)
     {
         inner
             .presence
             .write()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(|e| {
+                kvs3_sync::lock::note_poison();
+                e.into_inner()
+            })
             .clear_cooldown_raw(key);
     }
     let bytes = resp.bytes_read as u64;
@@ -904,7 +975,10 @@ async fn fetch_segment_span(
     let region = match inner
         .slot_region
         .read()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(|e| {
+            kvs3_sync::lock::note_poison();
+            e.into_inner()
+        })
         .clone()
     {
         Some(r) => r,
@@ -967,7 +1041,10 @@ async fn fetch_segment_span(
         tokio::pin!(notified);
         notified.as_mut().enable();
         let fits = {
-            let mut b = inner.budget.lock().unwrap_or_else(|e| e.into_inner());
+            let mut b = inner.budget.lock().unwrap_or_else(|e| {
+                kvs3_sync::lock::note_poison();
+                e.into_inner()
+            });
             let qmax = b.q_max().max(span_bytes as f64);
             let fits = (b.inflight_read_bytes as f64) + (span_bytes as f64) <= qmax;
             if fits {
@@ -1131,13 +1208,19 @@ async fn fetch_segment_span(
                 if inner
                     .presence
                     .read()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or_else(|e| {
+                        kvs3_sync::lock::note_poison();
+                        e.into_inner()
+                    })
                     .has_cooldown_raw(key)
                 {
                     inner
                         .presence
                         .write()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .unwrap_or_else(|e| {
+                            kvs3_sync::lock::note_poison();
+                            e.into_inner()
+                        })
                         .clear_cooldown_raw(key);
                 }
                 ok_bytes += rb;
@@ -1146,7 +1229,10 @@ async fn fetch_segment_span(
             inner
                 .breaker
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(|e| {
+                    kvs3_sync::lock::note_poison();
+                    e.into_inner()
+                })
                 .record_success(now_s, elapsed);
             read_guard.finish_success(ok_bytes);
             out
@@ -1157,7 +1243,10 @@ async fn fetch_segment_span(
                 inner
                     .breaker
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or_else(|e| {
+                        kvs3_sync::lock::note_poison();
+                        e.into_inner()
+                    })
                     .record_error(now_s, elapsed);
             }
             let code = if deadline_expired {
@@ -1184,7 +1273,10 @@ async fn fetch_segment_span(
                 inner
                     .breaker
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or_else(|e| {
+                        kvs3_sync::lock::note_poison();
+                        e.into_inner()
+                    })
                     .record_error(now_s, elapsed);
             }
             let code = if deadline_expired {
@@ -1283,7 +1375,10 @@ async fn run_get_job_segment(inner: Arc<EngineInner>, job: GetJob) -> Completion
     let region_opt = inner
         .slot_region
         .read()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(|e| {
+            kvs3_sync::lock::note_poison();
+            e.into_inner()
+        })
         .clone();
     let now_ms = mono_now_ms();
     let mut legacy_indices: Vec<usize> = Vec::new();
@@ -1297,7 +1392,10 @@ async fn run_get_job_segment(inner: Arc<EngineInner>, job: GetJob) -> Completion
         if inner
             .presence
             .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(|e| {
+                kvs3_sync::lock::note_poison();
+                e.into_inner()
+            })
             .in_cooldown_raw(key, now_ms)
         {
             outcomes[idx] = FAIL_LOCAL;
@@ -1322,7 +1420,10 @@ async fn run_get_job_segment(inner: Arc<EngineInner>, job: GetJob) -> Completion
         let prefetch_take = inner
             .prefetch
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(|e| {
+                kvs3_sync::lock::note_poison();
+                e.into_inner()
+            })
             .take_ready(key, &ns_id, Instant::now());
         match prefetch_take {
             crate::PrefetchTake::Ready(data) => {
@@ -1339,18 +1440,27 @@ async fn run_get_job_segment(inner: Arc<EngineInner>, job: GetJob) -> Completion
                     inner
                         .breaker
                         .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .unwrap_or_else(|e| {
+                            kvs3_sync::lock::note_poison();
+                            e.into_inner()
+                        })
                         .record_success(now_s, 0.0);
                     if inner
                         .presence
                         .read()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .unwrap_or_else(|e| {
+                            kvs3_sync::lock::note_poison();
+                            e.into_inner()
+                        })
                         .has_cooldown_raw(key)
                     {
                         inner
                             .presence
                             .write()
-                            .unwrap_or_else(|e| e.into_inner())
+                            .unwrap_or_else(|e| {
+                                kvs3_sync::lock::note_poison();
+                                e.into_inner()
+                            })
                             .clear_cooldown_raw(key);
                     }
                     let bytes = data.len() as u64;

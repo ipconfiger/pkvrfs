@@ -11,6 +11,12 @@ use serde_json::Value;
 
 pub const DEFAULT_TIMEOUT_MS: u64 = 5000;
 
+fn mono_ms() -> u64 {
+    use std::time::Instant;
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
 fn retryable_503_body(body: &[u8]) -> bool {
     let Ok(v) = serde_json::from_slice::<Value>(body) else {
         return false;
@@ -310,8 +316,47 @@ pub struct KvcatClient {
     bases: Vec<String>,
     cur: AtomicUsize,
     max_tl: AtomicU64,
+    last_ok_ms: AtomicU64,
     pub timeout_ms: u64,
     token: Option<String>,
+    instance: std::sync::RwLock<String>,
+    tls: Option<std::sync::Arc<tokio_rustls::TlsConnector>>,
+}
+
+#[allow(deprecated)]
+fn build_tls_connector(
+    ca_path: Option<&str>,
+) -> Result<std::sync::Arc<tokio_rustls::TlsConnector>, String> {
+    let mut roots = rustls::RootCertStore::empty();
+    match ca_path.filter(|p| !p.is_empty()) {
+        Some(path) => {
+            let data = std::fs::read(path).map_err(|e| format!("read CA {path}: {e}"))?;
+            let mut rd = std::io::BufReader::new(&data[..]);
+            let certs: Vec<_> = rustls_pemfile::certs(&mut rd)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("parse CA {path}: {e}"))?;
+            if certs.is_empty() {
+                return Err(format!("CA file {path} contains no certificates"));
+            }
+            for c in certs {
+                roots
+                    .add(c)
+                    .map_err(|e| format!("invalid CA cert in {path}: {e}"))?;
+            }
+        }
+        None => {
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        }
+    }
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("TLS protocol config: {e}"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(std::sync::Arc::new(tokio_rustls::TlsConnector::from(
+        std::sync::Arc::new(cfg),
+    )))
 }
 
 impl KvcatClient {
@@ -327,6 +372,16 @@ impl KvcatClient {
     }
 
     pub fn with_endpoints(bases: Vec<String>, token: Option<String>, timeout_ms: u64) -> Self {
+        Self::with_endpoints_tls(bases, token, timeout_ms, None)
+            .expect("default TLS roots available")
+    }
+
+    pub fn with_endpoints_tls(
+        bases: Vec<String>,
+        token: Option<String>,
+        timeout_ms: u64,
+        ca_path: Option<&str>,
+    ) -> Result<Self, String> {
         let mut bases: Vec<String> = bases
             .into_iter()
             .map(|b| b.trim_end_matches('/').to_string())
@@ -335,14 +390,168 @@ impl KvcatClient {
         if bases.is_empty() {
             bases.push("http://127.0.0.1:7070".to_string());
         }
-        Self {
+        let has_https = bases.iter().any(|b| b.starts_with("https://"));
+        let tls = if has_https {
+            Some(build_tls_connector(ca_path)?)
+        } else {
+            None
+        };
+        Ok(Self {
             client: HttpClient::default(),
             bases,
             cur: AtomicUsize::new(0),
             max_tl: AtomicU64::new(0),
+            last_ok_ms: AtomicU64::new(mono_ms()),
             timeout_ms: timeout_ms.max(1),
             token,
+            instance: std::sync::RwLock::new(String::new()),
+            tls,
+        })
+    }
+
+    async fn tls_request(
+        &self,
+        base: &str,
+        method: &str,
+        path: &str,
+        headers: &BTreeMap<String, String>,
+        body: Option<&[u8]>,
+    ) -> Result<(u16, Vec<u8>), String> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let authority = base
+            .strip_prefix("https://")
+            .ok_or_else(|| "not an https endpoint".to_string())?;
+        let host_port = authority.split('/').next().unwrap_or(authority);
+        let (host, port) = if let Some(rest) = host_port.strip_prefix('[') {
+            let (h, p) = rest
+                .split_once(']')
+                .ok_or_else(|| "invalid IPv6 endpoint".to_string())?;
+            let port = p
+                .strip_prefix(':')
+                .and_then(|x| x.parse::<u16>().ok())
+                .unwrap_or(443);
+            (h.to_string(), port)
+        } else if let Some((h, p)) = host_port.rsplit_once(':') {
+            (h.to_string(), p.parse::<u16>().unwrap_or(443))
+        } else {
+            (host_port.to_string(), 443)
+        };
+        let connector = self
+            .tls
+            .as_ref()
+            .ok_or_else(|| "TLS connector not initialized".to_string())?;
+        let tcp = tokio::time::timeout(
+            Duration::from_millis(300),
+            tokio::net::TcpStream::connect((host.as_str(), port)),
+        )
+        .await
+        .map_err(|_| "TLS connect timeout".to_string())?
+        .map_err(|e| format!("TLS connect: {e}"))?;
+        let _ = tcp.set_nodelay(true);
+        let server_name = rustls::pki_types::ServerName::try_from(host.clone())
+            .map_err(|_| format!("invalid TLS server name {host}"))?;
+        let mut stream = tokio::time::timeout(
+            Duration::from_millis(1000),
+            connector.connect(server_name, tcp),
+        )
+        .await
+        .map_err(|_| "TLS handshake timeout".to_string())?
+        .map_err(|e| format!("TLS handshake: {e}"))?;
+        let mut req =
+            format!("{method} {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n");
+        for (k, v) in headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
         }
+        if let Some(b) = body {
+            req.push_str(&format!("Content-Length: {}\r\n", b.len()));
+        }
+        req.push_str("\r\n");
+        stream
+            .write_all(req.as_bytes())
+            .await
+            .map_err(|e| format!("TLS write: {e}"))?;
+        if let Some(b) = body {
+            stream
+                .write_all(b)
+                .await
+                .map_err(|e| format!("TLS write body: {e}"))?;
+        }
+        stream.flush().await.map_err(|e| e.to_string())?;
+        let mut buf = Vec::with_capacity(8192);
+        let mut tmp = [0u8; 8192];
+        let max = 64 * 1024 * 1024;
+        let mut expected: Option<usize> = None;
+        let mut header_end: Option<usize> = None;
+        loop {
+            let n = stream
+                .read(&mut tmp)
+                .await
+                .map_err(|e| format!("TLS read: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if header_end.is_none() {
+                if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = Some(p + 4);
+                    let head = String::from_utf8_lossy(&buf[..p]);
+                    for l in head.lines().skip(1) {
+                        if let Some((k, v)) = l.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                expected = v.trim().parse::<usize>().ok();
+                            }
+                        }
+                    }
+                }
+            }
+            if let (Some(he), Some(cl)) = (header_end, expected) {
+                if buf.len() >= he + cl {
+                    break;
+                }
+            }
+            if buf.len() > max {
+                return Err("TLS response too large".to_string());
+            }
+        }
+        let he = header_end.ok_or_else(|| "TLS response missing headers".to_string())?;
+        let head = String::from_utf8_lossy(&buf[..he]);
+        let status = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .ok_or_else(|| "TLS response bad status".to_string())?;
+        let mut body = buf[he..].to_vec();
+        if let Some(cl) = expected {
+            body.truncate(cl);
+        }
+        Ok((status, body))
+    }
+
+    async fn request_one(
+        &self,
+        base: &str,
+        method: &str,
+        path: &str,
+        headers: &BTreeMap<String, String>,
+        body: Option<&[u8]>,
+    ) -> Result<(u16, Vec<u8>), String> {
+        if base.starts_with("https://") {
+            self.tls_request(base, method, path, headers, body).await
+        } else {
+            let url = format!("{base}{path}");
+            let resp = self
+                .client
+                .request(method, &url, headers, body)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok((resp.status, resp.body))
+        }
+    }
+
+    /// AV-09: stable instance id sent as `X-KVS3-Instance` alongside Bearer.
+    pub fn set_instance_id(&self, id: &str) {
+        *self.instance.write().unwrap_or_else(|e| e.into_inner()) = id.to_string();
     }
 
     pub fn current_base(&self) -> &str {
@@ -382,22 +591,42 @@ impl KvcatClient {
         body: Option<&[u8]>,
         timeout_ms: u64,
     ) -> Result<(u16, Vec<u8>), String> {
+        self.raw_bytes_timeout_extra(method, path, body, &[], timeout_ms)
+            .await
+    }
+
+    async fn raw_bytes_timeout_extra(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+        extra_headers: &[(&str, &str)],
+        timeout_ms: u64,
+    ) -> Result<(u16, Vec<u8>), String> {
         let mut headers: BTreeMap<String, String> = BTreeMap::new();
         if let Some(tok) = &self.token {
             headers.insert("authorization".into(), format!("Bearer {tok}"));
         }
+        {
+            let inst = self.instance.read().unwrap_or_else(|e| e.into_inner());
+            if !inst.is_empty() {
+                headers.insert("x-kvs3-instance".into(), inst.clone());
+            }
+        }
         if body.is_some() {
             headers.insert("content-type".into(), "application/json".into());
         }
+        for (k, v) in extra_headers {
+            headers.insert((*k).to_string(), (*v).to_string());
+        }
         let total_ms = timeout_ms.max(1);
         if self.bases.len() == 1 {
-            let url = format!("{}{}", self.bases[0], path);
-            let fut = self.client.request(method, &url, &headers, body);
-            let resp = tokio::time::timeout(Duration::from_millis(total_ms), fut)
+            let fut = self.request_one(&self.bases[0], method, path, &headers, body);
+            let r = tokio::time::timeout(Duration::from_millis(total_ms), fut)
                 .await
-                .map_err(|_| "timeout".to_string())?
-                .map_err(|e| e.to_string())?;
-            return Ok((resp.status, resp.body));
+                .map_err(|_| "timeout".to_string())??;
+            self.last_ok_ms.store(mono_ms(), Ordering::Release);
+            return Ok(r);
         }
         let deadline = tokio::time::Instant::now() + Duration::from_millis(total_ms);
         let n = self.bases.len();
@@ -417,16 +646,14 @@ impl KvcatClient {
             let attempt_timeout = remaining
                 .min(Duration::from_millis(300))
                 .max(Duration::from_millis(1));
-            let url = format!("{}{}", self.bases[idx], path);
-            let fut = self.client.request(method, &url, &headers, body);
+            let fut = self.request_one(&self.bases[idx], method, path, &headers, body);
             let res = tokio::time::timeout(attempt_timeout, fut).await;
             attempts += 1;
             match res {
-                Ok(Ok(resp)) => {
-                    let rotate = resp.status == 421
-                        || (resp.status == 503 && retryable_503_body(&resp.body));
+                Ok(Ok((status, body))) => {
+                    let rotate = status == 421 || (status == 503 && retryable_503_body(&body));
                     if !rotate {
-                        if let Some(tl) = body_timeline(&resp.body) {
+                        if let Some(tl) = body_timeline(&body) {
                             if tl > 0 {
                                 let max = self.max_tl.load(Ordering::Acquire);
                                 if tl < max {
@@ -437,19 +664,20 @@ impl KvcatClient {
                             }
                         }
                         self.cur.store(idx, Ordering::Release);
-                        return Ok((resp.status, resp.body));
+                        self.last_ok_ms.store(mono_ms(), Ordering::Release);
+                        return Ok((status, body));
                     }
                     self.cur.store(idx, Ordering::Release);
-                    if resp.status == 421 {
-                        leader_hint = body_leader(&resp.body).and_then(|l| self.index_of(&l));
+                    if status == 421 {
+                        leader_hint = body_leader(&body).and_then(|l| self.index_of(&l));
                     }
-                    last_err = format!("status {}", resp.status);
+                    last_err = format!("status {}", status);
                     if let Some(l) = leader_hint.take() {
                         next = l;
                     }
                 }
                 Ok(Err(e)) => {
-                    last_err = e.to_string();
+                    last_err = e;
                 }
                 Err(_) => {
                     last_err = format!("endpoint {idx} timeout");
@@ -462,7 +690,12 @@ impl KvcatClient {
                 if rem.is_zero() {
                     return Err(last_err);
                 }
-                tokio::time::sleep(Duration::from_millis(20).min(rem)).await;
+                // AV-07: after 15 s without any valid reply, slow re-asks to
+                // 1 Hz so a fleet does not stampede a recovering control plane.
+                let silent_long = self.last_ok_ms.load(Ordering::Relaxed) == 0
+                    || mono_ms().saturating_sub(self.last_ok_ms.load(Ordering::Relaxed)) > 15_000;
+                let pause = if silent_long { 1000 } else { 20 };
+                tokio::time::sleep(Duration::from_millis(pause).min(rem)).await;
             }
         }
     }
@@ -621,6 +854,21 @@ impl KvcatClient {
         ttl_s: u64,
         keys: &[String],
     ) -> Result<Vec<ClaimStatus>, String> {
+        self.claim_with_trace(ns, owner, boot_id, est_ms, ttl_s, keys, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn claim_with_trace(
+        &self,
+        ns: &str,
+        owner: &str,
+        boot_id: &str,
+        est_ms: u64,
+        ttl_s: u64,
+        keys: &[String],
+        trace: Option<&str>,
+    ) -> Result<Vec<ClaimStatus>, String> {
         let body = serde_json::to_vec(&ClaimBody {
             owner,
             ttl_s,
@@ -629,14 +877,17 @@ impl KvcatClient {
             est_ms,
         })
         .map_err(|e| e.to_string())?;
-        let (status, resp): (u16, ClaimWire) = self
-            .request_json_bytes_timeout(
+        let extra: Vec<(&str, &str)> = trace.map(|t| vec![("x-kvs3-trace", t)]).unwrap_or_default();
+        let (status, bytes) = self
+            .raw_bytes_timeout_extra(
                 "POST",
                 &format!("/v1/ns/{ns}/claim"),
                 Some(&body),
+                &extra,
                 self.timeout_ms,
             )
             .await?;
+        let resp: ClaimWire = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
         if status != 200 {
             return Err(format!("claim status {status}"));
         }

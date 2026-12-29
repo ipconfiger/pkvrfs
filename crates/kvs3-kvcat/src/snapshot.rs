@@ -379,7 +379,11 @@ pub async fn persist_state(state: &KvcatState, ns: &str) -> Result<(), String> {
 pub async fn persist_ns_full(state: &KvcatState, ns: &str, now_ms: u64) -> Result<(), String> {
     let _guard = state.persist_lock.lock().await;
     persist_snapshot(state, ns, now_ms).await?;
-    persist_state_inner(state, ns).await
+    persist_state_inner(state, ns).await?;
+    if state.cfg.parsed_features.state_format != "v1" {
+        persist_v2_ns(state, ns, now_ms).await?;
+    }
+    Ok(())
 }
 
 /// Best-effort removal of all WAL objects for a namespace: every segment under
@@ -651,6 +655,57 @@ async fn persist_state_inner(state: &KvcatState, ns: &str) -> Result<(), String>
     Ok(())
 }
 
+/// CP-10/CP-11: mirror or persist a namespace into v2 shards/MANIFEST.
+pub async fn persist_v2_ns(state: &KvcatState, ns: &str, now_ms: u64) -> Result<(), String> {
+    let Some(store) = state.store.clone() else {
+        return Ok(());
+    };
+    let (recs, row_bytes) = {
+        let map = state.namespaces.read().unwrap();
+        let st = map.get(ns).ok_or_else(|| format!("unknown ns {ns}"))?;
+        (crate::persist2::runtime::ns_state_to_recs(st), 128u64)
+    };
+    let epoch = state
+        .lease_state
+        .epoch()
+        .max(state.timeline.load(std::sync::atomic::Ordering::Relaxed))
+        .max(1);
+    let mut rt = crate::persist2::runtime::V2Runtime::open(
+        store,
+        &state.cfg.kvcat_meta_bucket,
+        &state.cfg.s3_bucket,
+        ns,
+        epoch,
+        now_ms,
+        row_bytes,
+    )
+    .await?;
+    let want_role = if state.cfg.parsed_features.state_format == "shadow" {
+        "shadow"
+    } else {
+        "primary"
+    };
+    if rt.manifest.role != want_role {
+        rt.manifest.role = want_role.to_string();
+        rt.commit_manifest(now_ms).await?;
+    }
+    let mut shards: Vec<Vec<crate::persist2::format::ObjRec>> = vec![Vec::new(); 256];
+    for r in recs {
+        shards[r.key[0] as usize].push(r);
+    }
+    let base = {
+        let map = state.namespaces.read().unwrap();
+        map.get(ns).map(|s| s.seq).unwrap_or(0)
+    };
+    for (shard, list) in shards.iter().enumerate() {
+        if list.is_empty() {
+            continue;
+        }
+        rt.checkpoint_shard(shard as u8, list, base, now_ms).await?;
+    }
+    Ok(())
+}
+
 /// Full persist cycle: snapshot + state-latest per namespace, then clears any
 /// WAL via `persist_state_inner`. Caller must hold `persist_lock` when
 /// calling from the incremental path; this public entry takes it itself.
@@ -679,6 +734,15 @@ async fn persist_all_locked(state: &KvcatState, now_ms: u64) -> Vec<String> {
         }
         if let Err(e) = persist_state_inner(state, &ns).await {
             errors.push(format!("state {ns}: {e}"));
+        }
+        if state.cfg.parsed_features.state_format != "v1" {
+            if let Err(e) = persist_v2_ns(state, &ns, now_ms).await {
+                if state.cfg.parsed_features.state_format == "v2" {
+                    errors.push(format!("v2 {ns}: {e}"));
+                } else {
+                    state.metrics.persist_inc("v2_shadow", "error");
+                }
+            }
         }
     }
     for ns in failed {
@@ -721,6 +785,14 @@ pub async fn persist_incremental_all(state: &KvcatState, now_ms: u64) -> Vec<Str
         }
         if let Err(e) = persist_incremental_ns_locked(state, &ns, now_ms).await {
             errors.push(format!("wal/{ns}: {e}"));
+        } else if state.cfg.parsed_features.state_format != "v1" {
+            if let Err(e) = persist_v2_ns(state, &ns, now_ms).await {
+                if state.cfg.parsed_features.state_format == "v2" {
+                    errors.push(format!("v2/{ns}: {e}"));
+                } else {
+                    state.metrics.persist_inc("v2_shadow", "error");
+                }
+            }
         }
     }
     let failed: Vec<String> = state
@@ -1248,6 +1320,11 @@ pub async fn list_persisted_namespaces_checked(
         for e in res.keys {
             if let Some(rest) = e.key.strip_prefix(&new_prefix) {
                 if let Some(ns) = rest.strip_suffix("/state-latest.zst") {
+                    if !ns.is_empty() && !ns.contains('/') && !out.contains(&ns.to_string()) {
+                        out.push(ns.to_string());
+                    }
+                }
+                if let Some(ns) = rest.strip_suffix("/v2/MANIFEST") {
                     if !ns.is_empty() && !ns.contains('/') && !out.contains(&ns.to_string()) {
                         out.push(ns.to_string());
                     }
@@ -1789,6 +1866,31 @@ pub async fn load_ns_boot_once(
         timeout: Some(Duration::from_secs(60)),
         sign_window: None,
     };
+    if state.cfg.parsed_features.state_format == "v2" {
+        match crate::persist2::runtime::recover_v2(
+            store.clone(),
+            meta_bucket,
+            &state.cfg.s3_bucket,
+            ns,
+            now_ms,
+        )
+        .await
+        {
+            Ok(loaded) => {
+                let ns_state = crate::persist2::runtime::loaded_to_ns_state(&loaded, now_ms);
+                return Ok(BootLoadOutcome {
+                    ns_state,
+                    truncated: None,
+                    wal_present: false,
+                    wal_replayed: false,
+                });
+            }
+            Err(e) if !e.contains("no v2 MANIFEST") => {
+                return Err(BootLoadErr::Failed(format!("v2 load {ns}: {e}")));
+            }
+            Err(_) => {}
+        }
+    }
     let primary_key = state_key(&state.cfg.s3_bucket, ns);
     let primary = match state
         .s3_timeout(store.get_opts(meta_bucket, &primary_key, &opts))

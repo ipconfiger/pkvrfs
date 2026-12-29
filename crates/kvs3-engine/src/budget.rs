@@ -1,3 +1,6 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
 use crate::config::EngineConfig;
 
 /// Valid bandwidth sample produced when a read job ends (DP-08).
@@ -112,10 +115,17 @@ pub struct Budget {
     pub last_heartbeat_ms: u64,
     pub ever_connected: bool,
     pub bw: BwEstimator,
+    /// Shared lock-free write-ready timestamp (DP-15), updated on every write
+    /// budget mutation.
+    pub write_ok_at_ms: Arc<AtomicU64>,
 }
 
 impl Budget {
     pub fn new(cfg: &EngineConfig, now_ms: u64) -> Self {
+        Self::new_shared(cfg, now_ms, Arc::new(AtomicU64::new(0)))
+    }
+
+    pub fn new_shared(cfg: &EngineConfig, now_ms: u64, write_ok_at_ms: Arc<AtomicU64>) -> Self {
         let static_write = cfg.write_policy.static_rate_bytes_s as f64;
         let burst = if cfg.write_policy.write_burst_bytes > 0 {
             cfg.write_policy.write_burst_bytes as f64
@@ -123,7 +133,7 @@ impl Budget {
             (static_write * 4.0).max(4.0 * 1024.0 * 1024.0 * 1024.0)
         };
         let capacity = burst.max(static_write * 4.0);
-        Self {
+        let mut b = Self {
             ema: 0.0,
             window_bytes: 0.0,
             last_tick_ms: now_ms,
@@ -153,7 +163,16 @@ impl Budget {
             last_heartbeat_ms: 0,
             ever_connected: false,
             bw: BwEstimator::new(cfg.io.link_bytes_per_s as f64),
-        }
+            write_ok_at_ms,
+        };
+        b.sync_ok(now_ms);
+        b
+    }
+
+    /// Recompute the shared lock-free write-ready timestamp.
+    pub fn sync_ok(&mut self, now_ms: u64) {
+        let v = self.write_ok_at(now_ms);
+        self.write_ok_at_ms.store(v, Ordering::Release);
     }
 
     /// Record completed GET bytes into the current sampling window.
@@ -331,6 +350,7 @@ impl Budget {
     /// Longest prefix of rows affordable from the write token bucket (DP-14).
     pub fn take_rows(&mut self, n: usize, row_bytes: usize, now_ms: u64) -> usize {
         if !self.write_enabled_grant || self.write_auto_stopped || n == 0 || row_bytes == 0 {
+            self.sync_ok(now_ms);
             return 0;
         }
         self.refill_write(now_ms);
@@ -349,6 +369,7 @@ impl Budget {
                 self.write_tokens = -self.write_overdraft + 1e-3;
             }
         }
+        self.sync_ok(now_ms);
         k
     }
 
@@ -388,6 +409,7 @@ impl Budget {
         if self.write_tokens > self.write_capacity {
             self.write_tokens = self.write_capacity;
         }
+        self.sync_ok(now_ms);
     }
 
     fn refill_write(&mut self, now_ms: u64) {
@@ -401,6 +423,7 @@ impl Budget {
 
     pub fn available_write(&mut self, now_ms: u64) -> f64 {
         self.refill_write(now_ms);
+        self.sync_ok(now_ms);
         self.write_tokens
     }
 
@@ -409,24 +432,30 @@ impl Budget {
     /// locked out (EF-6 / R2-33).
     pub fn try_take_write(&mut self, bytes: u64, now_ms: u64) -> bool {
         if !self.write_enabled_grant || self.write_auto_stopped {
+            self.sync_ok(now_ms);
             return false;
         }
         self.refill_write(now_ms);
         let b = bytes as f64;
-        if self.write_tokens - b >= -self.write_overdraft {
+        let ok = if self.write_tokens - b >= -self.write_overdraft {
             self.write_tokens -= b;
             true
         } else {
             false
-        }
+        };
+        self.sync_ok(now_ms);
+        ok
     }
 
     pub fn write_ready(&mut self, now_ms: u64) -> bool {
         if !self.write_enabled_grant || self.write_auto_stopped {
+            self.sync_ok(now_ms);
             return false;
         }
         self.refill_write(now_ms);
-        self.write_tokens > -self.write_overdraft
+        let ok = self.write_tokens > -self.write_overdraft;
+        self.sync_ok(now_ms);
+        ok
     }
 
     /// Earliest monotonic ms at which write_ready becomes true (DP-15), or
@@ -452,6 +481,7 @@ impl Budget {
         }
         self.refill_write(now_ms);
         self.write_tokens = (self.write_tokens + bytes as f64).min(self.write_capacity);
+        self.sync_ok(now_ms);
     }
 }
 

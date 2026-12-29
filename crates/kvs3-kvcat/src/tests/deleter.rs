@@ -51,3 +51,27 @@ async fn memory_delete_missing_is_deleted() {
     let out = delete_on(&store, Duration::from_secs(1), "b", &[key]).await;
     assert_eq!(out, vec![KeyOutcome::Deleted]);
 }
+
+#[tokio::test]
+async fn audit_delete_mode_is_non_destructive() {
+    use crate::config::Config;
+    use crate::state::KvcatState;
+    use kvs3_common::s3::memory::MemoryStore;
+    use std::sync::Arc;
+    let store = Arc::new(MemoryStore::new());
+    store.put_sync("kv", "k", vec![1], Default::default());
+    let mut cfg = Config {
+        s3_endpoint: "http://127.0.0.1:9100".into(),
+        s3_bucket: "kv".into(),
+        kvcat_meta_bucket: "meta".into(),
+        ..Default::default()
+    };
+    cfg.parsed_features.delete_mode = "audit".into();
+    let st = KvcatState::new(cfg, Some(store.clone()));
+    let h: Vec<u8> = (0..32).collect();
+    let obj = kvs3_common::key::object_key("ns", &h, 0).unwrap();
+    let keys = vec![kvs3_common::key::deletable_row_key("ns", &obj).unwrap()];
+    let out = delete_checked(&st, "kv", &keys).await;
+    assert!(matches!(out[0], KeyOutcome::Denied(_)));
+    assert!(store.get_sync("kv", "k").is_some());
+}
