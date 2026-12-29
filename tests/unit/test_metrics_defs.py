@@ -123,3 +123,42 @@ def test_segment_metrics_are_unique_gauges():
     gauge_names = {d.name for d in defs if d.type == "gauge"}
     assert not (set(segment) & counter_bases)
     assert not (gauge_names & counter_bases)
+
+
+def test_all_engine_stats_keys_are_registered():
+    """Every key emitted by EngineInner::stats_map must be handled by _fill_real_stats."""
+    import re
+    from pathlib import Path
+
+    from kvs3.metrics import _fill_real_stats
+
+    src = (Path(__file__).resolve().parents[2] / "crates/kvs3-engine/src/lib.rs").read_text()
+    body = src[src.index("pub(crate) fn stats_map"):src.index("/// Per-boot random 16 hex chars")]
+    keys = set(re.findall(r'map\.insert\(\s*"([a-zA-Z0-9_]+)"', body))
+    for pref in re.findall(r'map\.insert\(\s*format!\("([a-zA-Z0-9_]+):', body):
+        keys.add(pref + ":label")
+    if "verify_fail:" in body:
+        keys.add("verify_fail:label")
+    assert {"catalog_timeline", "publish_replayed_total", "presence_hold_us_max"} <= keys
+
+    class _Stats:
+        def __init__(self):
+            self.calls = []
+
+        def increase_counter(self, name, value, labels):
+            self.calls.append(("c", name, value, labels))
+
+        def set_gauge(self, name, value, labels):
+            self.calls.append(("g", name, value, labels))
+
+        def observe_histogram(self, name, value, labels):
+            self.calls.append(("h", name, value, labels))
+
+    class _EmptyMetrics:
+        counters = {}
+        gauges = {}
+        histograms = {}
+
+    stats = _Stats()
+    _fill_real_stats(stats, _EmptyMetrics(), {k: 1.0 for k in keys})
+    assert stats.calls

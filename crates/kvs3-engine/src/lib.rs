@@ -2143,6 +2143,21 @@ impl EngineInner {
         self.read_breaker_closed()
     }
 
+    /// Advertise actual in-use permits plus the fixed local capacity to kvcat
+    /// (DP-07/AV-11). Never advertise the grant-controlled gate limit as the
+    /// cap: a zero grant would otherwise shrink the cap to 0 and deadlock
+    /// both GET and PUT permit allocation forever.
+    pub(crate) fn permit_report(&self) -> (u32, u32, u32, u32) {
+        let local_get = self.cfg.io.max_inflight_reads.max(1) as u32;
+        let local_put = self.cfg.io.max_inflight_puts.max(1) as u32;
+        (
+            self.exec.gate.in_use(),
+            local_get,
+            self.put_gate.in_use(),
+            local_put,
+        )
+    }
+
     pub(crate) fn is_read_ready(&self) -> bool {
         if self.feat.hot_ready {
             let h = self.hot.load(Ordering::Acquire);
@@ -4249,10 +4264,10 @@ async fn heartbeat_loop(inner: Arc<EngineInner>) {
             read_backlog_bytes: read_backlog,
             put_backlog_bytes: put_backlog,
             tentative_waiters,
-            get_permits_held: Some(inner.exec.gate.held()),
-            get_permits_cap: Some(inner.exec.gate.limit().min(local_get)),
-            put_permits_held: Some(inner.put_gate.held()),
-            put_permits_cap: Some(inner.put_gate.limit().min(local_put)),
+            get_permits_held: Some(inner.exec.gate.in_use()),
+            get_permits_cap: Some(local_get),
+            put_permits_held: Some(inner.put_gate.in_use()),
+            put_permits_cap: Some(local_put),
         };
         match kvcat
             .heartbeat_ext(&inner.cfg.instance_id, &req, &ext)

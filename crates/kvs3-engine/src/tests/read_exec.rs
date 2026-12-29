@@ -1484,3 +1484,17 @@ fn dp15_write_ok_atomic_updated_without_refresh() {
     assert!(!inner.is_write_ready());
     assert_eq!(inner.hot.load(Ordering::Acquire) & HOT_FAILED, 0);
 }
+
+#[test]
+fn dp07_permit_report_uses_in_use_and_fixed_local_caps() {
+    let engine = make_engine();
+    let inner = engine.inner.clone();
+    // Simulate an idle instance whose gates were lowered to zero by kvcat.
+    inner.put_gate.set_limit(0);
+    inner.exec.set_fleet_limit(0);
+    let (gh, gc, ph, pc) = inner.permit_report();
+    assert_eq!((gh, ph), (0, 0));
+    assert_eq!(gc, inner.cfg.io.max_inflight_reads.max(1) as u32);
+    assert_eq!(pc, inner.cfg.io.max_inflight_puts.max(1) as u32);
+    assert!(gc > 0 && pc > 0);
+}

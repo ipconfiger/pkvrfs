@@ -57,10 +57,26 @@ _METRIC_DEFS: tuple[MetricDef, ...] = (
     MetricDef("cold_hit_requests_total", "counter", ("result",), "Cold hit SLO by request"),
     MetricDef("write_rows_total", "counter", ("result",), "Write row outcomes"),
     MetricDef("log_dropped_total", "counter", (), "Structured log lines dropped"),
-    MetricDef("get_retries_total", "counter", (), "GET object retries"),
+    MetricDef("get_retries_total", "counter", ("reason",), "GET object retries"),
+    MetricDef("catalog_timeline", "gauge", (), "Catalog timeline generation"),
+    MetricDef("publish_replayed_total", "counter", (), "Publish replay count"),
+    MetricDef("presence_hold_us_max", "gauge", (), "Max presence write-lock hold in microseconds"),
+    MetricDef("poisoned_total", "counter", (), "Poisoned lock recoveries"),
+    MetricDef("panics_total", "counter", (), "Supervised panic count"),
+    MetricDef("prefault_blocks", "gauge", (), "Total prefault blocks"),
+    MetricDef("prefault_blocks_done", "gauge", (), "Completed prefault blocks"),
+    MetricDef("prefault_failed", "gauge", (), "Failed prefault blocks"),
+    MetricDef("prefault_forced", "gauge", (), "Forced prefault blocks"),
+    MetricDef("read_permits_in_use", "gauge", (), "Fleet GET permits held (executor)"),
+    MetricDef("read_permits_cwnd", "gauge", (), "Fleet GET permit congestion window"),
+    MetricDef("retry_denied", "counter", (), "Retries denied by overload gate"),
+    MetricDef("slot_conflict", "counter", (), "Slot lease conflicts"),
+    MetricDef("would_eject", "counter", (), "Endpoints that would be ejected in observe mode"),
+    MetricDef("probe_total", "counter", (), "Endpoint probe count"),
+    MetricDef("congested_total", "counter", (), "Endpoint congestion signals"),
     MetricDef("admit_bandwidth_bytes_per_s", "gauge", (), "Admission bandwidth estimate"),
     MetricDef("read_permits", "gauge", (), "Fleet GET permits held"),
-    MetricDef("endpoint_state", "gauge", (), "Endpoint health summary"),
+    MetricDef("endpoint_state", "gauge", ("ep",), "Endpoint health summary"),
     MetricDef("register_rejected_total", "counter", ("reason",), "Registration rejections"),
     MetricDef("config_errors_total", "counter", (), "Engine configuration errors"),
     MetricDef("numa_bind_failures_total", "counter", (), "NUMA bind failures"),
@@ -292,6 +308,16 @@ def _fill_real_stats(stats: Any, metrics: "Metrics", engine_stats: Optional[dict
                     stats.increase_counter(PREFIX + metric_name, float(v), _label_values(d, (("outcome" if metric_name == "load_outcome_total" else ("result" if metric_name != "register_rejected_total" else "reason"), label),)))
                     break
             else:
+                if ":" in k:
+                    base_name, label = k.split(":", 1)
+                    base_def = defs.get(base_name)
+                    if base_def is not None and base_def.labels:
+                        lv = _label_values(base_def, ((base_def.labels[0], label),))
+                        if base_def.type == "counter":
+                            stats.increase_counter(PREFIX + base_name, float(v), lv)
+                        else:
+                            stats.set_gauge(PREFIX + base_name, float(v), lv)
+                        continue
                 if k == "config_error":
                     stats.increase_counter(PREFIX + "config_errors_total", float(v), ())
                 elif k == "numa_bind_failures":

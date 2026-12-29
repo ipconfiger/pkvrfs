@@ -269,3 +269,42 @@ fn hier_share_respects_floors_and_cap() {
     approx(out2[1], 100.0);
     assert_eq!(hier_share(&[], &[], &[], 10.0), Vec::<f64>::new());
 }
+
+#[test]
+fn arbiter_put_permits_recover_after_idle_zero_grant() {
+    let cfg = ArbCfg {
+        link: 10.0,
+        write_rate: 5.0,
+        get_total: 56,
+        put_total: 28,
+    };
+    let mut a = Arbiter::new(cfg);
+    let mut hb = HbIn {
+        id: "i1".into(),
+        ns: "n".into(),
+        boot: "b".into(),
+        hb_seq: 1,
+        row_bytes: 1024,
+        demand: 0.0,
+        write_demand: 0.0,
+        read_weight: 1.0,
+        write_weight: 1.0,
+        read_used: 0.0,
+        read_backlog: 0,
+        put_backlog: 0,
+        tentative_waiters: 0,
+        get_held: Some(0),
+        get_cap: Some(8),
+        put_held: Some(0),
+        put_cap: Some(2),
+        timeline: 0,
+    };
+    let o = a.on_heartbeat(&hb, 1000);
+    assert_eq!(o.put_permits, Some(0));
+    // A store arrives: the cap stays 2 (never the returned grant), so kvcat
+    // must grant permits instead of deadlocking at zero.
+    hb.hb_seq = 2;
+    hb.put_backlog = 100_000;
+    let o = a.on_heartbeat(&hb, 1100);
+    assert_eq!(o.put_permits, Some(2));
+}
