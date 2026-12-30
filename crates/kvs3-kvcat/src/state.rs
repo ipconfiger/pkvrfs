@@ -19,6 +19,7 @@ use crate::dwpd::{DwpdTracker, TokenBucket};
 use crate::frontier::FrontierCounts;
 use crate::lease::{LeaseMode, LeaseState, LeasedStore, Role};
 use crate::metrics::{Histogram, HttpStats, LoopBeats, TimedRwLock};
+use crate::secret::SecretFile;
 use crate::shares::{jain, read_demand_shares, weighted_max_min, ArbCfg, Arbiter, HbIn};
 
 pub const SHARE_TTL_MS: u64 = 5000;
@@ -162,6 +163,14 @@ pub struct Obj {
     /// Per-chunk MAC (segment path, filled by engine; empty for legacy).
     #[serde(default)]
     pub mac: String,
+    /// Object incarnation generation; bumped on publish/replace. CP-12 delete
+    /// intents capture this so a stale delete never removes a new object.
+    #[serde(default)]
+    pub gen: u32,
+    /// Durable delete-intent flag (CP-12): Tomb with deleting=true has an
+    /// intent persisted and must not be overwritten by a publish until settled.
+    #[serde(default)]
+    pub deleting: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -218,6 +227,12 @@ pub struct NsState {
     /// until a reconcile round adopts the namespace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub truncated: Option<String>,
+    /// Manifest role/life captured at load (v2/shadow gating). Optional and
+    /// backward compatible with older v1 JSON state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_life: Option<String>,
     pub descriptor: Option<Descriptor>,
     pub snapshot: Option<Snapshot>,
     #[serde(skip)]
@@ -292,6 +307,8 @@ impl Default for NsState {
             log: VecDeque::new(),
             log_floor: 0,
             truncated: None,
+            manifest_role: None,
+            manifest_life: None,
             descriptor: None,
             snapshot: None,
             filter: None,
@@ -701,6 +718,7 @@ impl NsState {
         self.seg_ref_dec(&seg);
         if let Some(obj) = self.objs.get_mut(key) {
             obj.state = ObjState::Tomb { at_ms: now_ms };
+            obj.deleting = false;
         }
         self.present_count = self.present_count.saturating_sub(1);
         self.present_bytes = self.present_bytes.saturating_sub(len as u64);
@@ -796,6 +814,8 @@ impl NsState {
                 seg: String::new(),
                 seg_off: 0,
                 mac: String::new(),
+                gen: 1,
+                deleting: false,
             },
         );
         self.tomb_count += 1;
@@ -806,12 +826,25 @@ impl NsState {
     }
 
     pub fn insert_present(&mut self, key: &str, meta: &ObjMeta, now_ms: u64, t_store: u64) -> bool {
-        self.insert_present_impl(key, meta, now_ms, t_store, true)
+        self.insert_present_impl(key, meta, now_ms, t_store, true, false)
+    }
+
+    /// Publish entry point: the caller may overwrite a Deleting tombstone only
+    /// during the post-takeover quarantine window (AV-04 exception).
+    pub fn insert_present_publish(
+        &mut self,
+        key: &str,
+        meta: &ObjMeta,
+        now_ms: u64,
+        t_store: u64,
+        quarantine: bool,
+    ) -> bool {
+        self.insert_present_impl(key, meta, now_ms, t_store, true, quarantine)
     }
 
     /// Replay a WAL add without emitting a delta or advancing `seq`.
     pub fn replay_add_present(&mut self, meta: &ObjMeta, now_ms: u64) -> bool {
-        self.insert_present_impl(&meta.key, meta, now_ms, now_ms, false)
+        self.insert_present_impl(&meta.key, meta, now_ms, now_ms, false, true)
     }
 
     /// Replay a WAL remove without emitting a delta or advancing `seq`.
@@ -840,9 +873,19 @@ impl NsState {
         now_ms: u64,
         t_store: u64,
         emit_delta: bool,
+        quarantine: bool,
     ) -> bool {
         self.gc_clear_retry(key);
         let existing = self.objs.get(key).cloned();
+        // CP-12: a DELETE for this key is in flight. Publishing now could make
+        // a Present directory entry whose object is about to be deleted; reject
+        // unless the takeover quarantine explicitly allows an overwrite (which
+        // marks the entry for later HEAD verification in full CP-12).
+        if let Some(old) = &existing {
+            if old.deleting && !quarantine {
+                return false;
+            }
+        }
         let class = Class::parse(&meta.class);
         let parent = if meta.parent.is_empty() {
             "-".to_string()
@@ -850,6 +893,11 @@ impl NsState {
             meta.parent.clone()
         };
         let durability = Durability::parse(&meta.durability);
+        let gen = match &existing {
+            Some(old) if matches!(old.state, ObjState::Present) => old.gen,
+            Some(old) => old.gen.wrapping_add(1).max(1),
+            None => 1,
+        };
         let new_obj = Obj {
             len: meta.len,
             pos: meta.pos,
@@ -864,6 +912,8 @@ impl NsState {
             seg: meta.seg.clone(),
             seg_off: meta.seg_off,
             mac: meta.mac.clone(),
+            gen,
+            deleting: false,
         };
         match existing {
             Some(old) => {
@@ -912,6 +962,8 @@ impl NsState {
                         .present_bytes
                         .saturating_sub(old.len as u64)
                         .saturating_add(new_obj.len as u64);
+                    let mut new_obj = new_obj;
+                    new_obj.gen = old.gen.wrapping_add(1).max(1);
                     if old.parent != new_obj.parent {
                         // Remove the old object before adjusting child counts so
                         // a self-parent transition cannot insert a stale leaf
@@ -934,6 +986,8 @@ impl NsState {
                         self.tomb_count = self.tomb_count.saturating_sub(1);
                         self.tomb_bytes = self.tomb_bytes.saturating_sub(old.len as u64);
                     }
+                    let mut new_obj = new_obj;
+                    new_obj.gen = old.gen.wrapping_add(1).max(1);
                     if new_obj.durability == Durability::Temp {
                         self.temp_index_add(key, new_obj.t_store);
                     }
@@ -1005,6 +1059,10 @@ pub struct Instance {
     pub read_weight: f64,
     pub write_weight: f64,
     pub applied_seq: u64,
+    #[serde(default)]
+    pub none_hash_fp: String,
+    #[serde(default)]
+    pub nh_mismatch: bool,
     pub read_enabled: bool,
     pub write_enabled: bool,
     pub read_grant: f64,
@@ -1027,6 +1085,8 @@ impl Instance {
             read_weight: 1.0,
             write_weight: 1.0,
             applied_seq: 0,
+            none_hash_fp: String::new(),
+            nh_mismatch: false,
             read_enabled: true,
             write_enabled: true,
             read_grant: 0.0,
@@ -1069,6 +1129,12 @@ pub struct Metrics {
     pub gc_delete_errors_total: AtomicU64,
     pub gc_purged_total: AtomicU64,
     pub gc_poisoned_total: AtomicU64,
+    pub meter_failures_total: AtomicU64,
+    pub secret_generation: Mutex<BTreeMap<String, u32>>,
+    pub tls_handshake_failures_total: AtomicU64,
+    pub tls_cert_not_after_seconds: AtomicU64,
+    pub takeover_reload_failures_total: AtomicU64,
+    pub restore_seconds: Mutex<f64>,
     pub gc_delete_seconds: Histogram,
     pub config_unknown_total: AtomicU64,
     pub delete_key_rejected_total: AtomicU64,
@@ -1113,6 +1179,12 @@ impl Default for Metrics {
             gc_delete_errors_total: AtomicU64::new(0),
             gc_purged_total: AtomicU64::new(0),
             gc_poisoned_total: AtomicU64::new(0),
+            meter_failures_total: AtomicU64::new(0),
+            secret_generation: Mutex::new(BTreeMap::new()),
+            tls_handshake_failures_total: AtomicU64::new(0),
+            tls_cert_not_after_seconds: AtomicU64::new(0),
+            takeover_reload_failures_total: AtomicU64::new(0),
+            restore_seconds: Mutex::new(0.0),
             gc_delete_seconds: Histogram::new(),
             config_unknown_total: AtomicU64::new(0),
             delete_key_rejected_total: AtomicU64::new(0),
@@ -1347,6 +1419,45 @@ impl Metrics {
             self.publish_rejected_segment_v1_total
                 .load(Ordering::Relaxed)
         ));
+        add(
+            &mut out,
+            "meter_failures_total",
+            "counter",
+            self.meter_failures_total.load(Ordering::Relaxed) as f64,
+        );
+        add(
+            &mut out,
+            "tls_handshake_failures_total",
+            "counter",
+            self.tls_handshake_failures_total.load(Ordering::Relaxed) as f64,
+        );
+        add(
+            &mut out,
+            "tls_cert_not_after_seconds",
+            "gauge",
+            self.tls_cert_not_after_seconds.load(Ordering::Relaxed) as f64,
+        );
+        add(
+            &mut out,
+            "takeover_reload_failures_total",
+            "counter",
+            self.takeover_reload_failures_total.load(Ordering::Relaxed) as f64,
+        );
+        add(
+            &mut out,
+            "restore_seconds",
+            "gauge",
+            *self.restore_seconds.lock().unwrap(),
+        );
+        out.push_str("# TYPE kvs3_kvcat_secret_generation gauge\n");
+        {
+            let g = self.secret_generation.lock().unwrap();
+            for (file, gen) in g.iter() {
+                out.push_str(&format!(
+                    "kvs3_kvcat_secret_generation{{file=\"{file}\"}} {gen}\n"
+                ));
+            }
+        }
         out.push_str("# TYPE kvs3_kvcat_register_rejected_total counter\n");
         {
             let p = self.register_rejected_counts.lock().unwrap();
@@ -1553,8 +1664,16 @@ pub const WRITE_GATE_METER_WRITE: u32 = 4;
 pub const WRITE_GATE_LEASE: u32 = 8;
 pub const WRITE_GATE_OBJECTS: u32 = 16;
 
+#[derive(Debug, Default)]
+pub struct RuntimeSecrets {
+    pub auth: Option<SecretFile>,
+    pub admin: Option<SecretFile>,
+    pub fleet: Option<SecretFile>,
+}
+
 pub struct KvcatState {
     pub cfg: Config,
+    pub secrets: Mutex<RuntimeSecrets>,
     pub namespaces: TimedRwLock<HashMap<String, NsState>>,
     pub instances: TimedRwLock<HashMap<String, Instance>>,
     pub frontier: Mutex<FrontierCounts>,
@@ -1666,6 +1785,38 @@ impl KvcatState {
                 raw
             }
         });
+        let mut runtime_secrets = RuntimeSecrets::default();
+        if let Some(path) = cfg.auth_token_file.clone() {
+            let mut sf = SecretFile::new(&path);
+            let _ = sf.reload_if_changed();
+            runtime_secrets.auth = Some(sf);
+        }
+        if let Some(path) = cfg.admin_token_file.clone() {
+            let mut sf = SecretFile::new(&path);
+            let _ = sf.reload_if_changed();
+            runtime_secrets.admin = Some(sf);
+        }
+        if !cfg.parsed_features.fleet_key_file.is_empty() {
+            let mut sf = SecretFile::new_fleet(&cfg.parsed_features.fleet_key_file);
+            let _ = sf.reload_if_changed();
+            runtime_secrets.fleet = Some(sf);
+        }
+        for sf in [
+            runtime_secrets.auth.as_ref(),
+            runtime_secrets.admin.as_ref(),
+            runtime_secrets.fleet.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if sf.generation != 0 {
+                metrics
+                    .secret_generation
+                    .lock()
+                    .unwrap()
+                    .insert(sf.path.clone(), sf.generation);
+            }
+        }
         let usage_tracker = crate::dwpd::UsageTracker::new(&cfg.usage_volumes());
         let arb = Arbiter::new(ArbCfg {
             link: cfg.link_bytes_per_s as f64,
@@ -1675,6 +1826,7 @@ impl KvcatState {
         });
         Self {
             cfg,
+            secrets: Mutex::new(runtime_secrets),
             namespaces: TimedRwLock::split("ns_read", "ns_write", HashMap::new()),
             instances: TimedRwLock::new_with(HashMap::new(), "instances"),
             frontier: Mutex::new(FrontierCounts::new()),
@@ -1732,6 +1884,138 @@ impl KvcatState {
         }
     }
 
+    /// AV-12 hot reload: re-read every configured secret file, keeping the
+    /// last-good value on invalid content/mode/owner and updating
+    /// secret_generation{file} + secret_reloaded event on change.
+    pub fn reload_secrets(&self) -> Result<bool, String> {
+        let mut first_err: Option<String> = None;
+        let mut any_changed = false;
+        let mut sec = self.secrets.lock().unwrap();
+        for idx in 0..3 {
+            let slot = match idx {
+                0 => &mut sec.auth,
+                1 => &mut sec.admin,
+                _ => &mut sec.fleet,
+            };
+            let Some(sf) = slot.as_mut() else {
+                continue;
+            };
+            match sf.reload_if_changed() {
+                Ok(true) => {
+                    any_changed = true;
+                    let path = sf.path.clone();
+                    let gen = sf.generation;
+                    self.metrics
+                        .secret_generation
+                        .lock()
+                        .unwrap()
+                        .insert(path.clone(), gen);
+                    kvs3_common::obs::log_event(
+                        "secret_reloaded",
+                        "info",
+                        &kvs3_common::obs::LogCtx::default(),
+                        "secret file reloaded",
+                        &[("file", &path), ("generation", &gen.to_string())],
+                    );
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    eprintln!("secret_reload_rejected file={} detail={e}", sf.path);
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        drop(sec);
+        match first_err {
+            Some(e) if !any_changed => Err(e),
+            Some(_) => Ok(any_changed),
+            None => Ok(any_changed),
+        }
+    }
+
+    fn secret_values(slot: Option<&SecretFile>) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(sf) = slot {
+            for v in [sf.current.as_ref(), sf.previous.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                if !out.contains(v) {
+                    out.push(v.clone());
+                }
+            }
+        }
+        out
+    }
+
+    pub fn auth_tokens(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for v in [
+            self.cfg.auth_token.as_ref(),
+            self.cfg.auth_token_prev.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !out.contains(v) {
+                out.push(v.clone());
+            }
+        }
+        let sec = self.secrets.lock().unwrap();
+        for v in Self::secret_values(sec.auth.as_ref()) {
+            if !out.contains(&v) {
+                out.push(v);
+            }
+        }
+        out
+    }
+
+    pub fn admin_tokens(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for v in [
+            self.cfg.admin_token.as_ref(),
+            self.cfg.admin_token_prev.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !out.contains(v) {
+                out.push(v.clone());
+            }
+        }
+        let sec = self.secrets.lock().unwrap();
+        for v in Self::secret_values(sec.admin.as_ref()) {
+            if !out.contains(&v) {
+                out.push(v);
+            }
+        }
+        out
+    }
+
+    pub fn fleet_keys(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for v in [
+            self.cfg.fleet_key.as_ref(),
+            self.cfg.fleet_key_prev.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !out.contains(v) {
+                out.push(v.clone());
+            }
+        }
+        let sec = self.secrets.lock().unwrap();
+        for v in Self::secret_values(sec.fleet.as_ref()) {
+            if !out.contains(&v) {
+                out.push(v);
+            }
+        }
+        out
+    }
+
     /// Record a new writer timeline (AV-04/CP-06), keeping the last 16
     /// switches `(timeline, fork_seq)` sorted ascending.
     pub fn record_timeline(&self, timeline: u64, fork_seq: u64) {
@@ -1786,8 +2070,25 @@ impl KvcatState {
             return client_tl == 0;
         }
         let history = self.timeline_history.lock().unwrap();
-        let oldest = history.first().map(|h| h.0).unwrap_or(0);
-        history.is_empty() || client_tl >= oldest
+        let Some(&(oldest, _)) = history.first() else {
+            return false;
+        };
+        // Stale/unknown timelines are rejected once the history window does not
+        // cover them.
+        client_tl >= oldest
+    }
+
+    /// Seed timeline history from a persisted MANIFEST (boot/recovery).
+    pub fn seed_timeline_history(&self, timeline: u64, history: &[(u64, u64)]) {
+        if timeline > 0 {
+            self.timeline.store(timeline, Ordering::Relaxed);
+        }
+        for (t, f) in history {
+            self.record_timeline(*t, *f);
+        }
+        if timeline > 0 && !history.iter().any(|(t, _)| *t == timeline) {
+            self.record_timeline(timeline, 0);
+        }
     }
 
     pub fn mark_state_etag(&self, ns: &str, etag: &str) {
@@ -2814,7 +3115,7 @@ impl KvcatState {
             |key| {
                 objs.get(key).map(|o| match o.state {
                     ObjState::Present => "exists",
-                    ObjState::Tomb { .. } if quarantined => "busy",
+                    ObjState::Tomb { .. } if quarantined || o.deleting => "busy",
                     ObjState::Tomb { .. } => "tombstoned",
                 })
             },
@@ -2852,6 +3153,7 @@ impl KvcatState {
     ) -> (u64, u64, u64) {
         self.ensure_ns(ns);
         let seg_v1_unsafe = self.cfg.parsed_features.segment_v1_unsafe;
+        let quarantine = self.in_takeover_quarantine(now_ms);
         let (published, skipped, present, seq, gone) = {
             let mut map = self.namespaces.write().unwrap();
             let st = map.get_mut(ns).unwrap();
@@ -2871,7 +3173,8 @@ impl KvcatState {
                 }
                 st.claim_table.on_published(&meta.key);
                 st.claims.remove(&meta.key);
-                let inserted = st.insert_present(&meta.key, meta, now_ms, now_ms);
+                let inserted =
+                    st.insert_present_publish(&meta.key, meta, now_ms, now_ms, quarantine);
                 if inserted {
                     published += 1;
                 } else {
@@ -3136,6 +3439,14 @@ impl KvcatState {
     }
 
     pub fn authority(&self) -> Authority {
+        let row_bytes = self
+            .ns_meta
+            .read()
+            .unwrap()
+            .values()
+            .map(|m| m.row_bytes.load(Ordering::Relaxed))
+            .max()
+            .unwrap_or(0);
         Authority {
             bucket: self.cfg.s3_bucket.clone(),
             temp_bucket: self.cfg.temp_bucket.clone().unwrap_or_default(),
@@ -3143,13 +3454,34 @@ impl KvcatState {
             temp_ttl_s: self.cfg.temp_ttl_s,
             grace_s: self.cfg.grace_s,
             temp_grace_s: self.cfg.temp_grace_s,
-            row_bytes: 0,
-            state_format: "v1".to_string(),
+            row_bytes,
+            state_format: self.cfg.parsed_features.state_format.clone(),
         }
     }
 
-    pub fn register(&self, ns: &str, _instance: &str, descriptor: &Descriptor) -> RegisterResponse {
-        let auth = self.authority();
+    pub fn authority_for_ns(&self, ns: &str) -> Authority {
+        let mut a = self.authority();
+        if let Some(meta) = self.ns_meta.read().unwrap().get(ns) {
+            let rb = meta.row_bytes.load(Ordering::Relaxed);
+            if rb > 0 {
+                a.row_bytes = rb;
+            }
+        }
+        a
+    }
+
+    pub fn register(&self, ns: &str, instance: &str, descriptor: &Descriptor) -> RegisterResponse {
+        self.register_timeline(ns, instance, descriptor, 0)
+    }
+
+    pub fn register_timeline(
+        &self,
+        ns: &str,
+        _instance: &str,
+        descriptor: &Descriptor,
+        client_tl: u64,
+    ) -> RegisterResponse {
+        let auth = self.authority_for_ns(ns);
         let caps = vec![
             "read_offer".to_string(),
             "permits".to_string(),
@@ -3268,7 +3600,7 @@ impl KvcatState {
             caps,
             authority: Some(auth),
             timeline: self.timeline.load(Ordering::Relaxed),
-            fork_seq: self.safe_seq_for(0),
+            fork_seq: self.safe_seq_for(client_tl).min(u64::MAX - 1),
             none_hash_fp,
         }
     }
@@ -3280,20 +3612,95 @@ impl KvcatState {
         req: &RegisterRequest,
         descriptor: &Descriptor,
     ) -> RegisterResponse {
-        if req.row_bytes > 0 {
-            let meta = self.ensure_ns_meta(ns, real_now_ms());
-            meta.row_bytes.store(req.row_bytes, Ordering::Relaxed);
+        match self.try_register_with(ns, req, descriptor) {
+            Ok(r) => r,
+            Err(_) => RegisterResponse {
+                status: "duplicate_instance".into(),
+                fields: vec!["instance".into()],
+                caps: Vec::new(),
+                authority: Some(self.authority_for_ns(ns)),
+                timeline: self.timeline.load(Ordering::Relaxed),
+                fork_seq: 0,
+                none_hash_fp: None,
+            },
         }
-        let mut resp = self.register(ns, &req.instance, descriptor);
-        if !req.boot_id.is_empty() || !req.caps.is_empty() {
-            if let Some(inst) = self.instances.write().unwrap().get_mut(&req.instance) {
-                if !req.boot_id.is_empty() {
-                    inst.boot_id = req.boot_id.clone();
-                }
-                if !req.caps.is_empty() {
-                    inst.caps = req.caps.clone();
+    }
+
+    /// AV-09 duplicate-instance admission for register (same 5 s window as
+    /// heartbeat). Err(()) means 409 duplicate_instance; old state untouched.
+    #[allow(clippy::result_unit_err)]
+    pub fn try_register_with(
+        &self,
+        ns: &str,
+        req: &RegisterRequest,
+        descriptor: &Descriptor,
+    ) -> Result<RegisterResponse, ()> {
+        let now = real_now_ms();
+        let reported_fp = descriptor
+            .fields
+            .get("none_hash_fp")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let mut replaced_old: Option<String> = None;
+        if !req.instance.is_empty() && !req.boot_id.is_empty() {
+            let map = self.instances.read().unwrap();
+            if let Some(existing) = map.get(&req.instance) {
+                if !existing.boot_id.is_empty() && existing.boot_id != req.boot_id {
+                    if now.saturating_sub(existing.last_heartbeat_ms) < 5_000 {
+                        eprintln!(
+                            "instance_duplicate{{instance={},old_boot={},new_boot={}}}",
+                            req.instance, existing.boot_id, req.boot_id
+                        );
+                        self.metrics.register_rejected("duplicate_instance");
+                        return Err(());
+                    }
+                    replaced_old = Some(existing.boot_id.clone());
                 }
             }
+        }
+        if req.row_bytes > 0 {
+            let meta = self.ensure_ns_meta(ns, now);
+            meta.row_bytes.store(req.row_bytes, Ordering::Relaxed);
+        }
+        let mut resp = self.register_timeline(ns, &req.instance, descriptor, req.timeline);
+        let ns_fp = self
+            .namespaces
+            .read()
+            .unwrap()
+            .get(ns)
+            .and_then(|s| s.descriptor.as_ref())
+            .and_then(|d| d.fields.get("none_hash_fp"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        if !req.instance.is_empty() {
+            let mut map = self.instances.write().unwrap();
+            let inst = map
+                .entry(req.instance.clone())
+                .or_insert_with(|| Instance::new(&req.instance, ns));
+            if !req.boot_id.is_empty() {
+                inst.boot_id = req.boot_id.clone();
+            }
+            if !req.caps.is_empty() {
+                inst.caps = req.caps.clone();
+            }
+            if inst.last_heartbeat_ms == 0 {
+                inst.last_heartbeat_ms = now;
+            }
+            if let Some(fp) = &reported_fp {
+                inst.none_hash_fp = fp.clone();
+                if !fp.is_empty() && inst.nh_mismatch && ns_fp.as_deref() == Some(fp.as_str()) {
+                    inst.nh_mismatch = false;
+                }
+            }
+            if let Some(old_boot) = &replaced_old {
+                eprintln!(
+                    "instance_replaced{{instance={},old_boot={},new_boot={}}}",
+                    req.instance, old_boot, req.boot_id
+                );
+            }
+        }
+        if let Some(old_boot) = &replaced_old {
+            self.revoke_owner_claims(&req.instance, Some(old_boot));
         }
         // Echo the subset of engine caps the server understands.
         for c in &req.caps {
@@ -3311,7 +3718,7 @@ impl KvcatState {
                 resp.caps.push(c.clone());
             }
         }
-        resp
+        Ok(resp)
     }
 
     /// Acquire a long-poll slot (per instance + global 256 cap).
@@ -3414,7 +3821,11 @@ impl KvcatState {
                 *self.meter_write_since.lock().unwrap() = None;
                 MeterState::Ok
             }
-            Err(_) => {
+            Err(e) => {
+                self.metrics
+                    .meter_failures_total
+                    .fetch_add(1, Ordering::Relaxed);
+                eprintln!("meter_failed{{source=\"smart_log\"}} detail={e}");
                 let mut since = self.meter_write_since.lock().unwrap();
                 let stale = match *since {
                     Some(t) => now_ms.saturating_sub(t),
@@ -3440,13 +3851,61 @@ impl KvcatState {
             .base
     }
 
-    pub fn heartbeat_ext(
+    fn duplicate_instance_heartbeat(&self, req: &HeartbeatRequest, _now_ms: u64) -> HeartbeatReply {
+        let ns_seq = self
+            .persisted_wal_seq(&req.ns)
+            .unwrap_or(0)
+            .max(self.persisted_state_seq(&req.ns).unwrap_or(0));
+        HeartbeatReply {
+            base: HeartbeatResponse {
+                read_grant_bytes_per_s: 0.0,
+                write_grant_bytes_per_s: 0.0,
+                read_enabled: false,
+                write_enabled: false,
+                epoch: self.epoch.load(Ordering::SeqCst),
+                epoch_ok: false,
+                share_ttl_s: 5,
+                generation: String::new(),
+                read_link_bytes_per_s: 0.0,
+                read_active_instances: 0,
+            },
+            read_offer_bytes_per_s: Some(0.0),
+            read_readers: Some(0),
+            get_permits: Some(0),
+            put_permits: Some(0),
+            timeline: self.timeline.load(Ordering::Relaxed),
+            fork_seq: 0,
+            durable_seq: ns_seq,
+            leader: None,
+            seg2_rows: 0,
+            seg2_ok: false,
+        }
+    }
+
+    /// AV-09: returns None when the heartbeat was rejected as a duplicate
+    /// instance (409 duplicate_instance); old boot's claims remain untouched.
+    pub fn heartbeat_checked(
         &self,
         id: &str,
         req: &HeartbeatRequest,
         ext: &HeartbeatExt,
         now_ms: u64,
-    ) -> HeartbeatReply {
+    ) -> Option<HeartbeatReply> {
+        if !ext.boot_id.is_empty() {
+            let inst_map = self.instances.read().unwrap();
+            if let Some(existing) = inst_map.get(id) {
+                if !existing.boot_id.is_empty()
+                    && existing.boot_id != ext.boot_id
+                    && now_ms.saturating_sub(existing.last_heartbeat_ms) < 5_000
+                {
+                    eprintln!(
+                        "instance_duplicate{{instance={id},old_boot={},new_boot={}}}",
+                        existing.boot_id, ext.boot_id
+                    );
+                    return None;
+                }
+            }
+        }
         let ns = if req.ns.is_empty() {
             "default".to_string()
         } else {
@@ -3633,11 +4092,16 @@ impl KvcatState {
         let base = HeartbeatResponse {
             read_grant_bytes_per_s: inst.read_grant,
             write_grant_bytes_per_s: inst.write_grant,
-            read_enabled: inst.read_enabled && ns_read && rule_r && !duplicate_boot,
+            read_enabled: inst.read_enabled
+                && ns_read
+                && rule_r
+                && !duplicate_boot
+                && !inst.nh_mismatch,
             write_enabled: inst.write_enabled
                 && ns_write
                 && rule_w
                 && !duplicate_boot
+                && !inst.nh_mismatch
                 && self.write_gate_bits() == 0,
             epoch: global_epoch,
             epoch_ok,
@@ -3646,7 +4110,7 @@ impl KvcatState {
             read_link_bytes_per_s: link,
             read_active_instances: active_readers,
         };
-        HeartbeatReply {
+        Some(HeartbeatReply {
             base,
             read_offer_bytes_per_s: Some(arb.read_offer),
             read_readers: Some(arb.read_readers),
@@ -3658,6 +4122,19 @@ impl KvcatState {
             leader: None,
             seg2_rows: 0,
             seg2_ok: false,
+        })
+    }
+
+    pub fn heartbeat_ext(
+        &self,
+        id: &str,
+        req: &HeartbeatRequest,
+        ext: &HeartbeatExt,
+        now_ms: u64,
+    ) -> HeartbeatReply {
+        match self.heartbeat_checked(id, req, ext, now_ms) {
+            Some(r) => r,
+            None => self.duplicate_instance_heartbeat(req, now_ms),
         }
     }
 

@@ -1,8 +1,8 @@
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
-use kvs3_common::key::deletable_meta_key;
+use kvs3_common::key::{deletable_meta_key, DeletableKey};
 use kvs3_common::ns::Descriptor;
 use kvs3_common::proto::{Delta, Snapshot};
 use kvs3_common::s3::{CallOpts, CondPut, GetObject, ListResult, ObjectStore, StoreError};
@@ -578,7 +578,21 @@ async fn conditional_wal_put(
 /// Full state-latest persist (caller must hold `persist_lock`). After the
 /// state PUT succeeds, all WAL segments and the legacy `wal-latest.zst` are
 /// deleted (best-effort) so the new base state replaces the WAL.
-async fn persist_state_inner(state: &KvcatState, ns: &str) -> Result<(), String> {
+pub(crate) async fn persist_state_inner(state: &KvcatState, ns: &str) -> Result<(), String> {
+    persist_state_inner_impl(state, ns, true).await
+}
+
+/// Persist state for a GC delete intent: same conditional state put, but leave
+/// v1 WAL objects untouched (no delete calls before the S3 DELETE).
+pub(crate) async fn persist_state_intent(state: &KvcatState, ns: &str) -> Result<(), String> {
+    persist_state_inner_impl(state, ns, false).await
+}
+
+async fn persist_state_inner_impl(
+    state: &KvcatState,
+    ns: &str,
+    cleanup_wal: bool,
+) -> Result<(), String> {
     if state.ns_persist_failed(ns) {
         return Err(format!(
             "ns {ns} failed to load; refusing to overwrite persisted state"
@@ -650,8 +664,10 @@ async fn persist_state_inner(state: &KvcatState, ns: &str) -> Result<(), String>
         .unwrap_or(seq);
     state.mark_persisted_clean(ns, seq, current_seq);
     state.set_full_persist_elapsed(ns, elapsed.as_millis() as u64);
-    cleanup_wal_objects(state, &store, ns).await;
-    state.mark_wal_cleared(ns);
+    if cleanup_wal {
+        cleanup_wal_objects(state, &store, ns).await;
+        state.mark_wal_cleared(ns);
+    }
     Ok(())
 }
 
@@ -670,7 +686,12 @@ pub async fn persist_v2_ns(state: &KvcatState, ns: &str, now_ms: u64) -> Result<
         .epoch()
         .max(state.timeline.load(std::sync::atomic::Ordering::Relaxed))
         .max(1);
-    let mut rt = crate::persist2::runtime::V2Runtime::open(
+    let create_role = if state.cfg.parsed_features.state_format == "shadow" {
+        "shadow"
+    } else {
+        "primary"
+    };
+    let mut rt = crate::persist2::runtime::V2Runtime::open_with_role(
         store,
         &state.cfg.kvcat_meta_bucket,
         &state.cfg.s3_bucket,
@@ -678,16 +699,16 @@ pub async fn persist_v2_ns(state: &KvcatState, ns: &str, now_ms: u64) -> Result<
         epoch,
         now_ms,
         row_bytes,
+        create_role,
     )
     .await?;
-    let want_role = if state.cfg.parsed_features.state_format == "shadow" {
-        "shadow"
-    } else {
-        "primary"
-    };
-    if rt.manifest.role != want_role {
-        rt.manifest.role = want_role.to_string();
-        rt.commit_manifest(now_ms).await?;
+    // Never rewrite an existing MANIFEST role here (CP-11 §8): promotion and
+    // demotion are explicit CAS transitions elsewhere. Config shadow must not
+    // write into a primary MANIFEST (would silently adopt the wrong role).
+    if state.cfg.parsed_features.state_format == "shadow" && rt.manifest.role == "primary" {
+        return Err(format!(
+            "ns {ns}: MANIFEST role=primary while state_format=shadow; refusing shadow write"
+        ));
     }
     let mut shards: Vec<Vec<crate::persist2::format::ObjRec>> = vec![Vec::new(); 256];
     for r in recs {
@@ -697,11 +718,32 @@ pub async fn persist_v2_ns(state: &KvcatState, ns: &str, now_ms: u64) -> Result<
         let map = state.namespaces.read().unwrap();
         map.get(ns).map(|s| s.seq).unwrap_or(0)
     };
+    rt.manifest
+        .shards
+        .resize(256, crate::persist2::format::ShardRec::default());
+    let mut cleared_empty = false;
     for (shard, list) in shards.iter().enumerate() {
         if list.is_empty() {
+            // C096: an empty shard must not keep referencing a stale
+            // checkpoint. Rewrite its ShardRec as n=0 (previous generations
+            // stay untouched for rollback).
+            let prev = rt.manifest.shards[shard].clone();
+            if prev.n != 0 || prev.s != 0 || prev.e != 0 {
+                rt.manifest.shards[shard] = crate::persist2::format::ShardRec {
+                    e: epoch,
+                    s: base,
+                    n: 0,
+                    l: 0,
+                    c: 0,
+                };
+                cleared_empty = true;
+            }
             continue;
         }
         rt.checkpoint_shard(shard as u8, list, base, now_ms).await?;
+    }
+    if cleared_empty {
+        rt.commit_manifest(now_ms).await?;
     }
     Ok(())
 }
@@ -1454,6 +1496,11 @@ pub async fn takeover_reauthoritative(state: &Arc<KvcatState>, now_ms: u64) -> V
         if let Err(e) = persist_state_inner(state, &ns).await {
             errors.push(format!("takeover rewrite {ns}: {e}"));
         }
+        if state.cfg.parsed_features.state_format != "v1" {
+            if let Err(e) = persist_v2_ns(state, &ns, now_ms).await {
+                errors.push(format!("takeover v2 rewrite {ns}: {e}"));
+            }
+        }
     }
     errors
 }
@@ -1597,11 +1644,14 @@ pub enum BootLoadErr {
 }
 
 /// Outcome of loading one namespace during boot (seq already rotated).
+#[derive(Debug)]
 pub struct BootLoadOutcome {
     pub ns_state: NsState,
     pub truncated: Option<String>,
     pub wal_present: bool,
     pub wal_replayed: bool,
+    /// Non-truncation read-only gate reason from MANIFEST life/restore state.
+    pub readonly_reason: Option<String>,
 }
 
 pub const WAL_RETRY_BUDGET: Duration = Duration::from_secs(300);
@@ -1847,6 +1897,256 @@ async fn replay_wal_boot(
     (true, replayed, truncated)
 }
 
+/// Freeze v1 state for a namespace promoted to v2: copy state-latest.zst to
+/// kvcat-meta/{bucket}/v1-frozen/{ns}/, HEAD/GET verify, then delete the
+/// original v1 state and WAL via delete_checked.
+pub async fn freeze_v1_state(state: &KvcatState, ns: &str) -> Result<bool, String> {
+    let store = state
+        .store
+        .clone()
+        .ok_or_else(|| "no object store".to_string())?;
+    let meta = state.cfg.kvcat_meta_bucket.clone();
+    let bucket = state.cfg.s3_bucket.clone();
+    let src_key = state_key(&bucket, ns);
+    let resp = store
+        .get(&meta, &src_key)
+        .await
+        .map_err(|e| e.to_string())?;
+    if resp.status == 404 {
+        return Ok(false);
+    }
+    if resp.status != 200 {
+        return Err(format!("freeze v1 {ns}: get status {}", resp.status));
+    }
+    let body = resp.body;
+    let dst_key = format!("kvcat-meta/{bucket}/v1-frozen/{ns}/state-latest.zst");
+    let opts = CallOpts {
+        max_body: STATE_READ_MAX,
+        timeout: Some(Duration::from_secs(30)),
+        ..Default::default()
+    };
+    let put = store
+        .put_opts(&meta, &dst_key, &body, &Default::default(), &opts)
+        .await
+        .map_err(|e| e.to_string())?;
+    if put.status != 200 {
+        return Err(format!("freeze v1 {ns}: copy put status {}", put.status));
+    }
+    let head = store
+        .head(&meta, &dst_key)
+        .await
+        .map_err(|e| e.to_string())?;
+    if head.status != 200 {
+        return Err(format!(
+            "freeze v1 {ns}: verify head status {}",
+            head.status
+        ));
+    }
+    match head
+        .headers
+        .get("content-length")
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        Some(n) if n == body.len() => {}
+        Some(n) => {
+            return Err(format!(
+                "freeze v1 {ns}: copied length {n} != {}",
+                body.len()
+            ))
+        }
+        None => {
+            let back = store
+                .get(&meta, &dst_key)
+                .await
+                .map_err(|e| e.to_string())?;
+            if back.status != 200 || back.body != body {
+                return Err(format!("freeze v1 {ns}: readback mismatch"));
+            }
+        }
+    }
+    let mut keys: Vec<DeletableKey> = Vec::new();
+    for raw in [src_key.clone(), wal_key(&bucket, ns)] {
+        if let Ok(dk) = deletable_meta_key(&bucket, ns, &raw) {
+            keys.push(dk);
+        }
+    }
+    let prefix = wal_prefix(&bucket, ns);
+    let mut token: Option<String> = None;
+    loop {
+        let res = store
+            .list(&meta, Some(&prefix), Some(1000), token.as_deref())
+            .await
+            .map_err(|e| e.to_string())?;
+        if res.status != 200 {
+            return Err(format!("freeze v1 {ns}: list WAL status {}", res.status));
+        }
+        for e in res.keys {
+            if let Ok(dk) = deletable_meta_key(&bucket, ns, &e.key) {
+                if !keys.iter().any(|k| k.as_str() == dk.as_str()) {
+                    keys.push(dk);
+                }
+            }
+        }
+        match res.next_token {
+            Some(t) => token = Some(t),
+            None => break,
+        }
+    }
+    if !keys.is_empty() {
+        let outcomes = crate::deleter::delete_checked(state, &meta, &keys).await;
+        let complete = outcomes.iter().all(|o| {
+            matches!(
+                o,
+                crate::deleter::KeyOutcome::Deleted | crate::deleter::KeyOutcome::Missing
+            )
+        });
+        if !complete {
+            return Err(format!("freeze v1 {ns}: delete incomplete {outcomes:?}"));
+        }
+    }
+    Ok(true)
+}
+
+/// CP-11 §8 shadow promotion check: compare v1 and v2 state; promote only when
+/// seq and all 256 shard digests match, then freeze v1.
+async fn try_promote_shadow(
+    state: &Arc<KvcatState>,
+    store: &Arc<dyn ObjectStore>,
+    meta_bucket: &str,
+    ns: &str,
+    loaded: crate::persist2::runtime::LoadedV2,
+    now_ms: u64,
+    wal_budget: Duration,
+) -> Result<Option<crate::persist2::runtime::LoadedV2>, BootLoadErr> {
+    let bucket = state.cfg.s3_bucket.clone();
+    let key = state_key(&bucket, ns);
+    let opts = CallOpts {
+        max_body: STATE_READ_MAX,
+        timeout: Some(Duration::from_secs(30)),
+        sign_window: None,
+    };
+    let resp = state
+        .s3_timeout(store.get_opts(meta_bucket, &key, &opts))
+        .await
+        .map_err(|e| BootLoadErr::Transient(format!("shadow v1 state get {ns}: {e}")))?;
+    let mut v1 = if resp.status == 200 {
+        decode_state_blocking(resp.body)
+            .await
+            .map_err(|e| BootLoadErr::Failed(format!("shadow v1 decode {ns}: {e}")))?
+    } else if resp.status == 404 {
+        NsState::default()
+    } else if resp.status == 401 || resp.status == 403 || resp.status >= 500 {
+        return Err(BootLoadErr::Transient(format!(
+            "shadow v1 state get {ns} status {}",
+            resp.status
+        )));
+    } else {
+        return Err(BootLoadErr::Failed(format!(
+            "shadow v1 state get {ns} status {}",
+            resp.status
+        )));
+    };
+    v1.set_log_capacity(state.cfg.delta_log_capacity);
+    v1.ensure_filter();
+    v1.rebuild_indexes();
+    if v1.last_active_ms == 0 {
+        v1.last_active_ms = now_ms;
+    }
+    let (_wp, _wr, truncated) = replay_wal_boot(
+        store,
+        meta_bucket,
+        &bucket,
+        ns,
+        &mut v1,
+        state.cfg.s3_timeout_ms,
+        now_ms,
+        wal_budget,
+    )
+    .await;
+    if truncated.is_some() {
+        eprintln!("promote_refused ns={ns} reason=v1_truncated");
+        return Ok(None);
+    }
+    let mut v1_recs: BTreeMap<[u8; 36], crate::persist2::format::ObjRec> = BTreeMap::new();
+    for r in crate::persist2::runtime::ns_state_to_recs(&v1) {
+        v1_recs.insert(r.key, r);
+    }
+    let d1 = crate::persist2::runtime::V2Runtime::snapshot_digests(&v1_recs);
+    let d2 = crate::persist2::runtime::V2Runtime::snapshot_digests(&loaded.records);
+    let mismatched = d1.iter().zip(d2.iter()).filter(|(a, b)| a != b).count();
+    if v1.seq != loaded.last_seq || mismatched != 0 {
+        eprintln!(
+            "promote_refused ns={ns} v1_seq={} v2_seq={} mismatched_shards={mismatched}",
+            v1.seq, loaded.last_seq
+        );
+        kvs3_common::obs::log_event(
+            "promote_refused",
+            "warn",
+            &kvs3_common::obs::LogCtx::default(),
+            "shadow promotion refused: digests differ",
+            &[("ns", ns), ("mismatched_shards", &mismatched.to_string())],
+        );
+        return Ok(None);
+    }
+    crate::persist2::runtime::set_manifest_role(
+        store.clone(),
+        meta_bucket,
+        &bucket,
+        ns,
+        "primary",
+        now_ms,
+    )
+    .await
+    .map_err(|e| BootLoadErr::Failed(format!("shadow promote CAS {ns}: {e}")))?;
+    freeze_v1_state(state, ns)
+        .await
+        .map_err(|e| BootLoadErr::Failed(format!("v1 freeze {ns}: {e}")))?;
+    let mut promoted = loaded;
+    promoted.manifest.role = "primary".to_string();
+    Ok(Some(promoted))
+}
+
+fn finish_v2_outcome(
+    state: &Arc<KvcatState>,
+    loaded: crate::persist2::runtime::LoadedV2,
+    now_ms: u64,
+) -> BootLoadOutcome {
+    let mut ns_state = crate::persist2::runtime::loaded_to_ns_state(&loaded, now_ms);
+    let truncated = if loaded.damaged_wal {
+        Some("wal_damaged".to_string())
+    } else if loaded.manifest.truncated {
+        Some("manifest_truncated".to_string())
+    } else {
+        ns_state.truncated.clone()
+    };
+    if let Some(reason) = &truncated {
+        ns_state.truncated = Some(reason.clone());
+        ns_state.state_id = crate::state::fresh_state_id();
+    }
+    // Seq rotation (CP-02/CP-11): old engines get one 410 and reload.
+    let new_seq = ns_state
+        .seq
+        .saturating_add(1_000_000_000)
+        .max(now_ms.saturating_mul(1000));
+    ns_state.seq = new_seq;
+    ns_state.reset_log(new_seq);
+    ns_state.snapshot = None;
+    ns_state.filter = None;
+    state.seed_timeline_history(loaded.manifest.timeline, &loaded.manifest.history_pairs());
+    let readonly_reason = if loaded.manifest.life != "active" {
+        Some(format!("life_{}", loaded.manifest.life))
+    } else {
+        None
+    };
+    BootLoadOutcome {
+        ns_state,
+        truncated,
+        wal_present: false,
+        wal_replayed: false,
+        readonly_reason,
+    }
+}
+
 /// One boot load attempt for a namespace: state GET (single attempt; caller
 /// retries Transient with backoff), streaming decode, WAL replay with bounded
 /// retries, then seq rotation and log reset.
@@ -1866,8 +2166,10 @@ pub async fn load_ns_boot_once(
         timeout: Some(Duration::from_secs(60)),
         sign_window: None,
     };
-    if state.cfg.parsed_features.state_format == "v2" {
-        match crate::persist2::runtime::recover_v2(
+    let state_format = state.cfg.parsed_features.state_format.clone();
+    if state_format == "v2" {
+        use crate::persist2::runtime::V2LoadError;
+        match crate::persist2::runtime::recover_v2_typed(
             store.clone(),
             meta_bucket,
             &state.cfg.s3_bucket,
@@ -1877,18 +2179,79 @@ pub async fn load_ns_boot_once(
         .await
         {
             Ok(loaded) => {
-                let ns_state = crate::persist2::runtime::loaded_to_ns_state(&loaded, now_ms);
-                return Ok(BootLoadOutcome {
-                    ns_state,
-                    truncated: None,
-                    wal_present: false,
-                    wal_replayed: false,
-                });
+                if loaded.manifest.role == "shadow" {
+                    match try_promote_shadow(
+                        state,
+                        &store,
+                        meta_bucket,
+                        ns,
+                        loaded,
+                        now_ms,
+                        wal_budget,
+                    )
+                    .await?
+                    {
+                        Some(promoted) => {
+                            return Ok(finish_v2_outcome(state, promoted, now_ms));
+                        }
+                        None => {
+                            // Stay in shadow mode: serve the authoritative v1
+                            // state through the normal v1 path below.
+                        }
+                    }
+                } else if loaded.manifest.role == "primary" {
+                    // Resume a crashed freeze before opening writes (CP-11 §8).
+                    freeze_v1_state(state, ns)
+                        .await
+                        .map_err(|e| BootLoadErr::Failed(format!("v2 freeze resume {ns}: {e}")))?;
+                    if state.lease_state.mode() == crate::lease::LeaseMode::Enforce {
+                        let le = state.lease_state.epoch();
+                        if le > 0 && loaded.manifest.writer_epoch > le {
+                            return Err(BootLoadErr::Failed(format!(
+                                "fenced: MANIFEST writer_epoch {} is newer than lease epoch {le} for ns {ns}",
+                                loaded.manifest.writer_epoch
+                            )));
+                        }
+                    }
+                    return Ok(finish_v2_outcome(state, loaded, now_ms));
+                } else {
+                    return Err(BootLoadErr::Failed(format!(
+                        "v2 load {ns}: unsupported MANIFEST role {}",
+                        loaded.manifest.role
+                    )));
+                }
             }
-            Err(e) if !e.contains("no v2 MANIFEST") => {
+            Err(V2LoadError::NoManifest) => {
+                // v2 namespace with no v2 MANIFEST may still have v1 state:
+                // load it (shadow mode) via the v1 path below.
+            }
+            Err(V2LoadError::Transient(e)) => {
+                return Err(BootLoadErr::Transient(format!("v2 load {ns}: {e}")));
+            }
+            Err(V2LoadError::Corrupt(e)) => {
                 return Err(BootLoadErr::Failed(format!("v2 load {ns}: {e}")));
             }
-            Err(_) => {}
+        }
+    } else {
+        // CP-11 §8: state_format v1/shadow must not serve when the MANIFEST is
+        // primary (would overwrite newer v2 state with stale v1).
+        use crate::persist2::runtime::V2LoadError;
+        match crate::persist2::runtime::boot_manifest(&store, meta_bucket, &state.cfg.s3_bucket, ns)
+            .await
+        {
+            Ok(Some(m)) if m.role == "primary" => {
+                return Err(BootLoadErr::Failed(format!(
+                    "ns {ns}: v2 MANIFEST role=primary while state_format={state_format}; run kvcat export-v1 --ns {ns} first"
+                )));
+            }
+            Ok(_) => {}
+            Err(V2LoadError::Transient(e)) => {
+                return Err(BootLoadErr::Transient(format!("MANIFEST check {ns}: {e}")));
+            }
+            Err(V2LoadError::Corrupt(e)) => {
+                return Err(BootLoadErr::Failed(format!("MANIFEST corrupt {ns}: {e}")));
+            }
+            Err(V2LoadError::NoManifest) => {}
         }
     }
     let primary_key = state_key(&state.cfg.s3_bucket, ns);
@@ -1988,6 +2351,7 @@ pub async fn load_ns_boot_once(
         truncated,
         wal_present,
         wal_replayed,
+        readonly_reason: None,
     })
 }
 

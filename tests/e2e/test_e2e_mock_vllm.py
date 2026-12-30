@@ -130,7 +130,7 @@ def test_e2e_03_namespace_isolation(env):
     assert snap["keys"] == 0
     # Same ns but TP=8 differs in ns fields -> still isolated.
     tier_tp, _, _ = env.tier("inst-tp", cfg_overrides={"io": {"threads": 2}})
-    spec_tp = make_spec(instance_id="inst-tp", tp_size=8)
+    spec_tp = make_spec(instance_id="inst-tp8", tp_size=8)
     tier_tp2, _, _ = make_real_tier(env.creds, env.s3.url, env.kv.url, spec_tp,
                                       catalog_token_file=env.kv.token_file)
     assert wait_ready(tier_tp2)

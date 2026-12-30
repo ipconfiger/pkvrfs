@@ -312,6 +312,11 @@ pub(crate) async fn prefetch_one(
 }
 
 async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize) -> (u8, bool) {
+    if inner.exec.bits.load(std::sync::atomic::Ordering::Acquire) & crate::read_exec::EXEC_FAILED
+        != 0
+    {
+        return (FAIL_LOCAL, false);
+    }
     if inner.closed.load(std::sync::atomic::Ordering::Relaxed)
         || inner.draining.load(std::sync::atomic::Ordering::Relaxed)
     {
@@ -1207,9 +1212,14 @@ async fn fetch_segment_span(
                     out.push((row.idx, FAIL_CORRUPT, false));
                     continue;
                 }
+                // Fail closed whenever a MAC key is configured: an empty
+                // row.mac is not a bypass. Report locally and cooldown the
+                // key; never mark absent/corrupt or clear the whole cache.
                 let mut mac_ok = true;
                 if let Some(mk) = mac_key.as_ref() {
-                    if !row.mac.is_empty() {
+                    if row.mac.is_empty() {
+                        mac_ok = false;
+                    } else {
                         let expected = kv_mac_hex_with_key(mk, &ns_id, &row.kid, &row.xxh3);
                         if !expected.eq_ignore_ascii_case(&row.mac) {
                             mac_ok = false;
@@ -1218,8 +1228,11 @@ async fn fetch_segment_span(
                 }
                 if !mac_ok {
                     inner.metrics.verify_fail("seg_mac");
-                    inner.mark_absent_raw_key(key, "seg_mac", true);
-                    out.push((row.idx, FAIL_CORRUPT, false));
+                    cooldown_key(&inner, key, "seg_mac");
+                    if let Ok(d) = unsafe { region.slot_mut(row.slot) } {
+                        d.fill(0);
+                    }
+                    out.push((row.idx, FAIL_LOCAL, false));
                     continue;
                 }
                 let rb = inner.row_bytes as u64;
@@ -1385,6 +1398,7 @@ async fn run_get_job_segment(inner: Arc<EngineInner>, job: GetJob) -> Completion
     }
     let requested: HashSet<&str> = valid.iter().map(|(_, k)| k.as_str()).collect();
     let mut seg_by_kid: HashMap<String, SegMapEntry> = HashMap::new();
+    let seg_prefix = format!("seg/{ns_id}/");
     for e in entries {
         if e.seg.is_empty() || !requested.contains(e.key.as_str()) {
             continue;
@@ -1410,6 +1424,13 @@ async fn run_get_job_segment(inner: Arc<EngineInner>, job: GetJob) -> Completion
             continue;
         };
         let key = job.key(idx);
+        if !entry.seg.starts_with(&seg_prefix) {
+            // Segment placement must stay inside this namespace's prefix.
+            inner.metrics.verify_fail("seg_ns");
+            cooldown_key(&inner, key, "seg_ns");
+            outcomes[idx] = FAIL_LOCAL;
+            continue;
+        }
         if inner
             .presence
             .read()

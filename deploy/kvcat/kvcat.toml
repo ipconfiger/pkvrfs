@@ -4,12 +4,17 @@
 # and restrict the port to GPU hosts with firewall/security groups; traffic is HTTP.
 listen = "127.0.0.1:7070"
 
-# Auth token files are mandatory (0600, root:root) unless insecure=true (tests only).
+# Auth token files are mandatory (mode 0600, owned by the runtime user) unless insecure=true (tests only).
+# The shipped kvcat.service runs as User=kvs3-kvcat; the container image runs as UID 2000 (gid 0).
+# Therefore token files created by root must be chowned to the service user (or 2000:0 in the image);
+# read_token_file enforces mode 0600 exactly, and a root-owned 0600 file is unreadable by kvs3-kvcat.
 # Data-plane and admin tokens must be separate files and should differ.
-# Generate them with umask 077 so the files are created 0600:
+# Generate them with umask 077 so the files are created 0600, then give them to the runtime user:
 #   umask 077
 #   openssl rand -hex 32 > /etc/kvs3/kvcat.token
+#   sudo chown kvs3-kvcat:kvs3-kvcat /etc/kvs3/kvcat.token
 #   openssl rand -hex 32 > /etc/kvs3/kvcat-admin.token
+#   sudo chown kvs3-kvcat:kvs3-kvcat /etc/kvs3/kvcat-admin.token
 auth_token_file = "/etc/kvs3/kvcat.token"
 admin_token_file = "/etc/kvs3/kvcat-admin.token"
 insecure = false
@@ -53,7 +58,8 @@ region = "us-east-1"
 
 # Auth tokens are mandatory unless insecure=true is set for tests only.
 # S3 credentials come from environment variables:
-#   AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY (and optional AWS_SESSION_TOKEN),
-# e.g. via EnvironmentFile=-/etc/kvs3/kvcat.env, or optionally access_key/secret_key below.
+#   AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY (and optional AWS_SESSION_TOKEN).
+# kvcat.service uses a required EnvironmentFile=/etc/kvs3/kvcat.env (mode 0600, owned by root
+# or kvs3-kvcat); the file must exist even when access_key/secret_key below are used.
 # access_key = "<kvcat-account-ak>"
 # secret_key = "<kvcat-account-sk>"

@@ -20,6 +20,52 @@ use crate::state::{Class, Durability, NsState, Obj, ObjState};
 
 const SHARDS: usize = 256;
 
+/// Error classes returned by the v2 loader (CP-11 §5): transient errors keep
+/// the namespace Loading/retrying; corruption is Failed (or recovered from a
+/// previous generation).
+#[derive(Debug, Clone)]
+pub enum V2LoadError {
+    NoManifest,
+    Transient(String),
+    Corrupt(String),
+}
+
+impl std::fmt::Display for V2LoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            V2LoadError::NoManifest => f.write_str("no v2 MANIFEST"),
+            V2LoadError::Transient(e) => write!(f, "transient: {e}"),
+            V2LoadError::Corrupt(e) => write!(f, "corrupt: {e}"),
+        }
+    }
+}
+
+fn classify_store_error(e: &kvs3_common::s3::StoreError) -> V2LoadError {
+    if super::io::is_transient_store_error(e) {
+        V2LoadError::Transient(e.to_string())
+    } else {
+        V2LoadError::Corrupt(e.to_string())
+    }
+}
+
+/// Rotate the retained previous-generation list (last 4 generations).
+fn next_manifest_prev(prev: &[u64], old_gen: u64, new_gen: u64) -> Vec<u64> {
+    let mut out: Vec<u64> = prev
+        .iter()
+        .copied()
+        .filter(|g| *g != old_gen && *g != new_gen)
+        .collect();
+    if old_gen != new_gen {
+        out.push(old_gen);
+    }
+    out.sort_unstable();
+    if out.len() > 4 {
+        let drop_n = out.len() - 4;
+        out.drain(0..drop_n);
+    }
+    out
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Journal {
     pub records: Vec<WalRecord>,
@@ -74,6 +120,32 @@ impl V2Runtime {
         now_ms: u64,
         row_bytes: u64,
     ) -> Result<Self, String> {
+        Self::open_with_role(
+            store,
+            meta_bucket,
+            bucket,
+            ns,
+            writer_epoch,
+            now_ms,
+            row_bytes,
+            "primary",
+        )
+        .await
+    }
+
+    /// Like `open`, but only applies `create_role` when creating a brand-new
+    /// MANIFEST. Existing role is never rewritten here (CP-11 §8).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn open_with_role(
+        store: Arc<dyn ObjectStore>,
+        meta_bucket: &str,
+        bucket: &str,
+        ns: &str,
+        writer_epoch: u64,
+        now_ms: u64,
+        row_bytes: u64,
+        create_role: &str,
+    ) -> Result<Self, String> {
         let mut io = NsIo::new(store.clone(), meta_bucket, bucket, ns, writer_epoch, now_ms);
         io.nonce = now_ms.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (std::process::id() as u64);
         let nonce = io.nonce;
@@ -96,6 +168,7 @@ impl V2Runtime {
                         wal_floor: next_after,
                         shards: vec![ShardRec::default(); SHARDS],
                         written_at_ms: now_ms,
+                        role: create_role.to_string(),
                         ..Manifest::default()
                     };
                     m.history.push(super::format::HistoryEntry {
@@ -104,7 +177,10 @@ impl V2Runtime {
                     });
                     let body = serde_json::to_vec(&m).map_err(|e| e.to_string())?;
                     match store_manifest(&store, meta_bucket, bucket, ns, &m, None).await {
-                        Ok(CondPut::Written { etag }) => (m, Some(etag)),
+                        Ok(CondPut::Written { etag }) => {
+                            let _ = io.write_manifest_copy(m.generation, &body).await;
+                            (m, Some(etag))
+                        }
                         Ok(CondPut::Conflict) | Ok(CondPut::Missing) => {
                             let (m2, e2) = load_manifest(&store, meta_bucket, bucket, ns)
                                 .await?
@@ -299,8 +375,10 @@ impl V2Runtime {
     /// Update MANIFEST with a conditional CAS. Every commit increments generation.
     #[allow(clippy::never_loop)]
     pub async fn commit_manifest(&mut self, now_ms: u64) -> Result<(), String> {
-        self.manifest.role = self.manifest.role.clone();
-        self.manifest.generation = self.manifest.generation.saturating_add(1);
+        let old_gen = self.manifest.generation;
+        self.manifest.generation = old_gen.saturating_add(1);
+        self.manifest.prev =
+            next_manifest_prev(&self.manifest.prev, old_gen, self.manifest.generation);
         self.manifest.written_at_ms = now_ms;
         let mut next = self.manifest.clone();
         let body = serde_json::to_vec(&next).map_err(|e| e.to_string())?;
@@ -367,9 +445,12 @@ impl V2Runtime {
                         if cur.writer_epoch > next.writer_epoch {
                             return Err("fenced by higher writer_epoch".into());
                         }
+                        let cur_old = cur.generation;
                         self.manifest = cur;
                         self.etag = Some(etag);
                         next.generation = self.manifest.generation.saturating_add(1);
+                        next.prev =
+                            next_manifest_prev(&self.manifest.prev, cur_old, next.generation);
                         next.written_at_ms = now_ms;
                         let b = serde_json::to_vec(&next).map_err(|e| e.to_string())?;
                         let _ = b;
@@ -380,7 +461,9 @@ impl V2Runtime {
                 Err(e) => return Err(e),
             }
             // Rebuild body for retry after baseline refresh.
-            next.generation = self.manifest.generation.saturating_add(1);
+            let cur_old = self.manifest.generation;
+            next.generation = cur_old.saturating_add(1);
+            next.prev = next_manifest_prev(&self.manifest.prev, cur_old, next.generation);
             let body2 = serde_json::to_vec(&next).map_err(|e| e.to_string())?;
             // Loop with updated body by re-encoding below via a short recursive
             // call is avoided by assigning through a helper.
@@ -393,7 +476,9 @@ impl V2Runtime {
         let _ = now_ms;
         // Retry via the public entry once; guarded by generation growth.
         let mut next = self.manifest.clone();
-        next.generation = next.generation.saturating_add(1);
+        let cur_old = next.generation;
+        next.generation = cur_old.saturating_add(1);
+        next.prev = next_manifest_prev(&next.prev, cur_old, next.generation);
         next.written_at_ms = now_ms;
         let body = serde_json::to_vec(&next).map_err(|e| e.to_string())?;
         let res = match &self.etag {
@@ -535,6 +620,7 @@ async fn load_latest_manifest_copy(
 }
 
 /// Result of recovering a namespace from v2 MANIFEST/shards/WAL.
+#[derive(Debug)]
 pub struct LoadedV2 {
     pub manifest: Manifest,
     pub etag: String,
@@ -545,6 +631,111 @@ pub struct LoadedV2 {
     pub damaged_wal: bool,
 }
 
+/// Boot helper: load/validate MANIFEST with transient vs corrupt classification.
+pub async fn boot_manifest(
+    store: &Arc<dyn ObjectStore>,
+    meta_bucket: &str,
+    bucket: &str,
+    ns: &str,
+) -> Result<Option<Manifest>, V2LoadError> {
+    load_manifest_typed(store, meta_bucket, bucket, ns)
+        .await
+        .map(|v| v.map(|(m, _)| m))
+}
+
+async fn load_manifest_typed(
+    store: &Arc<dyn ObjectStore>,
+    meta_bucket: &str,
+    bucket: &str,
+    ns: &str,
+) -> Result<Option<(Manifest, String)>, V2LoadError> {
+    let key = super::format::manifest_key(meta_bucket, bucket, ns);
+    let resp = store
+        .get(meta_bucket, &key)
+        .await
+        .map_err(|e| classify_store_error(&e))?;
+    if resp.status == 404 {
+        return Ok(None);
+    }
+    if resp.status != 200 {
+        if matches!(resp.status, 403 | 408 | 429) || resp.status >= 500 {
+            return Err(V2LoadError::Transient(format!(
+                "MANIFEST status {}",
+                resp.status
+            )));
+        }
+        return Err(V2LoadError::Corrupt(format!(
+            "MANIFEST status {}",
+            resp.status
+        )));
+    }
+    let m: Manifest = serde_json::from_slice(&resp.body)
+        .map_err(|e| V2LoadError::Corrupt(format!("MANIFEST json: {e}")))?;
+    m.validate().map_err(V2LoadError::Corrupt)?;
+    let etag = resp.header("etag").unwrap_or("").to_string();
+    Ok(Some((m, etag)))
+}
+
+async fn fetch_opt(io: &NsIo, key: &str) -> Result<Option<Vec<u8>>, V2LoadError> {
+    match io.get_bytes(key).await {
+        Ok(v) => Ok(v),
+        Err(e) => Err(classify_store_error(&e)),
+    }
+}
+
+async fn load_shard_records(
+    io: &NsIo,
+    manifest: &Manifest,
+    shard: usize,
+) -> Result<Vec<ObjRec>, V2LoadError> {
+    let ent = manifest.shards.get(shard).cloned().unwrap_or_default();
+    if ent.n == 0 {
+        return Ok(Vec::new());
+    }
+    let key = io.paths.ckpt(shard as u8, ent.e, ent.s);
+    let reason: String;
+    match fetch_opt(io, &key).await? {
+        Some(body) => match codec::decode_checkpoint(&body) {
+            Ok((hdr, recs, _ext, _crc)) => {
+                if hdr.shard == shard as u8 {
+                    return Ok(recs);
+                }
+                reason = format!("checkpoint shard mismatch {}/{}", hdr.shard, shard);
+            }
+            Err(e) => reason = format!("decode: {e}"),
+        },
+        None => reason = "missing".into(),
+    }
+    for prev_gen in manifest.prev.iter().rev() {
+        let pkey = io.paths.manifest_copy(*prev_gen);
+        let pbody = match fetch_opt(io, &pkey).await? {
+            Some(b) => b,
+            None => continue,
+        };
+        let pm: Manifest = match serde_json::from_slice(&pbody) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        let pe = pm.shards.get(shard).cloned().unwrap_or_default();
+        if pe.n == 0 {
+            continue;
+        }
+        let ck = io.paths.ckpt(shard as u8, pe.e, pe.s);
+        let cb = match fetch_opt(io, &ck).await? {
+            Some(b) => b,
+            None => continue,
+        };
+        if let Ok((h, recs, _, _)) = codec::decode_checkpoint(&cb) {
+            if h.shard == shard as u8 {
+                return Ok(recs);
+            }
+        }
+    }
+    Err(V2LoadError::Corrupt(format!(
+        "shard {shard} {reason} and no retained previous generation recovered it"
+    )))
+}
+
 pub async fn recover_v2(
     store: Arc<dyn ObjectStore>,
     meta_bucket: &str,
@@ -552,53 +743,40 @@ pub async fn recover_v2(
     ns: &str,
     now_ms: u64,
 ) -> Result<LoadedV2, String> {
+    recover_v2_typed(store, meta_bucket, bucket, ns, now_ms)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+pub async fn recover_v2_typed(
+    store: Arc<dyn ObjectStore>,
+    meta_bucket: &str,
+    bucket: &str,
+    ns: &str,
+    now_ms: u64,
+) -> Result<LoadedV2, V2LoadError> {
     let mut io = NsIo::new(store.clone(), meta_bucket, bucket, ns, 0, now_ms);
-    let (mut manifest, etag) = match load_manifest(&store, meta_bucket, bucket, ns).await? {
+    let (mut manifest, etag) = match load_manifest_typed(&store, meta_bucket, bucket, ns).await? {
         Some(v) => v,
-        None => load_latest_manifest_copy(&store, meta_bucket, &io)
-            .await?
-            .ok_or("no v2 MANIFEST")?,
+        None => match load_latest_manifest_copy(&store, meta_bucket, &io)
+            .await
+            .map_err(V2LoadError::Transient)?
+        {
+            Some(v) => v,
+            None => return Err(V2LoadError::NoManifest),
+        },
     };
     let mut records: BTreeMap<[u8; 36], ObjRec> = BTreeMap::new();
-    for (shard, ent) in manifest.shards.iter().enumerate() {
-        if ent.n == 0 {
-            continue;
-        }
-        let key = io.paths.ckpt(shard as u8, ent.e, ent.s);
-        if let Some(body) = io.get_bytes(&key).await.map_err(|e| e.to_string())? {
-            let (hdr, recs, _ext, _crc) = codec::decode_checkpoint(&body)?;
-            if hdr.shard != shard as u8 {
-                return Err(format!("checkpoint shard mismatch {}/{}", hdr.shard, shard));
-            }
-            for r in recs {
-                records.insert(r.key, r);
-            }
-        } else {
-            // Missing shard: fall back to previous manifest generation if any.
-            let mut recovered = false;
-            for prev_gen in manifest.prev.iter().rev() {
-                let pkey = io.paths.manifest_copy(*prev_gen);
-                if let Some(pbody) = io.get_bytes(&pkey).await.ok().flatten() {
-                    if let Ok(pm) = serde_json::from_slice::<Manifest>(&pbody) {
-                        if let Some(pe) = pm.shards.get(shard) {
-                            let ck = io.paths.ckpt(shard as u8, pe.e, pe.s);
-                            if let Some(cb) = io.get_bytes(&ck).await.ok().flatten() {
-                                if let Ok((_, recs, _, _)) = codec::decode_checkpoint(&cb) {
-                                    for r in recs {
-                                        records.insert(r.key, r);
-                                    }
-                                    recovered = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            let _ = recovered;
+    for shard in 0..SHARDS {
+        let recs = load_shard_records(&io, &manifest, shard).await?;
+        for r in recs {
+            records.insert(r.key, r);
         }
     }
     let (segs, end) = io.read_wal(manifest.wal_floor, 100_000).await;
+    if let WalEnd::Transient { reason, .. } = &end {
+        return Err(V2LoadError::Transient(format!("WAL read: {reason}")));
+    }
     let mut last_seq = manifest.fork_seq;
     let mut damaged = false;
     for (hdr, recs, _crc) in &segs {
@@ -621,6 +799,7 @@ pub async fn recover_v2(
             damaged = true;
             (last_good.saturating_add(1).max(1), 0)
         }
+        WalEnd::Transient { .. } => unreachable!(),
     };
     for r in records.values() {
         last_seq = last_seq.max(r.mod_seq);
@@ -684,7 +863,7 @@ fn apply_record(
             rec,
             |key, gen, records| {
                 if let Some(o) = records.get_mut(&key) {
-                    if rec.seq > o.mod_seq {
+                    if rec.seq >= o.mod_seq {
                         o.state = STATE_DELETING;
                         o.gen = gen;
                         o.mod_seq = rec.seq;
@@ -837,6 +1016,165 @@ pub fn key_id_string(id: &[u8; 36]) -> String {
     format!("{hex_part}-g{group}")
 }
 
+/// Update only the MANIFEST role (shadow/primary) with CAS; never rewrites
+/// existing shards/checkpoints.
+pub async fn set_manifest_role(
+    store: Arc<dyn ObjectStore>,
+    meta_bucket: &str,
+    bucket: &str,
+    ns: &str,
+    role: &str,
+    now_ms: u64,
+) -> Result<(), String> {
+    let mut rt = V2Runtime::open(store, meta_bucket, bucket, ns, 0, now_ms, 128).await?;
+    if rt.manifest.role != role {
+        rt.manifest.role = role.to_string();
+        rt.commit_manifest(now_ms).await?;
+    }
+    Ok(())
+}
+
+/// AV-12 restore: load a retained MANIFEST generation (optionally clamped at
+/// --until), replay WAL, rewrite shards under a new writer epoch/timeline and
+/// commit the MANIFEST before returning the recovered view.
+pub async fn rollback_ns(
+    store: Arc<dyn ObjectStore>,
+    meta_bucket: &str,
+    bucket: &str,
+    ns: &str,
+    generation: u64,
+    until_ms: Option<u64>,
+    now_ms: u64,
+) -> Result<LoadedV2, String> {
+    let io_ro = NsIo::new(store.clone(), meta_bucket, bucket, ns, 0, now_ms);
+    let mk = io_ro.paths.manifest_copy(generation);
+    let mbody = io_ro
+        .get_bytes(&mk)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("manifest generation {generation} not found"))?;
+    let src: Manifest = serde_json::from_slice(&mbody).map_err(|e| e.to_string())?;
+    src.validate()?;
+    if let Some(u) = until_ms {
+        if src.written_at_ms > u {
+            return Err(format!(
+                "manifest generation {generation} written_at_ms {} is later than --until {u}",
+                src.written_at_ms
+            ));
+        }
+    }
+    let mut records: BTreeMap<[u8; 36], ObjRec> = BTreeMap::new();
+    for shard in 0..SHARDS {
+        let ent = src.shards.get(shard).cloned().unwrap_or_default();
+        if ent.n == 0 {
+            continue;
+        }
+        let key = io_ro.paths.ckpt(shard as u8, ent.e, ent.s);
+        let body = io_ro
+            .get_bytes(&key)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("rollback shard {shard} checkpoint missing"))?;
+        let (hdr, recs, _, _) = codec::decode_checkpoint(&body)?;
+        if hdr.shard != shard as u8 {
+            return Err(format!("checkpoint shard mismatch {}/{}", hdr.shard, shard));
+        }
+        for r in recs {
+            records.insert(r.key, r);
+        }
+    }
+    let (segs, _end) = io_ro.read_wal(src.wal_floor, 100_000).await;
+    let mut manifest = src.clone();
+    let mut last_seq = src.fork_seq;
+    for (hdr, recs, _) in &segs {
+        for r in recs {
+            if let Some(u) = until_ms {
+                if r.at_ms > u {
+                    continue;
+                }
+            }
+            apply_record(&mut records, &mut manifest, r, until_ms.unwrap_or(now_ms));
+            last_seq = last_seq.max(r.seq);
+        }
+        if until_ms.is_none() {
+            last_seq = last_seq.max(hdr.last_seq);
+        }
+    }
+    for r in records.values() {
+        last_seq = last_seq.max(r.mod_seq);
+    }
+    let current = load_manifest(&store, meta_bucket, bucket, ns).await?;
+    let epoch = current
+        .as_ref()
+        .map(|(m, _)| m.writer_epoch)
+        .unwrap_or(0)
+        .max(manifest.writer_epoch)
+        .max(manifest.timeline)
+        .saturating_add(1)
+        .max(1);
+    let mut rt = V2Runtime::open(
+        store.clone(),
+        meta_bucket,
+        bucket,
+        ns,
+        epoch,
+        now_ms,
+        src.row_bytes.max(128),
+    )
+    .await?;
+    let wal_floor = rt.next_wal.max(1);
+    rt.manifest.role = "primary".to_string();
+    rt.manifest.life = "active".to_string();
+    rt.manifest.frozen_at_ms = 0;
+    rt.manifest.truncated = false;
+    rt.manifest.writer_epoch = epoch;
+    rt.manifest.timeline = epoch;
+    rt.manifest.fork_seq = last_seq;
+    rt.manifest.descriptor = src.descriptor.clone();
+    rt.manifest.row_bytes = src.row_bytes;
+    rt.manifest.history.push(super::format::HistoryEntry {
+        t: epoch,
+        f: last_seq,
+    });
+    if rt.manifest.history.len() > HISTORY_MAX {
+        let d = rt.manifest.history.len() - HISTORY_MAX;
+        rt.manifest.history.drain(0..d);
+    }
+    let mut shards: Vec<Vec<ObjRec>> = vec![Vec::new(); SHARDS];
+    for r in records.values() {
+        if r.state == STATE_GHOST {
+            continue;
+        }
+        shards[r.key[0] as usize].push(r.clone());
+    }
+    rt.manifest.shards.resize(SHARDS, ShardRec::default());
+    for (shard, list) in shards.iter().enumerate() {
+        if list.is_empty() {
+            rt.manifest.shards[shard] = ShardRec {
+                e: epoch,
+                s: last_seq,
+                n: 0,
+                l: 0,
+                c: 0,
+            };
+            continue;
+        }
+        rt.checkpoint_shard(shard as u8, list, last_seq, now_ms)
+            .await?;
+    }
+    rt.manifest.wal_floor = wal_floor;
+    rt.commit_manifest(now_ms).await?;
+    Ok(LoadedV2 {
+        manifest: rt.manifest.clone(),
+        etag: rt.etag.clone().unwrap_or_default(),
+        records,
+        last_seq,
+        next_wal: wal_floor,
+        prev_crc: 0,
+        damaged_wal: false,
+    })
+}
+
 /// Export a recovered v2 namespace as v1 JSON (CP-11 §10).
 pub fn export_v1_json(loaded: &LoadedV2, now_ms: u64) -> Result<Vec<u8>, String> {
     let mut objs = serde_json::Map::new();
@@ -921,6 +1259,7 @@ pub fn obj_to_rec(key: &str, o: &Obj, mod_seq: u64) -> Option<ObjRec> {
     let xxh3 = u64::from_str_radix(&o.xxh3, 16).unwrap_or(0);
     let state = match o.state {
         ObjState::Present => STATE_PRESENT,
+        ObjState::Tomb { .. } if o.deleting => STATE_DELETING,
         ObjState::Tomb { .. } => STATE_TOMB,
     };
     let tomb_at_s = match o.state {
@@ -948,7 +1287,7 @@ pub fn obj_to_rec(key: &str, o: &Obj, mod_seq: u64) -> Option<ObjRec> {
         xxh3,
         t_store_ms: o.t_store,
         t_access_s: (o.t_access / 1000) as u32,
-        gen: 0,
+        gen: o.gen,
         mod_seq,
         state,
         class,
@@ -977,6 +1316,7 @@ pub fn rec_to_obj(r: &ObjRec) -> (String, Obj) {
     } else {
         key_id_string(&r.parent)
     };
+    let deleting = r.state == STATE_DELETING;
     let state = if r.state == STATE_PRESENT {
         ObjState::Present
     } else {
@@ -1008,6 +1348,8 @@ pub fn rec_to_obj(r: &ObjRec) -> (String, Obj) {
         seg: String::new(),
         seg_off: r.seg_row as u32,
         mac: String::new(),
+        gen: r.gen,
+        deleting,
     };
     (key, obj)
 }
@@ -1017,6 +1359,13 @@ pub fn loaded_to_ns_state(loaded: &LoadedV2, now_ms: u64) -> NsState {
         seq: loaded.last_seq,
         log_floor: loaded.last_seq,
         last_active_ms: now_ms,
+        manifest_role: Some(loaded.manifest.role.clone()),
+        manifest_life: Some(loaded.manifest.life.clone()),
+        truncated: if loaded.manifest.truncated {
+            Some("manifest_truncated".to_string())
+        } else {
+            None
+        },
         ..NsState::default()
     };
     for r in loaded.records.values() {

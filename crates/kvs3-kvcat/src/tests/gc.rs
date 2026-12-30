@@ -594,7 +594,9 @@ async fn gc_single_delta_purge_no_delta_and_capacity() {
     {
         let map = s.namespaces.read().unwrap();
         let st = map.get("n").unwrap();
-        assert_eq!(st.seq, seq_before + 1);
+        // Purge persists a delete intent first, which advances seq silently;
+        // it still does not append a client-visible delta.
+        assert_eq!(st.seq, seq_before + 2);
         assert_eq!(st.log.len(), 4);
         assert_eq!(st.tombstone_count(), 0);
     }
@@ -1990,4 +1992,234 @@ async fn segment_delete_failure_backoff_retries_and_verify_confirms_segment_chun
     assert_eq!(r.delete_errors, 0);
     assert!(store.inner.get_sync("kv", seg).is_none());
     assert!(state.namespaces.read().unwrap()["n"].objs.is_empty());
+}
+
+#[tokio::test]
+async fn audit_and_quarantine_gc_suppresses_all_delete_calls() {
+    // Audit mode: zero DELETE requests.
+    let store = Arc::new(RecordingStore {
+        inner: MemoryStore::new(),
+        delete_calls: std::sync::Mutex::new(Vec::new()),
+    });
+    let mut c = cfg(1_000_000);
+    c.grace_s = 60;
+    c.parsed_features.delete_mode = "audit".into();
+    let s = KvcatState::new(c, Some(store.clone()));
+    let key = ck("k1");
+    seed(&s, &[meta(&key, "-", 10, "auto")]).await;
+    {
+        let mut map = s.namespaces.write().unwrap();
+        map.get_mut("n").unwrap().tombstone(&key, 2000);
+    }
+    let r = gc_tick(&s, 100_000).await;
+    assert_eq!(r.purged, 0);
+    assert!(store.delete_calls.lock().unwrap().is_empty());
+    assert!(s.namespaces.read().unwrap()["n"].objs.contains_key(&key));
+
+    // Takeover quarantine suppresses deletes even in legacy mode.
+    let store2 = Arc::new(RecordingStore {
+        inner: MemoryStore::new(),
+        delete_calls: std::sync::Mutex::new(Vec::new()),
+    });
+    let mut c2 = cfg(1_000_000);
+    c2.grace_s = 60;
+    c2.temp_ttl_s = 0;
+    let s2 = KvcatState::new(c2, Some(store2.clone()));
+    let key2 = ck("k1");
+    seed(&s2, &[meta(&key2, "-", 10, "auto")]).await;
+    {
+        let mut map = s2.namespaces.write().unwrap();
+        map.get_mut("n").unwrap().tombstone(&key2, 2000);
+    }
+    s2.start_takeover_quarantine(100_000);
+    let r2 = gc_tick(&s2, 100_100).await;
+    assert_eq!(r2.purged, 0);
+    assert!(store2.delete_calls.lock().unwrap().is_empty());
+    assert!(s2.namespaces.read().unwrap()["n"].objs.contains_key(&key2));
+    // After quarantine expires (20 s) the purge proceeds.
+    let r3 = gc_tick(&s2, 125_000).await;
+    assert_eq!(r3.purged, 1);
+    assert_eq!(store2.delete_calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn publish_during_inflight_delete_is_rejected() {
+    let store = Arc::new(DelayedStore::new(80));
+    let mut c = cfg(1_000_000);
+    c.grace_s = 0;
+    c.temp_ttl_s = 0;
+    c.gc_max_purges_per_tick = 100;
+    let st = Arc::new(KvcatState::new(c, Some(store.clone())));
+    let key = ck("k1");
+    seed(&st, &[meta(&key, "-", 10, "auto")]).await;
+    {
+        let mut map = st.namespaces.write().unwrap();
+        map.get_mut("n").unwrap().tombstone(&key, 1000);
+    }
+    let st2 = st.clone();
+    let handle = tokio::spawn(async move { gc_tick(&st2, 2000).await });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    // DELETE is in flight: the tombstone has a durable intent (deleting=true),
+    // so a publish must be skipped rather than creating Present-with-missing.
+    let (pubn, skip, _) = st.publish_with_seq("n", "i", &[meta(&key, "-", 10, "auto")], 2000);
+    assert_eq!(pubn, 0);
+    assert_eq!(skip, 1);
+    let r = handle.await.unwrap();
+    assert_eq!(r.purged, 1);
+    let map = st.namespaces.read().unwrap();
+    let obj = map["n"].objs.get(&key);
+    assert!(obj.is_none(), "deleted key must not remain Present");
+}
+
+#[tokio::test]
+async fn gc_delete_intent_persist_failure_blocks_delete() {
+    struct FailMetaPutStore {
+        inner: MemoryStore,
+        delete_calls: std::sync::Mutex<Vec<(String, Vec<String>)>>,
+    }
+    #[async_trait::async_trait]
+    impl ObjectStore for FailMetaPutStore {
+        async fn get(
+            &self,
+            b: &str,
+            k: &str,
+        ) -> Result<kvs3_common::s3::GetObject, kvs3_common::s3::StoreError> {
+            self.inner.get(b, k).await
+        }
+        async fn put(
+            &self,
+            b: &str,
+            k: &str,
+            body: &[u8],
+            m: &BTreeMap<String, String>,
+        ) -> Result<kvs3_common::s3::PutObjectResult, kvs3_common::s3::StoreError> {
+            if b == "meta" {
+                return Err(kvs3_common::s3::StoreError::Http(
+                    "simulated meta put failure".into(),
+                ));
+            }
+            self.inner.put(b, k, body, m).await
+        }
+        async fn head(
+            &self,
+            b: &str,
+            k: &str,
+        ) -> Result<kvs3_common::s3::GetObject, kvs3_common::s3::StoreError> {
+            self.inner.head(b, k).await
+        }
+        async fn delete_objects(
+            &self,
+            b: &str,
+            keys: &[String],
+        ) -> Result<kvs3_common::s3::DeleteResult, kvs3_common::s3::StoreError> {
+            self.delete_calls
+                .lock()
+                .unwrap()
+                .push((b.to_string(), keys.to_vec()));
+            self.inner.delete_objects(b, keys).await
+        }
+        async fn list(
+            &self,
+            b: &str,
+            prefix: Option<&str>,
+            max: Option<u32>,
+            token: Option<&str>,
+        ) -> Result<kvs3_common::s3::ListResult, kvs3_common::s3::StoreError> {
+            self.inner.list(b, prefix, max, token).await
+        }
+    }
+    let store = Arc::new(FailMetaPutStore {
+        inner: MemoryStore::new(),
+        delete_calls: std::sync::Mutex::new(Vec::new()),
+    });
+    let mut c = cfg(1_000_000);
+    c.grace_s = 0;
+    c.temp_ttl_s = 0;
+    let s = KvcatState::new(c, Some(store.clone()));
+    let key = ck("k1");
+    seed(&s, &[meta(&key, "-", 10, "auto")]).await;
+    {
+        let mut map = s.namespaces.write().unwrap();
+        map.get_mut("n").unwrap().tombstone(&key, 1000);
+    }
+    let r = gc_tick(&s, 2000).await;
+    assert!(r.delete_errors > 0);
+    assert!(store.delete_calls.lock().unwrap().is_empty());
+    let map = s.namespaces.read().unwrap();
+    let o = &map["n"].objs[&key];
+    assert!(matches!(o.state, ObjState::Tomb { .. }));
+    assert!(!o.deleting);
+}
+
+#[tokio::test]
+async fn v2_gc_writes_del_intent_wal_before_delete() {
+    let store = Arc::new(MemoryStore::new());
+    let mut c = cfg(1_000_000);
+    c.grace_s = 0;
+    c.temp_ttl_s = 0;
+    c.parsed_features.state_format = "v2".into();
+    let s = KvcatState::new(c, Some(store.clone()));
+    let key = ck("k1");
+    seed(&s, &[meta(&key, "-", 10, "auto")]).await;
+    {
+        let mut map = s.namespaces.write().unwrap();
+        map.get_mut("n").unwrap().tombstone(&key, 1000);
+    }
+    let r = gc_tick(&s, 2000).await;
+    assert_eq!(r.purged, 1);
+    // A v2 WAL segment carrying REC_DEL_INTENT must exist and decode.
+    let st = &s;
+    let res = st
+        .store
+        .as_ref()
+        .unwrap()
+        .list("meta", Some("kvcat-meta/kv/n/v2/wal/"), Some(100), None)
+        .await
+        .unwrap();
+    assert_eq!(res.status, 200);
+    let mut found = false;
+    for e in res.keys {
+        let body = store.get("meta", &e.key).await.unwrap().body;
+        let (_, recs, _) = crate::persist2::codec::decode_wal_body(&body).unwrap();
+        if recs
+            .iter()
+            .any(|x| x.kind == crate::persist2::wal::REC_DEL_INTENT)
+        {
+            found = true;
+        }
+    }
+    assert!(found, "expected REC_DEL_INTENT in v2 WAL");
+}
+
+#[tokio::test]
+async fn truncated_namespace_blocks_gc_deletes_until_operator_restore() {
+    let store = Arc::new(RecordingStore {
+        inner: MemoryStore::new(),
+        delete_calls: std::sync::Mutex::new(Vec::new()),
+    });
+    let mut c = cfg(1_000_000);
+    c.grace_s = 0;
+    c.temp_ttl_s = 0;
+    let s = KvcatState::new(c, Some(store.clone()));
+    let key = ck("k1");
+    seed(&s, &[meta(&key, "-", 10, "auto")]).await;
+    {
+        let mut map = s.namespaces.write().unwrap();
+        let st = map.get_mut("n").unwrap();
+        st.tombstone(&key, 1000);
+        st.truncated = Some("wal_corrupt".into());
+    }
+    let r = gc_tick(&s, 2000).await;
+    assert_eq!(r.purged, 0);
+    assert!(store.delete_calls.lock().unwrap().is_empty());
+    // Operator confirmation clears the marker; deletion can then proceed.
+    s.namespaces
+        .write()
+        .unwrap()
+        .get_mut("n")
+        .unwrap()
+        .truncated = None;
+    let r2 = gc_tick(&s, 3000).await;
+    assert_eq!(r2.purged, 1);
+    assert_eq!(store.delete_calls.lock().unwrap().len(), 1);
 }

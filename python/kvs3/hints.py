@@ -24,6 +24,21 @@ def _has_control(value: str) -> bool:
     return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
 
 
+def _utf8_ok(value: str, max_bytes: Optional[int] = None) -> bool:
+    try:
+        raw = value.encode("utf-8")
+    except UnicodeError:
+        return False
+    return max_bytes is None or len(raw) <= max_bytes
+
+
+_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
+
+
+def _is_hex64(value: str) -> bool:
+    return len(value) == 64 and all(ch in _HEX_CHARS for ch in value)
+
+
 def _canonical(data: dict) -> str:
     tenant = data.get("tenant")
     tenant_s = "" if tenant is None else str(tenant)
@@ -125,14 +140,15 @@ def _check_common_fields(data: dict) -> Optional[str]:
     if isinstance(v, bool) or not isinstance(v, int):
         return "bad_fields"
     cls = data.get("class")
-    if not isinstance(cls, str) or not cls:
+    if not isinstance(cls, str) or not cls or not _utf8_ok(cls) or _has_control(cls):
         return "bad_fields"
     persist = data.get("persist")
     if not isinstance(persist, bool):
         return "bad_fields"
     tenant = data.get("tenant")
     if tenant is not None:
-        if not isinstance(tenant, str) or len(tenant.encode("utf-8")) > 128 or _has_control(tenant):
+        if (not isinstance(tenant, str) or not _utf8_ok(tenant, 128)
+                or _has_control(tenant)):
             return "bad_fields"
     max_off = data.get("max_offload_tokens")
     if max_off is not None and (isinstance(max_off, bool) or not isinstance(max_off, int) or max_off < 0):
@@ -141,18 +157,20 @@ def _check_common_fields(data: dict) -> Optional[str]:
     if isinstance(ts, bool) or not isinstance(ts, int):
         return "bad_fields"
     nonce = data.get("nonce")
-    if not isinstance(nonce, str) or not (8 <= len(nonce) <= 64) or _has_control(nonce):
+    if (not isinstance(nonce, str) or not (8 <= len(nonce) <= 64)
+            or not _utf8_ok(nonce) or _has_control(nonce)):
         return "bad_fields"
     digest = data.get("digest")
-    if not isinstance(digest, str) or not digest or len(digest) > 64 or _has_control(digest):
+    if (not isinstance(digest, str) or not digest or len(digest) > 64
+            or not _utf8_ok(digest) or _has_control(digest)):
         return "bad_fields"
     rid = data.get("rid")
     if not isinstance(rid, str) or not _RID_RE.match(rid):
         return "bad_fields"
     sig = data.get("sig")
-    if not isinstance(sig, str) or not sig or _has_control(sig):
-        return "missing_sig" if not sig else "bad_fields"
-    if _has_control(cls):
+    if not isinstance(sig, str) or not sig:
+        return "missing_sig" if isinstance(sig, str) else "bad_fields"
+    if _has_control(sig) or not _is_hex64(sig):
         return "bad_fields"
     return None
 
@@ -179,13 +197,17 @@ def verify_hint(data: Any, key: Any, *, now: Optional[float] = None,
     t_now = time.time() if now is None else now
     if abs(t_now - int(data["ts"])) > HINT_MAX_AGE_S:
         return False, "expired"
-    expected = hmac.new(key_list[0], _canonical(data).encode("utf-8"), hashlib.sha256).hexdigest()
-    sig = data["sig"]
-    matched = hmac.compare_digest(sig, expected)
+    try:
+        canonical = _canonical(data).encode("utf-8")
+        sig_bytes = data["sig"].encode("ascii")
+    except (UnicodeError, TypeError):
+        return False, "bad_fields"
+    expected = hmac.new(key_list[0], canonical, hashlib.sha256).digest()
+    matched = hmac.compare_digest(sig_bytes, expected.hex().encode("ascii"))
     for k in key_list[1:]:
         if not matched:
-            alt = hmac.new(k, _canonical(data).encode("utf-8"), hashlib.sha256).hexdigest()
-            matched = matched or hmac.compare_digest(sig, alt)
+            alt = hmac.new(k, canonical, hashlib.sha256).digest()
+            matched = hmac.compare_digest(sig_bytes, alt.hex().encode("ascii"))
     if not matched:
         return False, "bad_sig"
     if req_id is not None:

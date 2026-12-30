@@ -1,0 +1,122 @@
+{
+  "lane": "deploy-ci",
+  "status": "completed",
+  "summary": "Implemented all 7 deploy/CI claims (C211, C212, C213, C222, C223, C224, C225) with regression tests. Fixed token/credential ownership docs/templates for non-root runtime, moved vLLM watchdog/stop probing and drain inside the container, made iam-init --rotate validate new keys before disabling old users, and repaired release publish workflow (checkout, pinned cosign, tar-mode preservation, draft upload/readback/publish).",
+  "claims": [
+    {
+      "id": "C211",
+      "status": "fixed",
+      "summary": "Updated kvcat.toml, docs/install-deploy.md, deploy/docker/README.md, deploy/README.md so tokens/creds are mode 0600 owned by runtime users (kvs3-kvcat on host, 2000:0 in container); kvcat.env documented as required to match mandatory EnvironmentFile; Dockerfile/service already ran non-root.",
+      "behavior_changes": "Deployment instructions now chown kvcat tokens to kvs3-kvcat (or 2000:0 in image) and no longer instruct root:root 0600 creds/tokens; kvcat.toml no longer suggests EnvironmentFile optional.",
+      "tests_added": "tests/contract/test_se04_sandbox.py::test_se04_8_shipped_token_and_credential_ownership_matches_runtime_user"
+    },
+    {
+      "id": "C212",
+      "status": "fixed",
+      "summary": "kvs3-vllm-live@.service now runs `docker exec --user 2000:0 kvs3-%i kvs3 probe live` (wrapped in timeout; kills only on explicit rc 10, never 124). vllm-stop.sh reads container state via docker exec, runs `kvs3 drain --port <p> --timeout 60` inside the container, keeps tmpfs private, and handles missing container. k8s preStop passes --port 8000 --timeout 60. Rootfs CLI untouched.",
+      "behavior_changes": "Watchdog and stop scripts no longer require host kvs3 or host access to container-private /run/kvs3-serve state; drain receives explicit port/timeout.",
+      "tests_added": "tests/contract/test_deploy_contract.py::test_vllm_watchdog_and_stop_run_inside_container_not_host, ::test_vllm_stop_script_drains_via_docker_exec_with_container_port, ::test_vllm_live_unit_kills_only_on_explicit_10_not_timeout (plus existing test_en28 still passes)"
+    },
+    {
+      "id": "C213",
+      "status": "fixed",
+      "summary": "iam-init.sh always reads previous keys, creates new users/policies, validates both new credentials with an authenticated S3 list returning 200, writes 0600 creds atomically, then disables old users via set-user-status?accessKey=...&status=disabled (exists in RustFS 1.0.7/1.1.0), verifies old creds no longer return 200, and skips missing old users. Validation failure leaves old files/users intact; lost-creds/reset path succeeds safely.",
+      "behavior_changes": "--rotate no longer leaves old access keys enabled; failed rotation preserves working old keys; idempotent reruns keep keys.",
+      "tests_added": "tests/contract/test_deploy_contract.py::test_iam_init_rotate_validates_new_keys_before_disabling_old, ::test_iam_init_rotate_validation_failure_keeps_old_keys_valid, ::test_iam_init_rotate_reset_paths_without_old_credentials"
+    },
+    {
+      "id": "C222",
+      "status": "fixed",
+      "summary": "release.yml publish job now checks out the repo with pinned actions/checkout persist-credentials:false before running deploy/verify-release.sh release. Artifact transfer uses tar archives extracted into expected release/ root layout.",
+      "behavior_changes": "Publish no longer fails with missing deploy/verify-release.sh and receives a correctly laid-out release tree.",
+      "tests_added": "tests/contract/test_en30_release.py::test_en30_release_publish_checks_out_repo_and_verifies_existing_script"
+    },
+    {
+      "id": "C223",
+      "status": "fixed",
+      "summary": "Added pinned cosign version and SHA-256 to ci/versions.env and hash-verified cosign install steps in attest and publish jobs; verify-release.sh cosign requirement is satisfied.",
+      "behavior_changes": "Release signing and pre-publish verification no longer fail due to missing cosign on hosted runners.",
+      "tests_added": "tests/contract/test_en30_release.py::test_en30_release_installs_pinned_hash_verified_cosign"
+    },
+    {
+      "id": "C224",
+      "status": "fixed",
+      "summary": "Release artifacts are packaged with `tar -cpf` and extracted with `tar -xpf` across build/compare/image/attest/publish so executable bits survive upload-artifact zip mode; image job asserts -x and verify-release receives executable bin/kvcat.",
+      "behavior_changes": "build-image.sh --prebuilt and verify-release.sh executable checks pass on downloaded artifacts.",
+      "tests_added": "tests/contract/test_en30_release.py::test_en30_release_artifacts_preserve_executable_bits_via_tar"
+    },
+    {
+      "id": "C225",
+      "status": "fixed",
+      "summary": "Publish now recursively enumerates all regular files (`find release -type f`), rejects duplicate basenames, creates a draft release, uploads every nested asset, downloads readback, diffs exact asset name list, compares bytes and sha256 for every asset, then publishes with `gh release edit --draft=false`; manual approval environment release retained.",
+      "behavior_changes": "No silent skipping of directories/non-files; no release/* top-level glob; publication happens only after full hash readback.",
+      "tests_added": "tests/contract/test_en30_release.py::test_en30_release_publish_draft_uploads_nested_reads_back_then_publishes"
+    }
+  ],
+  "changed_files": [
+    ".github/workflows/release.yml",
+    "ci/versions.env",
+    "deploy/README.md",
+    "deploy/docker/README.md",
+    "deploy/kvcat/kvcat.toml",
+    "deploy/rustfs/iam-init.sh",
+    "deploy/vllm/k8s/README.md",
+    "deploy/vllm/k8s/statefulset.yaml",
+    "deploy/vllm/kvs3-vllm-live@.service",
+    "deploy/vllm/vllm-stop.sh",
+    "docs/install-deploy.md",
+    "tests/contract/test_deploy_contract.py",
+    "tests/contract/test_en30_release.py",
+    "tests/contract/test_se04_sandbox.py"
+  ],
+  "commands": [
+    {
+      "command": "bash -n deploy/vllm/vllm-stop.sh deploy/rustfs/iam-init.sh deploy/verify-release.sh",
+      "exit_code": 0,
+      "summary": "Shell syntax OK for changed scripts."
+    },
+    {
+      "command": "/tmp/opencode/actionlint .github/workflows/release.yml",
+      "exit_code": 0,
+      "summary": "Release workflow actionlint clean."
+    },
+    {
+      "command": "/tmp/opencode/kvs3-venv/bin/python -m pytest -q tests/contract/test_deploy_contract.py tests/contract/test_se04_sandbox.py tests/contract/test_en30_release.py tests/contract/test_en28_supervision.py tests/contract/test_en17_image_pipeline.py",
+      "exit_code": 0,
+      "summary": "38 passed."
+    },
+    {
+      "command": "/tmp/opencode/kvs3-venv/bin/python -m pytest -q tests/contract/test_en15_sbom_legal.py tests/contract/test_iam_matrix.py tests/contract/test_en28_supervision.py tests/contract/test_en17_image_pipeline.py tests/contract/test_claims.py",
+      "exit_code": 0,
+      "summary": "33 passed."
+    },
+    {
+      "command": "/tmp/opencode/kvs3-venv/bin/python ci/gate.py --check-config",
+      "exit_code": 0,
+      "summary": "Config parity checks pass after adding cosign pins to ci/versions.env."
+    }
+  ],
+  "new_tests": [
+    "tests/contract/test_deploy_contract.py::test_vllm_watchdog_and_stop_run_inside_container_not_host",
+    "tests/contract/test_deploy_contract.py::test_vllm_stop_script_drains_via_docker_exec_with_container_port",
+    "tests/contract/test_deploy_contract.py::test_vllm_live_unit_kills_only_on_explicit_10_not_timeout",
+    "tests/contract/test_deploy_contract.py::test_iam_init_rotate_validates_new_keys_before_disabling_old",
+    "tests/contract/test_deploy_contract.py::test_iam_init_rotate_validation_failure_keeps_old_keys_valid",
+    "tests/contract/test_deploy_contract.py::test_iam_init_rotate_reset_paths_without_old_credentials",
+    "tests/contract/test_se04_sandbox.py::test_se04_8_shipped_token_and_credential_ownership_matches_runtime_user",
+    "tests/contract/test_en30_release.py::test_en30_release_publish_checks_out_repo_and_verifies_existing_script",
+    "tests/contract/test_en30_release.py::test_en30_release_installs_pinned_hash_verified_cosign",
+    "tests/contract/test_en30_release.py::test_en30_release_artifacts_preserve_executable_bits_via_tar",
+    "tests/contract/test_en30_release.py::test_en30_release_publish_draft_uploads_nested_reads_back_then_publishes"
+  ],
+  "cross_lane_needs": [
+    "tests/contract/test_en28_supervision.py (orchestrator/python lane): existing assertions still pass, but strengthen C212 coverage to assert vllm-live uses `docker exec --user 2000:0 kvs3-%i kvs3 probe live` (timeout 124 does not kill; only rc 10 kills) and vllm-stop.sh drains inside container with `--port`/`--timeout 60` instead of host kvs3.",
+    "deploy/docker/rootfs/usr/local/bin/kvs3 (Python lane owns): stop/script now invoke `kvs3 drain --port <p> --timeout 60`; ensure rootfs `kvs3 drain` forwards/strips these args to python kvs3.tools.serve.drain (current rootfs wrapper ignores args). k8s preStop also now passes --port 8000 --timeout 60.",
+    "ci/test-manifest/*.txt: not touched; orchestrator should sync the 11 new test names above at integration.",
+    "ci/versions.env gained KVS3_COSIGN_VERSION=v3.1.7 and KVS3_COSIGN_LINUX_AMD64_SHA256 (in deploy-ci scope); no Cargo.lock/gate changes needed."
+  ],
+  "remaining": [
+    "shellcheck was unavailable in the environment (skipped); actionlint and bash -n were run instead."
+  ],
+  "notes": "No files outside write scope were modified; deploy/docker/rootfs/**, crates/**, python/**, scripts/**, ci/test-manifest/**, tests/contract/test_doctor.py, and tests/contract/test_en28_supervision.py were left untouched. Other lanes' concurrent workspace edits were not altered."
+}

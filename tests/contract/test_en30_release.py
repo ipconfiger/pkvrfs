@@ -5,6 +5,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -182,3 +183,97 @@ def test_en30_support_matrix_generated_and_prebuilt_dir_documented():
     for job in ("preflight:", "build-a:", "build-b:", "compare:", "image:",
                 "attest:", "publish:"):
         assert job in wf, job
+
+
+def _release_job(wf: str, name: str) -> str:
+    m = re.search(rf"(?ms)^  {re.escape(name)}:\n(.*?)(?=^  [a-z0-9-]+:\n|\Z)", wf)
+    assert m, f"job {name!r} not found in release.yml"
+    return m.group(1)
+
+
+def test_en30_release_publish_checks_out_repo_and_verifies_existing_script():
+    wf = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    pub = _release_job(wf, "publish")
+    assert "actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7" in pub
+    assert "persist-credentials: false" in pub
+    assert "deploy/verify-release.sh release" in pub
+    assert pub.index("actions/checkout@") < pub.index("deploy/verify-release.sh")
+
+
+def test_en30_release_installs_pinned_hash_verified_cosign():
+    versions = (ROOT / "ci" / "versions.env").read_text(encoding="utf-8")
+    assert re.search(r"^KVS3_COSIGN_VERSION=v[0-9]+\.[0-9]+\.[0-9]+$", versions, re.M)
+    assert re.search(r"^KVS3_COSIGN_LINUX_AMD64_SHA256=[0-9a-f]{64}$", versions, re.M)
+    wf = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    for job in ("attest", "publish"):
+        block = _release_job(wf, job)
+        assert "Install pinned cosign" in block, job
+        assert "KVS3_COSIGN_VERSION" in block and "KVS3_COSIGN_LINUX_AMD64_SHA256" in block
+        assert "cosign-linux-amd64" in block
+        assert "sha256sum -c -" in block
+        install = block.index("Install pinned cosign")
+        if job == "attest":
+            assert install < block.index("cosign sign-blob")
+        else:
+            assert install < block.index("deploy/verify-release.sh")
+    verify = (ROOT / "deploy" / "verify-release.sh").read_text(encoding="utf-8")
+    assert "command -v cosign" in verify
+
+
+def test_en30_release_artifacts_preserve_executable_bits_via_tar(tmp_path):
+    wf = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    for job, suffix in (("build-a", "a"), ("build-b", "b")):
+        block = _release_job(wf, job)
+        assert f"tar -cpf release-artifacts-{suffix}.tar -C out-{suffix} ." in block
+        assert f"path: release-artifacts-{suffix}.tar" in block
+    for job in ("compare", "image", "attest"):
+        block = _release_job(wf, job)
+        assert "tar -xpf incoming" in block, job
+    image = _release_job(wf, "image")
+    assert image.index("tar -xpf") < image.index("deploy/docker/build-image.sh --prebuilt out-a")
+    assert "[ -x out-a/bin/kvcat ]" in image
+    attest = _release_job(wf, "attest")
+    assert "tar -cpf release-signed.tar -C release ." in attest
+    assert "path: release-signed.tar" in attest
+    publish = _release_job(wf, "publish")
+    assert "tar -xpf incoming/release-signed.tar -C release" in publish
+    assert publish.index("tar -xpf") < publish.index("deploy/verify-release.sh release")
+
+    # Functional roundtrip: tar preserves 0755 modes although upload-artifact zip would not.
+    src = tmp_path / "out"
+    (src / "bin").mkdir(parents=True)
+    kvcat = src / "bin" / "kvcat"
+    kvcat.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    kvcat.chmod(0o755)
+    archive = tmp_path / "artifacts.tar"
+    subprocess.run(["tar", "-cpf", str(archive), "-C", str(src), "."], check=True)
+    dst = tmp_path / "extracted"
+    dst.mkdir()
+    subprocess.run(["tar", "-xpf", str(archive), "-C", str(dst)], check=True)
+    extracted = dst / "bin" / "kvcat"
+    assert extracted.stat().st_mode & stat.S_IXUSR
+    res = subprocess.run([str(extracted)], capture_output=True)
+    assert res.returncode == 0
+
+
+def test_en30_release_publish_draft_uploads_nested_reads_back_then_publishes():
+    wf = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    pub = _release_job(wf, "publish")
+    assert "environment: release" in pub
+    assert "release/*" not in pub
+    assert '[ -f "$f" ] || continue' not in pub
+    step = pub.split("Publish draft", 1)[1]
+    assert 'gh release create "$TAG" --draft' in step
+    assert "find release -type f" in step
+    assert "gh release upload" in step
+    assert "gh release download" in step
+    assert "sha256sum" in step and "cmp " in step
+    assert 'gh release edit "$TAG" --draft=false' in step
+    order = [
+        step.index("gh release create"),
+        step.index("gh release upload"),
+        step.index("gh release download"),
+        step.index('gh release edit "$TAG" --draft=false'),
+    ]
+    assert order == sorted(order)
+    assert "readback" in step

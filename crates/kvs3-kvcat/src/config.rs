@@ -428,17 +428,17 @@ impl Config {
     /// Load token files into memory (called by main before serving).
     pub fn load_token_files(&mut self) -> Result<(), String> {
         if let Some(path) = self.auth_token_file.clone() {
-            let (cur, prev) = read_token_file(&path)?;
+            let (cur, prev) = read_token_file(&path, false)?;
             self.auth_token = Some(cur);
             self.auth_token_prev = prev;
         }
         if let Some(path) = self.admin_token_file.clone() {
-            let (cur, prev) = read_token_file(&path)?;
+            let (cur, prev) = read_token_file(&path, false)?;
             self.admin_token = Some(cur);
             self.admin_token_prev = prev;
         }
         if !self.parsed_features.fleet_key_file.is_empty() {
-            let (cur, prev) = read_token_file(&self.parsed_features.fleet_key_file)?;
+            let (cur, prev) = read_token_file(&self.parsed_features.fleet_key_file, true)?;
             self.fleet_key = Some(cur);
             self.fleet_key_prev = prev;
         }
@@ -539,6 +539,21 @@ impl Config {
         if bcs.len() > 16 {
             return Err("at most 16 buckets".into());
         }
+        // AV-08: this runtime has no multi-bucket lease/fence/routing layer.
+        // Fail closed instead of silently serving only the primary bucket.
+        if bcs.len() > 1 {
+            return Err(
+                "features.buckets configures more than one bucket, which is not supported by this build; configure a single bucket or run separate kvcat instances".into(),
+            );
+        }
+        if let Some(b) = bcs.first() {
+            if b.name != self.s3_bucket {
+                return Err(format!(
+                    "features.buckets[0].name {} must match s3_bucket {} in this single-bucket build",
+                    b.name, self.s3_bucket
+                ));
+            }
+        }
         let mut names = std::collections::HashSet::new();
         let mut min_sum = 0.0;
         for b in &bcs {
@@ -596,33 +611,8 @@ impl Config {
     }
 }
 
-fn read_token_file(path: &str) -> Result<(String, Option<String>), String> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let st = std::fs::metadata(path).map_err(|e| format!("token file {path}: {e}"))?;
-        if !st.is_file() {
-            return Err(format!("token file {path}: not a regular file"));
-        }
-        if st.permissions().mode() & 0o777 != 0o600 {
-            return Err(format!("token file {path}: permissions must be 0600"));
-        }
-    }
-    let text = std::fs::read_to_string(path).map_err(|e| format!("token file {path}: {e}"))?;
-    let lines: Vec<String> = text
-        .lines()
-        .map(|l| l.trim().to_string())
-        .filter(|l| !l.is_empty())
-        .collect();
-    if lines.is_empty() {
-        return Err(format!("token file {path}: empty token"));
-    }
-    if lines.len() > 2 {
-        return Err(format!("token file {path}: at most two token lines"));
-    }
-    let cur = lines[0].clone();
-    let prev = lines.get(1).cloned();
-    Ok((cur, prev))
+fn read_token_file(path: &str, fleet_key: bool) -> Result<(String, Option<String>), String> {
+    crate::secret::read_validated(path, fleet_key)
 }
 
 #[cfg(test)]

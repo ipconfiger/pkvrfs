@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use kvs3_common::fuse16::Fuse16;
@@ -27,6 +27,7 @@ use serde_json::json;
 mod breaker;
 mod budget;
 mod config;
+mod fence;
 mod flags;
 mod frontier;
 mod get;
@@ -54,8 +55,7 @@ use read_exec::ReadExec;
 use slots::SlotRegion;
 
 pub(crate) fn mono_now_ms() -> u64 {
-    static START: OnceLock<Instant> = OnceLock::new();
-    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+    kvs3_common::clock::now_ms()
 }
 
 pub(crate) fn packed_present_flags(
@@ -958,6 +958,8 @@ pub(crate) struct ControlState {
     /// a sticky permit (R2-28).
     pub drained_for: Option<(u64, String)>,
     pub switch_target: Option<(u64, String)>,
+    /// CS-05 full weights identity for the pending switch.
+    pub switch_weights_id: Option<crate::fence::WeightsId>,
     pub switch_pending: bool,
     pub switch_in_flight: bool,
     pub switch_attempts: u32,
@@ -965,6 +967,19 @@ pub(crate) struct ControlState {
     pub switch_retry_at: Option<Instant>,
     pub none_hash_mismatch: bool,
     pub last_weights_version: Option<String>,
+    /// CS-05 state: file sequence/armed/verified/open/baseline signature.
+    pub weights_file_no: u64,
+    pub weights_last_text: Option<String>,
+    pub weights_armed: Option<u64>,
+    pub weights_verified: Option<crate::fence::Verified>,
+    pub weights_open: Option<crate::fence::Open>,
+    pub weights_baseline_sig: Option<Vec<u8>>,
+    pub weights_last_sig: Option<Vec<u8>>,
+    pub weights_disk_dirty: bool,
+    pub weights_state: u32,
+    /// Successful heartbeat observation; cleared by fence_drain until the
+    /// next heartbeat reply.
+    pub weights_epoch_obs: Option<(u64, String)>,
     pub read_enabled: bool,
     pub write_enabled: bool,
     pub fenced: bool,
@@ -997,6 +1012,7 @@ impl Default for ControlState {
             drain_counter: 0,
             drained_for: None,
             switch_target: None,
+            switch_weights_id: None,
             switch_pending: false,
             switch_in_flight: false,
             switch_attempts: 0,
@@ -1004,6 +1020,16 @@ impl Default for ControlState {
             switch_retry_at: None,
             none_hash_mismatch: false,
             last_weights_version: None,
+            weights_file_no: 0,
+            weights_last_text: None,
+            weights_armed: None,
+            weights_verified: None,
+            weights_open: None,
+            weights_baseline_sig: None,
+            weights_last_sig: None,
+            weights_disk_dirty: false,
+            weights_state: 0,
+            weights_epoch_obs: None,
             read_enabled: true,
             write_enabled: true,
             fenced: false,
@@ -1506,13 +1532,13 @@ impl EngineInner {
             .filter
             .as_ref()
             .and_then(|s| Fuse16::from_snapshot(s).ok());
-        self.presence
-            .write()
-            .unwrap_or_else(|e| {
-                kvs3_sync::lock::note_poison();
-                e.into_inner()
-            })
-            .apply_snapshot(snap.seq, filter, snap.keys);
+        let mut p = self.presence.write().unwrap_or_else(|e| {
+            kvs3_sync::lock::note_poison();
+            e.into_inner()
+        });
+        p.apply_snapshot(snap.seq, filter, snap.keys);
+        // Applied sequence advances under the same presence write lock so a
+        // concurrent delta token check observes the snapshot atomically.
         self.control
             .lock()
             .unwrap_or_else(|e| {
@@ -1520,6 +1546,7 @@ impl EngineInner {
                 e.into_inner()
             })
             .seq = snap.seq;
+        drop(p);
     }
 
     pub(crate) fn apply_decoded_snapshot(&self, snap: DecodedSnapshot) -> Result<(), String> {
@@ -1528,13 +1555,11 @@ impl EngineInner {
         // Consume the decoded snapshot and move the fingerprint buffer into
         // the Fuse16 filter instead of cloning a multi-MB buffer.
         let filter = snap.into_filter()?;
-        self.presence
-            .write()
-            .unwrap_or_else(|e| {
-                kvs3_sync::lock::note_poison();
-                e.into_inner()
-            })
-            .apply_snapshot(seq, filter, keys);
+        let mut p = self.presence.write().unwrap_or_else(|e| {
+            kvs3_sync::lock::note_poison();
+            e.into_inner()
+        });
+        p.apply_snapshot(seq, filter, keys);
         self.control
             .lock()
             .unwrap_or_else(|e| {
@@ -1542,6 +1567,7 @@ impl EngineInner {
                 e.into_inner()
             })
             .seq = seq;
+        drop(p);
         Ok(())
     }
 
@@ -2562,18 +2588,10 @@ impl EngineInner {
             "retry_denied".into(),
             self.exec.retry_denied.load(Ordering::Relaxed) as f64,
         );
-        map.insert(
-            "would_eject".into(),
-            self.exec.endpoints.would_eject() as f64,
-        );
-        map.insert(
-            "probe_total".into(),
-            self.exec.endpoints.probe_total() as f64,
-        );
-        map.insert(
-            "congested_total".into(),
-            self.exec.endpoints.congested_total() as f64,
-        );
+        let eps = self.exec.endpoints();
+        map.insert("would_eject".into(), eps.would_eject() as f64);
+        map.insert("probe_total".into(), eps.probe_total() as f64);
+        map.insert("congested_total".into(), eps.congested_total() as f64);
         map.insert(
             "poisoned_total".into(),
             kvs3_sync::lock::POISONED_TOTAL.load(Ordering::Relaxed) as f64,
@@ -2596,8 +2614,8 @@ impl EngineInner {
         {
             map.insert(format!("get_retries_total:{reason}"), *count as f64);
         }
-        for (i, st) in self.exec.endpoints.states().iter().enumerate() {
-            let ep = self.exec.endpoints.authority(i);
+        for (i, st) in eps.states().iter().enumerate() {
+            let ep = eps.authority(i);
             map.insert(format!("endpoint_state:{ep}"), *st as u8 as f64);
         }
         map.insert(
@@ -2761,7 +2779,38 @@ pub(crate) fn s3_http_config(cfg: &EngineConfig) -> HttpConfig {
     }
 }
 
-fn build_s3(cfg: &EngineConfig) -> Result<Arc<S3Store>, String> {
+/// Install the S3Store's shared DP-06 EndpointSet (with signed S3Prober and
+/// the engine event hook; pool-clear callbacks run outside EndpointSet locks)
+/// and adopt it as the read executor's endpoint set. When the store already
+/// has a set installed, just adopt it.
+pub(crate) fn attach_engine_endpoints(inner: &Arc<EngineInner>, s3: &Arc<S3Store>) {
+    if let Some(set) = s3.endpoint_set() {
+        inner.exec.adopt_endpoints(set);
+        return;
+    }
+    let feat = Feat::resolve(&inner.cfg.features, &inner.cfg);
+    if feat.endpoint_on || feat.endpoint_observe {
+        s3.set_probe_target(
+            &inner.cfg.bucket,
+            format!("kv/_kvs3_probe/{}", inst16(&inner.cfg.instance_id)),
+        );
+        s3.install_endpoint_health_with(
+            if feat.endpoint_on {
+                kvs3_common::s3::endpoints::Mode::On
+            } else {
+                kvs3_common::s3::endpoints::Mode::Observe
+            },
+            true,
+            Some(inner.exec.event_hook()),
+        );
+        if let Some(set) = s3.endpoint_set() {
+            inner.exec.adopt_endpoints(set);
+        }
+    }
+}
+
+fn build_s3(inner: &Arc<EngineInner>) -> Result<Arc<S3Store>, String> {
+    let cfg = &inner.cfg;
     let creds = load_credentials(cfg)?;
     let hc = s3_http_config(cfg);
     let s3 = Arc::new(S3Store::with_http_config(
@@ -2771,21 +2820,7 @@ fn build_s3(cfg: &EngineConfig) -> Result<Arc<S3Store>, String> {
         creds,
         hc,
     ));
-    let feat = Feat::resolve(&cfg.features, cfg);
-    if feat.endpoint_on || feat.endpoint_observe {
-        s3.set_probe_target(
-            &cfg.bucket,
-            format!("kv/_kvs3_probe/{}", inst16(&cfg.instance_id)),
-        );
-        s3.install_endpoint_health(
-            if feat.endpoint_on {
-                kvs3_common::s3::endpoints::Mode::On
-            } else {
-                kvs3_common::s3::endpoints::Mode::Observe
-            },
-            true,
-        );
-    }
+    attach_engine_endpoints(inner, &s3);
     Ok(s3)
 }
 
@@ -2793,15 +2828,23 @@ fn build_s3(cfg: &EngineConfig) -> Result<Arc<S3Store>, String> {
 /// Called when the credentials file changes or a 401/403 signature error is
 /// observed (C-2 residual).
 pub(crate) fn refresh_s3_credentials(inner: &Arc<EngineInner>) -> Result<Arc<S3Store>, String> {
-    let fresh = build_s3(&inner.cfg)?;
+    let fresh = build_s3(inner)?;
     let stamp = credentials_file_mtime(&inner.cfg);
-    let mut ctrl = inner.control.lock().unwrap_or_else(|e| {
-        kvs3_sync::lock::note_poison();
-        e.into_inner()
-    });
-    ctrl.s3 = Some(fresh.clone());
-    ctrl.creds_mtime = stamp;
-    ctrl.creds_mtime_set = true;
+    let old = {
+        let mut ctrl = inner.control.lock().unwrap_or_else(|e| {
+            kvs3_sync::lock::note_poison();
+            e.into_inner()
+        });
+        let old = ctrl.s3.replace(fresh.clone());
+        ctrl.creds_mtime = stamp;
+        ctrl.creds_mtime_set = true;
+        old
+    };
+    if let Some(old) = old {
+        if let Some(set) = old.endpoint_set() {
+            set.shutdown();
+        }
+    }
     Ok(fresh)
 }
 
@@ -2899,7 +2942,12 @@ fn load_catalog_token(cfg: &EngineConfig) -> Result<Option<String>, String> {
         }
     }
     let text = std::fs::read_to_string(path).map_err(|e| format!("catalog_token_file: {e}"))?;
-    let tok = text.trim().to_string();
+    let tok = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("")
+        .to_string();
     if tok.is_empty() {
         return Err("catalog_token_file is empty".into());
     }
@@ -2932,7 +2980,7 @@ fn load_mac_key(cfg: &EngineConfig) -> Result<Option<Vec<u8>>, String> {
         .map(|s| s.into_bytes()))
 }
 
-fn weights_version_path(inner: &Arc<EngineInner>) -> Option<String> {
+fn weights_version_path(inner: &EngineInner) -> Option<String> {
     inner
         .cfg
         .namespace
@@ -2980,6 +3028,205 @@ fn weights_version_confirmed(
         || v == format!("fenced:{target_epoch}")
         || v == format!("fenced:{target_epoch}:{target_gen}")
         || v == format!("{target_epoch}:{target_gen}")
+}
+
+/// CS-05 state machine is active for fenced engines with a version file.
+pub(crate) fn cs05_active(inner: &EngineInner) -> bool {
+    inner.cfg.namespace.weights_epoch.starts_with("fenced") && weights_version_path(inner).is_some()
+}
+
+fn update_weights_file_locked(
+    ctrl: &mut ControlState,
+    parsed: &fence::ParsedVersionFile,
+    sig: Option<&[u8]>,
+) {
+    let raw = parsed.raw.as_str();
+    let differs = ctrl.weights_last_text.as_deref() != Some(raw);
+    if differs && (!raw.is_empty() || ctrl.weights_last_text.is_some()) {
+        ctrl.weights_file_no = ctrl.weights_file_no.saturating_add(1);
+        ctrl.weights_last_text = Some(raw.to_string());
+    }
+    if let Some(s) = sig {
+        ctrl.weights_last_sig = Some(s.to_vec());
+        if ctrl.weights_baseline_sig.is_none() {
+            ctrl.weights_baseline_sig = Some(s.to_vec());
+        }
+    }
+    ctrl.weights_disk_dirty = match (&ctrl.weights_baseline_sig, &ctrl.weights_last_sig) {
+        (Some(b), Some(l)) => b != l,
+        _ => false,
+    };
+    if matches!(parsed.state, fence::FileState::Loading) && ctrl.weights_armed.is_none() {
+        ctrl.weights_armed = Some(ctrl.weights_file_no);
+    }
+    if ctrl.weights_disk_dirty && ctrl.weights_armed.is_none() {
+        ctrl.weights_armed = Some(ctrl.weights_file_no);
+    }
+}
+
+/// Evaluate decide() under the control lock, apply fence bits and return
+/// (state_code, recompute pair, optional switch target). Switching is spawned
+/// by the caller outside the lock.
+fn fence_tick_locked(
+    inner: &Arc<EngineInner>,
+    ctrl: &mut ControlState,
+    file: &fence::FileState,
+) -> (u32, Option<(u64, u64)>, Option<fence::WeightsId>) {
+    let cfg_fp = inner.cfg.namespace.model_fp.clone();
+    let epoch_obs = ctrl
+        .weights_epoch_obs
+        .as_ref()
+        .map(|(e, g)| (*e, g.as_str()));
+    let obs = fence::Obs {
+        epoch: epoch_obs,
+        file,
+        file_no: ctrl.weights_file_no,
+        drain_no: ctrl.drain_counter,
+        armed: ctrl.weights_armed,
+        disk_dirty: ctrl.weights_disk_dirty,
+        verified: ctrl.weights_verified.as_ref(),
+    };
+    let decision = fence::decide(ctrl.weights_open.as_ref(), &obs, &cfg_fp);
+    let state = fence::state_code(&decision);
+    let mut switch = None;
+    match &decision {
+        fence::Decision::Keep => {
+            inner.set_block_bit(BLOCK_FENCED, false);
+            ctrl.fenced = false;
+        }
+        fence::Decision::Reopen => {
+            inner.set_block_bit(BLOCK_FENCED, false);
+            ctrl.fenced = false;
+            if let Some(op) = ctrl.weights_open.as_ref() {
+                let id = op.id.clone();
+                ctrl.weights_open = Some(fence::Open {
+                    id,
+                    drain_no: ctrl.drain_counter,
+                });
+                ctrl.weights_armed = None;
+                ctrl.weights_disk_dirty = false;
+                ctrl.weights_baseline_sig = ctrl.weights_last_sig.clone();
+            }
+        }
+        fence::Decision::Switch(id) => {
+            inner.set_block_bit(BLOCK_FENCED, true);
+            ctrl.fenced = true;
+            ctrl.switch_target = Some((id.epoch, id.gen.clone()));
+            ctrl.switch_weights_id = Some(id.clone());
+            ctrl.switch_pending = true;
+            switch = Some(id.clone());
+        }
+        fence::Decision::Block(_) => {
+            inner.set_block_bit(BLOCK_FENCED, true);
+            ctrl.fenced = true;
+        }
+    }
+    ctrl.weights_state = state;
+    let pair = if matches!(file, fence::FileState::Ready { .. }) {
+        let matched = ctrl
+            .weights_verified
+            .as_ref()
+            .is_some_and(|v| v.drain_no == ctrl.drain_counter && v.file_no == ctrl.weights_file_no);
+        if matched {
+            None
+        } else {
+            Some((ctrl.drain_counter, ctrl.weights_file_no))
+        }
+    } else {
+        None
+    };
+    (state, pair, switch)
+}
+
+fn cs05_finish_tick(
+    inner: &Arc<EngineInner>,
+    state: u32,
+    pair: Option<(u64, u64)>,
+    switch: Option<fence::WeightsId>,
+) -> (u32, Option<(u64, u64)>) {
+    inner.refresh_hot();
+    if switch.is_some() {
+        spawn_switch_task(inner.clone());
+        inner.notify_dispatcher.notify_one();
+    } else if state == 0 {
+        inner.notify_dispatcher.notify_one();
+        inner.notify_publish.notify_one();
+    }
+    (state, pair)
+}
+
+/// Apply parsed version-file content (and optional directory signature) to
+/// the CS-05 state and run one fence_tick. File I/O must happen before this.
+pub(crate) fn cs05_apply_file(
+    inner: &Arc<EngineInner>,
+    parsed: &fence::ParsedVersionFile,
+    sig: Option<&[u8]>,
+) -> (u32, Option<(u64, u64)>) {
+    let (state, pair, switch) = {
+        let mut ctrl = inner.control.lock().unwrap_or_else(|e| {
+            kvs3_sync::lock::note_poison();
+            e.into_inner()
+        });
+        update_weights_file_locked(&mut ctrl, parsed, sig);
+        fence_tick_locked(inner, &mut ctrl, &parsed.state)
+    };
+    cs05_finish_tick(inner, state, pair, switch)
+}
+
+/// Non-CS05 fingerprint verification (static / old fenced): keep the legacy
+/// weights_unverified/weights_mismatch block bits working with the new FFI.
+fn legacy_weights_eval(
+    inner: &Arc<EngineInner>,
+    ctrl: &mut ControlState,
+) -> (u32, Option<(u64, u64)>) {
+    let cfg_fp = inner.cfg.namespace.model_fp.clone();
+    let matched = ctrl
+        .weights_verified
+        .as_ref()
+        .filter(|v| v.drain_no == ctrl.drain_counter && v.file_no == ctrl.weights_file_no);
+    match matched {
+        Some(v) if v.fp == cfg_fp => {
+            inner.set_block_bit(BLOCK_WEIGHTS_UNVERIFIED, false);
+            inner.set_block_bit(BLOCK_WEIGHTS_MISMATCH, false);
+            ctrl.weights_state = 0;
+            (0, None)
+        }
+        Some(_) => {
+            inner.set_block_bit(BLOCK_WEIGHTS_UNVERIFIED, false);
+            inner.set_block_bit(BLOCK_WEIGHTS_MISMATCH, true);
+            ctrl.weights_state = 2;
+            (2, None)
+        }
+        None => {
+            inner.set_block_bit(BLOCK_WEIGHTS_MISMATCH, false);
+            inner.set_block_bit(BLOCK_WEIGHTS_UNVERIFIED, true);
+            ctrl.weights_state = 1;
+            (1, Some((ctrl.drain_counter, ctrl.weights_file_no)))
+        }
+    }
+}
+
+fn write_weights_ack(path: &str, instance_id: &str, nonce: &str, state: u32) {
+    if nonce.is_empty() {
+        return;
+    }
+    let dir = format!("{path}.ack");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let inst = if instance_id.is_empty() {
+        "inst"
+    } else {
+        instance_id
+    };
+    let inst16 = &sha256_hex(inst.as_bytes())[..16];
+    let boot = std::env::var("KVS3_BOOT_ID").unwrap_or_default();
+    let payload = json!({"nonce": nonce, "boot": boot, "state": state});
+    let tmp = format!("{dir}/.{inst16}.tmp");
+    let dst = format!("{dir}/{inst16}");
+    if std::fs::write(&tmp, payload.to_string()).is_ok() {
+        let _ = std::fs::rename(&tmp, &dst);
+    }
 }
 
 fn register_field_reason(field: &str) -> (u32, &'static str) {
@@ -3098,6 +3345,9 @@ async fn register_descriptor_for(
             return Ok(());
         }
         Ok((409, resp)) => {
+            if resp.status == "duplicate_instance" {
+                return Err("duplicate_instance".to_string());
+            }
             handle_register_409(inner, ns, &resp);
             if strict_mismatch {
                 return Err(format!("descriptor mismatch fields {:?}", resp.fields));
@@ -3106,6 +3356,10 @@ async fn register_descriptor_for(
         }
         Ok((status, _)) => return Err(format!("register status {status}")),
         Err(e) => {
+            if e.contains("identity_mismatch") || e.contains("status 403") {
+                inner.record_config_error(&format!("kvcat auth rejected register: {e}"));
+                return Err(e);
+            }
             if !allow_s3_fallback {
                 return Err(format!("kvcat register unavailable: {e}"));
             }
@@ -3218,7 +3472,7 @@ async fn initial_init(inner: &Arc<EngineInner>) -> Result<(), String> {
         if let Some(s) = existing {
             s
         } else {
-            let s = build_s3(&inner.cfg)?;
+            let s = build_s3(inner)?;
             let stamp = credentials_file_mtime(&inner.cfg);
             let mut ctrl = inner.control.lock().unwrap_or_else(|e| {
                 kvs3_sync::lock::note_poison();
@@ -3230,6 +3484,7 @@ async fn initial_init(inner: &Arc<EngineInner>) -> Result<(), String> {
             s
         }
     };
+    attach_engine_endpoints(inner, &s3);
     let kvcat = {
         let existing = inner
             .control
@@ -3250,8 +3505,14 @@ async fn initial_init(inner: &Arc<EngineInner>) -> Result<(), String> {
             };
             let ca = inner.cfg.features.control_tls_ca.as_deref();
             let k = Arc::new(
-                KvcatClient::with_endpoints_tls(bases, token, kvcat_client::DEFAULT_TIMEOUT_MS, ca)
-                    .map_err(|e| format!("control TLS setup: {e}"))?,
+                KvcatClient::with_endpoints_tls_token_path(
+                    bases,
+                    token,
+                    kvcat_client::DEFAULT_TIMEOUT_MS,
+                    ca,
+                    inner.cfg.catalog_token_file.clone(),
+                )
+                .map_err(|e| format!("control TLS setup: {e}"))?,
             );
             k.set_instance_id(&inner.cfg.instance_id);
             inner
@@ -3285,6 +3546,8 @@ async fn initial_init(inner: &Arc<EngineInner>) -> Result<(), String> {
         .clone();
     let mut epoch = 0u64;
     let mut generation = String::new();
+    let mut init_parsed: Option<fence::ParsedVersionFile> = None;
+    let mut init_open: Option<fence::Open> = None;
     if fenced_cfg {
         let (e, g) = kvcat
             .epoch_info()
@@ -3292,9 +3555,30 @@ async fn initial_init(inner: &Arc<EngineInner>) -> Result<(), String> {
             .map_err(|e| format!("kvcat epoch unavailable: {e}"))?;
         epoch = e;
         generation = g;
-        let new_id = new_ns.recompute_for_epoch_gen(epoch, &generation);
+        let wv_path = weights_version_path(inner);
+        let cs05 = wv_path.is_some();
+        if let Some(path) = wv_path.as_deref() {
+            let parsed = fence::read_version_file(path);
+            if let fence::FileState::Ready { version, fp, .. } = &parsed.state {
+                let id = fence::WeightsId {
+                    epoch,
+                    gen: generation.clone(),
+                    version: version.clone(),
+                    fp: fp
+                        .clone()
+                        .unwrap_or_else(|| inner.cfg.namespace.model_fp.clone()),
+                };
+                init_open = Some(fence::Open { id, drain_no: 0 });
+            }
+            init_parsed = Some(parsed);
+        }
+        let new_id = if let Some(op) = init_open.as_ref() {
+            new_ns.recompute_weights_id(&op.id)
+        } else {
+            new_ns.recompute_for_epoch_gen(epoch, &generation)
+        };
         crate::logging::log_raw(format!(
-            "kvs3-engine: fenced init epoch {epoch} generation {generation} ns {new_id}"
+            "kvs3-engine: fenced init epoch {epoch} generation {generation} cs05={cs05} ns {new_id}"
         ));
     }
     // Snapshot is fetched before committing the namespace; fenced mode is
@@ -3313,11 +3597,31 @@ async fn initial_init(inner: &Arc<EngineInner>) -> Result<(), String> {
             kvs3_sync::lock::note_poison();
             e.into_inner()
         });
+        let mut cs05_blocked = false;
+        let mut cs05_opened = false;
         if fenced_cfg {
             ctrl.local_epoch = epoch;
             ctrl.local_generation = generation.clone();
             ctrl.observed_epoch = epoch;
-            ctrl.observed_generation = generation;
+            ctrl.observed_generation = generation.clone();
+            ctrl.weights_epoch_obs = Some((epoch, generation));
+            if let Some(parsed) = &init_parsed {
+                update_weights_file_locked(&mut ctrl, parsed, None);
+                ctrl.weights_file_no = ctrl.weights_file_no.max(1);
+                if let Some(op) = init_open.take() {
+                    ctrl.weights_open = Some(fence::Open {
+                        id: op.id,
+                        drain_no: ctrl.drain_counter,
+                    });
+                    ctrl.weights_armed = None;
+                    ctrl.weights_state = 0;
+                    cs05_opened = true;
+                } else {
+                    ctrl.weights_open = None;
+                    ctrl.weights_state = 5;
+                    cs05_blocked = true;
+                }
+            }
         }
         if ctrl.none_hash_mismatch {
             ctrl.none_hash_mismatch = false;
@@ -3325,7 +3629,12 @@ async fn initial_init(inner: &Arc<EngineInner>) -> Result<(), String> {
         }
         // Preserve any drain fence raised during init (R2-05).
         let keep_fence = ctrl.drain_counter != start_drain || ctrl.drained_for.is_some();
-        ctrl.fenced = keep_fence;
+        ctrl.fenced = keep_fence || cs05_blocked;
+        if cs05_blocked {
+            inner.set_block_bit(BLOCK_FENCED, true);
+        } else if fenced_cfg && cs05_opened {
+            inner.set_block_bit(BLOCK_FENCED, keep_fence);
+        }
         if !keep_fence {
             ctrl.drained_for = None;
         }
@@ -3339,6 +3648,22 @@ async fn attempt_switch(
     inner: &Arc<EngineInner>,
     target_epoch: u64,
     target_gen: &str,
+) -> Result<bool, String> {
+    attempt_switch_impl(inner, target_epoch, target_gen, None).await
+}
+
+async fn attempt_switch_weights(
+    inner: &Arc<EngineInner>,
+    id: &fence::WeightsId,
+) -> Result<bool, String> {
+    attempt_switch_impl(inner, id.epoch, &id.gen, Some(id)).await
+}
+
+async fn attempt_switch_impl(
+    inner: &Arc<EngineInner>,
+    target_epoch: u64,
+    target_gen: &str,
+    weights_id: Option<&fence::WeightsId>,
 ) -> Result<bool, String> {
     let start_drain = inner
         .control
@@ -3363,7 +3688,16 @@ async fn attempt_switch(
             && !target_gen.is_empty()
             && target_gen == c.local_generation
         {
-            return Ok(false);
+            if let Some(id) = weights_id {
+                // CS-05: same epoch/generation can still require a new
+                // version/fingerprint namespace.
+                let same_id = c.weights_open.as_ref().map(|op| op.id.clone());
+                if same_id.as_ref() == Some(id) {
+                    return Ok(false);
+                }
+            } else if c.weights_open.is_none() {
+                return Ok(false);
+            }
         }
     }
     let kvcat = get_kvcat(inner)?;
@@ -3377,7 +3711,10 @@ async fn attempt_switch(
         })
         .clone();
     let old_ns = new_ns.ns_id.clone();
-    let new_id = new_ns.recompute_for_epoch_gen(target_epoch, target_gen);
+    let new_id = match weights_id {
+        Some(id) => new_ns.recompute_weights_id(id),
+        None => new_ns.recompute_for_epoch_gen(target_epoch, target_gen),
+    };
     crate::logging::log_raw(format!(
         "kvs3-engine: epoch switch phase 1 epoch {target_epoch} generation {target_gen} ns {old_ns} -> {new_id}"
     ));
@@ -3409,8 +3746,6 @@ async fn attempt_switch(
         });
         p.reset();
         p.apply_snapshot(snap_seq, filter, snap_keys);
-    }
-    {
         let mut ctrl = inner.control.lock().unwrap_or_else(|e| {
             kvs3_sync::lock::note_poison();
             e.into_inner()
@@ -3439,6 +3774,20 @@ async fn attempt_switch(
         ctrl.switch_pending = false;
         ctrl.switch_last_error.clear();
         ctrl.switch_attempts = 0;
+        if let Some(id) = weights_id {
+            ctrl.weights_open = Some(fence::Open {
+                id: id.clone(),
+                drain_no: ctrl.drain_counter,
+            });
+            ctrl.weights_armed = None;
+            ctrl.weights_baseline_sig = ctrl.weights_last_sig.clone();
+            ctrl.weights_disk_dirty = false;
+            ctrl.weights_verified = None;
+            inner.set_block_bit(BLOCK_FENCED, keep_fenced);
+            ctrl.weights_state = if keep_fenced { 5 } else { 0 };
+        }
+        drop(ctrl);
+        drop(p);
     }
     Ok(keep_fenced)
 }
@@ -3472,15 +3821,23 @@ fn spawn_switch_task(inner: Arc<EngineInner>) {
             if inner.closed.load(Ordering::Relaxed) {
                 break;
             }
-            let target = { inner.control.lock().unwrap_or_else(|e| { kvs3_sync::lock::note_poison(); e.into_inner() }).switch_target.clone() };
+            let (target, wid) = {
+                let c = inner.control.lock().unwrap_or_else(|e| { kvs3_sync::lock::note_poison(); e.into_inner() });
+                (c.switch_target.clone(), c.switch_weights_id.clone())
+            };
             let Some((te, tg)) = target else {
                 break;
             };
-            match attempt_switch(&inner, te, &tg).await {
+            let switch_res = match wid.as_ref() {
+                Some(id) => attempt_switch_weights(&inner, id).await,
+                None => attempt_switch(&inner, te, &tg).await,
+            };
+            match switch_res {
                 Ok(keep_fenced) => {
                     {
                         let mut ctrl = inner.control.lock().unwrap_or_else(|e| { kvs3_sync::lock::note_poison(); e.into_inner() });
                         ctrl.switch_target = None;
+                        ctrl.switch_weights_id = None;
                         ctrl.switch_pending = false;
                         ctrl.switch_in_flight = false;
                         ctrl.switch_attempts = 0;
@@ -3933,9 +4290,42 @@ fn apply_delta_to_presence(p: &mut Presence, d: &Delta, now_ms: u64) {
     );
 }
 
+/// Applied-state token captured before a delta response is applied. Every
+/// short presence-lock hold re-verifies it so a concurrent snapshot install,
+/// epoch/namespace switch or sequence advance discards the remaining entries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DeltaToken {
+    ns_id: String,
+    generation: String,
+    timeline: u64,
+    start_seq: u64,
+}
+
+fn delta_token_valid(inner: &EngineInner, token: &DeltaToken) -> bool {
+    if inner.timeline.load(Ordering::Acquire) != token.timeline {
+        return false;
+    }
+    if inner.current_ns_id() != token.ns_id {
+        return false;
+    }
+    let ctrl = inner.control.lock().unwrap_or_else(|e| {
+        kvs3_sync::lock::note_poison();
+        e.into_inner()
+    });
+    ctrl.local_generation == token.generation && ctrl.seq == token.start_seq
+}
+
 /// Short-lock delta application for the live loop (DP-15): at most 256
-/// entries per write-lock hold, then the tentative table is replaced.
-fn apply_delta_batched(inner: &Arc<EngineInner>, d: &Delta, now_ms: u64) {
+/// entries per write-lock hold, then the tentative table is replaced. The
+/// applied token is checked under each write lock; returns false when the
+/// remaining entries were discarded.
+fn apply_delta_batched<F: FnMut()>(
+    inner: &Arc<EngineInner>,
+    d: &Delta,
+    now_ms: u64,
+    token: &DeltaToken,
+    mut after_chunk: F,
+) -> bool {
     for chunk in d.adds.chunks(256) {
         let t0 = Instant::now();
         {
@@ -3943,6 +4333,9 @@ fn apply_delta_batched(inner: &Arc<EngineInner>, d: &Delta, now_ms: u64) {
                 kvs3_sync::lock::note_poison();
                 e.into_inner()
             });
+            if !delta_token_valid(inner, token) {
+                return false;
+            }
             for a in chunk {
                 p.apply_add(&a.key, d.seq);
             }
@@ -3951,6 +4344,7 @@ fn apply_delta_batched(inner: &Arc<EngineInner>, d: &Delta, now_ms: u64) {
             .metrics
             .presence_hold_us_max
             .fetch_max(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+        after_chunk();
     }
     for chunk in d.removes.chunks(256) {
         let t0 = Instant::now();
@@ -3959,6 +4353,9 @@ fn apply_delta_batched(inner: &Arc<EngineInner>, d: &Delta, now_ms: u64) {
                 kvs3_sync::lock::note_poison();
                 e.into_inner()
             });
+            if !delta_token_valid(inner, token) {
+                return false;
+            }
             for r in chunk {
                 p.apply_remove(r, d.seq);
             }
@@ -3967,6 +4364,7 @@ fn apply_delta_batched(inner: &Arc<EngineInner>, d: &Delta, now_ms: u64) {
             .metrics
             .presence_hold_us_max
             .fetch_max(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+        after_chunk();
     }
     let t0 = Instant::now();
     {
@@ -3974,15 +4372,34 @@ fn apply_delta_batched(inner: &Arc<EngineInner>, d: &Delta, now_ms: u64) {
             kvs3_sync::lock::note_poison();
             e.into_inner()
         });
+        if !delta_token_valid(inner, token) {
+            return false;
+        }
         p.set_tentative_kids(
             d.tentative.iter().map(|t| (t.key.as_str(), t.ttl_ms)),
             now_ms,
         );
+        // Advance applied seq under the same presence lock after re-checking
+        // the token, so a reset/switch cannot be overwritten by an old delta.
+        let mut ctrl = inner.control.lock().unwrap_or_else(|e| {
+            kvs3_sync::lock::note_poison();
+            e.into_inner()
+        });
+        if ctrl.seq != token.start_seq
+            || ctrl.local_generation != token.generation
+            || inner.timeline.load(Ordering::Acquire) != token.timeline
+            || inner.current_ns_id() != token.ns_id
+        {
+            return false;
+        }
+        ctrl.seq = d.seq;
+        ctrl.catalog_down_start = None;
     }
     inner
         .metrics
         .presence_hold_us_max
         .fetch_max(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+    true
 }
 
 async fn delta_loop(inner: Arc<EngineInner>) {
@@ -4062,13 +4479,17 @@ async fn delta_loop(inner: Arc<EngineInner>) {
                         inner.timeline.store(de.timeline, Ordering::Release);
                     }
                 }
-                apply_delta_batched(&inner, &d, mono_now_ms());
-                let mut ctrl = inner.control.lock().unwrap_or_else(|e| {
-                    kvs3_sync::lock::note_poison();
-                    e.into_inner()
-                });
-                ctrl.seq = d.seq;
-                ctrl.catalog_down_start = None;
+                let token = DeltaToken {
+                    ns_id: ns_id.clone(),
+                    generation: generation.clone(),
+                    timeline,
+                    start_seq: seq,
+                };
+                if !apply_delta_batched(&inner, &d, mono_now_ms(), &token, || {}) {
+                    crate::logging::log_raw(format!(
+                        "kvs3-engine: discarding stale delta remainder for ns {ns_id}"
+                    ));
+                }
             }
             Ok(DeltaExtResult::TooFarBehind(_)) => {
                 // 410: replay ring entries with unknown fork boundary, then
@@ -4356,95 +4777,114 @@ async fn heartbeat_loop(inner: Arc<EngineInner>) {
                     b.sync_ok(now_ms);
                 }
 
-                // Monitor the weights version file: a change means new weights
-                // were loaded locally, so fence until the new epoch matches.
+                // Monitor the weights version file: CS-05 uses the pure
+                // state machine (JSON/legacy parser), old fenced without a
+                // version file keeps the legacy drain/epoch path.
                 let wv_path = weights_version_path(&inner);
                 let wv_configured = wv_path.is_some();
-                let cur_wv = wv_path.as_deref().and_then(read_weights_version);
                 let mut spawn_switch = false;
-                {
-                    let mut ctrl = inner.control.lock().unwrap_or_else(|e| {
-                        kvs3_sync::lock::note_poison();
-                        e.into_inner()
-                    });
-                    let changed_wv = match (&ctrl.last_weights_version, &cur_wv) {
-                        (Some(old), Some(cur)) if old != cur => Some((old.clone(), cur.clone())),
-                        _ => None,
-                    };
-                    if let Some((old, cur)) = changed_wv {
-                        ctrl.fenced = true;
-                        crate::logging::log_raw(format!(
-                            "kvs3-engine: weights_version_file changed {} -> {}; fencing until epoch matches",
-                            old, cur
-                        ));
+                if fenced_cfg && wv_configured {
+                    if let Some(path) = wv_path.as_deref() {
+                        let parsed = fence::read_version_file(path);
+                        let sw = {
+                            let mut ctrl = inner.control.lock().unwrap_or_else(|e| {
+                                kvs3_sync::lock::note_poison();
+                                e.into_inner()
+                            });
+                            ctrl.observed_epoch = r.epoch;
+                            if !r.generation.is_empty() {
+                                ctrl.observed_generation = r.generation.clone();
+                            }
+                            ctrl.weights_epoch_obs = Some((r.epoch, r.generation.clone()));
+                            update_weights_file_locked(&mut ctrl, &parsed, None);
+                            let (_, _, sw) = fence_tick_locked(&inner, &mut ctrl, &parsed.state);
+                            sw
+                        };
+                        spawn_switch = sw.is_some();
                     }
-                    if cur_wv.is_some() {
-                        ctrl.last_weights_version = cur_wv.clone();
-                    }
-                    ctrl.observed_epoch = r.epoch;
-                    if !r.generation.is_empty() {
-                        ctrl.observed_generation = r.generation.clone();
-                    }
-                    if fenced_cfg {
-                        let local_epoch = ctrl.local_epoch;
-                        let local_gen = ctrl.local_generation.clone();
-                        let drained = ctrl.drained_for.clone();
-                        // epoch_ok reports whether the epoch WE sent matches the
-                        // server. When the server has advanced, r.epoch > local and
-                        // epoch_ok is necessarily false; that is the candidate new
-                        // epoch, not a stale one. Only a server epoch below our local
-                        // committed epoch is stale. A mismatch at equal epoch is
-                        // treated as stale only when the server explicitly disagrees.
-                        let stale =
-                            r.epoch < local_epoch || (r.epoch == local_epoch && !r.epoch_ok);
-                        let gen_changed = !r.generation.is_empty()
-                            && r.generation != local_gen
-                            && (local_gen.is_empty() || r.epoch >= local_epoch);
-                        let newer = !stale && (r.epoch > local_epoch || gen_changed);
-                        if stale {
+                } else {
+                    let cur_wv = wv_path.as_deref().and_then(read_weights_version);
+                    {
+                        let mut ctrl = inner.control.lock().unwrap_or_else(|e| {
+                            kvs3_sync::lock::note_poison();
+                            e.into_inner()
+                        });
+                        let changed_wv = match (&ctrl.last_weights_version, &cur_wv) {
+                            (Some(old), Some(cur)) if old != cur => {
+                                Some((old.clone(), cur.clone()))
+                            }
+                            _ => None,
+                        };
+                        if let Some((old, cur)) = changed_wv {
                             ctrl.fenced = true;
                             crate::logging::log_raw(format!(
-                                "kvs3-engine: stale epoch {} (local {}) generation '{}' (local '{}') or epoch mismatch; staying fenced",
-                                r.epoch, local_epoch, r.generation, local_gen
+                                "kvs3-engine: weights_version_file changed {} -> {}; fencing until epoch matches",
+                                old, cur
                             ));
-                        } else if newer {
-                            let wv_ok = weights_version_confirmed(
-                                wv_configured,
-                                reply.weights_version.as_deref(),
-                                cur_wv.as_deref(),
-                                r.epoch,
-                                &r.generation,
-                            );
-                            let drain_ok = can_switch_to_target(
-                                r.epoch,
-                                &r.generation,
-                                &drained,
-                                wv_configured,
-                                wv_ok,
-                            );
-                            if drain_ok {
-                                ctrl.switch_target = Some((r.epoch, r.generation.clone()));
-                                ctrl.switch_pending = true;
+                        }
+                        if cur_wv.is_some() {
+                            ctrl.last_weights_version = cur_wv.clone();
+                        }
+                        ctrl.observed_epoch = r.epoch;
+                        if !r.generation.is_empty() {
+                            ctrl.observed_generation = r.generation.clone();
+                        }
+                        if fenced_cfg {
+                            let local_epoch = ctrl.local_epoch;
+                            let local_gen = ctrl.local_generation.clone();
+                            let drained = ctrl.drained_for.clone();
+                            let stale =
+                                r.epoch < local_epoch || (r.epoch == local_epoch && !r.epoch_ok);
+                            let gen_changed = !r.generation.is_empty()
+                                && r.generation != local_gen
+                                && (local_gen.is_empty() || r.epoch >= local_epoch);
+                            let newer = !stale && (r.epoch > local_epoch || gen_changed);
+                            if stale {
                                 ctrl.fenced = true;
-                                spawn_switch = true;
-                            } else {
-                                ctrl.fenced = true;
-                                ctrl.switch_pending = true;
-                                ctrl.switch_last_error = if wv_configured && drained.is_some() {
-                                    format!(
-                                        "weights_version_file not confirmed for epoch {}",
-                                        r.epoch
-                                    )
-                                } else {
-                                    format!(
-                                        "waiting for drain after observing epoch {} (local {})",
-                                        r.epoch, local_epoch
-                                    )
-                                };
                                 crate::logging::log_raw(format!(
-                                    "kvs3-engine: epoch {} generation '{}' available but switch not permitted ({}); staying fenced",
-                                    r.epoch, r.generation, ctrl.switch_last_error
+                                    "kvs3-engine: stale epoch {} (local {}) generation '{}' (local '{}') or epoch mismatch; staying fenced",
+                                    r.epoch, local_epoch, r.generation, local_gen
                                 ));
+                            } else if newer {
+                                let wv_ok = weights_version_confirmed(
+                                    wv_configured,
+                                    reply.weights_version.as_deref(),
+                                    cur_wv.as_deref(),
+                                    r.epoch,
+                                    &r.generation,
+                                );
+                                let drain_ok = can_switch_to_target(
+                                    r.epoch,
+                                    &r.generation,
+                                    &drained,
+                                    wv_configured,
+                                    wv_ok,
+                                );
+                                if drain_ok {
+                                    ctrl.switch_target = Some((r.epoch, r.generation.clone()));
+                                    ctrl.switch_weights_id = None;
+                                    ctrl.switch_pending = true;
+                                    ctrl.fenced = true;
+                                    spawn_switch = true;
+                                } else {
+                                    ctrl.fenced = true;
+                                    ctrl.switch_pending = true;
+                                    ctrl.switch_last_error = if wv_configured && drained.is_some() {
+                                        format!(
+                                            "weights_version_file not confirmed for epoch {}",
+                                            r.epoch
+                                        )
+                                    } else {
+                                        format!(
+                                            "waiting for drain after observing epoch {} (local {})",
+                                            r.epoch, local_epoch
+                                        )
+                                    };
+                                    crate::logging::log_raw(format!(
+                                        "kvs3-engine: epoch {} generation '{}' available but switch not permitted ({}); staying fenced",
+                                        r.epoch, r.generation, ctrl.switch_last_error
+                                    ));
+                                }
                             }
                         }
                     }
@@ -4659,6 +5099,114 @@ async fn report_loop(inner: Arc<EngineInner>) {
     }
 }
 
+/// Drop guard for a taken publish batch: requeues on cancellation (future
+/// dropped mid-RPC) unless the batch was acknowledged and committed.
+struct PublishBatchGuard {
+    inner: Arc<EngineInner>,
+    ns_id: String,
+    generation: String,
+    objs: Option<Vec<ObjMeta>>,
+}
+
+impl PublishBatchGuard {
+    fn new(inner: Arc<EngineInner>, ns_id: String, generation: String, objs: Vec<ObjMeta>) -> Self {
+        Self {
+            inner,
+            ns_id,
+            generation,
+            objs: Some(objs),
+        }
+    }
+    fn commit(&mut self) {
+        self.objs.take();
+    }
+}
+
+impl Drop for PublishBatchGuard {
+    fn drop(&mut self) {
+        let Some(objs) = self.objs.take() else {
+            return;
+        };
+        let inner = &self.inner;
+        let same_ns =
+            inner.current_ns_id() == self.ns_id && inner.current_generation() == self.generation;
+        if same_ns {
+            let drops2 = {
+                let mut ctrl = inner.control.lock().unwrap_or_else(|e| {
+                    kvs3_sync::lock::note_poison();
+                    e.into_inner()
+                });
+                ctrl.pending_publishes.requeue(&self.ns_id, objs)
+            };
+            if drops2.count > 0 {
+                inner.metrics.dropped_publish_queue_full(drops2.count);
+                crate::logging::log_raw(format!(
+                    "kvs3-engine: dropped {} publish(es) (full queue)",
+                    drops2.count
+                ));
+            }
+            if drops2.bytes > 0 {
+                inner.metrics.add_put_orphan_bytes(drops2.bytes);
+            }
+        } else {
+            let objs_len = objs.len() as u64;
+            let objs_bytes: u64 = objs.iter().map(|o| o.len as u64).sum();
+            if objs_len > 0 {
+                inner.metrics.dropped_publish_stale_ns(objs_len);
+                crate::logging::log_raw(format!(
+                    "kvs3-engine: dropped {objs_len} publish(es) (stale ns)"
+                ));
+                if objs_bytes > 0 {
+                    inner.metrics.add_put_orphan_bytes(objs_bytes);
+                }
+            }
+        }
+    }
+}
+
+/// Drop guard for a taken release batch: requeues on cancellation unless
+/// committed after a successful RPC.
+struct ReleaseBatchGuard {
+    inner: Arc<EngineInner>,
+    ns_id: String,
+    generation: String,
+    keys: Option<Vec<String>>,
+}
+
+impl ReleaseBatchGuard {
+    fn new(inner: Arc<EngineInner>, ns_id: String, generation: String, keys: Vec<String>) -> Self {
+        Self {
+            inner,
+            ns_id,
+            generation,
+            keys: Some(keys),
+        }
+    }
+    fn commit(&mut self) {
+        self.keys.take();
+    }
+}
+
+impl Drop for ReleaseBatchGuard {
+    fn drop(&mut self) {
+        let Some(keys) = self.keys.take() else {
+            return;
+        };
+        let inner = &self.inner;
+        if inner.current_ns_id() == self.ns_id && inner.current_generation() == self.generation {
+            let mut ctrl = inner.control.lock().unwrap_or_else(|e| {
+                kvs3_sync::lock::note_poison();
+                e.into_inner()
+            });
+            for k in keys {
+                if ctrl.pending_releases.len() < PENDING_RELEASES_CAP {
+                    ctrl.pending_releases.push((self.ns_id.clone(), k));
+                }
+            }
+        }
+    }
+}
+
 /// Background async publish/release flush (EF-12 + C-8). Completion never
 /// waits for kvcat publish/release RTTs; failed batches stay in bounded
 /// pending queues and are retried with backoff by this loop.
@@ -4695,60 +5243,36 @@ async fn flush_pending_publishes(inner: &Arc<EngineInner>) -> bool {
         inner.metrics.add_put_orphan_bytes(stale_drops.bytes);
     }
     let mut all_ok = true;
-    if !objs.is_empty() {
-        let mut ok = false;
-        if let Ok(kvcat) = get_kvcat(inner) {
-            if let Ok(Ok(ack)) = tokio::time::timeout(
-                Duration::from_millis(2000),
-                kvcat.publish_ack(&ns_id, &inner.cfg.instance_id, &objs),
-            )
-            .await
-            {
-                inner.record_publish_ack(&ns_id, &objs, &ack);
-                ok = true;
-            }
-        }
-        if !ok {
-            all_ok = false;
-            let objs_len = objs.len() as u64;
-            let objs_bytes: u64 = objs.iter().map(|o| o.len as u64).sum();
-            let same_ns =
-                inner.current_ns_id() == ns_id && inner.current_generation() == generation;
-            if same_ns {
-                let mut ctrl = inner.control.lock().unwrap_or_else(|e| {
-                    kvs3_sync::lock::note_poison();
-                    e.into_inner()
-                });
-                // The failed batch is older than anything enqueued while the
-                // RPC was in flight, so existing queue entries win collisions.
-                // Retries are unlimited (no attempt cap/drop).
-                let drops2 = ctrl.pending_publishes.requeue(&ns_id, objs);
-                drop(ctrl);
-                if drops2.count > 0 {
-                    inner.metrics.dropped_publish_queue_full(drops2.count);
-                    crate::logging::log_raw(format!(
-                        "kvs3-engine: dropped {} publish(es) (full queue)",
-                        drops2.count
-                    ));
+    let mut pguard = PublishBatchGuard::new(inner.clone(), ns_id.clone(), generation.clone(), objs);
+    if let Some(objs) = pguard.objs.as_deref() {
+        if !objs.is_empty() {
+            let mut ok = false;
+            if let Ok(kvcat) = get_kvcat(inner) {
+                if let Ok(Ok(ack)) = tokio::time::timeout(
+                    Duration::from_millis(2000),
+                    kvcat.publish_ack(&ns_id, &inner.cfg.instance_id, objs),
+                )
+                .await
+                {
+                    inner.record_publish_ack(&ns_id, objs, &ack);
+                    ok = true;
                 }
-                if drops2.bytes > 0 {
-                    inner.metrics.add_put_orphan_bytes(drops2.bytes);
+            }
+            if ok {
+                pguard.commit();
+                if inner.current_ns_id() != ns_id {
+                    crate::logging::log_raw(format!(
+                        "kvs3-engine: publish completed for previous ns {ns_id}"
+                    ));
                 }
             } else {
-                if objs_len > 0 {
-                    inner.metrics.dropped_publish_stale_ns(objs_len);
-                    crate::logging::log_raw(format!(
-                        "kvs3-engine: dropped {objs_len} publish(es) (stale ns)"
-                    ));
-                    if objs_bytes > 0 {
-                        inner.metrics.add_put_orphan_bytes(objs_bytes);
-                    }
-                }
+                all_ok = false;
+                // Guard drop requeues the taken batch (older entries lose to
+                // newer same-key entries; retries are unlimited).
+                drop(pguard);
             }
-        } else if inner.current_ns_id() != ns_id {
-            crate::logging::log_raw(format!(
-                "kvs3-engine: publish completed for previous ns {ns_id}"
-            ));
+        } else {
+            pguard.commit();
         }
     }
     // Releases: best-effort async; TTL expiry on kvcat is the safety net.
@@ -4780,35 +5304,53 @@ async fn flush_pending_publishes(inner: &Arc<EngineInner>) -> bool {
             "kvs3-engine: dropped {stale_releases} stale-ns release(s)"
         ));
     }
-    if !keys.is_empty() {
-        let mut ok = false;
-        if let Ok(kvcat) = get_kvcat(inner) {
-            ok = tokio::time::timeout(
-                Duration::from_millis(2000),
-                kvcat.release(&ns_id, &inner.cfg.instance_id, &keys),
-            )
-            .await
-            .map(|r| r.is_ok())
-            .unwrap_or(false);
-        }
-        if !ok {
-            all_ok = false;
-            let same_ns =
-                inner.current_ns_id() == ns_id && inner.current_generation() == generation;
-            if same_ns {
-                let mut ctrl = inner.control.lock().unwrap_or_else(|e| {
-                    kvs3_sync::lock::note_poison();
-                    e.into_inner()
-                });
-                for k in keys {
-                    if ctrl.pending_releases.len() < PENDING_RELEASES_CAP {
-                        ctrl.pending_releases.push((ns_id.clone(), k));
-                    }
-                }
+    let mut rguard = ReleaseBatchGuard::new(inner.clone(), ns_id.clone(), generation.clone(), keys);
+    if let Some(keys) = rguard.keys.as_deref() {
+        if !keys.is_empty() {
+            let mut ok = false;
+            if let Ok(kvcat) = get_kvcat(inner) {
+                ok = tokio::time::timeout(
+                    Duration::from_millis(2000),
+                    kvcat.release(&ns_id, &inner.cfg.instance_id, keys),
+                )
+                .await
+                .map(|r| r.is_ok())
+                .unwrap_or(false);
             }
+            if ok {
+                rguard.commit();
+            } else {
+                all_ok = false;
+                drop(rguard);
+            }
+        } else {
+            rguard.commit();
         }
     }
     all_ok
+}
+
+/// Loop publish/release flushes until both queues are empty or `budget`
+/// elapses. Never wraps an in-flight flush in an outer timeout (cancellation
+/// would lose the taken batch; guards requeue on drop, but we keep the RPC).
+pub(crate) async fn flush_pending_until_empty_or(inner: &Arc<EngineInner>, budget: Duration) {
+    let deadline = Instant::now() + budget;
+    loop {
+        let empty = {
+            let c = inner.control.lock().unwrap_or_else(|e| {
+                kvs3_sync::lock::note_poison();
+                e.into_inner()
+            });
+            c.pending_publishes.is_empty() && c.pending_releases.is_empty()
+        };
+        if empty || Instant::now() >= deadline {
+            break;
+        }
+        let ok = flush_pending_publishes(inner).await;
+        if !ok {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
 }
 
 async fn publish_loop(inner: Arc<EngineInner>) {
@@ -5158,6 +5700,19 @@ async fn dispatcher_loop(inner: Arc<EngineInner>) {
             .await;
             continue;
         }
+        let exec_failed = inner.exec.bits.load(Ordering::Acquire) & read_exec::EXEC_FAILED != 0;
+        if exec_failed {
+            // AV-06: FAILED stops admitting new work; queued legacy jobs get
+            // their contract completions (reads 5, writes 7).
+            fail_queued_reads(&inner, FAIL_LOCAL);
+            fail_queued_puts(&inner, FAIL_SKIPPED);
+            let _ = tokio::time::timeout(
+                Duration::from_millis(20),
+                inner.notify_dispatcher.notified(),
+            )
+            .await;
+            continue;
+        }
         let read_breaker_closed = inner.read_breaker_closed();
         if !read_breaker_closed {
             // R2-35: when the read breaker is open, complete queued read jobs
@@ -5360,13 +5915,165 @@ struct PutMetaWire {
     class: Option<String>,
 }
 
+/// Region identity for duplicate start detection (AV-06).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RegionSpec {
+    addr: usize,
+    rows: usize,
+    len: Option<usize>,
+}
+
+#[derive(Debug)]
+enum LifeSt {
+    Created,
+    Starting(RegionSpec),
+    Started(RegionSpec),
+    Closing,
+    Closed,
+}
+
+enum EnterStart {
+    Run,
+    AlreadySame,
+    Conflict,
+    Closed,
+}
+
+enum EnterClose {
+    Run,
+    Done,
+}
+
+/// Lifecycle state machine (AV-06): state transitions happen under a short
+/// mutex/Condvar never held across GIL release, runtime joins or callbacks.
+struct Lifecycle {
+    st: Mutex<LifeSt>,
+    cv: Condvar,
+}
+
+impl Lifecycle {
+    fn new() -> Self {
+        Self {
+            st: Mutex::new(LifeSt::Created),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn enter_start(&self, spec: &RegionSpec) -> EnterStart {
+        let mut st = self.st.lock().unwrap_or_else(|p| {
+            kvs3_sync::lock::note_poison();
+            p.into_inner()
+        });
+        loop {
+            match &*st {
+                LifeSt::Created => {
+                    *st = LifeSt::Starting(spec.clone());
+                    return EnterStart::Run;
+                }
+                LifeSt::Starting(_) | LifeSt::Closing => {
+                    st = self.cv.wait(st).unwrap_or_else(|p| {
+                        kvs3_sync::lock::note_poison();
+                        p.into_inner()
+                    });
+                }
+                LifeSt::Started(cur) => {
+                    return if cur == spec {
+                        EnterStart::AlreadySame
+                    } else {
+                        EnterStart::Conflict
+                    };
+                }
+                LifeSt::Closed => return EnterStart::Closed,
+            }
+        }
+    }
+
+    fn finish_start(&self, ok: bool) {
+        let mut st = self.st.lock().unwrap_or_else(|p| {
+            kvs3_sync::lock::note_poison();
+            p.into_inner()
+        });
+        if let LifeSt::Starting(spec) = std::mem::replace(&mut *st, LifeSt::Created) {
+            *st = if ok {
+                LifeSt::Started(spec)
+            } else {
+                LifeSt::Created
+            };
+        }
+        self.cv.notify_all();
+    }
+
+    fn enter_close(&self) -> EnterClose {
+        let mut st = self.st.lock().unwrap_or_else(|p| {
+            kvs3_sync::lock::note_poison();
+            p.into_inner()
+        });
+        loop {
+            match &*st {
+                LifeSt::Starting(_) | LifeSt::Closing => {
+                    st = self.cv.wait(st).unwrap_or_else(|p| {
+                        kvs3_sync::lock::note_poison();
+                        p.into_inner()
+                    });
+                }
+                LifeSt::Created | LifeSt::Started(_) => {
+                    *st = LifeSt::Closing;
+                    return EnterClose::Run;
+                }
+                LifeSt::Closed => return EnterClose::Done,
+            }
+        }
+    }
+
+    fn finish_close(&self) {
+        let mut st = self.st.lock().unwrap_or_else(|p| {
+            kvs3_sync::lock::note_poison();
+            p.into_inner()
+        });
+        *st = LifeSt::Closed;
+        self.cv.notify_all();
+    }
+
+    #[cfg(test)]
+    fn state_name(&self) -> &'static str {
+        let st = self.st.lock().unwrap();
+        match &*st {
+            LifeSt::Created => "created",
+            LifeSt::Starting(_) => "starting",
+            LifeSt::Started(_) => "started",
+            LifeSt::Closing => "closing",
+            LifeSt::Closed => "closed",
+        }
+    }
+}
+
+type FpRequestTuple = (Option<u32>, String, Option<(u64, u64)>);
+
+struct CloseFinish<'a> {
+    life: &'a Lifecycle,
+}
+impl Drop for CloseFinish<'_> {
+    fn drop(&mut self) {
+        self.life.finish_close();
+    }
+}
+
+struct StartFinish<'a> {
+    life: &'a Lifecycle,
+    ok: bool,
+}
+impl Drop for StartFinish<'_> {
+    fn drop(&mut self) {
+        self.life.finish_start(self.ok);
+    }
+}
+
 #[pyclass]
 pub struct Engine {
     inner: Arc<EngineInner>,
     runtime: Mutex<Option<tokio::runtime::Runtime>>,
-    /// Serialises start/close so concurrent callers cannot build two runtimes
-    /// or race shutdown (AV-06 lifecycle).
-    lifecycle: Mutex<()>,
+    /// AV-06 lifecycle state machine; never held across allow_threads/join.
+    lifecycle: Lifecycle,
 }
 
 impl Engine {
@@ -5442,6 +6149,29 @@ impl Engine {
         let mut debt =
             CompletionDebt::new(self.inner.clone(), job, n, JobKind::Load, Instant::now());
         let res = self.guard("ffi", Ok(()), || {
+            // AV-06 admission: closed/draining/FAILED engines still produce
+            // exactly one contract completion (reads all FAIL_LOCAL) without
+            // touching queues, budget or slots.
+            if self.inner.closed.load(Ordering::Relaxed)
+                || self.inner.draining.load(Ordering::Relaxed)
+                || self.inner.exec.bits.load(Ordering::Acquire) & read_exec::EXEC_FAILED != 0
+            {
+                let comp = complete(
+                    JobKind::Load,
+                    job,
+                    Instant::now(),
+                    None,
+                    vec![false; n],
+                    vec![FAIL_LOCAL; n],
+                    0,
+                    false,
+                    Some(Outcome::Error),
+                    0,
+                );
+                self.inner.push_completion(comp);
+                debt.pay();
+                return Ok(());
+            }
             let deadline_secs = if deadline_s.is_finite() && deadline_s > 0.0 {
                 deadline_s
             } else {
@@ -5534,6 +6264,27 @@ impl Engine {
         let mut debt =
             CompletionDebt::new(self.inner.clone(), job, n, JobKind::Store, Instant::now());
         let res = self.guard("ffi", Ok(()), || {
+            if self.inner.closed.load(Ordering::Relaxed)
+                || self.inner.draining.load(Ordering::Relaxed)
+                || self.inner.exec.bits.load(Ordering::Acquire) & read_exec::EXEC_FAILED != 0
+            {
+                let comp = complete(
+                    JobKind::Store,
+                    job,
+                    Instant::now(),
+                    None,
+                    vec![false; n],
+                    vec![FAIL_SKIPPED; n],
+                    0,
+                    false,
+                    Some(Outcome::Error),
+                    0,
+                );
+                self.inner.push_completion(comp);
+                self.inner.metrics.write_rows("skipped", n as u64);
+                debt.pay();
+                return Ok(());
+            }
             let job_bytes = (n as u64).saturating_mul(self.inner.row_bytes as u64);
             let max_pending = self.inner.cfg.write_policy.max_pending_bytes;
             {
@@ -5803,7 +6554,7 @@ impl Engine {
         Ok(Self {
             inner,
             runtime: Mutex::new(None),
-            lifecycle: Mutex::new(()),
+            lifecycle: Lifecycle::new(),
         })
     }
 
@@ -5816,9 +6567,6 @@ impl Engine {
         region_len: Option<usize>,
     ) -> PyResult<()> {
         let inner = self.inner.clone();
-        if inner.closed.load(Ordering::SeqCst) {
-            return Err(pyo3::exceptions::PyRuntimeError::new_err("engine closed"));
-        }
         if rows == 0 {
             return Err(pyo3::exceptions::PyValueError::new_err("rows must be > 0"));
         }
@@ -5830,133 +6578,191 @@ impl Engine {
                 )));
             }
         }
-        let lifecycle = self.lifecycle.lock().unwrap_or_else(|p| {
-            kvs3_sync::lock::note_poison();
-            p.into_inner()
-        });
-        let runtime_res: Result<(), String> = py.allow_threads(|| {
-            if inner.started.load(Ordering::SeqCst) {
-                return Ok(());
-            }
-            // SAFETY: region_addr/rows are validated by the caller and owned by
-            // vLLM for the engine lifetime.
-            let region =
-                Arc::new(unsafe { SlotRegion::new(region_addr as *mut u8, rows, inner.row_bytes) });
-            let mut rt_builder = tokio::runtime::Builder::new_multi_thread();
-            rt_builder
-                .worker_threads(inner.cfg.io.threads.max(1))
-                .enable_all()
-                .thread_name("kvs3-io");
-            let mut bound_cpus: Option<Vec<usize>> = None;
-            if let Some(spec) = &inner.cfg.io.cpu_list {
-                if let Ok(cpus) = numa::parse_cpu_list(spec) {
-                    bound_cpus = Some(cpus);
+        let spec = RegionSpec {
+            addr: region_addr,
+            rows,
+            len: region_len,
+        };
+        let runtime_res: Result<(), (bool, String)> = py.allow_threads(|| {
+            match self.lifecycle.enter_start(&spec) {
+                EnterStart::AlreadySame => return Ok(()),
+                EnterStart::Conflict => {
+                    return Err((
+                        true,
+                        "engine already started with another region".to_string(),
+                    ))
                 }
-            } else if inner.feat.cpu_auto_numa {
-                // DP-12: choose NIC node unless slot pages say otherwise.
-                if let Some(ep) = inner.cfg.endpoints.first() {
-                    let host = ep
-                        .trim_start_matches("http://")
-                        .trim_end_matches('/')
-                        .to_string();
-                    if let Ok(addrs) = std::net::ToSocketAddrs::to_socket_addrs(&host) {
-                        if let Some(sa) = addrs.into_iter().next() {
-                            if let Some(cpus) =
-                                numa::auto_cpus(sa, &region, inner.cfg.io.threads.max(1))
-                            {
-                                crate::logging::log_raw(format!(
-                                    "kvs3-engine: event=cpu_binding cpus={:?}",
-                                    cpus
-                                ));
-                                bound_cpus = Some(cpus);
+                EnterStart::Closed => return Err((false, "engine closed".to_string())),
+                EnterStart::Run => {}
+            }
+            // Drop guard: a panic inside startup must reset Starting to
+            // Created/notify waiters instead of wedging all later calls.
+            let mut start_guard = StartFinish {
+                life: &self.lifecycle,
+                ok: false,
+            };
+            let inner2 = inner.clone();
+            let res: Result<(), String> = (|| {
+                if inner2.closed.load(Ordering::SeqCst) {
+                    return Err("engine closed".to_string());
+                }
+                // SAFETY: region_addr/rows are validated by the caller and owned by
+                // vLLM for the engine lifetime.
+                let region = Arc::new(unsafe {
+                    SlotRegion::new(region_addr as *mut u8, rows, inner.row_bytes)
+                });
+                let mut rt_builder = tokio::runtime::Builder::new_multi_thread();
+                rt_builder
+                    .worker_threads(inner.cfg.io.threads.max(1))
+                    .enable_all()
+                    .thread_name("kvs3-io");
+                let mut bound_cpus: Option<Vec<usize>> = None;
+                if let Some(spec) = &inner.cfg.io.cpu_list {
+                    if let Ok(cpus) = numa::parse_cpu_list(spec) {
+                        bound_cpus = Some(cpus);
+                    }
+                } else if inner.feat.cpu_auto_numa {
+                    // DP-12: choose NIC node unless slot pages say otherwise.
+                    if let Some(ep) = inner.cfg.endpoints.first() {
+                        let host = ep
+                            .trim_start_matches("http://")
+                            .trim_end_matches('/')
+                            .to_string();
+                        if let Ok(addrs) = std::net::ToSocketAddrs::to_socket_addrs(&host) {
+                            if let Some(sa) = addrs.into_iter().next() {
+                                if let Some(cpus) =
+                                    numa::auto_cpus(sa, &region, inner.cfg.io.threads.max(1))
+                                {
+                                    crate::logging::log_raw(format!(
+                                        "kvs3-engine: event=cpu_binding cpus={:?}",
+                                        cpus
+                                    ));
+                                    bound_cpus = Some(cpus);
+                                }
                             }
                         }
                     }
                 }
-            }
-            if let Some(cpus) = bound_cpus {
-                let cpus = Arc::new(cpus);
-                rt_builder.on_thread_start(move || {
-                    // bind_current_thread logs and counts failures itself.
-                    let _ = numa::bind_current_thread(&cpus);
-                });
-            }
-            let rt = rt_builder.build().map_err(|e| e.to_string())?;
-            let handle = rt.handle().clone();
-            *inner.rt_handle.lock().unwrap_or_else(|e| {
-                kvs3_sync::lock::note_poison();
-                e.into_inner()
-            }) = Some(handle.clone());
-            let region_bytes = rows.saturating_mul(inner.row_bytes);
-            if inner.cfg.rdma.resolved_mode != crate::config::TransportMode::Http {
-                match rdma::create_transport(&inner.cfg, region_addr, region_bytes) {
-                    Some(t) => inner.set_rdma_transport(t),
-                    None => {
-                        if inner.cfg.rdma.require {
-                            *inner.rt_handle.lock().unwrap_or_else(|e| {
-                                kvs3_sync::lock::note_poison();
-                                e.into_inner()
-                            }) = None;
-                            rt.shutdown_background();
-                            return Err(
-                                "rdma.require=true but RDMA transport initialization failed"
-                                    .to_string(),
-                            );
+                if let Some(cpus) = bound_cpus {
+                    let cpus = Arc::new(cpus);
+                    rt_builder.on_thread_start(move || {
+                        // bind_current_thread logs and counts failures itself.
+                        let _ = numa::bind_current_thread(&cpus);
+                    });
+                }
+                let rt = rt_builder.build().map_err(|e| e.to_string())?;
+                let handle = rt.handle().clone();
+                *inner.rt_handle.lock().unwrap_or_else(|e| {
+                    kvs3_sync::lock::note_poison();
+                    e.into_inner()
+                }) = Some(handle.clone());
+                let region_bytes = rows.saturating_mul(inner.row_bytes);
+                if inner.cfg.rdma.resolved_mode != crate::config::TransportMode::Http {
+                    match rdma::create_transport(&inner.cfg, region_addr, region_bytes) {
+                        Some(t) => inner.set_rdma_transport(t),
+                        None => {
+                            if inner.cfg.rdma.require {
+                                *inner.rt_handle.lock().unwrap_or_else(|e| {
+                                    kvs3_sync::lock::note_poison();
+                                    e.into_inner()
+                                }) = None;
+                                rt.shutdown_background();
+                                return Err(
+                                    "rdma.require=true but RDMA transport initialization failed"
+                                        .to_string(),
+                                );
+                            }
                         }
                     }
                 }
-            }
-            inner.exec.slots.configure(rows);
-            *inner.slot_region.write().unwrap_or_else(|e| {
-                kvs3_sync::lock::note_poison();
-                e.into_inner()
-            }) = Some(region.clone());
-            if inner.feat.read_v2 {
-                read_exec::spawn_executor(&inner);
-            }
-            if inner.feat.prefault {
-                inner.prefault_stop.store(false, Ordering::SeqCst);
-                // Reset stats for this start.
-                let st = inner.prefault_stats.clone();
-                st.done.store(0, Ordering::Relaxed);
-                st.failed.store(0, Ordering::Relaxed);
-                st.forced.store(0, Ordering::Relaxed);
-                st.total.store(0, Ordering::Relaxed);
-                let h = slots::spawn_prefault(region.clone(), inner.prefault_stop.clone(), st);
-                *inner.prefault_handle.lock().unwrap_or_else(|e| {
+                inner.exec.slots.configure(rows);
+                *inner.slot_region.write().unwrap_or_else(|e| {
                     kvs3_sync::lock::note_poison();
                     e.into_inner()
-                }) = Some(h);
-            }
-            handle.spawn(dispatcher_loop(inner.clone()));
-            if inner.cfg.startup_probe == "fail" {
-                let res = handle.block_on(initial_init(&inner));
-                if let Err(e) = res {
-                    *inner.rt_handle.lock().unwrap_or_else(|e| {
-                        kvs3_sync::lock::note_poison();
-                        e.into_inner()
-                    }) = None;
-                    *inner.slot_region.write().unwrap_or_else(|e| {
-                        kvs3_sync::lock::note_poison();
-                        e.into_inner()
-                    }) = None;
-                    inner.clear_rdma_transport();
-                    rt.shutdown_background();
-                    return Err(e);
+                }) = Some(region.clone());
+                if inner.feat.read_v2 {
+                    read_exec::spawn_executor(&inner);
                 }
-                spawn_loops(&inner);
-            } else {
-                handle.spawn(background_init(inner.clone()));
+                if inner.feat.prefault {
+                    inner.prefault_stop.store(false, Ordering::SeqCst);
+                    // Reset stats for this start.
+                    let st = inner.prefault_stats.clone();
+                    st.done.store(0, Ordering::Relaxed);
+                    st.failed.store(0, Ordering::Relaxed);
+                    st.forced.store(0, Ordering::Relaxed);
+                    st.total.store(0, Ordering::Relaxed);
+                    let h = slots::spawn_prefault(region.clone(), inner.prefault_stop.clone(), st);
+                    *inner.prefault_handle.lock().unwrap_or_else(|e| {
+                        kvs3_sync::lock::note_poison();
+                        e.into_inner()
+                    }) = Some(h);
+                }
+                handle.spawn(dispatcher_loop(inner.clone()));
+                if inner.cfg.startup_probe == "fail" {
+                    let res = handle.block_on(initial_init(&inner));
+                    if let Err(e) = res {
+                        *inner.rt_handle.lock().unwrap_or_else(|e| {
+                            kvs3_sync::lock::note_poison();
+                            e.into_inner()
+                        }) = None;
+                        *inner.slot_region.write().unwrap_or_else(|e| {
+                            kvs3_sync::lock::note_poison();
+                            e.into_inner()
+                        }) = None;
+                        inner.clear_rdma_transport();
+                        rt.shutdown_background();
+                        return Err(e);
+                    }
+                    spawn_loops(&inner);
+                } else {
+                    handle.spawn(background_init(inner.clone()));
+                }
+                *self.runtime.lock().unwrap_or_else(|e| {
+                    kvs3_sync::lock::note_poison();
+                    e.into_inner()
+                }) = Some(rt);
+                inner.started.store(true, Ordering::SeqCst);
+                Ok(())
+            })();
+            if res.is_err() {
+                // Undo partial startup state so a later start can retry.
+                inner.prefault_stop.store(true, Ordering::SeqCst);
+                if let Some(h) = inner
+                    .prefault_handle
+                    .lock()
+                    .unwrap_or_else(|e| {
+                        kvs3_sync::lock::note_poison();
+                        e.into_inner()
+                    })
+                    .take()
+                {
+                    let _ = h.join();
+                }
+                *inner.rt_handle.lock().unwrap_or_else(|e| {
+                    kvs3_sync::lock::note_poison();
+                    e.into_inner()
+                }) = None;
+                *inner.slot_region.write().unwrap_or_else(|e| {
+                    kvs3_sync::lock::note_poison();
+                    e.into_inner()
+                }) = None;
+                inner.clear_rdma_transport();
+                inner.started.store(false, Ordering::SeqCst);
+                *self.runtime.lock().unwrap_or_else(|e| {
+                    kvs3_sync::lock::note_poison();
+                    e.into_inner()
+                }) = None;
             }
-            *self.runtime.lock().unwrap_or_else(|e| {
-                kvs3_sync::lock::note_poison();
-                e.into_inner()
-            }) = Some(rt);
-            inner.started.store(true, Ordering::SeqCst);
-            Ok(())
+            start_guard.ok = res.is_ok();
+            res.map_err(|e| (false, e))
         });
-        drop(lifecycle);
-        runtime_res.map_err(pyo3::exceptions::PyRuntimeError::new_err)
+        runtime_res.map_err(|(value_err, msg)| {
+            if value_err {
+                pyo3::exceptions::PyValueError::new_err(msg)
+            } else {
+                pyo3::exceptions::PyRuntimeError::new_err(msg)
+            }
+        })
     }
 
     fn read_ready(&self) -> bool {
@@ -6635,8 +7441,8 @@ impl Engine {
             inner.exec.set_bit(read_exec::EXEC_DRAIN);
             inner.clear_prefetch_cache();
             if cancel_queued {
-                fail_queued_reads(&inner, FAIL_CANCELLED);
-                fail_queued_puts(&inner, FAIL_CANCELLED);
+                fail_queued_reads(&inner, FAIL_LOCAL);
+                fail_queued_puts(&inner, FAIL_SKIPPED);
                 if inner.feat.read_v2 {
                     // DRAIN already prevents new rows; cancel_queued also marks
                     // in-flight jobs to stop issuing and finish what is sent.
@@ -6682,6 +7488,146 @@ impl Engine {
                 inner.await_rdma_releases();
             });
         });
+    }
+
+    /// CS-05 fenced drain entry: increments drain_no, clears verified and
+    /// epoch observation, fences and wakes the heartbeat loop. Returns the
+    /// new drain_no. Legacy engines without a version file emulate fence().
+    fn fence_drain(&self) -> u64 {
+        self.guard("ffi", 0, || {
+            let active = cs05_active(&self.inner);
+            let n = {
+                let mut c = self.inner.control.lock().unwrap_or_else(|p| {
+                    kvs3_sync::lock::note_poison();
+                    p.into_inner()
+                });
+                c.drain_counter = c.drain_counter.saturating_add(1);
+                if active {
+                    c.weights_verified = None;
+                    c.weights_epoch_obs = None;
+                    c.weights_state = 5;
+                    c.fenced = true;
+                    self.inner.set_block_bit(BLOCK_FENCED, true);
+                } else {
+                    c.fenced = true;
+                    c.drained_for = Some((c.observed_epoch, c.observed_generation.clone()));
+                }
+                c.drain_counter
+            };
+            self.inner.refresh_hot();
+            if active {
+                self.inner.notify_heartbeat.notify_one();
+            }
+            n
+        })
+    }
+
+    /// CS-05 verifier poll. Releases the GIL around version-file I/O, applies
+    /// the file state and runs one fence_tick. Returns
+    /// `(state, nonce, (drain_no, file_no) | None)`.
+    #[pyo3(signature = (sig = None))]
+    fn fp_request(
+        &self,
+        py: Python<'_>,
+        sig: Option<&Bound<'_, PyBytes>>,
+    ) -> PyResult<FpRequestTuple> {
+        let sig_bytes = sig.map(|b| b.as_bytes().to_vec());
+        self.guard("ffi", Ok((Some(0), String::new(), None)), || {
+            let inner = self.inner.clone();
+            py.allow_threads(move || -> PyResult<FpRequestTuple> {
+                if cs05_active(&inner) {
+                    let path = weights_version_path(&inner).unwrap_or_default();
+                    let parsed = fence::read_version_file(&path);
+                    let (state, pair) = cs05_apply_file(&inner, &parsed, sig_bytes.as_deref());
+                    let nonce = parsed.nonce.clone();
+                    if !nonce.is_empty() && matches!(state, 1 | 2 | 5 | 6) {
+                        write_weights_ack(&path, &inner.cfg.instance_id, &nonce, state);
+                    }
+                    Ok((Some(state), nonce, pair))
+                } else {
+                    let (state, pair) = {
+                        let mut ctrl = inner.control.lock().unwrap_or_else(|e| {
+                            kvs3_sync::lock::note_poison();
+                            e.into_inner()
+                        });
+                        legacy_weights_eval(&inner, &mut ctrl)
+                    };
+                    inner.refresh_hot();
+                    Ok((Some(state), String::new(), pair))
+                }
+            })
+        })
+    }
+
+    /// CS-05 verifier result submit: re-reads the version file outside the
+    /// GIL, discards stale (drain_no, file_no) pairs, otherwise stores the
+    /// verified fingerprint and runs fence_tick.
+    #[pyo3(signature = (drain_no, file_no, fp, sig = None))]
+    fn submit_weights_fp(
+        &self,
+        py: Python<'_>,
+        drain_no: u64,
+        file_no: u64,
+        fp: &str,
+        sig: Option<&Bound<'_, PyBytes>>,
+    ) -> PyResult<()> {
+        let sig_bytes = sig.map(|b| b.as_bytes().to_vec());
+        let fp_owned = fp.to_string();
+        self.guard("ffi", Ok(()), || {
+            let inner = self.inner.clone();
+            let fp = fp_owned;
+            py.allow_threads(move || -> PyResult<()> {
+                if cs05_active(&inner) {
+                    let path = weights_version_path(&inner).unwrap_or_default();
+                    let parsed = fence::read_version_file(&path);
+                    let (state, pair, switch) = {
+                        let mut ctrl = inner.control.lock().unwrap_or_else(|e| {
+                            kvs3_sync::lock::note_poison();
+                            e.into_inner()
+                        });
+                        update_weights_file_locked(&mut ctrl, &parsed, sig_bytes.as_deref());
+                        if file_no == ctrl.weights_file_no && drain_no == ctrl.drain_counter {
+                            ctrl.weights_verified = Some(fence::Verified {
+                                drain_no,
+                                file_no,
+                                fp: fp.clone(),
+                            });
+                        }
+                        fence_tick_locked(&inner, &mut ctrl, &parsed.state)
+                    };
+                    cs05_finish_tick(&inner, state, pair, switch);
+                    inner.notify_heartbeat.notify_one();
+                } else {
+                    let (state, pair) = {
+                        let mut ctrl = inner.control.lock().unwrap_or_else(|e| {
+                            kvs3_sync::lock::note_poison();
+                            e.into_inner()
+                        });
+                        if let Some(s) = sig_bytes.as_deref() {
+                            ctrl.weights_last_sig = Some(s.to_vec());
+                            if ctrl.weights_baseline_sig.is_none() {
+                                ctrl.weights_baseline_sig = Some(s.to_vec());
+                            }
+                        }
+                        if file_no == ctrl.weights_file_no && drain_no == ctrl.drain_counter {
+                            ctrl.weights_verified = Some(fence::Verified {
+                                drain_no,
+                                file_no,
+                                fp: fp.clone(),
+                            });
+                        }
+                        legacy_weights_eval(&inner, &mut ctrl)
+                    };
+                    inner.refresh_hot();
+                    if state == 0 {
+                        inner.notify_dispatcher.notify_one();
+                        inner.notify_publish.notify_one();
+                    }
+                    let _ = pair;
+                }
+                Ok(())
+            })
+        })
     }
 
     /// Called after drain when weights_epoch=fenced. Records the epoch/gen
@@ -6753,21 +7699,23 @@ impl Engine {
 
     fn close(&self, py: Python<'_>) {
         let inner = self.inner.clone();
-        let runtime = &self.runtime;
-        let lifecycle = self.lifecycle.lock().unwrap_or_else(|p| {
-            kvs3_sync::lock::note_poison();
-            p.into_inner()
-        });
         self.guard("ffi", (), || {
-            py.allow_threads(move || {
+            py.allow_threads(|| {
+                match self.lifecycle.enter_close() {
+                    EnterClose::Done => return,
+                    EnterClose::Run => {}
+                }
+                let _finish = CloseFinish {
+                    life: &self.lifecycle,
+                };
                 if inner.closed.swap(true, Ordering::SeqCst) {
                     return;
                 }
                 inner.draining.store(true, Ordering::SeqCst);
                 inner.exec.set_bit(read_exec::EXEC_CLOSED);
                 inner.clear_prefetch_cache();
-                fail_queued_reads(&inner, FAIL_CANCELLED);
-                fail_queued_puts(&inner, FAIL_CANCELLED);
+                fail_queued_reads(&inner, FAIL_LOCAL);
+                fail_queued_puts(&inner, FAIL_SKIPPED);
                 if inner.feat.read_v2 {
                     // Stop issuing new rows; let in-flight objects finish (AV-06).
                     inner.exec.end_all(&inner, read_exec::End::Closed, false);
@@ -6802,15 +7750,10 @@ impl Engine {
                             .await;
                         }
                     });
-                    // Best-effort bounded flush of pending publishes/releases;
-                    // anything not flushed stays in the bounded pending queues.
-                    let _ = handle.block_on(async {
-                        tokio::time::timeout(
-                            Duration::from_secs(1),
-                            flush_pending_publishes(&inner),
-                        )
-                        .await
-                    });
+                    // Loop flush until the queues are empty or 5 s elapse.
+                    // Never wrap an in-flight publish/release RPC in an outer
+                    // timeout: cancellation would drop the taken batch.
+                    handle.block_on(flush_pending_until_empty_or(&inner, Duration::from_secs(5)));
                     let pending = {
                         let c = inner.control.lock().unwrap_or_else(|e| {
                             kvs3_sync::lock::note_poison();
@@ -6851,7 +7794,7 @@ impl Engine {
                 {
                     let _ = h.join();
                 }
-                inner.exec.endpoints.shutdown();
+                inner.exec.endpoints().shutdown();
                 inner.clear_rdma_transport();
                 *inner.slot_region.write().unwrap_or_else(|e| {
                     kvs3_sync::lock::note_poison();
@@ -6862,7 +7805,8 @@ impl Engine {
                     e.into_inner()
                 }) = None;
                 inner.refresh_hot();
-                let rt = runtime
+                let rt = self
+                    .runtime
                     .lock()
                     .unwrap_or_else(|e| {
                         kvs3_sync::lock::note_poison();
@@ -6874,7 +7818,6 @@ impl Engine {
                 }
             })
         });
-        drop(lifecycle);
     }
 }
 

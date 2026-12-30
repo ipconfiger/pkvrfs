@@ -46,7 +46,7 @@ Environment:
   KVS3_IAM_OUT_DIR (rendered policy directory; default <creds dir>/iam)
   KVS3_IAM_DIR (policy template directory; default ../iam next to this script)
 Options:
-  --rotate         replace existing account keys (default: keep existing keys)
+  --rotate         replace existing account keys: validate new keys (200), write creds, then disable old users
   --migrate-epoch  temporarily allow kvcat GetObject on legacy _epoch.json
   --policy-dir DIR use policy templates from DIR (e.g. deploy/iam/archive)
   --creds-dir DIR  write creds.json and kvcat.env under DIR
@@ -275,12 +275,27 @@ INSTANCE_AK=""
 INSTANCE_SK=""
 KVCAT_AK=""
 KVCAT_SK=""
+OLD_INSTANCE_AK=""
+OLD_INSTANCE_SK=""
+OLD_KVCAT_AK=""
+OLD_KVCAT_SK=""
+
+# Always read the previous keys so --rotate can disable the old users after the
+# new credentials are proven valid.
+mapfile -t existing < <(read_creds_json "$INSTANCE_CREDS_FILE")
+if [ "${#existing[@]}" -ge 2 ]; then
+  OLD_INSTANCE_AK="${existing[0]}"
+  OLD_INSTANCE_SK="${existing[1]}"
+fi
+mapfile -t existing_env < <(read_creds_env "$KVCAT_ENV_FILE")
+if [ "${#existing_env[@]}" -ge 2 ]; then
+  OLD_KVCAT_AK="${existing_env[0]}"
+  OLD_KVCAT_SK="${existing_env[1]}"
+fi
 
 if [ "$ROTATE" = "0" ]; then
-  mapfile -t existing < <(read_creds_json "$INSTANCE_CREDS_FILE")
-  if [ "${#existing[@]}" -ge 2 ]; then INSTANCE_AK="${existing[0]}"; INSTANCE_SK="${existing[1]}"; fi
-  mapfile -t existing_env < <(read_creds_env "$KVCAT_ENV_FILE")
-  if [ "${#existing_env[@]}" -ge 2 ]; then KVCAT_AK="${existing_env[0]}"; KVCAT_SK="${existing_env[1]}"; fi
+  INSTANCE_AK="$OLD_INSTANCE_AK"; INSTANCE_SK="$OLD_INSTANCE_SK"
+  KVCAT_AK="$OLD_KVCAT_AK"; KVCAT_SK="$OLD_KVCAT_SK"
 fi
 
 if [ -z "$INSTANCE_AK" ] || [ -z "$INSTANCE_SK" ]; then
@@ -291,9 +306,12 @@ if [ -z "$KVCAT_AK" ] || [ -z "$KVCAT_SK" ]; then
   KVCAT_AK="kvs3kvcat$(gen_hex 4)"
   KVCAT_SK="$(gen_hex 32)"
 fi
-
-write_instance_creds "$INSTANCE_CREDS_FILE" "$INSTANCE_AK" "$INSTANCE_SK"
-write_kvcat_env "$KVCAT_ENV_FILE" "$KVCAT_AK" "$KVCAT_SK"
+if [ "$ROTATE" = "1" ]; then
+  while [ "$INSTANCE_AK" = "$OLD_INSTANCE_AK" ]; do INSTANCE_AK="kvs3inst$(gen_hex 4)"; done
+  while [ "$KVCAT_AK" = "$OLD_KVCAT_AK" ]; do KVCAT_AK="kvs3kvcat$(gen_hex 4)"; done
+fi
+# Credential files are written only after the new users are validated so a
+# failed rotation never replaces working keys with unusable ones.
 
 request_admin() {
   local method="$1" path="$2" body_file="${3:-}"
@@ -305,6 +323,14 @@ request_admin() {
 }
 
 print_manual_steps() {
+  local creds_note
+  if [ "$ROTATE" = "0" ]; then
+    write_instance_creds "$INSTANCE_CREDS_FILE" "$INSTANCE_AK" "$INSTANCE_SK"
+    write_kvcat_env "$KVCAT_ENV_FILE" "$KVCAT_AK" "$KVCAT_SK"
+    creds_note="凭据文件已按 0600 写入（$INSTANCE_CREDS_FILE, $KVCAT_ENV_FILE），脚本不会回显密钥内容。"
+  else
+    creds_note="--rotate 未写入新凭据文件：现有凭据文件保持不变（旧密钥仍有效）；请先手工创建新用户并验证后再更新文件并禁用旧用户。"
+  fi
   cat >&2 <<EOF
 iam-init: RustFS admin API 返回 404，无法自动创建策略/用户。等价的手工步骤：
   1. 用管理员 curl（-K - 从标准输入读 user，勿把密钥放命令行）分别提交策略：
@@ -319,7 +345,7 @@ iam-init: RustFS admin API 返回 404，无法自动创建策略/用户。等价
   4. 绑定策略：
      PUT $ENDPOINT/rustfs/admin/v3/set-user-or-group-policy?policyName=$INSTANCE_POLICY_NAME&userOrGroup=$INSTANCE_USER&isGroup=false
      PUT $ENDPOINT/rustfs/admin/v3/set-user-or-group-policy?policyName=$KVCAT_POLICY_NAME&userOrGroup=$KVCAT_USER&isGroup=false
-  凭据文件已按 0600 写入（$INSTANCE_CREDS_FILE, $KVCAT_ENV_FILE），脚本不会回显密钥内容。
+  $creds_note
 EOF
 }
 
@@ -361,6 +387,57 @@ set_user_policy() {
   admin_expect PUT "/rustfs/admin/v3/set-user-or-group-policy?policyName=$policy_name&userOrGroup=$user&isGroup=false" "" "set-user-or-group-policy($user)"
 }
 
+list_bucket_code() {
+  local ak="$1" sk="$2" bucket="$3" code
+  code="$(printf 'user = "%s:%s"\n' "$ak" "$sk" |
+          curl -sS -o "$TMP_OUT" -w '%{http_code}' -K - \
+            --aws-sigv4 "aws:amz:us-east-1:s3" \
+            "$ENDPOINT/$bucket?list-type=2&max-keys=0" 2>/dev/null)" || code=000
+  printf '%s' "$code"
+}
+
+validate_user_creds() {
+  local label="$1" ak="$2" sk="$3" bucket="$4" code
+  code="$(list_bucket_code "$ak" "$sk" "$bucket")" || code=000
+  if [ "$code" != "200" ]; then
+    echo "iam-init: 新凭据 $label 验证失败（HTTP $code），保留旧凭据文件与旧用户不变" >&2
+    return 1
+  fi
+}
+
+disable_old_key() {
+  local label="$1" old_user="$2" old_sk="$3" new_user="$4" bucket="$5" code
+  [ -n "$old_user" ] || return 0
+  [ "$old_user" != "$new_user" ] || return 0
+  code="$(request_admin GET "/rustfs/admin/v3/user-info?accessKey=$old_user")" || code=000
+  case "$code" in
+    200) ;;
+    404)
+      echo "iam-init: 旧 $label 用户 $old_user 已不存在，无需禁用" >&2
+      return 0
+      ;;
+    *)
+      echo "iam-init: 无法查询旧 $label 用户 $old_user: HTTP $code $(head -c 400 "$TMP_OUT" 2>/dev/null || true)" >&2
+      return 1
+      ;;
+  esac
+  code="$(request_admin PUT "/rustfs/admin/v3/set-user-status?accessKey=$old_user&status=disabled" "")" || code=000
+  case "$code" in
+    200|201|204) ;;
+    *)
+      echo "iam-init: 禁用旧 $label 用户 $old_user 失败: HTTP $code $(head -c 400 "$TMP_OUT" 2>/dev/null || true)" >&2
+      return 1
+      ;;
+  esac
+  if [ -n "$old_sk" ]; then
+    code="$(list_bucket_code "$old_user" "$old_sk" "$bucket")" || code=000
+    if [ "$code" = "200" ]; then
+      echo "iam-init: 旧 $label 凭据 $old_user 禁用后仍可访问（HTTP 200）" >&2
+      return 1
+    fi
+  fi
+}
+
 create_policy "$INSTANCE_POLICY_NAME" "$INSTANCE_POLICY_FILE"
 create_policy "$KVCAT_POLICY_NAME" "$KVCAT_POLICY_FILE"
 # RustFS keys users by their accessKey; the generated access keys are the
@@ -369,6 +446,22 @@ add_user "$INSTANCE_AK" "$INSTANCE_SK"
 add_user "$KVCAT_AK" "$KVCAT_SK"
 set_user_policy "$INSTANCE_AK" "$INSTANCE_POLICY_NAME"
 set_user_policy "$KVCAT_AK" "$KVCAT_POLICY_NAME"
+
+FIRST_DATA_BUCKET=""
+for b in $BUCKET_LIST; do FIRST_DATA_BUCKET="$b"; break; done
+# Validate both new keys with an authenticated 200 before disabling old keys.
+validate_user_creds instance "$INSTANCE_AK" "$INSTANCE_SK" "$FIRST_DATA_BUCKET"
+validate_user_creds kvcat "$KVCAT_AK" "$KVCAT_SK" "$META_BUCKET"
+
+write_instance_creds "$INSTANCE_CREDS_FILE" "$INSTANCE_AK" "$INSTANCE_SK"
+write_kvcat_env "$KVCAT_ENV_FILE" "$KVCAT_AK" "$KVCAT_SK"
+
+if [ "$ROTATE" = "1" ]; then
+  rotate_failed=0
+  disable_old_key instance "$OLD_INSTANCE_AK" "$OLD_INSTANCE_SK" "$INSTANCE_AK" "$FIRST_DATA_BUCKET" || rotate_failed=1
+  disable_old_key kvcat "$OLD_KVCAT_AK" "$OLD_KVCAT_SK" "$KVCAT_AK" "$META_BUCKET" || rotate_failed=1
+  [ "$rotate_failed" = "0" ] || { echo "iam-init: --rotate 未能禁用全部旧用户；新凭据已写入并可用" >&2; exit 1; }
+fi
 
 echo "iam initialized: policies=$INSTANCE_POLICY_NAME,$KVCAT_POLICY_NAME users=$INSTANCE_AK,$KVCAT_AK creds=$INSTANCE_CREDS_FILE,$KVCAT_ENV_FILE policy_out=$IAM_OUT_DIR"
 if [ "$MIGRATE_EPOCH" = "1" ]; then

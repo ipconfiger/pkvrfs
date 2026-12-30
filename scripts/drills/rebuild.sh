@@ -32,7 +32,11 @@ run_cmd() {
 }
 BUCKET="${KVS3_BUCKET:-kv-tier1}"
 command -v kvcat >/dev/null 2>&1 || [ "$DRY_RUN" = "1" ] || { echo "kvcat not found" >&2; exit 2; }
-run_cmd kvcat rebuild --bucket "$BUCKET"
+if [ "${KVS3_REBUILD_FORCE:-0}" = "1" ]; then
+  run_cmd kvcat rebuild --bucket "$BUCKET" --force --confirm-bucket "$BUCKET"
+else
+  run_cmd kvcat rebuild --bucket "$BUCKET"
+fi
 
 end="$(date +%s)"
 if [ "$DRY_RUN" = "1" ]; then

@@ -12,9 +12,7 @@ use serde_json::Value;
 pub const DEFAULT_TIMEOUT_MS: u64 = 5000;
 
 fn mono_ms() -> u64 {
-    use std::time::Instant;
-    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+    kvs3_common::clock::now_ms()
 }
 
 fn retryable_503_body(body: &[u8]) -> bool {
@@ -318,7 +316,8 @@ pub struct KvcatClient {
     max_tl: AtomicU64,
     last_ok_ms: AtomicU64,
     pub timeout_ms: u64,
-    token: Option<String>,
+    token: std::sync::RwLock<Option<String>>,
+    token_path: Option<String>,
     instance: std::sync::RwLock<String>,
     tls: Option<std::sync::Arc<tokio_rustls::TlsConnector>>,
 }
@@ -382,6 +381,16 @@ impl KvcatClient {
         timeout_ms: u64,
         ca_path: Option<&str>,
     ) -> Result<Self, String> {
+        Self::with_endpoints_tls_token_path(bases, token, timeout_ms, ca_path, None)
+    }
+
+    pub fn with_endpoints_tls_token_path(
+        bases: Vec<String>,
+        token: Option<String>,
+        timeout_ms: u64,
+        ca_path: Option<&str>,
+        token_path: Option<String>,
+    ) -> Result<Self, String> {
         let mut bases: Vec<String> = bases
             .into_iter()
             .map(|b| b.trim_end_matches('/').to_string())
@@ -403,10 +412,57 @@ impl KvcatClient {
             max_tl: AtomicU64::new(0),
             last_ok_ms: AtomicU64::new(mono_ms()),
             timeout_ms: timeout_ms.max(1),
-            token,
+            token: std::sync::RwLock::new(token),
+            token_path,
             instance: std::sync::RwLock::new(String::new()),
             tls,
         })
+    }
+
+    fn read_token_file(path: &str) -> Result<String, String> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let st = std::fs::metadata(path).map_err(|e| format!("catalog_token_file: {e}"))?;
+            if !st.is_file() {
+                return Err("catalog_token_file must be a regular file".into());
+            }
+            if st.permissions().mode() & 0o777 != 0o600 {
+                return Err("catalog_token_file permissions must be 0600".into());
+            }
+        }
+        let text = std::fs::read_to_string(path).map_err(|e| format!("catalog_token_file: {e}"))?;
+        let tok = text
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("")
+            .to_string();
+        if tok.is_empty() {
+            return Err("catalog_token_file is empty".into());
+        }
+        Ok(tok)
+    }
+
+    /// Reload and install the current token from the catalog token file.
+    /// Returns true when the effective token changed.
+    fn reload_token(&self) -> bool {
+        let Some(path) = self.token_path.as_deref() else {
+            return false;
+        };
+        let Ok(new_tok) = Self::read_token_file(path) else {
+            return false;
+        };
+        let mut guard = self.token.write().unwrap_or_else(|e| e.into_inner());
+        if guard.as_deref() == Some(new_tok.as_str()) {
+            return false;
+        }
+        *guard = Some(new_tok);
+        true
+    }
+
+    fn token_header_value(&self) -> Option<String> {
+        self.token.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     async fn tls_request(
@@ -595,6 +651,24 @@ impl KvcatClient {
             .await
     }
 
+    async fn request_one_auth_reload(
+        &self,
+        base: &str,
+        method: &str,
+        path: &str,
+        headers: &mut BTreeMap<String, String>,
+        body: Option<&[u8]>,
+    ) -> Result<(u16, Vec<u8>), String> {
+        let r = self.request_one(base, method, path, headers, body).await?;
+        if r.0 == 401 && self.reload_token() {
+            if let Some(tok) = self.token_header_value() {
+                headers.insert("authorization".into(), format!("Bearer {tok}"));
+            }
+            return self.request_one(base, method, path, headers, body).await;
+        }
+        Ok(r)
+    }
+
     async fn raw_bytes_timeout_extra(
         &self,
         method: &str,
@@ -604,7 +678,7 @@ impl KvcatClient {
         timeout_ms: u64,
     ) -> Result<(u16, Vec<u8>), String> {
         let mut headers: BTreeMap<String, String> = BTreeMap::new();
-        if let Some(tok) = &self.token {
+        if let Some(tok) = self.token_header_value() {
             headers.insert("authorization".into(), format!("Bearer {tok}"));
         }
         {
@@ -621,7 +695,8 @@ impl KvcatClient {
         }
         let total_ms = timeout_ms.max(1);
         if self.bases.len() == 1 {
-            let fut = self.request_one(&self.bases[0], method, path, &headers, body);
+            let fut =
+                self.request_one_auth_reload(&self.bases[0], method, path, &mut headers, body);
             let r = tokio::time::timeout(Duration::from_millis(total_ms), fut)
                 .await
                 .map_err(|_| "timeout".to_string())??;
@@ -646,7 +721,8 @@ impl KvcatClient {
             let attempt_timeout = remaining
                 .min(Duration::from_millis(300))
                 .max(Duration::from_millis(1));
-            let fut = self.request_one(&self.bases[idx], method, path, &headers, body);
+            let fut =
+                self.request_one_auth_reload(&self.bases[idx], method, path, &mut headers, body);
             let res = tokio::time::timeout(attempt_timeout, fut).await;
             attempts += 1;
             match res {
@@ -1011,13 +1087,48 @@ impl KvcatClient {
         req: &RegisterRequest,
     ) -> Result<(u16, RegisterResponse), String> {
         let body = serde_json::to_vec(req).map_err(|e| e.to_string())?;
-        self.request_json_bytes_timeout(
-            "POST",
-            &format!("/v1/ns/{ns}/register"),
-            Some(&body),
-            self.timeout_ms,
-        )
-        .await
+        let (status, bytes) = self
+            .raw_bytes_timeout(
+                "POST",
+                &format!("/v1/ns/{ns}/register"),
+                Some(&body),
+                self.timeout_ms,
+            )
+            .await?;
+        if status == 403 {
+            let err = serde_json::from_slice::<Value>(&bytes)
+                .ok()
+                .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string));
+            if let Some(code) = err {
+                return Err(format!("status 403 {code}"));
+            }
+        }
+        if status == 409 {
+            if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
+                if let Some(code) = v.get("error").and_then(|e| e.as_str()) {
+                    let resp = RegisterResponse {
+                        status: code.to_string(),
+                        fields: match code {
+                            "duplicate_instance" => vec!["instance".to_string()],
+                            "identity_mismatch" => vec!["identity".to_string()],
+                            _ => Vec::new(),
+                        },
+                        ..Default::default()
+                    };
+                    return Ok((status, resp));
+                }
+            }
+        }
+        match serde_json::from_slice::<RegisterResponse>(&bytes) {
+            Ok(parsed) => Ok((status, parsed)),
+            Err(e) => {
+                if !(200..300).contains(&status) {
+                    Err(format!("status {status} (non-JSON body: {e})"))
+                } else {
+                    Err(e.to_string())
+                }
+            }
+        }
     }
 
     pub async fn heartbeat_meta(

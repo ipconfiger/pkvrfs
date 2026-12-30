@@ -1,6 +1,7 @@
 """kvs3 probe live|ready|tier (EN-28).
 
-Return codes: 0 condition true, 10 confirmed false, anything else (2) unknown.
+Return codes: 0 condition true, 10 confirmed false, 3 unknown/undecidable.
+(C212 CLI contract: missing state is unknown=3, never 10.)
 """
 from __future__ import annotations
 
@@ -16,13 +17,25 @@ import urllib.request
 from typing import Any, Callable, Optional
 
 DEFAULT_STATE_DIR = "/run/kvs3-serve"
+UNKNOWN = 3
 DEFAULT_STARTUP_TIMEOUT_S = 1800.0
 DEFAULT_DEEP_TIMEOUT_S = 20.0
 DEFAULT_DEEP_DEAD_AFTER_S = 180.0
 PROBE_CACHE_S = 60.0
 
 
+def default_state_dir() -> str:
+    """Resolve state directory from EN-28 env (dynamic for CLI subprocesses)."""
+    explicit = os.environ.get("KVS3_SERVE_STATE_FILE")
+    if explicit:
+        return os.path.dirname(os.path.abspath(explicit))
+    return os.environ.get("KVS3_SERVE_STATE_DIR", DEFAULT_STATE_DIR)
+
+
 def state_path(state_dir: str) -> str:
+    explicit = os.environ.get("KVS3_SERVE_STATE_FILE")
+    if explicit and os.path.abspath(state_dir) == os.path.dirname(os.path.abspath(explicit)):
+        return explicit
     return os.path.join(state_dir, "state.json")
 
 
@@ -132,7 +145,7 @@ def _deep_probe(base: str, http_get: Callable[[str, float], tuple[int, str]],
     return "error"
 
 
-def probe_live(state_dir: str = DEFAULT_STATE_DIR, *,
+def probe_live(state_dir: Optional[str] = None, *,
                now_fn: Callable[[], float] = time.monotonic,
                http_get: Callable[[str, float], tuple[int, str]] = default_http_get,
                is_listening: Callable[[int], bool] = default_listening,
@@ -142,9 +155,11 @@ def probe_live(state_dir: str = DEFAULT_STATE_DIR, *,
                deep_dead_after_s: float = DEFAULT_DEEP_DEAD_AFTER_S,
                cache_s: float = PROBE_CACHE_S) -> int:
     try:
+        if state_dir is None:
+            state_dir = default_state_dir()
         state = read_state(state_dir)
         if state is None:
-            return 2
+            return UNKNOWN
         now = float(now_fn())
         pid = state.get("pid")
         if isinstance(pid, int) and pid > 0 and not pid_alive(pid):
@@ -162,7 +177,7 @@ def probe_live(state_dir: str = DEFAULT_STATE_DIR, *,
         except TimeoutError:
             status, _body = None, None
         except Exception:  # noqa: BLE001
-            return 2
+            return UNKNOWN
         if status is None:
             # Treat a hung /health like a deep timeout but keep 180 s grace.
             outcome = "timeout"
@@ -179,7 +194,7 @@ def probe_live(state_dir: str = DEFAULT_STATE_DIR, *,
             else:
                 outcome = _deep_probe(base, http_get, deep_timeout_s)
                 if outcome == "error":
-                    return 2
+                    return UNKNOWN
 
                 def upd(s: dict[str, Any]) -> None:
                     s["last_probe_at"] = now
@@ -212,17 +227,19 @@ def probe_live(state_dir: str = DEFAULT_STATE_DIR, *,
             return 10
         return 0
     except Exception:  # noqa: BLE001 - internal error never kills a healthy instance
-        return 2
+        return UNKNOWN
 
 
-def probe_ready(state_dir: str = DEFAULT_STATE_DIR, *,
+def probe_ready(state_dir: Optional[str] = None, *,
                 http_get: Callable[[str, float], tuple[int, str]] = default_http_get,
                 deep_timeout_s: float = DEFAULT_DEEP_TIMEOUT_S,
                 now_fn: Callable[[], float] = time.monotonic) -> int:
     try:
+        if state_dir is None:
+            state_dir = default_state_dir()
         state = read_state(state_dir)
         if state is None:
-            return 2
+            return UNKNOWN
         if bool(state.get("draining")):
             return 10
         port = int(state.get("port") or 0)
@@ -244,12 +261,12 @@ def probe_ready(state_dir: str = DEFAULT_STATE_DIR, *,
                 except Exception:  # noqa: BLE001
                     pass
             elif outcome == "error":
-                return 2
+                return UNKNOWN
             else:
                 return 10
         return 0
     except Exception:  # noqa: BLE001
-        return 2
+        return UNKNOWN
 
 
 _METRIC_LINE = re.compile(r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{[^}]*\})?\s+([0-9.eE+-]+)")
@@ -270,39 +287,63 @@ def parse_metrics(text: str) -> dict[str, float]:
     return out
 
 
-def probe_tier(state_dir: str = DEFAULT_STATE_DIR, *,
+def _tier_ready_from_state(state: Optional[dict[str, Any]]) -> Optional[int]:
+    if state is not None and isinstance(state.get("tier_ready"), bool):
+        return 0 if state["tier_ready"] else 10
+    return None
+
+
+def probe_tier(state_dir: Optional[str] = None, *,
                http_get: Callable[[str, float], tuple[int, str]] = default_http_get,
                port: Optional[int] = None) -> int:
     try:
+        if state_dir is None:
+            state_dir = default_state_dir()
         state = read_state(state_dir)
         if state is None and port is None:
-            return 2
+            return UNKNOWN
         if port is None:
             port = int((state or {}).get("port") or 0)
+        if not port:
+            fallback = _tier_ready_from_state(state)
+            return fallback if fallback is not None else UNKNOWN
         base = f"http://127.0.0.1:{port}"
-        status, body = http_get(base + "/metrics", 2.0)
+        try:
+            status, body = http_get(base + "/metrics", 2.0)
+        except Exception:  # noqa: BLE001
+            fallback = _tier_ready_from_state(state)
+            return fallback if fallback is not None else UNKNOWN
         if status != 200:
-            return 2
+            fallback = _tier_ready_from_state(state)
+            return fallback if fallback is not None else UNKNOWN
         vals = parse_metrics(body)
         ready = vals.get("vllm:kv_offload_rustfs_ready")
         miss = vals.get("vllm:kv_offload_rustfs_miss_only")
         if ready is None or miss is None:
-            return 2
-        return 0 if (ready == 1.0 and miss == 0.0) else 10
+            fallback = _tier_ready_from_state(state)
+            return fallback if fallback is not None else UNKNOWN
+        ok = ready == 1.0 and miss == 0.0
+        try:
+            update_state(state_dir, lambda s: s.update({"tier_ready": bool(ok)}))
+        except Exception:  # noqa: BLE001
+            pass
+        return 0 if ok else 10
     except Exception:  # noqa: BLE001
-        return 2
+        return UNKNOWN
 
 
 def main(argv: Optional[list[str]] = None, **kwargs: Any) -> int:
     parser = argparse.ArgumentParser(prog="kvs3 probe")
     parser.add_argument("kind", choices=("live", "ready", "tier"))
-    parser.add_argument("--state-dir", default=DEFAULT_STATE_DIR)
+    parser.add_argument("--state-dir", default=None)
+    parser.add_argument("--port", type=int, default=None)
     args = parser.parse_args(argv)
+    state_dir = args.state_dir or default_state_dir()
     if args.kind == "live":
-        return probe_live(args.state_dir, **kwargs)
+        return probe_live(state_dir, **kwargs)
     if args.kind == "ready":
-        return probe_ready(args.state_dir, **kwargs)
-    return probe_tier(args.state_dir, **kwargs)
+        return probe_ready(state_dir, **kwargs)
+    return probe_tier(state_dir, port=args.port, **kwargs)
 
 
 if __name__ == "__main__":

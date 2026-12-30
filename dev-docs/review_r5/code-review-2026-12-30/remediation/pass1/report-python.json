@@ -1,0 +1,120 @@
+{
+  "lane": "python",
+  "status": "completed",
+  "summary": "Implemented all 7 python-lane claims (C051,C147,C148,C150,C192,C198,C199) within scope with targeted regression tests. All focused unit/contract tests pass; real vLLM contract scan suite was attempted but cannot run in this environment (vllm module absent).",
+  "claims": [
+    {
+      "id": "C051",
+      "status": "fixed",
+      "summary": "Added Python-only cumulative engine stat differencing keyed per engine object with negative-delta clamp and explicit cumulative allowlist (including get_retries_total:*); deduped register_rejected alias; left gauge semantics (and would_eject gauge) intact; reset baseline on engine object replacement.",
+      "behavior_changes": "Engine stats_map cumulative counters now emit only per-scrape deltas; duplicate register_rejected aliases no longer double count; gauges still pass through unchanged.",
+      "tests_added": "test_c051_cumulative_delta_allowlist_and_alias_dedupe (tests/unit/test_metrics_defs.py); test_c051_get_stats_cumulative_two_scrape_deltas (tests/unit/test_vllm_tier.py)"
+    },
+    {
+      "id": "C147",
+      "status": "fixed",
+      "summary": "Hardened hint validation against non-ASCII/lone-surrogate sig, tenant, class, nonce, digest; sig must be 64 ASCII hex chars; verify_hint compares ASCII/bytes in guarded try/except returning bad_fields; ReqState unsigned path also rejects unencodable tenant.",
+      "behavior_changes": "Malformed Unicode/surrogate client hints are rejected cleanly with bad_fields instead of raising TypeError/UnicodeEncodeError.",
+      "tests_added": "test_hints_reject_unicode_and_surrogates_without_raising (tests/unit/test_packed_hints_security.py)"
+    },
+    {
+      "id": "C148",
+      "status": "fixed",
+      "summary": "Separated v1 retry state from HIT; first tentative key now evaluates _try_wait even after earlier HITs; after RETRY remaining same-step v1 lookups return MISS without caching or FFI probes; resets per step and drain.",
+      "behavior_changes": "Default v1 path now returns HIT then RETRY for present+tentative prefix, and MISS for later keys in a RETRY step; HIT no longer suppresses tentative waiting.",
+      "tests_added": "test_v1_tentative_waits_after_hit_and_misses_after_retry (tests/unit/test_vllm_tier.py)"
+    },
+    {
+      "id": "C150",
+      "status": "fixed",
+      "summary": "Removed chain_synced/length early return so sync_chain always runs cheap PrefixChain.sync (now detects same-length head/tail and small full rewrites); prefix_info cache invalidates on content/chain revision and no longer uses id(ctx), using req_id/chain state for main-shaped per-call contexts.",
+      "behavior_changes": "Same-length position rewrites update chain, prefix_info ordered/parents/index and index_of; main per-call contexts reuse prefix cache by req_id state.",
+      "tests_added": "test_sync_chain_and_prefix_info_same_length_rewrite; test_prefix_info_cache_invalidates_rewrite_and_main_no_id_ctx (tests/unit/test_request_state.py)"
+    },
+    {
+      "id": "C192",
+      "status": "fixed",
+      "summary": "RealContext now derives cpu_bytes_to_use/cpu_list/rdma from config, local/remote build ids from native/kvcat metrics, NUMA from NIC/cpu sysfs, RDMA timeout inputs from config/env/override, shm from statvfs, and read_latency/read_throughput from S3 LIST/GET probes within budget deadlines; check_shm/missing inputs are explicit SKIPs not false OK; main passes remaining budget to run.",
+      "behavior_changes": "Real doctor populates all previously permanent-None probe inputs, enforces per-call/overall timeouts, reports shm FAIL when config bytes exceed /dev/shm, and SKIPs missing inputs instead of OK.",
+      "tests_added": "test_missing_inputs_are_explicit_skips_not_false_ok; test_real_context_populates_probes_from_config_http_s3 (tests/contract/test_doctor.py)"
+    },
+    {
+      "id": "C198",
+      "status": "fixed",
+      "summary": "Package serve.py now parses/lints full vLLM configs, injects engine_id and secondary_tiers instance_id, emits --kv-transfer-config JSON plus prefix-caching flags without duplication, honors KVS3_VLLM_CONFIG/KVS3_VLLM_BIN, writes tier_ready state, and cleans locks on config error; rootfs kvs3-serve and kvs3 CLI delegate to package serve/probe/drain semantics; rootfs kvs3-serve keeps sweep/parse helpers.",
+      "behavior_changes": "Valid generated vLLM configs launch with proper identity injection and prefix flags; invalid config returns 78 without leaking lock; rootfs wrappers match package behavior.",
+      "tests_added": "test_en28_prepare_serve_full_vllm_config_injects_identity; test_en28_rootfs_serve_wrapper_matches_package (tests/unit/test_r53_tools.py)"
+    },
+    {
+      "id": "C199",
+      "status": "fixed",
+      "summary": "Rootfs kvs3 probe live/ready now delegates to package full truth table (deep /health_generate, 180s persistent timeout, draining/deep_ok); tier probe queries metrics, updates/falls back on state tier_ready; drain waits for running+waiting metrics to zero and supports --port/--timeout and no --port resolution via state/VLLM_PORT/8000; unknown/no state returns 3; serve state writes tier_ready.",
+      "behavior_changes": "Probe exit codes are 0/10/3 per C212 contract; rootfs and package probe/drain semantics match; drain no longer just flips a flag.",
+      "tests_added": "test_probe_tier_updates_state_and_fallback; test_drain_optional_port_and_state_update (tests/unit/test_r53_tools.py); updated rootfs drain/probe assertions in tests/contract/test_en28_supervision.py"
+    }
+  ],
+  "changed_files": [
+    "python/kvs3/hints.py",
+    "python/kvs3/metrics.py",
+    "python/kvs3/request_state.py",
+    "python/kvs3/vllm_tier.py",
+    "python/kvs3/tools/probe.py",
+    "python/kvs3/tools/serve.py",
+    "scripts/kvs3_doctor.py",
+    "deploy/docker/rootfs/opt/kvs3/bin/kvs3-serve",
+    "deploy/docker/rootfs/usr/local/bin/kvs3",
+    "tests/unit/test_metrics_defs.py",
+    "tests/unit/test_packed_hints_security.py",
+    "tests/unit/test_request_state.py",
+    "tests/unit/test_vllm_tier.py",
+    "tests/unit/test_r53_tools.py",
+    "tests/contract/test_doctor.py",
+    "tests/contract/test_en28_supervision.py"
+  ],
+  "commands": [
+    {
+      "command": "/tmp/opencode/kvs3-venv/bin/python -m pytest -q tests/unit tests/contract/test_doctor.py tests/contract/test_en28_supervision.py",
+      "exit_code": 0,
+      "summary": "209 passed, 7 pre-existing runtime warnings"
+    },
+    {
+      "command": "/tmp/opencode/venv/bin/ruff check --output-format concise python/kvs3/hints.py python/kvs3/request_state.py python/kvs3/vllm_tier.py python/kvs3/metrics.py python/kvs3/tools/serve.py python/kvs3/tools/probe.py scripts/kvs3_doctor.py deploy/docker/rootfs/usr/local/bin/kvs3 deploy/docker/rootfs/opt/kvs3/bin/kvs3-serve",
+      "exit_code": 0,
+      "summary": "All checks passed"
+    },
+    {
+      "command": "/tmp/opencode/venv/bin/mypy --config-file pyproject.toml python/kvs3",
+      "exit_code": 0,
+      "summary": "Success: no issues found in 36 source files"
+    },
+    {
+      "command": "/tmp/opencode/kvs3-venv/bin/python -m pytest -q tests/vllm_contract/test_scan.py",
+      "exit_code": 4,
+      "summary": "Skipped/unrun: conftest import failed because real vllm package is not installed in this environment (ModuleNotFoundError: vllm)"
+    }
+  ],
+  "new_tests": [
+    "tests/unit/test_metrics_defs.py::test_c051_cumulative_delta_allowlist_and_alias_dedupe",
+    "tests/unit/test_vllm_tier.py::test_c051_get_stats_cumulative_two_scrape_deltas",
+    "tests/unit/test_packed_hints_security.py::test_hints_reject_unicode_and_surrogates_without_raising",
+    "tests/unit/test_vllm_tier.py::test_v1_tentative_waits_after_hit_and_misses_after_retry",
+    "tests/unit/test_request_state.py::test_sync_chain_and_prefix_info_same_length_rewrite",
+    "tests/unit/test_request_state.py::test_prefix_info_cache_invalidates_rewrite_and_main_no_id_ctx",
+    "tests/contract/test_doctor.py::test_missing_inputs_are_explicit_skips_not_false_ok",
+    "tests/contract/test_doctor.py::test_real_context_populates_probes_from_config_http_s3",
+    "tests/unit/test_r53_tools.py::test_en28_prepare_serve_full_vllm_config_injects_identity",
+    "tests/unit/test_r53_tools.py::test_en28_rootfs_serve_wrapper_matches_package",
+    "tests/unit/test_r53_tools.py::test_probe_tier_updates_state_and_fallback",
+    "tests/unit/test_r53_tools.py::test_drain_optional_port_and_state_update"
+  ],
+  "cross_lane_needs": [
+    "C212 deploy-ci: rootfs/package CLI contract is now implemented: kvs3 probe live|ready|tier, drain --port <p> --timeout 60 and no --port resolving state/VLLM_PORT/8000, exit codes 0 ok / 3 unknown-or-no-state / 10 not-ready, state.json keys port,pid,draining,tier_ready; serve.py writes initial tier_ready=false and probe tier updates it. deploy/vllm host scripts must continue invoking these inside the container via docker exec (as current working tree deploy/vllm/kvs3-vllm-live@.service and vllm-stop.sh already do); we did not edit deploy/vllm.",
+    "Orchestrator: tests/vllm_contract/test_scan.py could not be executed because real vllm 0.35.0 is unavailable in this environment; existing test_scan_a_retry_defers_after_hit now matches the fixed RETRY-after-HIT behavior and no rewrite of test_scan.py was necessary.",
+    "Cargo.lock was not touched by this lane (it shows modified from other lanes)."
+  ],
+  "remaining": [
+    "Real vLLM contract suite (tests/vllm_contract/test_scan.py etc.) still needs to be run in an environment with vllm 0.35.0; skipping here due missing vllm module.",
+    "tests/vllm_contract/test_scan.py was left unchanged because existing scan_a already asserts RESTRY-after-HIT; no test update was required."
+  ],
+  "notes": "For C051 the cumulative allowlist is exposed via metrics.delta_engine_stats/is_cumulative_engine_stat and includes the required keys plus get_retries_total:* per the claim reproduction. would_eject MetricDef was aligned to gauge per contract wording. For C192, read probes honor args.budget_s and per-probe deadlines; read throughput phase durations are module constants (tests monkeypatch them). No workspace-wide formatting was run; only per-file edits and focused checks."
+}

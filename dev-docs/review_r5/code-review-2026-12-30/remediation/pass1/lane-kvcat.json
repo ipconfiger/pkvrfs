@@ -1,0 +1,527 @@
+[
+  {
+    "title": "GC data deletes bypass delete_checked quarantine/audit",
+    "severity": "critical",
+    "category": "security/data-integrity",
+    "area": "kvcat/gc",
+    "claim": "gc_tick issues data-bucket DELETEs through delete_on directly (gc.rs:958), bypassing delete_checked's delete_mode=audit guard and deletes_allowed takeover quarantine (deleter.rs:65-86); other callers use delete_checked. ALSO: The main GC tombstone purge batch calls delete_on directly instead of delete_checked, so deletes_allowed() 20 s takeover quarantine and delete_mode=audit are bypassed for data-bucket deletions. ALSO: Main GC purge calls deleter::delete_on directly instead of delete_checked, bypassing delete_mode=audit and deletes_allowed takeover-quarantine guards.",
+    "evidence": "gc.rs:958 delete_on; deleter.rs:65-85 audit/deletes_allowed only in delete_checked; reconcile.rs:259,410 and snapshot.rs:466 use delete_checked. | gc.rs:953-963 uses delete_on; deleter.rs:73-85 guards only in delete_checked; gc.rs:360 is only delete_checked call. | crates/kvs3-kvcat/src/gc.rs:952-959; crates/kvs3-kvcat/src/deleter.rs:65-85 is only guard site; delete_mode unused elsewhere in non-test kvcat code.",
+    "source_findings": [
+      "R08-F1",
+      "R11-F2",
+      "R20-F3"
+    ],
+    "source_claim_ids": [
+      "B3a-C01",
+      "B3b-C21",
+      "B5c-C03"
+    ],
+    "merge_reason": "Same GC purge calls delete_on directly, bypassing delete_checked audit/quarantine guards.",
+    "impact": "During 20s post-takeover quarantine GC deletes due tombstones; in audit mode GC physically deletes data objects while other paths suppress deletes, inconsistent with design. | During post-takeover quarantine GC can delete objects re-published by the new primary; audit mode still physically deletes. | Audit mode still deletes physical objects; during 20s AV-04 quarantine bulk deletes can remove objects re-published by the other writer (RC-72/RC-75 data-loss class).",
+    "recommended_fix": "Route GC deletes through delete_checked/CP-12 delete_round enforcing deletes_allowed and audit policy across all callers. | Route all GC data-bucket deletes through delete_checked or explicit quarantine/audit guard and add a single guarded entry point. | Route all GC purges through delete_checked or enforce guards inside delete_on; add tests asserting zero S3 deletes in audit/quarantine.",
+    "verification": "MemoryStore test: seed due tombstone, start_takeover_quarantine(now), run gc_tick, assert no delete_objects; repeat for delete_mode=audit. | GC due purges during quarantine or audit mode must issue zero delete_objects calls. | Run gc_tick in audit mode and with quarantine_until_ms future; assert delete_objects not called; grep direct delete_on callers.",
+    "id": "C081",
+    "verdict": {
+      "claim_id": "C081",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "gc_tick's tombstone purge calls deleter::delete_on directly (gc.rs:958) with no lock or policy check; the delete_mode=audit and deletes_allowed() quarantine guards exist only in delete_checked (deleter.rs:73-80). gc.rs's only delete_checked call is ns-reclaim meta deletion (360). No gc_tick-level audit/quarantine check or test exists.",
+      "corrected_claim": "GC data-bucket purges bypass audit mode and the 20 s takeover quarantine; design delete_round requires deletes_allowed() plus delete_checked.",
+      "evidence": "crates/kvs3-kvcat/src/gc.rs:958 (delete_on), 360 (delete_checked); crates/kvs3-kvcat/src/deleter.rs:47-62,65-86; state.rs:1811-1825",
+      "notes": "Static inspection; grep delete_mode/deletes_allowed/in_takeover_quarantine shows no use in gc.rs. Design catalog.md:1393 delete_round checks deletes_allowed() and uses delete_checked. Only audit test is tests/deleter.rs:56 for delete_checked, none for gc_tick."
+    }
+  },
+  {
+    "title": "GC delete planning state/gen-blind; republish during DELETE loses object",
+    "severity": "critical",
+    "category": "concurrency/data-integrity",
+    "area": "kvcat/gc",
+    "claim": "gc_tick removes due tombstones and plans deletes, releases lock for async DELETE, and rechecks only ObjState::Tomb afterwards; publish_with_seq accepts a Tomb key and marks Present without claim, so republish can interleave.",
+    "evidence": "gc.rs:677-795,810-875,958,1030-1045; state.rs:2868-2874,930-951; no DEL_INTENT/gen fields state.rs:86-91.",
+    "source_findings": [
+      "R08-F2"
+    ],
+    "source_claim_ids": [
+      "B3a-C02"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Republish during in-flight DELETE leaves directory Present with object removed; post-delete check skips purge, permanently pointing at missing object (CP-12-T1/RC-72).",
+    "recommended_fix": "Implement CP-12 take_due/still_deleting/settle with Deleting state, durable intent, generation recheck, and explicit publish/delete conflict handling.",
+    "verification": "Delay delete_objects; publish same key while tombstone delete in flight; assert object survives and directory never Present after deletion.",
+    "id": "C082",
+    "verdict": {
+      "claim_id": "C082",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "Due tombstones are removed from the due index under a write lock (gc.rs:677-795), targets resolved under a read lock (806-861), DELETE issued with no lock (958), then only `matches!(obj.state, Tomb{..})` is rechecked before purge (1010-1045). insert_present_impl's Tomb branch (state.rs:923-951) flips any Tomb to Present with no claim or in-flight-delete check. ObjState has only Present/Tomb.",
+      "corrected_claim": "GC delete planning is state/gen-blind: a publish landing while a tombstone DELETE is in flight leaves a Present directory entry whose object was just deleted.",
+      "evidence": "crates/kvs3-kvcat/src/gc.rs:677-795,806-861,958,1010-1045; crates/kvs3-kvcat/src/state.rs:87-91,682-687,836-951",
+      "notes": "Static trace of gc_tick and insert_present_impl; grep for DEL_INTENT/Deleting/gen fields in state.rs ObjState: none. No test interleaving publish with delayed delete found."
+    }
+  },
+  {
+    "title": "Reconcile blind-deletes HEAD-404 and invalid-metadata objects",
+    "severity": "critical",
+    "category": "data-integrity/reconcile",
+    "area": "kvcat/reconcile",
+    "claim": "reconcile_ns adds HEAD-404 Missing and invalid-metadata keys to invalid_keys and after the listing loop physically deletes them via delete_checked/purge with no generation/claim recheck; HEAD 404 is not ignored as CP-13 requires.",
+    "evidence": "reconcile.rs:193-214,235-237,248-275.",
+    "source_findings": [
+      "R08-F4"
+    ],
+    "source_claim_ids": [
+      "B3a-C04"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Object rewritten between HEAD and batch DELETE is deleted (RC-75); invalid metadata should enter CP-12 Tomb(Orphan), not immediate blind deletion.",
+    "recommended_fix": "Ignore HeadOutcome::Missing; convert invalid metadata to Tomb(Orphan) handled by CP-12; never batch physical deletes from earlier HEAD/list observations.",
+    "verification": "Failpoint HEAD test: overwrite object after HEAD 404/Invalid before delete batch; assert new object survives and no DELETE issued.",
+    "id": "C084",
+    "verdict": {
+      "claim_id": "C084",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "reconcile_ns pushes HEAD-404 keys (non-temp, non-truncated) into invalid_keys (reconcile.rs:193-199) and invalid-metadata keys into both orphan_keys and invalid_keys (205-212); after the listing loop it physically deletes them via delete_checked with no re-HEAD/generation/claim recheck (250-275). Design CP-13 says 404 must be ignored and invalid metadata becomes Tomb(Orphan).",
+      "corrected_claim": "Reconcile blind-deletes objects observed as HEAD-404 or invalid-metadata earlier in the round; the window spans the rest of the round.",
+      "evidence": "crates/kvs3-kvcat/src/reconcile.rs:193-212,235-249,250-275; design dev-docs/review_r5/design/catalog.md:1515-1518 (CP-13 table), CP-13-T1",
+      "notes": "Static inspection; delete_checked only adds audit/quarantine guards, not a freshness recheck. Design doc explicitly labels current behavior as baseline mis-deletion (CP-13-T1)."
+    }
+  },
+  {
+    "title": "persist_v2_ns skips empty shards, resurrecting purged objects",
+    "severity": "high",
+    "category": "v2-persistence/replay",
+    "area": "kvcat/persist2",
+    "claim": "persist_v2_ns skips empty shards without clearing/rewriting their ShardRec; recover_v2 loads whatever old checkpoint MANIFEST still references, restoring purged objects.",
+    "evidence": "snapshot.rs:692-705; state.rs:739-769; persist2/runtime.rs:563-575,282-287.",
+    "source_findings": [
+      "R08-F16",
+      "R09-F2"
+    ],
+    "source_claim_ids": [
+      "B3a-C16"
+    ],
+    "merge_reason": "singleton",
+    "impact": "After GC purges last key in a shard/namespace, restart resurrects deleted keys from stale checkpoint; no v2 WAL PURGE exists to undo it.",
+    "recommended_fix": "Write empty checkpoints for all 256 shards (n=0, base_seq=current) or encode purges in WAL; add delete-persist-recover test.",
+    "verification": "Publish key in shard, persist, purge, persist, recover_v2; assert key absent and manifest shard entry updated.",
+    "id": "C096",
+    "verdict": {
+      "claim_id": "C096",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "persist_v2_ns skips shards with no records (continue) so their ShardRec in MANIFEST keeps referencing the old checkpoint; recover_v2 loads every shard with n>0 from MANIFEST. purge() removes objects from st.objs, and no production v2 WAL PURGE exists, so a restart after purge resurrects the deleted keys.",
+      "corrected_claim": "In state_format=v2/shadow, once a shard becomes empty its stale checkpoint remains referenced; v2 boot restores purged objects for that shard.",
+      "evidence": "snapshot.rs:658-706 (empty-shard skip 692-705); state.rs:739-769 purge; persist2/runtime.rs:563-575 recover loop",
+      "notes": "Code read; confirmed purge removes from objs and recover_v2 trusts manifest.shards entries."
+    }
+  },
+  {
+    "title": "recover_v2 ignores missing shards; manifest.prev fallback never populated",
+    "severity": "high",
+    "category": "recovery/data-integrity",
+    "area": "kvcat/persist2",
+    "claim": "For ShardRec n>0 with checkpoint 404, recover_v2 loops over manifest.prev (never populated) and ignores recovered=false, continuing as if shard empty without error or truncated/fork_seq; corrupt checkpoints fail whole namespace. ALSO: On missing shard (404) recover_v2 tries manifest.prev copies, but manifest.prev is never populated anywhere; the recovered result is ignored (`let _ = recovered;`), so boot succeeds with a partial namespace.",
+    "evidence": "runtime.rs:576-599; format.rs:173,199 prev never written; runtime.rs:568-572. | crates/kvs3-kvcat/src/persist2/runtime.rs:567-599 (fallback 576-598); manifest.prev only read at runtime.rs:579, never assigned.",
+    "source_findings": [
+      "R09-F5",
+      "R20-F6"
+    ],
+    "source_claim_ids": [
+      "B3a-C25",
+      "B5c-C06"
+    ],
+    "merge_reason": "Same recover_v2 ignores missing shards and dead manifest.prev fallback.",
+    "impact": "Missing shard silently drops all its objects with boot Ready partial data; corrupt shard fails entire ns instead of trying prior generations. | A lost/truncated shard (1/256 of keys) is silently omitted and reported absent; boot cannot detect missing shards, violating self-loadable state; documented previous-generation fallback never runs.",
+    "recommended_fix": "Maintain manifest.prev (last 4 generations); search retained generations on 404/decode error; if none valid mark shard empty with truncated/fork_seq=0 and trigger rewrite. | Fail closed or restore from recorded previous generation; populate/rotate manifest.prev on manifest commits; add test deleting/corrupting one shard.",
+    "verification": "Delete ckpt for n>0 shard: current recover_v2 Ok missing records and prev empty; seeded previous generation never read. | Create v2 state, delete one ckpt object, run recover_v2 and assert error or complete recovery, not partial BTreeMap.",
+    "id": "C102",
+    "verdict": {
+      "claim_id": "C102",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "recover_v2: for shards with n>0 and GET 404 it loops manifest.prev (never populated anywhere) and ignores the recovered flag (let _ = recovered), continuing with an empty shard and Ok. A shard that decodes with error fails the whole namespace via ?. No truncated/fork_seq signal is produced.",
+      "corrected_claim": "Missing shard checkpoints are silently treated as empty on v2 boot (partial namespace, Ready); prev-generation fallback is dead code.",
+      "evidence": "persist2/runtime.rs:563-599 (prev loop 579, let _ = recovered 598, decode ? 569); format.rs:173,199 prev only initialized; grep .prev -> only runtime.rs:579",
+      "notes": "grep -rn '\\.prev\\b' crates/kvs3-kvcat/src -> only read site. Production v2 boot path (snapshot.rs:1869)."
+    }
+  },
+  {
+    "title": "export-v1 CLI lacks lease/confirm/target/readback safety and shadow demotion",
+    "severity": "high",
+    "category": "cli/rollback",
+    "area": "kvcat/cli",
+    "claim": "export-v1 does not verify LEASE release; --force skips bucket confirmation instead of requiring matching --confirm-bucket; --target is unparsed; no 64MiB head limit, readback verification, MANIFEST demotion to shadow, or dry-run; writes v1 state unconditionally.",
+    "evidence": "main.rs:44-92,910-999 (911,971-979); runtime.rs:841-896.",
+    "source_findings": [
+      "R09-F11"
+    ],
+    "source_claim_ids": [
+      "B3a-C29"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Can corrupt online namespace while writer holds lease or with mismatched bucket; after export MANIFEST stays primary so v2 boot ignores exported v1; >64MiB head state; stale v1 WAL.",
+    "recommended_fix": "Implement CP-11 §10: enforce LEASE/confirm-bucket, parse --target, size/readback checks, set MANIFEST role=shadow, honor --dry-run, clean v1 WAL.",
+    "verification": "CLI tests: --target exit 2 currently; --force wrong confirm must refuse; active lease must refuse; MANIFEST role changes on success.",
+    "id": "C106",
+    "verdict": {
+      "claim_id": "C106",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "export-v1 branch (main.rs:910-999) has no LEASE check, no HEAD/size cap (put max_body 1<<30 at :967), no readback, no MANIFEST role=shadow write, ignores dry_run, and PUTs state-latest unconditionally. Bucket confirmation is skipped when --force is set (and also when no --bucket/--confirm-bucket is given at all). --target has no parse arm -> 'unknown argument' exit 2.",
+      "corrected_claim": "As stated; additionally confirmation is optional even without --force when no bucket arg is supplied.",
+      "evidence": "crates/kvs3-kvcat/src/main.rs:44-92 (arg parser, no --target), :910-916 (force/bucket check), :967 (1<<30), :972-999 (unconditional put); persist2/runtime.rs:841-895 export_v1_json (no size check).",
+      "notes": "Ran target/debug/kvcat --target x -> 'unknown argument: --target' exit 2. Spec catalog.md:1314 requires LEASE/confirm-bucket/--target/64MiB/role=shadow."
+    }
+  },
+  {
+    "title": "v2 boot marks transient errors Failed and skips seq rotation/truncation handling",
+    "severity": "high",
+    "category": "boot-gating",
+    "area": "kvcat/boot",
+    "claim": "v2 boot maps every recover_v2 error except 'no v2 MANIFEST' to BootLoadErr::Failed, including single-attempt transient GET/LIST failures; on success it returns before v1-path seq rotation, reset_log, snapshot clearing and truncated handling.",
+    "evidence": "snapshot.rs:1869-1891,1977-1985; runtime.rs:568; format.rs:294-302; io.rs:396-410; boot.rs:262-305.",
+    "source_findings": [
+      "R09-F13"
+    ],
+    "source_claim_ids": [
+      "B3a-C31"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Transient S3 timeout/5xx marks ns permanently Failed until 60s retry instead of Loading backoff; v2 boots unrotated seq/unreset log; loaded_to_ns_state ignores truncated/life/role.",
+    "recommended_fix": "Return structured transient vs corrupt errors; map transient to Loading retries; apply seq rotation/reset on v2 boot; propagate manifest truncated/life/role into NsState gating.",
+    "verification": "Store returning 503 on first manifest GET: current load_ns_boot_once returns Failed; compare v1 vs v2 seq rotation after boot.",
+    "id": "C108",
+    "verdict": {
+      "claim_id": "C108",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "In v2 mode load_ns_boot_once maps every recover_v2 Err except 'no v2 MANIFEST' to BootLoadErr::Failed (transient GET/LIST errors are stringified via `?`). On Ok it returns loaded_to_ns_state immediately with truncated=None, skipping seq rotation/reset_log/snapshot clearing done on the v1 path (~1972-1979). boot.rs treats Failed as Gate::Failed with a 60s retry loop. finish_loaded does not rotate seq either.",
+      "corrected_claim": "As stated; one evidence ref is invalid (io.rs has 342 lines; the GET-error->Damaged mapping is io.rs:318-326).",
+      "evidence": "snapshot.rs:1868-1891 (v2 branch), :1972-1979 (v1 rotation), persist2/runtime.rs:556 (`?` on load_manifest), format.rs:287-297, boot.rs:262-305, boot.rs:167-176 finish_loaded.",
+      "notes": "Also: WAL GET errors inside recover_v2 become WalEnd::Damaged (io.rs:318-326), not Err."
+    }
+  },
+  {
+    "title": "state_format switch/role/life/promotion/v1-freeze guards not implemented",
+    "severity": "high",
+    "category": "migration/compatibility",
+    "area": "kvcat/boot",
+    "claim": "CP-11 §8 matrix absent: boot never checks MANIFEST role/life/truncated; persist_v2_ns unconditionally sets role primary/shadow without digest compare; no v1-frozen freeze/delete; primary manifest under v1/shadow config not Failed; v2-only namespace loads empty under v1.",
+    "evidence": "snapshot.rs:1869-1893,683-691,1919-1934; runtime.rs:1015-1035; no promote_refused/v1-frozen symbols.",
+    "source_findings": [
+      "R09-F14"
+    ],
+    "source_claim_ids": [
+      "B3a-C32"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Stale/unverified shadow can be promoted/served; reverting to v1 serves stale/empty state instead of failing with export-v1 instruction; old binaries can read stale v1 after v2 primary.",
+    "recommended_fix": "Implement CP-11 §8 load/compare/CAS role matrix, digest comparison before promotion, v1 freeze to v1-frozen then delete, fail on role=primary under v1/shadow.",
+    "verification": "Shadow manifest booted as v2 serves Ready without promotion check; v1 config with v2-only loads empty NsState.",
+    "id": "C109",
+    "verdict": {
+      "claim_id": "C109",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "No code reads Manifest.role/life/truncated for gating (only persist_v2_ns sets role). persist_v2_ns sets role=shadow/primary from state_format whenever it differs, with no digest compare. No v1-frozen freeze or promote symbols exist. Under v1/shadow config a primary MANIFEST is ignored (v1 path loads); under v1 a v2-only ns falls to NsState::default() and returns Ok.",
+      "corrected_claim": "As stated.",
+      "evidence": "snapshot.rs:1868-1893, :683-691 (want_role), :1929-1932 (NsState::default()), persist2/runtime.rs:1015-1035 loaded_to_ns_state; grep for 'v1-frozen|promote|ownership' returns nothing outside tests.",
+      "notes": "Spec catalog.md:1306 (role=primary under v1/shadow -> Failed) and :173 (v1-frozen) are unimplemented."
+    }
+  },
+  {
+    "title": "No kvcat TLS listener; control plane serves plaintext HTTP",
+    "severity": "high",
+    "category": "TLS/SE-03",
+    "area": "kvcat API/fleet",
+    "claim": "main.rs always serves a plain TcpListener with axum::serve; Cargo.toml lacks rustls. tls.rs is only a watcher, validate_pair does substring-only PEM checks, and cert_not_after_s is never set.",
+    "evidence": "main.rs:700-727,801; Cargo.toml:15-33; tls.rs:1-3,32-44,47-62; no TlsListener/rustls or TLS metrics.",
+    "source_findings": [
+      "R10-F2"
+    ],
+    "source_claim_ids": [
+      "B3b-C02"
+    ],
+    "merge_reason": "singleton",
+    "impact": "SE-03 wire encryption and hot reload are unimplemented; fixing config parsing would still serve plaintext and accept mismatched certs/keys.",
+    "recommended_fix": "Implement rustls TlsListener with handshake permits, cert/key pair and expiry validation, metrics, and fail closed when unavailable.",
+    "verification": "Test control_tls=on rejects plaintext, bad reload retains old generation, and TLS metrics exist.",
+    "id": "C118",
+    "verdict": {
+      "claim_id": "C118",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "main.rs binds a plain tokio TcpListener (:368) and serves via axum::serve (:801, admin :753). kvcat Cargo.toml has no rustls/axum-server dependency (rustls exists only in the workspace for other crates). tls.rs is a file-watcher: validate_pair only checks substrings 'BEGIN CERTIFICATE'/'PRIVATE KEY'; cert_not_after_s is never assigned; no TLS metrics.",
+      "corrected_claim": "As stated; this is unimplemented SE-03 work rather than a regression.",
+      "evidence": "main.rs:700-727 (watcher only), :368, :801; crates/kvs3-kvcat/Cargo.toml:15-33; tls.rs:1-3 (module doc), :32-44, :47-62, :12.",
+      "notes": "grep rustls|TlsListener|axum-server in crates/kvs3-kvcat: none. Also unreachable today since tls_cert is never parsed (C117)."
+    }
+  },
+  {
+    "title": "Instance-token auth returns no Principal and never enforces identity binding",
+    "severity": "high",
+    "category": "auth/AV-09",
+    "area": "kvcat API/fleet",
+    "claim": "check_auth verifies only the HMAC over X-KVS3-Instance and returns unit; handlers never compare that instance to request identities (heartbeat/register path, owner, report/delta instance), so no 403 identity_mismatch exists. ALSO: check_auth returns Ok for any matching shared auth_token even when instance_tokens=require (unconditional shared_ok return), and a verified X-KVS3-Instance header identity is never compared to the request owner/path/body instance, so one valid token can act as any instance.",
+    "evidence": "api.rs:190-244,428-452,518-562,564-582,600-644,685-749; state.rs:3000-3003; no Principal/identity_mismatch. | crates/kvs3-kvcat/src/api.rs:190-244 (shared_ok lines 236-238); handlers api.rs:551-559,635,713-742.",
+    "source_findings": [
+      "R10-F4",
+      "R20-F2"
+    ],
+    "source_claim_ids": [
+      "B3b-C04",
+      "B5c-C02"
+    ],
+    "merge_reason": "Same instance-token auth never binds verified identity to request identity.",
+    "impact": "A token leaked for instance A can act as, mutate claims of, and report as instance B; AV09-C2 fails. | require mode does not enforce instance tokens while auth_token is set; a compromised engine token can claim/publish/heartbeat/release under another instance id, undermining fleet identity/fencing.",
+    "recommended_fix": "Return Principal from check_auth and reject any mismatched request identity with 403 identity_mismatch across handlers and delta query. | Reject shared tokens in require mode; derive expected instance id from request fields/path and compare to authenticated header identity; add negative auth tests.",
+    "verification": "Contracts: token A with heartbeat/path/owner/delta B must return 401/403, not 200. | With require + auth_token, shared token returns 401; token for instance A on owner/path B returns 401/403.",
+    "id": "C120",
+    "verdict": {
+      "claim_id": "C120",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "check_auth returns Result<(), Response> (no Principal). It verifies the HMAC over the X-KVS3-Instance header but never returns the identity; handlers (delta, claim, release, publish, register, heartbeat, report) use request owner/instance/path id without comparing. In require mode a matching shared token still ends with `if shared_ok { return Ok(()) }` (:236-238). No identity_mismatch/403 exists.",
+      "corrected_claim": "As stated.",
+      "evidence": "api.rs:190-243 (check_auth; :210 and :236-238 shared_ok returns; :215 header read), handlers :398-470, :518-582, :600-644, :685-749; grep 'x-kvs3-instance|identity_mismatch|Principal' only hits :215.",
+      "notes": "Design fleet.md:1272-1277 requires rejecting shared tokens in Require and 403 identity_mismatch; unimplemented."
+    }
+  },
+  {
+    "title": "AV-09 duplicate-instance rejection and 5 s replacement rules unimplemented",
+    "severity": "high",
+    "category": "lifecycle/AV-09",
+    "area": "kvcat API/fleet",
+    "claim": "Heartbeat revokes claims and overwrites boot_id on any boot change without a 5 s duplicate_instance 409 window; register/register_with accepts duplicate instances and no duplicate_instance path exists. ALSO: KvcatState::authority always returns row_bytes:0 and state_format:\"v1\" regardless of config; register_with simply overwrites boot_id/caps without 409 duplicate_instance or revoking old-boot claims when the prior boot recently heartbeated.",
+    "evidence": "state.rs:3503-3518,3533-3544,3277-3315; duplicate_instance absent from kvcat; design/fleet.md AV-09 section 2. | crates/kvs3-kvcat/src/state.rs:3138-3148,3277-3314,3513-3515; design §3.4/ADR-20.",
+    "source_findings": [
+      "R10-F5",
+      "R20-F18"
+    ],
+    "source_claim_ids": [
+      "B3b-C05",
+      "B5c-C18"
+    ],
+    "merge_reason": "Same missing duplicate-instance 409 rule; register overwrites boot without replacement window.",
+    "impact": "Restart overlaps or revived partitions alternately overwrite boot_id and revoke each other's claims instead of retrying on 409; stable identity breaks. | Engines cannot learn actual authority row_bytes/state_format (validation gaps); two live processes sharing an instance id alternate boot_id and revoke claims instead of one being rejected, causing churn and duplicate writes.",
+    "recommended_fix": "Implement admit/duplicate 409 logic using last_heartbeat_ms and 5 s window in register/heartbeat; revoke only on Replaced. | Populate Authority from cfg/ns metadata; implement duplicate_instance 409 against live heartbeat window and atomically revoke old-boot claims; add tests.",
+    "verification": "Same id new boot within 1 s returns 409 with old claims intact; after 6 s it is Replaced. | Register two boot_ids for same instance within 5s expect 409; inspect authority after state_format=v2/row_bytes; assert old claims revoked only on accepted registration.",
+    "id": "C121",
+    "verdict": {
+      "claim_id": "C121",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "All core facts verified at HEAD c207e92. No `duplicate_instance` string exists anywhere in kvcat; only the engine maps that reason (engine lib.rs:2989). Design AV-09 (fleet.md:1246-1258) requires Admit{New,Same,Replaced,Duplicate} with 409 in a 5 s window.",
+      "corrected_claim": "kvcat has no AV-09 admit logic: heartbeat_ext revokes old-boot claims and overwrites boot_id on any boot change with no 5 s duplicate 409 window; register_with blindly overwrites boot_id/caps; authority() hard-codes row_bytes:0 and state_format:\"v1\" even though features.state_format (v1/shadow/v2) is configurable.",
+      "evidence": "crates/kvs3-kvcat/src/state.rs:3138-3148 (authority), 3277-3314 (register_with), 3513-3517 & 3601-3602 (revoke on boot change), 3533-3544 (duplicate_boot = same boot on OTHER instance id, not same-id duplicate); api.rs:685-711,713-750 (no 409 path); design/fleet.md:1246-1258.",
+      "notes": "grep -rn duplicate_instance crates/ → only engine lib.rs:2989. Note: `duplicate_boot` in heartbeat_ext is a different concept (boot_id reused across distinct instance ids) and disables read/write rather than 409."
+    }
+  },
+  {
+    "title": "AV-12 secret hot reload and rotation/restore commands are dead or absent",
+    "severity": "high",
+    "category": "secret rotation/AV-12",
+    "area": "kvcat API/fleet",
+    "claim": "SecretFile is unused by the server, tokens load once at startup, rotate-token/restore return not available, issue-token is unrecognized, rebuild is a stub, and rollback route and secret_generation metric are absent. ALSO: kvcat loads auth/admin/fleet token files only at startup; kvcat::secret::SecretFile and reload_if_changed are unused; engine loads catalog_token_file only at init; no secret_generation/restore_seconds metrics or secret_reloaded events exist; rotate-token/issue-token subcommands are absent.",
+    "evidence": "secret.rs:5-84; config.rs:429-446; main.rs:35-42,850-870; api.rs:25-68; no secret_generation; SecretFile skips 0600/charset checks. | crates/kvs3-kvcat/src/config.rs:428-445; crates/kvs3-kvcat/src/secret.rs:6-54 (no non-test callers); crates/kvs3-kvcat/src/main.rs:701-726 TLS only; crates/kvs3-engine/src/lib.rs:2886-2904,3246.",
+    "source_findings": [
+      "R10-F11",
+      "R20-F10"
+    ],
+    "source_claim_ids": [
+      "B3b-C11",
+      "B5c-C10"
+    ],
+    "merge_reason": "Same AV-12 hot reload and secret rotation commands/routes absent.",
+    "impact": "Operators cannot rotate keys without restart, issue instance tokens, restore, rebuild, or roll back namespaces; AV-12 acceptance fails. | Rotating fleet/token keys requires fleet-wide restart and engine 401 does not reload catalog token; rotated files stay stale until restart, recreating RC-86 gap AV-12 targets.",
+    "recommended_fix": "Wire a periodically reloaded SecretFile holder with 0600 and key-length validation, implement AV-12 subcommands/rollback route and secret_generation metrics. | Wire SecretFile watchers into kvcat config/auth and engine catalog token (mtime/inode/length poll, retain last good); implement 401 single reload+retry; export secret_generation; add rotate-token/issue-token.",
+    "verification": "rotate-token begin and issue-token succeed; runtime token file change takes effect without restart or 401. | Rewrite token file while kvcat/engine run; verify new token accepted within 2s without restart; check secret_generation metric/event.",
+    "id": "C124",
+    "verdict": {
+      "claim_id": "C124",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "Verified: SecretFile has no non-test callers; load_token_files runs once in main before serving; engine loads catalog_token once when constructing KvcatClient; rotate-token/restore print 'not available in this build' (exit 78); issue-token is not a recognized subcommand; rebuild prints ok:true without doing work.",
+      "corrected_claim": "AV-12 is unimplemented: tokens/fleet keys load once at startup (kvcat config.rs:428-445; engine lib.rs:3246), SecretFile/reload_if_changed are dead code with no 0600/charset checks, no 401 reload+retry, no secret_generation/restore_seconds metrics or secret_reloaded events, rotate-token/restore return 78, issue-token unrecognized, rebuild is a stub, no rollback route.",
+      "evidence": "crates/kvs3-kvcat/src/main.rs:35-42 (subcommand match), 850-853 (not available), 854-872 (rebuild stub); config.rs:428-445; secret.rs:6-12,50-74 (no callers outside tests/secret.rs); engine lib.rs:2886-2904, 3246; api.rs:27-45 (no rollback route); grep secret_generation → none.",
+      "notes": "Additionally: TLS is not actually terminated (main.rs:700-724 only watches files; main.rs:753,801 use plain axum::serve), so SE-03 transport is also unmet."
+    }
+  },
+  {
+    "title": "Takeover serves Active before authoritative reload, losing acknowledged writes",
+    "severity": "critical",
+    "category": "concurrency/lifecycle",
+    "area": "kvcat fleet",
+    "claim": "Lease takeover sets Role::Active before main spawns asynchronous takeover_reauthoritative; role_mw admits claim/publish/register/report to stale state while snapshot reload later replaces the namespace map and discards concurrent writes.",
+    "evidence": "lease.rs:748-756; main.rs:289-307; api.rs:80-87; snapshot.rs:1432-1457 (map.insert at 1450, persist at 1454).",
+    "source_findings": [
+      "R11-F1"
+    ],
+    "source_claim_ids": [
+      "B3b-C20"
+    ],
+    "merge_reason": "singleton",
+    "impact": "A standby accepts publishes as Active against stale boot-loaded state; when reload installs NsState, acknowledged publishes disappear and reads regress.",
+    "recommended_fix": "Gate all ns ReadOnly/Loading until takeover_reauthoritative completes; set Active only after reload+fence+persist, and fail closed on reload errors.",
+    "verification": "Delay reload in fake-store test: claim/publish after takeover must be rejected/busy and no publish lost.",
+    "id": "C132",
+    "verdict": {
+      "claim_id": "C132",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "become_active sets Role::Active inside acquire_once (lease.rs:756) before main spawns takeover_reauthoritative. role_mw then admits writes; publish is not gated by takeover quarantine (only tombstone claims/deletes are). takeover_reauthoritative reloads each ns and does map.insert, wholesale replacing NsState, discarding writes accepted in between.",
+      "corrected_claim": "As stated. Window is bounded by reload time per namespace, so 'critical' is defensible but I rate it high: acknowledged publishes/claims in the window are lost and reads regress to stale state.",
+      "evidence": "lease.rs:748-760; main.rs:289-307 (spawn after acquire); api.rs:80-87 (role_mw admits on Active); snapshot.rs:1432-1457 (map.insert at 1450, persist at 1454); state.rs:1811-1825 & 2803 (quarantine only affects Tomb/deletes).",
+      "notes": "No follow-read/AV-07 exists (grep follow/catch_up in main.rs/lease.rs → none), so standby state is boot-stale."
+    }
+  },
+  {
+    "title": "Mount-derived write-meter device \"major:minor\" cannot be parsed, closing write gate",
+    "severity": "high",
+    "category": "quotas/metering",
+    "area": "kvcat fleet",
+    "claim": "device_for_volume returns \"major:minor\", but block_stat_path expects a /dev node path and stats /dev/{name}, so every mount-derived meter source fails; with supplied template write_meter_source uses volumes and no smart_devices. ALSO: deploy/kvcat/kvcat.toml enables smart_log write meter but no [features] smart_devices; dwpd device_for_volume returns major:minor strings that block_stat_path cannot stat, so every meter read errors and the write gate blocks claims.",
+    "evidence": "dwpd.rs:281-312,331-355; state.rs:3409-3434 sets WRITE_GATE_METER_WRITE on Failed; deploy/kvcat/kvcat.toml:21-25. | deploy/kvcat/kvcat.toml:21-25; dwpd.rs:302-312 major:minor, :281-291 block_stat_path stats /dev/<name>/literal dev; :331-350 errors; state.rs:3409-3434,3641 sets WRITE_GATE_METER_WRITE; api.rs:548-550 returns busy; kvcat.service:27 PrivateDevices=yes.",
+    "source_findings": [
+      "R11-F3",
+      "R16-F3"
+    ],
+    "source_claim_ids": [
+      "B3b-C22",
+      "B5a-C03"
+    ],
+    "merge_reason": "Same mount-derived major:minor write-meter path unparseable, making meter fail and gate writes.",
+    "impact": "Standard deployment meter_tick reaches Failed after 30 s and WRITE_GATE_METER_WRITE blocks all writes (claims busy, write_enabled=false). | Shipped deployment marks meter Failed; after ~30s all put claims and heartbeat write grants are rejected while reads continue (/v1/readyz degraded).",
+    "recommended_fix": "Accept major:minor by parsing and reading /sys/dev/block/{major}:{minor}/stat, or return a resolvable device path; add mount-derived unit test. | Configure explicit smart_devices and allow devices in unit (or sysfs lookup), make block_stat_path accept major:minor, and add template config/meter tests.",
+    "verification": "read_sysfs_write_bytes(\"253:0\") returns Ok or test template never sets meter-write gate. | Confirm metadata('/dev/259:0') and read_sysfs_write_bytes fail; run template kvcat and observe claims busy after 30s.",
+    "id": "C133",
+    "verdict": {
+      "claim_id": "C133",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "device_for_volume returns \"major:minor\"; block_stat_path then stats /dev/<name> or the literal string, neither of which exists for e.g. \"253:0\" (ls /dev | grep -c ':' → 0 here), so every mount-derived source errors → judge Failed after 30 s → WRITE_GATE_METER_WRITE blocks claims/heartbeat write grants. Template sets smart_log with no [features] smart_devices.",
+      "corrected_claim": "As stated. Fix path is straightforward: read /sys/dev/block/{major}:{minor}/stat directly for \"M:m\" strings.",
+      "evidence": "dwpd.rs:281-291 (block_stat_path), 302-313 (device_for_volume → \"major:minor\"), 331-355 (read_write_meter fallback to volumes), 254-266 (judge 30 s); state.rs:3409-3434 (set WRITE_GATE_METER_WRITE on Failed), 3641, api.rs:548-550; deploy/kvcat/kvcat.toml:21-25; kvcat.service:27 PrivateDevices=yes.",
+      "notes": "No unit test covers device_for_volume/read_sysfs_write_bytes (grep in tests/dwpd.rs → none)."
+    }
+  },
+  {
+    "title": "AV-08 multi-bucket config accepted but runtime is single-bucket",
+    "severity": "high",
+    "category": "multi-bucket/lease",
+    "area": "kvcat fleet",
+    "claim": "features.buckets is validated but only allowed_bucket consumes it; main creates one LeaseClient for s3_bucket, and state authority/persistence/rules/snapshot/lease keys all use s3_bucket with no BucketRt/BucketSet/anchor_mismatch/per-bucket logic. ALSO: max_objects, delta_log_max_changes, ckpt_round_s, reconcile_pages_per_s, ha, read_focus and rule_bucket appear only in features.rs parsing/defaults with no non-test readers; buckets() is only an allowlist and hier_share has no production caller.",
+    "evidence": "config.rs:367-381; state.rs:1896-1907,3138-3148; main.rs:277-286; boot.rs:516-530; snapshot.rs:668-678; no anchor_mismatch. | crates/kvs3-kvcat/src/features.rs:121-156,218-244; crates/kvs3-kvcat/src/state.rs:1906; crates/kvs3-kvcat/src/shares.rs:159-209; crates/kvs3-kvcat/src/config.rs:367-380.",
+    "source_findings": [
+      "R11-F6",
+      "R20-F11"
+    ],
+    "source_claim_ids": [
+      "B3b-C25",
+      "B5c-C11"
+    ],
+    "merge_reason": "Same AV-08 multi-bucket config unsupported; runtime remains single-bucket.",
+    "impact": "Additional buckets are never leased, fenced, written, or reported; another process can write them without coordination, breaking single-writer guarantees. | Configuring CS-04 capacity, CP-04 delta bound, CP-10 pacing, CP-13 reconcile pace, AV-07 HA, DP-18 read_focus, AV-10 rule_bucket and AV-08 multi-bucket allocation has no effect or warning; design guarantees unmet.",
+    "recommended_fix": "Implement BucketRt/BucketSet with per-bucket anchored leases, anchor_mismatch, ns routing, shares and readyz, or reject multi-bucket config. | Implement each behavior or reject/flag unsupported with warning/metric; wire buckets()/hier_share into per-bucket allocation and accounting; add behavior tests, not parser-only.",
+    "verification": "buckets=[A,B] test expects leases for both and anchor mismatch handling. | Set each feature to non-default and assert observable behavior (max_objects stops eviction/writes; delta_log_max_changes trims log; buckets allocates shares).",
+    "id": "C136",
+    "verdict": {
+      "claim_id": "C136",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "features.buckets is validated (config.rs:538-560) but only allowed_bucket (state.rs:1905-1907, used at 3194 as register allowlist) reads it. main.rs:277-285 creates one LeaseClient for cfg.s3_bucket; authority() (state.rs:3138-3148), persist (snapshot.rs:673-680), rules (rules.rs:105) and readyz (boot.rs:530 buckets: None) all use s3_bucket. No BucketRt/BucketSet/anchor_mismatch anywhere. max_objects, delta_log_max_changes, ckpt_round_s, reconcile_pages_per_s, ha, read_focus, rule_bucket exist only in features.rs parsing; hier_share (shares.rs:161) has only test callers.",
+      "corrected_claim": "As stated; all sub-assertions verified at HEAD.",
+      "evidence": "config.rs:367-380,538-560; state.rs:1905-1907,3194,3138-3148; main.rs:277-285; boot.rs:530; snapshot.rs:673-680; features.rs:121-156,218-256; shares.rs:161 (callers: tests/shares.rs only)",
+      "notes": "grep -rn for each feature name outside features.rs/tests returns nothing; grep BucketRt|BucketSet|anchor_mismatch returns nothing; LeaseClient::new only in main.rs:277 and tests."
+    }
+  },
+  {
+    "title": "timeline_history never populated; fork_seq always 0 and stale timelines accepted",
+    "severity": "high",
+    "category": "timeline/fencing/protocol",
+    "area": "kvcat fleet",
+    "claim": "record_timeline has no production caller; timeline_history stays empty so safe_seq_for returns 0, heartbeat fork_seq is 0, and timeline_acceptable accepts any client timeline. ALSO: Production lease acquisition sets st.timeline without calling record_timeline, so history stays empty and safe_seq_for=0; register always uses safe_seq_for(0) ignoring RegisterRequest.timeline; delta checks only timeline_acceptable and lacks since>safe_seq check.",
+    "evidence": "state.rs:1737-1790,3655-3656; api.rs:434-443; only tests/state.rs:1410 calls record_timeline; persist2/runtime.rs:771-790 does not seed state. | main.rs:291-294; state.rs:1737-1790,3265-3272,2666-2681; api.rs:424-455.",
+    "source_findings": [
+      "R11-F9",
+      "R08-F19"
+    ],
+    "source_claim_ids": [
+      "B3b-C28",
+      "B3a-C19"
+    ],
+    "merge_reason": "Same timeline history unpopulated and fork_seq always zero.",
+    "impact": "Every failover heartbeat forces full snapshot resync instead of fork_seq bound, and delta never returns 410 timeline_changed for stale clients; AV-04 timeline safety unimplemented. | After writer-epoch switch register/heartbeat return fork_seq=0 and delta returns 200 instead of 410 timeline_changed when since exceeds safe_seq; CP-11/X-14 contract unenforced.",
+    "recommended_fix": "Record timeline transitions and fork_seq on takeover/reload, seed from MANIFEST on boot, and implement delta 410 timeline_changed check. | Call record_timeline on every timeline transition/recovery; use RegisterRequest.timeline for fork_seq; pass client timeline to delta and return 410 when since>safe_seq.",
+    "verification": "Takeover test expects heartbeat fork_seq at fork point and stale delta rejected 410. | With recorded history, delta old timeline since>safe_seq returns 410; register with req.timeline returns matching fork_seq.",
+    "id": "C139",
+    "verdict": {
+      "claim_id": "C139",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "record_timeline (state.rs:1737) has no production caller (only tests/state.rs:1413-1414); timeline_history stays empty. fence::safe_seq (fence.rs:16-26) returns 0 for empty history, so safe_seq_for is always 0 and heartbeat fork_seq (state.rs:3656) is 0; timeline_acceptable returns `history.is_empty() || ...` (state.rs:1793) so any timeline passes. main.rs:293-294 stores st.timeline without recording. register uses safe_seq_for(0) (state.rs:3271). Delta only checks timeline_acceptable (api.rs:435-443), no since>safe_seq 410. persist2 manifest.history (runtime.rs:778) is never fed into state (history_pairs only in tests).",
+      "corrected_claim": "As stated; minor ref: record_timeline test call is tests/state.rs:1413-1414.",
+      "evidence": "state.rs:1737-1795,3271,3656; fence.rs:16-26; api.rs:435-443; main.rs:293-294; persist2/runtime.rs:778-786; format.rs:236 (history_pairs, test-only)",
+      "notes": "grep -rn record_timeline|history_pairs crates/ → only definitions and tests."
+    }
+  },
+  {
+    "title": "kvcat rebuild false success; restore/rotate-token and rollback/none_hash routes missing",
+    "severity": "high",
+    "category": "operational-completeness/false-success",
+    "area": "kvcat CLI/API/drills",
+    "claim": "`kvcat rebuild` validates only --bucket and prints {\"ok\":true} returning 0 without rebuilding; restore/rotate-token return 78 not-available; api.rs lacks /v1/admin/ns/{ns}/rollback and /v1/admin/none_hash/reset; drill scripts pass unsupported args (restore --generation, export-v1 --out).",
+    "evidence": "crates/kvs3-kvcat/src/main.rs:850-871; crates/kvs3-kvcat/src/api.rs:26-46; scripts/drills/manifest_restore.sh:41; scripts/drills/export_v1.sh:44; design fleet.md:1414-1476.",
+    "source_findings": [
+      "R20-F9"
+    ],
+    "source_claim_ids": [
+      "B5c-C09"
+    ],
+    "merge_reason": "singleton",
+    "impact": "KPI-28/GR-04 disaster recovery and AV-12 substitutes report success or are unavailable; drills can falsely pass while nothing was rebuilt; documented rollback/none_hash reset APIs return 404.",
+    "recommended_fix": "Implement documented commands/routes or return nonzero not-implemented (never ok:true); align drill scripts; add CLI/HTTP integration tests asserting effects.",
+    "verification": "Run `kvcat rebuild --bucket X` on bucket with kv objects and assert no change; request rollback route; run drill scripts without --dry-run.",
+    "id": "C264",
+    "verdict": {
+      "claim_id": "C264",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "`kvcat rebuild` (main.rs:854-872) only checks the --bucket match, prints {\"ok\":true} and returns 0; no rebuild routine exists (only in-memory rebuild_indexes/rebuild_snapshot). `restore`/`rotate-token` print 'not available in this build' and return 78 (850-853). api.rs router (25-46) has no /v1/admin/ns/{ns}/rollback or /v1/admin/none_hash/reset (designed in fleet.md:1443/1469, tier-policy.md:2092). The CLI parser (44-94) exits 2 on unknown args, yet manifest_restore.sh:36 passes `restore --generation` and export_v1.sh:37 passes `export-v1 --out`. Handoff line 9 claims AV-12 implemented.",
+      "corrected_claim": "`kvcat rebuild` is a no-op that reports ok:true/exit 0; restore/rotate-token return 78; the documented rollback and none_hash reset routes are absent; drill scripts pass CLI args the parser rejects. AV-12 is claimed implemented in the handoff.",
+      "evidence": "crates/kvs3-kvcat/src/main.rs:44-94,850-872; crates/kvs3-kvcat/src/api.rs:25-46; scripts/drills/manifest_restore.sh:36; scripts/drills/export_v1.sh:37; scripts/drills/rebuild.sh:35; design/fleet.md:1414-1469",
+      "notes": "grep 'fn rebuild|rotate_token' in kvcat src -> none; grep rollback|none_hash in api.rs -> none. rebuild.sh drill therefore 'passes' with no effect."
+    }
+  },
+  {
+    "title": "Fencing degraded mode only metric/log; HA/v2 not blocked when conditional writes fail",
+    "severity": "high",
+    "category": "compatibility/data-integrity",
+    "area": "kvcat fencing/boot",
+    "claim": "When probe_fencing returns Degraded/Unknown, main only stores fencing_mode and logs; no gate restricts to single instance + flock or forbids ha/state_format=v2, and `ha` is never read, so ADR-12 degradation contract is not enforced on RustFS 1.0.7. ALSO: main records fencing_mode on Degraded/Unknown and proceeds to acquire lease without flock fallback or exit 4; fencing_mode is never read by write paths. Unsupported loops in acquire_once as Standby forever, and probe cleanup bypasses timeout and deleter.",
+    "evidence": "crates/kvs3-kvcat/src/main.rs:253-276,679-698; fencing_mode only metric reads; crates/kvs3-kvcat/src/features.rs:218-224; crates/kvs3-kvcat/src/config.rs validate. | main.rs:253-289,351-355; lease.rs:380-383,529-540; no fencing_mode reads; design AV-02/AV-03.",
+    "source_findings": [
+      "R20-F17",
+      "R11-F18"
+    ],
+    "source_claim_ids": [
+      "B5c-C17",
+      "B3b-C35"
+    ],
+    "merge_reason": "Same fencing degraded/unknown probe verdicts not gating writes/HA/v2.",
+    "impact": "On RustFS 1.0.7 two kvcat writers and/or v2 state can run without fencing even after self-check reports degraded, risking silent catalog overwrite/split-brain; 1.0.7 compatibility promise unmet. | Stores without conditional writes can never become Active or become Active with unverified fencing; probe cleanup can block startup past 2 s and leak objects.",
+    "recommended_fix": "After fencing probe enforce degraded mode: require acquired flock for single-instance serving, refuse state_format=v2/HA/lease standby, validate configuration; add degraded-store test. | Handle verdicts: retry Unknown blocking writes, Degraded flock-only or exit 4, Unsupported fail clearly; gate writes/readyz on fencing_mode; put cleanup under timeout and sanitized deleter.",
+    "verification": "Inject Unsupported/501 conditional-write store with state_format=v2 and ha=true; assert startup/readyz refuses; check two-instance behavior on degraded mock. | Mock store ignoring If-Match yields no Active writes; probe cleanup respects timeout.",
+    "id": "C267",
+    "verdict": {
+      "claim_id": "C267",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "main.rs:253-276: with lease != off, probe_fencing runs; Ok->fencing_mode=1, Degraded->fencing_mode=2 + eprintln, Unknown->eprintln only; execution then unconditionally builds LeaseClient and loops acquire_once. With lease=off (default) a probe stores fencing_mode (679-698) but nothing reads it: fencing_mode appears only at its stores and definition; readyz/write paths never read it. No process::exit(4) or flock fallback exists (design fleet.md:662 requires it). `ha` is parsed (features.rs:476-477) but never read; config validation does not enforce its prerequisites. AcquireError::Unsupported -> 'staying standby' loops forever (351-353). Probe cleanup delete (lease.rs:530) runs outside timeout_at and bypasses the deleter.",
+      "corrected_claim": "Fencing probe verdicts only set an unread gauge/log; Degraded/Unknown proceed to lease acquisition with no flock-or-exit-4 enforcement, `ha` is never consumed, Unsupported stores loop as Standby forever, and probe cleanup ignores the 2 s budget and deleter.",
+      "evidence": "crates/kvs3-kvcat/src/main.rs:253-276,351-353,679-698; crates/kvs3-kvcat/src/lease.rs:384-540; crates/kvs3-kvcat/src/features.rs:476-477; crates/kvs3-kvcat/src/state.rs:1614; design/fleet.md:662; R5_DEV_PLAN.md:1052,1065",
+      "notes": "grep fencing_mode/ha across kvcat src (non-test); grep exit(4) -> none; readyz grep fencing -> none. Both merged findings (R20-F17, R11-F18) verified."
+    }
+  }
+]

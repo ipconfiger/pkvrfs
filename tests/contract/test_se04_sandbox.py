@@ -71,3 +71,32 @@ def test_se04_7_image_non_root_configuration():
     for needle in ("--user 2000:0", "--cap-drop ALL", "--cap-add SYS_NICE",
                    "no-new-privileges", "assert_image.sh"):
         assert needle in readme, needle
+
+
+def test_se04_8_shipped_token_and_credential_ownership_matches_runtime_user():
+    kvcat_toml = (DEPLOY / "kvcat" / "kvcat.toml").read_text(encoding="utf-8")
+    assert "root:root" not in kvcat_toml
+    assert "0600" in kvcat_toml and "kvs3-kvcat" in kvcat_toml
+    assert "chown kvs3-kvcat:kvs3-kvcat /etc/kvs3/kvcat.token" in kvcat_toml
+    assert "EnvironmentFile=-" not in kvcat_toml
+    assert "required EnvironmentFile=/etc/kvs3/kvcat.env" in kvcat_toml
+
+    docker_readme = (DEPLOY / "docker" / "README.md").read_text(encoding="utf-8")
+    assert "-o 2000 -g 0 creds.json" in docker_readme
+    assert "-o 2000 -g 0 kvcat.token" in docker_readme
+    assert "root:root 0600" not in docker_readme
+    assert "-o root" not in docker_readme
+
+    docs = (ROOT / "docs" / "install-deploy.md").read_text(encoding="utf-8")
+    assert "install -m 0600 -o root -g root /path/to/creds.json" not in docs
+    assert "chown kvs3-kvcat:kvs3-kvcat /etc/kvs3/kvcat.token" in docs
+    assert "属主为运行 kvcat 的 kvs3-kvcat" in docs
+    assert "必需：/etc/kvs3/kvcat.env" in docs
+    assert "可选：/etc/kvs3/kvcat.env" not in docs
+
+    dockerfile = (DEPLOY / "docker" / "Dockerfile").read_text(encoding="utf-8")
+    assert "USER 2000:0" in dockerfile
+    assert "chown -R 2000:0" in dockerfile
+    svc = (DEPLOY / "kvcat" / "kvcat.service").read_text(encoding="utf-8")
+    assert "User=kvs3-kvcat" in svc
+    assert "EnvironmentFile=/etc/kvs3/kvcat.env" in svc

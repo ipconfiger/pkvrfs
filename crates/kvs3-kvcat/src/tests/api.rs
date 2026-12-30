@@ -641,3 +641,292 @@ async fn strict_ns_and_admin_rules_and_instances() {
     assert_eq!(v["write_enabled"], false);
     assert_eq!(v["read_enabled"], true);
 }
+
+async fn send_headers(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    headers: &[(&str, &str)],
+    body: Option<Value>,
+) -> (u16, Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    for (k, v) in headers {
+        builder = builder.header(*k, *v);
+    }
+    let body = match body {
+        Some(v) => {
+            builder = builder.header("content-type", "application/json");
+            Body::from(v.to_string())
+        }
+        None => Body::empty(),
+    };
+    let resp = app
+        .clone()
+        .oneshot(builder.body(body).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status().as_u16();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let val = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).to_string()));
+    (status, val)
+}
+
+#[tokio::test]
+async fn c120_instance_token_identity_binding_and_require_mode() {
+    let key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let mut cfg = Config {
+        s3_endpoint: "http://127.0.0.1:9100".into(),
+        s3_bucket: "kv".into(),
+        kvcat_meta_bucket: "meta".into(),
+        auth_token: Some("shared-token-0123456789".into()),
+        admin_token: Some("admin-token-0123456789".into()),
+        fleet_key: Some(key.into()),
+        ..Default::default()
+    };
+    cfg.parsed_features.instance_tokens = "require".into();
+    let state = Arc::new(KvcatState::new(cfg, None));
+    let app = router(Arc::new(AppState {
+        state: state.clone(),
+    }));
+    let tok_a = crate::secret::instance_token(key.as_bytes(), "instA");
+    let auth = format!("Bearer {tok_a}");
+    let h = [
+        ("authorization", auth.as_str()),
+        ("x-kvs3-instance", "instA"),
+    ];
+    // Principal::Instance(instA) acting as instB -> 403 identity_mismatch.
+    let (s, v) = send_headers(
+        &app,
+        "POST",
+        "/v1/ns/ns1/claim",
+        &h,
+        Some(json!({"owner":"instB","keys":["k1"]})),
+    )
+    .await;
+    assert_eq!(s, 403);
+    assert_eq!(v["error"], "identity_mismatch");
+    // Matching identity is accepted.
+    let (s, _) = send_headers(
+        &app,
+        "POST",
+        "/v1/ns/ns1/claim",
+        &h,
+        Some(json!({"owner":"instA","keys":["k1"]})),
+    )
+    .await;
+    assert_eq!(s, 200);
+    // Shared token is rejected in require mode.
+    let shared = "Bearer shared-token-0123456789";
+    let (s, _) = send_headers(
+        &app,
+        "POST",
+        "/v1/ns/ns1/claim",
+        &[("authorization", shared)],
+        Some(json!({"owner":"instA","keys":["k1"]})),
+    )
+    .await;
+    assert_eq!(s, 401);
+    // Delta query instance identity is also enforced.
+    let (s, v) = send_headers(
+        &app,
+        "GET",
+        "/v1/ns/ns1/delta?since=0&instance=instB",
+        &h,
+        None,
+    )
+    .await;
+    assert_eq!(s, 403);
+    assert_eq!(v["error"], "identity_mismatch");
+}
+
+#[tokio::test]
+async fn c121_duplicate_instance_409_and_authority_fields() {
+    let (app, state) = app(None);
+    let desc = json!({"ns_id":"ns1","fmt":1,"created_by":"i1","created_at":"t","fields":{"model_fp":"aa","hash_algo":"sha256_cbor"}});
+    let (s, _) = send(
+        &app,
+        "POST",
+        "/v1/ns/ns1/register",
+        None,
+        Some(json!({"instance":"i1","boot_id":"boot-a","descriptor":desc})),
+    )
+    .await;
+    assert_eq!(s, 200);
+    let (s, v) = send(
+        &app,
+        "POST",
+        "/v1/ns/ns1/register",
+        None,
+        Some(json!({"instance":"i1","boot_id":"boot-b","descriptor":desc})),
+    )
+    .await;
+    assert_eq!(s, 409);
+    assert_eq!(v["error"], "duplicate_instance");
+    // Heartbeat: first boots the instance, second boot within 5 s -> 409.
+    let (s, _) = send(
+        &app,
+        "POST",
+        "/v1/instances/i2/heartbeat",
+        None,
+        Some(json!({"ns":"ns1","boot_id":"hboot-a"})),
+    )
+    .await;
+    assert_eq!(s, 200);
+    let (s, v) = send(
+        &app,
+        "POST",
+        "/v1/instances/i2/heartbeat",
+        None,
+        Some(json!({"ns":"ns1","boot_id":"hboot-b"})),
+    )
+    .await;
+    assert_eq!(s, 409);
+    assert_eq!(v["error"], "duplicate_instance");
+    // Authority reflects configured state_format and row_bytes.
+    let mut cfg = Config {
+        s3_endpoint: "http://127.0.0.1:9100".into(),
+        s3_bucket: "kv".into(),
+        kvcat_meta_bucket: "meta".into(),
+        ..Default::default()
+    };
+    cfg.parsed_features.state_format = "v2".into();
+    let st2 = KvcatState::new(cfg, None);
+    let d = kvs3_common::ns::Descriptor::new("n", "i", "t", json!({"model_fp":"a"})).unwrap();
+    let req = RegisterRequest {
+        instance: "i".into(),
+        descriptor: json!({}),
+        caps: vec![],
+        build_id: "b".into(),
+        boot_id: "boot".into(),
+        row_bytes: 256,
+        deadline_cap_ms: 0,
+        timeline: 0,
+    };
+    let resp = st2.register_with("n", &req, &d);
+    let auth = resp.authority.unwrap();
+    assert_eq!(auth.row_bytes, 256);
+    assert_eq!(auth.state_format, "v2");
+    let _ = state;
+}
+
+#[tokio::test]
+async fn c139_timeline_stale_delta_410_and_register_fork_seq() {
+    let (app, state) = app(None);
+    state.ensure_ns("ns1");
+    state.timeline.store(7, Ordering::Relaxed);
+    state.record_timeline(5, 10);
+    state.record_timeline(7, 30);
+    {
+        let mut map = state.namespaces.write().unwrap();
+        map.get_mut("ns1").unwrap().seq = 100;
+    }
+    // Old timeline since > safe_seq -> 410 timeline_changed.
+    let (s, v) = send(
+        &app,
+        "GET",
+        "/v1/ns/ns1/delta?since=31&timeline=5",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, 410);
+    assert_eq!(v["error"], "timeline_changed");
+    assert!(v.get("oldest_seq").is_some());
+    // Stale timeline older than retained history -> 410.
+    let (s, v) = send(
+        &app,
+        "GET",
+        "/v1/ns/ns1/delta?since=5&timeline=1",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, 410);
+    assert_eq!(v["error"], "timeline_changed");
+    // Prefix timeline within safe_seq -> 200 with current timeline.
+    let (s, v) = send(
+        &app,
+        "GET",
+        "/v1/ns/ns1/delta?since=5&timeline=5",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, 200);
+    assert_eq!(v["timeline"], 7);
+    // register uses req.timeline for fork_seq.
+    let d = kvs3_common::ns::Descriptor::new("n", "i", "t", json!({"model_fp":"a"})).unwrap();
+    let req = RegisterRequest {
+        instance: "i".into(),
+        descriptor: json!({}),
+        caps: vec![],
+        build_id: "b".into(),
+        boot_id: "b".into(),
+        row_bytes: 0,
+        deadline_cap_ms: 0,
+        timeline: 5,
+    };
+    let resp = state.register_with("n", &req, &d);
+    assert_eq!(resp.timeline, 7);
+    assert_eq!(resp.fork_seq, 30);
+}
+
+#[tokio::test]
+async fn c264_admin_routes_exist_with_honest_behavior() {
+    let fp = "ab".repeat(32);
+    let mut cfg = Config {
+        s3_endpoint: "http://127.0.0.1:9100".into(),
+        s3_bucket: "kv".into(),
+        kvcat_meta_bucket: "meta".into(),
+        auth_token: Some("tok-0123456789abcdef".into()),
+        admin_token: Some("adm-0123456789abcdef".into()),
+        ..Default::default()
+    };
+    cfg.parsed_features.instance_tokens = "off".into();
+    let st = Arc::new(KvcatState::new(cfg, None));
+    let app2 = router(Arc::new(AppState { state: st.clone() }));
+    let d = kvs3_common::ns::Descriptor::new("ns1", "i", "t", json!({"model_fp":"a"})).unwrap();
+    let req = RegisterRequest {
+        instance: "i".into(),
+        descriptor: json!({}),
+        caps: vec![],
+        build_id: "b".into(),
+        boot_id: "b".into(),
+        row_bytes: 0,
+        deadline_cap_ms: 0,
+        timeline: 0,
+    };
+    st.register_with("ns1", &req, &d);
+    let (s, v) = send(
+        &app2,
+        "POST",
+        "/v1/admin/none_hash/reset",
+        Some("adm-0123456789abcdef"),
+        Some(json!({"ns":"ns1","none_hash_fp": fp})),
+    )
+    .await;
+    assert_eq!(s, 200);
+    assert_eq!(v["new"], fp);
+    // rollback route is wired (invalid body is 400, unknown generation 404/503).
+    let (s, v) = send(
+        &app2,
+        "POST",
+        "/v1/admin/ns/ns1/rollback",
+        Some("adm-0123456789abcdef"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(s, 400);
+    assert_eq!(v["error"], "invalid_generation");
+    let (s, v) = send(
+        &app2,
+        "POST",
+        "/v1/admin/ns/ns1/rollback",
+        Some("adm-0123456789abcdef"),
+        Some(json!({"generation": 99})),
+    )
+    .await;
+    assert_eq!(s, 503);
+    assert!(v.get("error").is_some());
+}

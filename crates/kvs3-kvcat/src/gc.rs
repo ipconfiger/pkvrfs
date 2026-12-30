@@ -11,7 +11,7 @@ use kvs3_common::key::{
 use kvs3_common::s3::ObjectStore;
 use kvs3_common::xxh3::xxh3_hex;
 
-use crate::deleter::{delete_checked, delete_on, KeyOutcome};
+use crate::deleter::{delete_checked, KeyOutcome};
 use crate::dwpd;
 use crate::snapshot::{snap_key, state_key};
 use crate::state::{Durability, KvcatState, ObjState, PendingVerify, TrashEntry};
@@ -38,7 +38,72 @@ fn object_key_for_kid(ns: &str, kid: &str) -> Option<String> {
 
 struct DeleteTarget {
     obj_key: DeletableKey,
-    chunks: Vec<(usize, usize)>,
+    /// (group index, key index, captured incarnation generation)
+    chunks: Vec<(usize, usize, u32)>,
+}
+
+async fn persist_delete_intents(
+    state: &KvcatState,
+    ns: &str,
+    items: &[(String, u32)],
+    now_ms: u64,
+) -> Result<(), String> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let store = state
+        .store
+        .clone()
+        .ok_or_else(|| "no object store".to_string())?;
+    let sf = state.cfg.parsed_features.state_format.as_str();
+    if sf == "v2" || sf == "shadow" {
+        use crate::persist2::codec;
+        use crate::persist2::wal::{WalRecord, REC_DEL_INTENT};
+        let epoch = state
+            .lease_state
+            .epoch()
+            .max(state.timeline.load(std::sync::atomic::Ordering::Relaxed))
+            .max(1);
+        let mut rt = crate::persist2::runtime::V2Runtime::open(
+            store.clone(),
+            &state.cfg.kvcat_meta_bucket,
+            &state.cfg.s3_bucket,
+            ns,
+            epoch,
+            now_ms,
+            128,
+        )
+        .await?;
+        let seq = state
+            .namespaces
+            .read()
+            .unwrap()
+            .get(ns)
+            .map(|s| s.seq)
+            .unwrap_or(0);
+        let mut pitems: Vec<([u8; 36], u32)> = Vec::with_capacity(items.len());
+        for (k, g) in items {
+            let kid = crate::persist2::runtime::key_string_to_id(k)
+                .ok_or_else(|| format!("bad key for delete intent: {k}"))?;
+            pitems.push((kid, *g));
+        }
+        // 1000 key cap per DEL_INTENT payload.
+        for chunk in pitems.chunks(1000) {
+            let payload = codec::payload_del_intent(seq, chunk)?;
+            let rec = WalRecord {
+                kind: REC_DEL_INTENT,
+                flags: 0,
+                seq,
+                at_ms: now_ms,
+                payload,
+            };
+            rt.append_wal(&[rec], now_ms).await?;
+        }
+    }
+    if sf == "v1" || sf == "shadow" {
+        crate::snapshot::persist_state_intent(state, ns).await?;
+    }
+    Ok(())
 }
 
 struct DeleteBatch {
@@ -622,9 +687,17 @@ pub async fn gc_tick(state: &KvcatState, now_ms: u64) -> GcReport {
         }
     }
 
+    // CP-12/C081 guards: audit mode and takeover quarantine suppress all GC
+    // data deletions (zero S3 DELETE calls). Due tombstones stay indexed.
+    let delete_phase_ok =
+        state.cfg.parsed_features.delete_mode != "audit" && state.deletes_allowed(now_ms);
     // Collect at most gc_max_purges_per_tick due tombstones, grouped by ns so
     // each item does not clone its namespace name.
-    let max_purges = state.cfg.gc_max_purges_per_tick.max(1);
+    let max_purges = if delete_phase_ok {
+        state.cfg.gc_max_purges_per_tick.max(1)
+    } else {
+        0
+    };
     let mut due_groups: Vec<(String, Vec<String>)> = Vec::new();
     let threshold = now_ms.saturating_sub(grace_ms);
     let temp_threshold = now_ms.saturating_sub(temp_grace_ms);
@@ -795,7 +868,85 @@ pub async fn gc_tick(state: &KvcatState, now_ms: u64) -> GcReport {
     }
 
     let mut poisoned_this_tick = 0u64;
+    let mut captured_gens: HashMap<(String, String), u32> = HashMap::new();
     if let Some(store) = state.store.clone() {
+        // CP-12: mark due tombstones Deleting and persist the delete intent
+        // (v1 state or v2 WAL DEL_INTENT) before any S3 DELETE; recovered
+        // intent entries are resumed without rewriting the intent.
+        if !due_groups.is_empty() {
+            let mut surviving: Vec<(String, Vec<String>)> = Vec::new();
+            for (ns, keys) in std::mem::take(&mut due_groups) {
+                let mut eligible: Vec<String> = Vec::new();
+                let mut newly: Vec<(String, u32)> = Vec::new();
+                {
+                    let mut map = state.namespaces.write().unwrap();
+                    let Some(st) = map.get_mut(&ns) else {
+                        continue;
+                    };
+                    if st.truncated.is_some() {
+                        continue;
+                    }
+                    for key in keys {
+                        let Some(obj) = st.objs.get(&key) else {
+                            continue;
+                        };
+                        if !matches!(obj.state, ObjState::Tomb { .. }) {
+                            continue;
+                        }
+                        let gen = obj.gen;
+                        let was_deleting = obj.deleting;
+                        captured_gens.insert((ns.clone(), key.clone()), gen);
+                        if let Some(o) = st.objs.get_mut(&key) {
+                            o.deleting = true;
+                        }
+                        if !was_deleting {
+                            newly.push((key.clone(), gen));
+                        }
+                        eligible.push(key);
+                    }
+                    if !newly.is_empty() {
+                        // Advance seq silently (no client-visible delta) so the
+                        // durable intent has a fresh position and v2 shard
+                        // checkpoint keys never collide with older bytes.
+                        st.seq = st.seq.saturating_add(1);
+                        st.meta_dirty_gen = st.meta_dirty_gen.saturating_add(1);
+                    }
+                }
+                if !newly.is_empty() {
+                    if let Err(e) = persist_delete_intents(state, &ns, &newly, now_ms).await {
+                        eprintln!("gc_delete_intent_persist_failed ns={ns} detail={e}");
+                        state
+                            .metrics
+                            .gc_delete_errors_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        state
+                            .metrics
+                            .gc_delete_batch_errors_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        report.delete_errors += 1;
+                        let mut map = state.namespaces.write().unwrap();
+                        if let Some(st) = map.get_mut(&ns) {
+                            for (k, _g) in &newly {
+                                if let Some(o) = st.objs.get_mut(k) {
+                                    o.deleting = false;
+                                }
+                            }
+                            for k in &eligible {
+                                if let Some(o) = st.objs.get(k) {
+                                    if let ObjState::Tomb { at_ms } = o.state {
+                                        let dur = o.durability;
+                                        st.due_insert_for(k, at_ms, dur);
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
+                surviving.push((ns, eligible));
+            }
+            due_groups = surviving;
+        }
         let batch_keys = state.cfg.gc_delete_batch_keys.clamp(1, 1000);
         // Resolve each due tombstone to the physical object key to delete.
         // Legacy chunks delete their own kv/ object; segment chunks delete
@@ -805,7 +956,7 @@ pub async fn gc_tick(state: &KvcatState, now_ms: u64) -> GcReport {
         // bucket if set) and deduplicated object keys are reused for matching.
         let mut targets_vec: Vec<(String, DeleteTarget)> = Vec::new();
         let mut target_idx: HashMap<(String, String), usize> = HashMap::new();
-        let mut immediate_purge: Vec<(usize, usize)> = Vec::new();
+        let mut immediate_purge: Vec<(usize, usize, u32)> = Vec::new();
         let seg_v1_unsafe = state.cfg.parsed_features.segment_v1_unsafe;
         {
             let map = state.namespaces.read().unwrap();
@@ -815,6 +966,10 @@ pub async fn gc_tick(state: &KvcatState, now_ms: u64) -> GcReport {
                     let obj = st.and_then(|st| st.objs.get(k));
                     let dur = obj.map(|o| o.durability).unwrap_or(Durability::Durable);
                     let seg = obj.map(|o| o.seg.as_str()).unwrap_or("");
+                    let gen = captured_gens
+                        .get(&(ns.clone(), k.clone()))
+                        .copied()
+                        .unwrap_or_else(|| obj.map(|o| o.gen).unwrap_or(0));
                     let reject = |k: &str| {
                         state
                             .metrics
@@ -827,52 +982,67 @@ pub async fn gc_tick(state: &KvcatState, now_ms: u64) -> GcReport {
                         // Old segment rows only clear directory metadata unless
                         // the unsafe segment switch is explicitly enabled.
                         if !seg_v1_unsafe {
-                            immediate_purge.push((gi, ki));
+                            immediate_purge.push((gi, ki, gen));
                             continue;
                         }
                         let refs = st.map(|st| st.seg_ref_count(seg)).unwrap_or(0);
                         if refs > 0 {
-                            immediate_purge.push((gi, ki));
+                            immediate_purge.push((gi, ki, gen));
                             continue;
                         }
                         match deletable_seg_key(ns, seg) {
                             Ok(dk) => (dur.bucket(&state.cfg).to_string(), dk),
                             Err(_) => {
                                 reject(seg);
-                                immediate_purge.push((gi, ki));
+                                immediate_purge.push((gi, ki, gen));
                                 continue;
                             }
                         }
                     } else {
                         let Some(raw) = object_key_for_kid(ns, k) else {
                             reject(k);
-                            immediate_purge.push((gi, ki));
+                            immediate_purge.push((gi, ki, gen));
                             continue;
                         };
                         match deletable_row_key(ns, &raw) {
                             Ok(dk) => (dur.bucket(&state.cfg).to_string(), dk),
                             Err(_) => {
                                 reject(&raw);
-                                immediate_purge.push((gi, ki));
+                                immediate_purge.push((gi, ki, gen));
                                 continue;
                             }
                         }
                     };
                     let dk = (bucket.clone(), dkey.as_str().to_string());
                     if let Some(&idx) = target_idx.get(&dk) {
-                        targets_vec[idx].1.chunks.push((gi, ki));
+                        targets_vec[idx].1.chunks.push((gi, ki, gen));
                     } else {
                         target_idx.insert(dk, targets_vec.len());
                         targets_vec.push((
                             bucket,
                             DeleteTarget {
                                 obj_key: dkey,
-                                chunks: vec![(gi, ki)],
+                                chunks: vec![(gi, ki, gen)],
                             },
                         ));
                     }
                 }
             }
+            // Generation recheck (CP-12 still_deleting): only delete chunks
+            // that are still the same Tomb incarnation with deleting=true.
+            for (_, t) in targets_vec.iter_mut() {
+                t.chunks.retain(|&(gi, ki, gen)| {
+                    let (ns, keys_vec) = &due_groups[gi];
+                    let k = &keys_vec[ki];
+                    map.get(ns)
+                        .and_then(|st| st.objs.get(k))
+                        .map(|o| {
+                            matches!(o.state, ObjState::Tomb { .. }) && o.deleting && o.gen == gen
+                        })
+                        .unwrap_or(false)
+                });
+            }
+            targets_vec.retain(|(_, t)| !t.chunks.is_empty());
         }
         // Segment chunks whose segment is still referenced by another Present
         // chunk need no physical delete: purge just the chunk metadata.
@@ -881,12 +1051,15 @@ pub async fn gc_tick(state: &KvcatState, now_ms: u64) -> GcReport {
             let mut purged_phys: Vec<f64> = Vec::new();
             {
                 let mut map = state.namespaces.write().unwrap();
-                for (gi, ki) in immediate_purge {
+                for (gi, ki, gen) in immediate_purge {
                     let (ns, keys_vec) = &due_groups[gi];
                     let k = &keys_vec[ki];
                     if let Some(st) = map.get_mut(ns) {
                         if let Some(obj) = st.objs.get(k) {
-                            if matches!(obj.state, ObjState::Tomb { .. }) {
+                            if matches!(obj.state, ObjState::Tomb { .. })
+                                && obj.deleting
+                                && obj.gen == gen
+                            {
                                 let len = obj.len;
                                 if st.purge(k) {
                                     report.purged += 1;
@@ -949,19 +1122,19 @@ pub async fn gc_tick(state: &KvcatState, now_ms: u64) -> GcReport {
                     )
                 })
                 .collect();
-            let timeout = Duration::from_millis(state.cfg.s3_timeout_ms.max(1));
+            let _timeout = Duration::from_millis(state.cfg.s3_timeout_ms.max(1));
             let results = futures::stream::iter(jobs)
-                .map(|(bi, bucket, keys)| {
-                    let store = store.clone();
-                    async move {
-                        let t0 = std::time::Instant::now();
-                        let outcomes = delete_on(store.as_ref(), timeout, &bucket, &keys).await;
-                        (bi, outcomes, t0.elapsed())
-                    }
+                .map(|(bi, bucket, keys)| async move {
+                    let t0 = std::time::Instant::now();
+                    // All data deletes go through delete_checked (audit +
+                    // takeover quarantine guards, CP-01/CP-12).
+                    let outcomes = delete_checked(state, &bucket, &keys).await;
+                    (bi, outcomes, t0.elapsed())
                 })
                 .buffer_unordered(concurrency)
                 .collect::<Vec<_>>()
                 .await;
+            let _ = &store;
             for (bi, outcomes, elapsed) in results {
                 let batch = &batches[bi];
                 state.metrics.gc_delete_seconds.observe(elapsed);
@@ -983,7 +1156,7 @@ pub async fn gc_tick(state: &KvcatState, now_ms: u64) -> GcReport {
                     {
                         let mut map = state.namespaces.write().unwrap();
                         for target in &batch.targets {
-                            for &(gi, ki) in &target.chunks {
+                            for &(gi, ki, _gen) in &target.chunks {
                                 let (ns, keys_vec) = &due_groups[gi];
                                 let k = &keys_vec[ki];
                                 if let Some(st) = map.get_mut(ns) {
@@ -1012,14 +1185,20 @@ pub async fn gc_tick(state: &KvcatState, now_ms: u64) -> GcReport {
                             let gone = matches!(outcome, KeyOutcome::Deleted | KeyOutcome::Missing);
                             if !gone {
                                 key_errors += 1;
-                                // Exponential backoff reschedule in the
-                                // future (and poison isolation after repeated
-                                // failures) for every chunk whose physical
-                                // delete depends on this object key.
-                                for &(gi, ki) in &target.chunks {
+                                // A definite Denied result means the object is
+                                // still there, so the tombstone may be revived;
+                                // Unknown keeps deleting=true (request may have
+                                // landed) and retries later.
+                                let denied = matches!(outcome, KeyOutcome::Denied(_));
+                                for &(gi, ki, _gen) in &target.chunks {
                                     let (ns, keys_vec) = &due_groups[gi];
                                     let k = &keys_vec[ki];
                                     if let Some(st) = map.get_mut(ns) {
+                                        if denied {
+                                            if let Some(o) = st.objs.get_mut(k) {
+                                                o.deleting = false;
+                                            }
+                                        }
                                         if st.gc_record_delete_failure(k, now_ms) {
                                             poisoned += 1;
                                         }
@@ -1027,12 +1206,15 @@ pub async fn gc_tick(state: &KvcatState, now_ms: u64) -> GcReport {
                                 }
                                 continue;
                             }
-                            for &(gi, ki) in &target.chunks {
+                            for &(gi, ki, gen) in &target.chunks {
                                 let (ns, keys_vec) = &due_groups[gi];
                                 let k = &keys_vec[ki];
                                 if let Some(st) = map.get_mut(ns) {
                                     if let Some(obj) = st.objs.get(k) {
-                                        if matches!(obj.state, ObjState::Tomb { .. }) {
+                                        if matches!(obj.state, ObjState::Tomb { .. })
+                                            && obj.deleting
+                                            && obj.gen == gen
+                                        {
                                             let len = obj.len;
                                             if st.purge(k) {
                                                 report.purged += 1;

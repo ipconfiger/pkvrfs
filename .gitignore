@@ -13,3 +13,4 @@ dist/
 
 .build/
 dev-docs/rustfs-host245.md
+.slim/deepwork/

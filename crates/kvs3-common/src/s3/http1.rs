@@ -49,6 +49,10 @@ pub enum HttpError {
     HttpStatus(u16),
     #[error("timeout: {0}")]
     Timeout(String),
+    /// Request bytes may have been written but no usable response arrived.
+    /// Callers must treat the operation as possibly applied.
+    #[error("request outcome uncertain: {0}")]
+    Uncertain(String),
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -238,8 +242,13 @@ impl HttpClient {
         force_fresh: bool,
     ) -> Result<(TcpStream, bool), HttpError> {
         if !force_fresh {
-            if let Some(s) = self.pop_pooled(authority).await {
-                return Ok((s, true));
+            // Ask the kernel directly: a kept-alive connection closed by the
+            // server while idle has FIN pending before any bytes are written.
+            // Discard such sockets before sending the next request.
+            while let Some(s) = self.pop_pooled(authority).await {
+                if pooled_conn_alive(&s) {
+                    return Ok((s, true));
+                }
             }
         }
         Ok((self.connect(authority).await?, false))
@@ -315,25 +324,30 @@ impl HttpClient {
         max_body: usize,
     ) -> Result<ParsedResponse, HttpError> {
         let head = build_head(method, path, query, authority, headers, body);
+        let safe = retry_safe_method(method);
         let mut last_err: Option<HttpError> = None;
         let mut force_fresh = false;
         for attempt in 0..2 {
             let (mut stream, from_pool) = self.acquire(authority, force_fresh).await?;
 
-            let write_result = async {
-                self.write_request(&mut stream, &head, body).await?;
-                read_response(
-                    &mut stream,
-                    method == "HEAD",
-                    self.config.read_timeout,
-                    want_headers,
-                    max_body,
-                )
-                .await
+            if let Err(e) = self.write_request(&mut stream, &head, body).await {
+                let e = if safe { e } else { post_write_error(e) };
+                if safe && from_pool && attempt == 0 && retryable_stale_error(&e) {
+                    force_fresh = true;
+                    last_err = Some(e);
+                    continue;
+                }
+                return Err(e);
             }
-            .await;
-
-            match write_result {
+            match read_response(
+                &mut stream,
+                method == "HEAD",
+                self.config.read_timeout,
+                want_headers,
+                max_body,
+            )
+            .await
+            {
                 Ok(resp) => {
                     if resp.reusable {
                         self.return_pooled(authority, stream).await;
@@ -341,7 +355,8 @@ impl HttpClient {
                     return Ok(resp);
                 }
                 Err(e) => {
-                    if from_pool && attempt == 0 && retryable_stale_error(&e) {
+                    let e = if safe { e } else { post_write_error(e) };
+                    if safe && from_pool && attempt == 0 && retryable_stale_error(&e) {
                         // A kept-alive connection may have been closed by an idle
                         // timeout without Connection: close. Drop only this bad
                         // connection and retry on a fresh one.
@@ -409,6 +424,8 @@ impl HttpClient {
         rdma_requested: bool,
     ) -> Result<IntoResponse, HttpError> {
         let head = build_head(method, path, query, authority, headers, body);
+        let can_retry = retry_safe_method(method) && !rdma_requested;
+        let must_uncertain = rdma_requested || !retry_safe_method(method);
         let mut last_err: Option<HttpError> = None;
         let mut force_fresh = false;
         for attempt in 0..2 {
@@ -435,7 +452,15 @@ impl HttpClient {
                     return Ok(resp);
                 }
                 Err(e) => {
-                    if from_pool && attempt == 0 && retryable_stale_error(&e) {
+                    let e = if must_uncertain {
+                        post_write_error(e)
+                    } else {
+                        e
+                    };
+                    // RDMA requests and non-idempotent methods are never
+                    // transparently replayed after the request may have been
+                    // written.
+                    if can_retry && from_pool && attempt == 0 && retryable_stale_error(&e) {
                         force_fresh = true;
                         last_err = Some(e);
                         continue;
@@ -563,6 +588,55 @@ pub(crate) fn build_head(
 
 fn retryable_stale_error(e: &HttpError) -> bool {
     matches!(e, HttpError::Io(_)) || matches!(e, HttpError::ShortBody { got: 0, .. })
+}
+
+/// Only GET/HEAD are safe to transparently replay on a stale pooled socket.
+pub(crate) fn retry_safe_method(method: &str) -> bool {
+    matches!(method, "GET" | "HEAD")
+}
+
+/// Map a post-write failure with unknown server outcome to the typed
+/// uncertainty error. Protocol/verification errors are responses, not
+/// uncertainty, and are preserved.
+fn post_write_error(e: HttpError) -> HttpError {
+    match e {
+        HttpError::Io(_) | HttpError::Timeout(_) | HttpError::ShortBody { got: 0, .. } => {
+            HttpError::Uncertain(e.to_string())
+        }
+        other => other,
+    }
+}
+
+fn pooled_conn_alive(stream: &TcpStream) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let fd = stream.as_raw_fd();
+        let mut b = [0u8; 1];
+        // SAFETY: fd is a valid socket and b is a valid single-byte buffer.
+        let r = unsafe {
+            libc::recv(
+                fd,
+                b.as_mut_ptr() as *mut libc::c_void,
+                1,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        if r == 0 {
+            return false;
+        }
+        if r < 0 {
+            let err = std::io::Error::last_os_error();
+            return err.kind() == std::io::ErrorKind::WouldBlock;
+        }
+        // Unexpected unread bytes on an idle connection: desynced, discard.
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = stream;
+        true
+    }
 }
 
 fn apply_tcp_keepalive(stream: &TcpStream, cfg: &HttpConfig) {
@@ -1480,6 +1554,7 @@ fn http_err_to_store(e: HttpError) -> StoreError {
             status,
             code: String::new(),
         },
+        HttpError::Uncertain(s) => StoreError::Uncertain(s),
         other => StoreError::Http(other.to_string()),
     }
 }
@@ -1582,9 +1657,7 @@ fn parse_last_modified_ms(s: &str) -> Option<u64> {
 
 /// S3 client over the minimal HTTP/1.1 transport with SigV4 signing.
 fn now_ms_common() -> u64 {
-    use std::time::Instant;
-    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+    crate::clock::now_ms()
 }
 
 fn note_store_err(lease: &Option<EndpointLease>, idx: usize, start_ms: u64, e: &StoreError) {
@@ -1673,16 +1746,33 @@ impl S3Store {
     /// in an Arc because the recovery prober holds a weak reference to it.
     /// `recovery_get` selects GET (engine) vs HEAD (kvcat) recovery probes.
     pub fn install_endpoint_health(self: &Arc<Self>, mode: Mode, recovery_get: bool) {
+        self.install_endpoint_health_with(mode, recovery_get, None);
+    }
+
+    /// Like `install_endpoint_health`, with an optional extra event hook
+    /// (engine read executor). Pool-clear callbacks run in the hook, outside
+    /// any EndpointSet lock.
+    pub fn install_endpoint_health_with(
+        self: &Arc<Self>,
+        mode: Mode,
+        recovery_get: bool,
+        extra_hook: Option<super::endpoints::Hook>,
+    ) {
         let client = self.client.clone();
         let endpoints = self.endpoints.clone();
-        let hook = move |ev: EpEvent| match ev {
-            EpEvent::Ejected(i) => {
-                if let Some(ep) = endpoints.get(i) {
-                    client.clear_pool(normalize_authority(ep));
+        let hook = move |ev: EpEvent| {
+            match ev {
+                EpEvent::Ejected(i) => {
+                    if let Some(ep) = endpoints.get(i) {
+                        client.clear_pool(normalize_authority(ep));
+                    }
                 }
+                EpEvent::AllDown => client.clear_all_pools(),
+                _ => {}
             }
-            EpEvent::AllDown => client.clear_all_pools(),
-            _ => {}
+            if let Some(extra) = &extra_hook {
+                extra(ev);
+            }
         };
         let prober = Arc::new(S3Prober {
             s3: Arc::downgrade(self),
@@ -1897,10 +1987,38 @@ impl S3Store {
         max_body: usize,
         timeout: Option<Duration>,
     ) -> Result<ParsedResponse, StoreError> {
+        self.send_raw_opts_retry(
+            method,
+            raw_path,
+            query,
+            extra,
+            body,
+            want_headers,
+            max_body,
+            timeout,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_raw_opts_retry(
+        &self,
+        method: &str,
+        raw_path: &str,
+        query: &str,
+        extra: BTreeMap<String, String>,
+        body: Option<&[u8]>,
+        want_headers: bool,
+        max_body: usize,
+        timeout: Option<Duration>,
+        opt_in_retry: bool,
+    ) -> Result<ParsedResponse, StoreError> {
         let encoded = sigv4::canonical_uri(raw_path);
         let mut last_err = None;
         let attempts = self.endpoints.len();
         let mut avoid: Option<usize> = None;
+        let idempotent = retry_safe_method(method);
         for _ in 0..attempts {
             let Some((idx, endpoint, lease)) = self.pick_endpoint(avoid) else {
                 break;
@@ -1931,6 +2049,20 @@ impl S3Store {
             match res {
                 Ok(resp) => return Ok(resp),
                 Err(e) => {
+                    // Non-idempotent requests may only fail over when the
+                    // failure happened before request bytes were written
+                    // (connect/acquire). Opt-in callers (same-key kv PUT)
+                    // may retry across endpoints.
+                    if !idempotent && !opt_in_retry {
+                        let pre_send = matches!(
+                            &e,
+                            StoreError::Http(m)
+                                if m.to_ascii_lowercase().contains("connect")
+                        );
+                        if !pre_send {
+                            return Err(e);
+                        }
+                    }
                     last_err = Some(e);
                     avoid = Some(idx);
                 }
@@ -2572,7 +2704,7 @@ impl ObjectStore for S3Store {
         extra.insert("content-type".into(), "application/octet-stream".into());
         let raw_path = format!("/{bucket}/{key}");
         let parsed = self
-            .send_raw_opts(
+            .send_raw_opts_retry(
                 "PUT",
                 &raw_path,
                 "",
@@ -2581,6 +2713,7 @@ impl ObjectStore for S3Store {
                 false,
                 opts.max_body,
                 opts.timeout,
+                true,
             )
             .await?;
         Ok(PutObjectResult {

@@ -43,6 +43,8 @@ pub fn router(state: Shared) -> Router {
         .route("/v1/admin/epoch/bump", post(bump_epoch))
         .route("/v1/admin/ns/{ns}/retire", post(retire))
         .route("/v1/admin/ns/{ns}/restore", post(restore_ns))
+        .route("/v1/admin/ns/{ns}/rollback", post(rollback))
+        .route("/v1/admin/none_hash/reset", post(none_hash_reset))
         .route("/v1/admin/gc/retry", post(gc_retry))
         .with_state(state.clone())
         .layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024))
@@ -63,6 +65,8 @@ pub fn admin_router(state: Shared) -> Router {
         .route("/v1/admin/epoch/bump", post(bump_epoch))
         .route("/v1/admin/ns/{ns}/retire", post(retire))
         .route("/v1/admin/ns/{ns}/restore", post(restore_ns))
+        .route("/v1/admin/ns/{ns}/rollback", post(rollback))
+        .route("/v1/admin/none_hash/reset", post(none_hash_reset))
         .route("/v1/admin/gc/retry", post(gc_retry))
         .with_state(state)
 }
@@ -175,66 +179,50 @@ fn check_token_any(expected: &[Option<&str>], headers: &HeaderMap) -> Result<(),
     Ok(())
 }
 
-fn instance_token_expected(key: &[u8], instance: &str) -> String {
-    use base64::Engine as _;
-    use hmac::{Hmac, Mac};
-    use sha2::Sha256;
-    type H = Hmac<Sha256>;
-    let mut mac = H::new_from_slice(key).expect("hmac key");
-    mac.update(b"kvs3-inst-v1\0");
-    mac.update(instance.as_bytes());
-    let tag = mac.finalize().into_bytes();
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(tag)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Principal {
+    Instance(String),
+    Shared,
 }
 
-fn check_auth(st: &Shared, headers: &HeaderMap) -> Result<(), Response> {
+fn instance_token_expected(key: &[u8], instance: &str) -> String {
+    crate::secret::instance_token(key, instance)
+}
+
+fn check_auth(st: &Shared, headers: &HeaderMap) -> Result<Principal, Response> {
     let mode = st.state.cfg.parsed_features.instance_tokens.as_str();
     let got = bearer_token(headers);
-    let active: Vec<&str> = [
-        st.state.cfg.auth_token.as_deref(),
-        st.state.cfg.auth_token_prev.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    let shared_ok = if active.is_empty() {
-        mode != "require"
-    } else {
-        got.map(|g| {
+    let active = st.state.auth_tokens();
+    if active.is_empty() && mode != "require" {
+        return Ok(Principal::Shared);
+    }
+    let shared_ok = got
+        .map(|g| {
             active
                 .iter()
                 .any(|tok| constant_time_eq(g.as_bytes(), tok.as_bytes()))
         })
-        .unwrap_or(false)
-    };
-    if shared_ok && mode != "require" {
-        return Ok(());
-    }
+        .unwrap_or(false);
     if mode != "off" {
         let inst = headers
             .get("x-kvs3-instance")
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
         if !inst.is_empty() {
-            let keys: Vec<&str> = [
-                st.state.cfg.fleet_key.as_deref(),
-                st.state.cfg.fleet_key_prev.as_deref(),
-            ]
-            .into_iter()
-            .flatten()
-            .collect();
+            let keys = st.state.fleet_keys();
             if let Some(g) = got {
-                for k in keys {
+                for k in &keys {
                     let exp = instance_token_expected(k.as_bytes(), inst);
                     if constant_time_eq(g.as_bytes(), exp.as_bytes()) {
-                        return Ok(());
+                        return Ok(Principal::Instance(inst.to_string()));
                     }
                 }
             }
         }
     }
-    if shared_ok {
-        return Ok(());
+    // Shared tokens are rejected in require mode; accept mode allows both.
+    if mode != "require" && shared_ok {
+        return Ok(Principal::Shared);
     }
     Err(json_error(
         401,
@@ -243,14 +231,42 @@ fn check_auth(st: &Shared, headers: &HeaderMap) -> Result<(), Response> {
     ))
 }
 
-fn check_admin_auth(st: &Shared, headers: &HeaderMap) -> Result<(), Response> {
-    check_token_any(
-        &[
-            st.state.cfg.admin_token.as_deref(),
-            st.state.cfg.admin_token_prev.as_deref(),
-        ],
-        headers,
+/// AV-09: Principal::Instance(id) may only act as that instance; mismatch is
+/// fatal (403 identity_mismatch).
+fn verify_identity(principal: &Principal, expected: Option<&str>) -> Result<(), Response> {
+    if let Principal::Instance(id) = principal {
+        if let Some(exp) = expected {
+            if exp != id {
+                kvs3_common::obs::log_event(
+                    "identity_mismatch",
+                    "error",
+                    &kvs3_common::obs::LogCtx::default(),
+                    "request instance does not match token identity",
+                    &[("token_instance", id.as_str()), ("request_instance", exp)],
+                );
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(json!({"error": "identity_mismatch"})),
+                )
+                    .into_response());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn duplicate_instance_response() -> Response {
+    (
+        StatusCode::CONFLICT,
+        Json(json!({"error": "duplicate_instance"})),
     )
+        .into_response()
+}
+
+fn check_admin_auth(st: &Shared, headers: &HeaderMap) -> Result<(), Response> {
+    let toks = st.state.admin_tokens();
+    let refs: Vec<Option<&str>> = toks.iter().map(|s| Some(s.as_str())).collect();
+    check_token_any(&refs, headers)
 }
 
 async fn healthz() -> Json<Value> {
@@ -305,9 +321,10 @@ async fn snapshot(
     Query(q): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(r) = check_auth(&st, &headers) {
-        return r;
-    }
+    let principal = match check_auth(&st, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
     let _lane = match admit_lane(&st, "bulk").await {
         Some(p) => p,
         None => return overload_resp(&st, "bulk"),
@@ -316,6 +333,9 @@ async fn snapshot(
         return gate_error(e);
     }
     if let Err(r) = check_strict_ns(&st, &ns) {
+        return r;
+    }
+    if let Err(r) = verify_identity(&principal, q.get("instance").map(|s| s.as_str())) {
         return r;
     }
     let now = real_now_ms();
@@ -401,9 +421,10 @@ async fn delta(
     Query(q): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(r) = check_auth(&st, &headers) {
-        return r;
-    }
+    let principal = match check_auth(&st, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
     let _lane = match admit_lane(&st, "read").await {
         Some(p) => p,
         None => return overload_resp(&st, "read"),
@@ -426,21 +447,30 @@ async fn delta(
         Err(r) => return r,
     };
     let instance = q.get("instance").cloned().unwrap_or_default();
+    if q.contains_key("instance") {
+        if let Err(r) = verify_identity(&principal, Some(&instance)) {
+            return r;
+        }
+    }
     let wait_ms = q
         .get("wait_ms")
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(0)
         .min(1000);
     let cur_tl = st.state.timeline.load(Ordering::Relaxed);
-    if timeline_q != 0 && timeline_q != cur_tl && !st.state.timeline_acceptable(timeline_q) {
-        return (
-            StatusCode::GONE,
-            Json(TooFarBehind {
-                error: "timeline_changed".to_string(),
-                oldest_seq: 0,
-            }),
-        )
-            .into_response();
+    if timeline_q != 0 && timeline_q != cur_tl {
+        let safe = st.state.safe_seq_for(timeline_q);
+        let safe_bounded = safe.min(u64::MAX - 1);
+        if !st.state.timeline_acceptable(timeline_q) || safe == 0 || since > safe_bounded {
+            return (
+                StatusCode::GONE,
+                Json(TooFarBehind {
+                    error: "timeline_changed".to_string(),
+                    oldest_seq: safe_bounded,
+                }),
+            )
+                .into_response();
+        }
     }
     let meta = st.state.ensure_ns_meta(&ns, now);
     let mut rx = meta.wake.subscribe();
@@ -521,9 +551,10 @@ async fn claim(
     headers: HeaderMap,
     Json(v): Json<Value>,
 ) -> Response {
-    if let Err(r) = check_auth(&st, &headers) {
-        return r;
-    }
+    let principal = match check_auth(&st, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
     let _lane = match admit_lane(&st, "write").await {
         Some(p) => p,
         None => return overload_resp(&st, "write"),
@@ -535,6 +566,9 @@ async fn claim(
         Ok(r) => r,
         Err(e) => return json_error(400, "invalid_claim", &e.to_string()),
     };
+    if let Err(r) = verify_identity(&principal, Some(&req.owner)) {
+        return r;
+    }
     let ext: ClaimExt = serde_json::from_value(v).unwrap_or_default();
     if req.keys.len() > 65_536 {
         return json_error(400, "too_many_keys", "claim supports at most 65536 keys");
@@ -567,9 +601,10 @@ async fn release_claim(
     headers: HeaderMap,
     Json(req): Json<ReleaseRequest>,
 ) -> Response {
-    if let Err(r) = check_auth(&st, &headers) {
-        return r;
-    }
+    let principal = match check_auth(&st, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
     let _lane = match admit_lane(&st, "write").await {
         Some(p) => p,
         None => return overload_resp(&st, "write"),
@@ -577,15 +612,19 @@ async fn release_claim(
     if let Err(e) = st.state.boot.check_write(&ns) {
         return gate_error(e);
     }
+    if let Err(r) = verify_identity(&principal, Some(&req.owner)) {
+        return r;
+    }
     st.state.ensure_ns_rotated(&ns, real_now_ms());
     let released = st.state.release_claims(&ns, &req.owner, &req.keys);
     Json(ReleaseResponse { released }).into_response()
 }
 
 async fn epoch_info(State(st): State<Shared>, headers: HeaderMap) -> Response {
-    if let Err(r) = check_auth(&st, &headers) {
-        return r;
-    }
+    let _principal = match check_auth(&st, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
     let _lane = match admit_lane(&st, "read").await {
         Some(p) => p,
         None => return overload_resp(&st, "read"),
@@ -603,15 +642,19 @@ async fn publish(
     headers: HeaderMap,
     Json(req): Json<PublishRequest>,
 ) -> Response {
-    if let Err(r) = check_auth(&st, &headers) {
-        return r;
-    }
+    let principal = match check_auth(&st, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
     let _lane = match admit_lane(&st, "write").await {
         Some(p) => p,
         None => return overload_resp(&st, "write"),
     };
     if let Err(e) = st.state.boot.check_write(&ns) {
         return gate_error(e);
+    }
+    if let Err(r) = verify_identity(&principal, Some(&req.owner)) {
+        return r;
     }
     if req.objs.len() > 4_096 {
         return json_error(
@@ -649,9 +692,10 @@ async fn segmap(
     headers: HeaderMap,
     Json(req): Json<SegMapRequest>,
 ) -> Response {
-    if let Err(r) = check_auth(&st, &headers) {
-        return r;
-    }
+    let _principal = match check_auth(&st, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
     let _lane = match admit_lane(&st, "read").await {
         Some(p) => p,
         None => return overload_resp(&st, "read"),
@@ -669,15 +713,19 @@ async fn report(
     headers: HeaderMap,
     Json(req): Json<ReportRequest>,
 ) -> Response {
-    if let Err(r) = check_auth(&st, &headers) {
-        return r;
-    }
+    let principal = match check_auth(&st, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
     let _lane = match admit_lane(&st, "write").await {
         Some(p) => p,
         None => return overload_resp(&st, "write"),
     };
     if let Err(e) = st.state.boot.check_read(&ns) {
         return gate_error(e);
+    }
+    if let Err(r) = verify_identity(&principal, Some(&req.instance)) {
+        return r;
     }
     Json(st.state.report(&ns, &req, real_now_ms())).into_response()
 }
@@ -688,9 +736,10 @@ async fn register(
     headers: HeaderMap,
     Json(req): Json<RegisterRequest>,
 ) -> Response {
-    if let Err(r) = check_auth(&st, &headers) {
-        return r;
-    }
+    let principal = match check_auth(&st, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
     let _lane = match admit_lane(&st, "write").await {
         Some(p) => p,
         None => return overload_resp(&st, "write"),
@@ -702,7 +751,13 @@ async fn register(
     if let Err(e) = st.state.boot.check_write(&ns) {
         return gate_error(e);
     }
-    let resp = st.state.register_with(&ns, &req, &desc);
+    if let Err(r) = verify_identity(&principal, Some(&req.instance)) {
+        return r;
+    }
+    let resp = match st.state.try_register_with(&ns, &req, &desc) {
+        Ok(r) => r,
+        Err(_) => return duplicate_instance_response(),
+    };
     if resp.status == "mismatch" {
         (StatusCode::CONFLICT, Json(resp)).into_response()
     } else {
@@ -716,15 +771,19 @@ async fn heartbeat(
     headers: HeaderMap,
     Json(v): Json<Value>,
 ) -> Response {
-    if let Err(r) = check_auth(&st, &headers) {
-        return r;
-    }
+    let principal = match check_auth(&st, &headers) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
     let _lane = match admit_lane(&st, "read").await {
         Some(p) => p,
         None => return overload_resp(&st, "read"),
     };
     if let Err(e) = st.state.boot.check_epoch() {
         return gate_error(e);
+    }
+    if let Err(r) = verify_identity(&principal, Some(&id)) {
+        return r;
     }
     let req: HeartbeatRequest = match serde_json::from_value(v.clone()) {
         Ok(r) => r,
@@ -739,7 +798,11 @@ async fn heartbeat(
     if matches!(st.state.boot.gate_for(ns), crate::boot::Gate::Loading) {
         return gate_error((503, "loading"));
     }
-    let mut resp: HeartbeatReply = st.state.heartbeat_ext(&id, &req, &ext, real_now_ms());
+    let mut resp: HeartbeatReply = match st.state.heartbeat_checked(&id, &req, &ext, real_now_ms())
+    {
+        Some(r) => r,
+        None => return duplicate_instance_response(),
+    };
     if matches!(
         st.state.boot.gate_for(ns),
         crate::boot::Gate::Failed | crate::boot::Gate::ReadOnly(_)
@@ -747,6 +810,127 @@ async fn heartbeat(
         resp.base.write_enabled = false;
     }
     Json(resp).into_response()
+}
+
+async fn rollback(
+    State(st): State<Shared>,
+    Path(ns): Path<String>,
+    headers: HeaderMap,
+    Json(v): Json<Value>,
+) -> Response {
+    if let Err(r) = check_admin_auth(&st, &headers) {
+        return r;
+    }
+    let _lane = match admit_lane(&st, "admin").await {
+        Some(p) => p,
+        None => return overload_resp(&st, "admin"),
+    };
+    let generation = match v.get("generation").and_then(|x| x.as_u64()) {
+        Some(g) => g,
+        None => return json_error(400, "invalid_generation", "generation must be u64"),
+    };
+    let until_ms = match v.get("until_ms") {
+        Some(x) => match x.as_u64() {
+            Some(u) => Some(u),
+            None => return json_error(400, "invalid_until", "until_ms must be u64"),
+        },
+        None => None,
+    };
+    let Some(store) = st.state.store.clone() else {
+        return json_error(503, "unavailable", "no object store");
+    };
+    let now = real_now_ms();
+    let t0 = Instant::now();
+    match crate::persist2::runtime::rollback_ns(
+        store,
+        &st.state.cfg.kvcat_meta_bucket,
+        &st.state.cfg.s3_bucket,
+        &ns,
+        generation,
+        until_ms,
+        now,
+    )
+    .await
+    {
+        Ok(loaded) => {
+            let mut ns_state = crate::persist2::runtime::loaded_to_ns_state(&loaded, now);
+            let new_seq = ns_state
+                .seq
+                .saturating_add(1_000_000_000)
+                .max(now.saturating_mul(1000));
+            ns_state.seq = new_seq;
+            ns_state.reset_log(new_seq);
+            ns_state.snapshot = None;
+            ns_state.filter = None;
+            ns_state.last_active_ms = now;
+            let objects = ns_state.present_count;
+            {
+                let mut map = st.state.namespaces.write().unwrap();
+                map.insert(ns.clone(), ns_state);
+                st.state
+                    .metrics
+                    .namespaces
+                    .store(map.len() as u64, Ordering::Relaxed);
+            }
+            st.state.forget_namespace_runtime(&ns);
+            st.state.update_ns_stats(&ns, objects, new_seq, 0, 0);
+            st.state.start_takeover_quarantine(now);
+            st.state
+                .record_timeline(loaded.manifest.timeline, loaded.manifest.fork_seq);
+            *st.state.metrics.restore_seconds.lock().unwrap() = t0.elapsed().as_secs_f64();
+            kvs3_common::obs::log_event(
+                "restore_done",
+                "info",
+                &kvs3_common::obs::LogCtx::default(),
+                "namespace rolled back from retained generation",
+                &[
+                    ("ns", ns.as_str()),
+                    ("generation", &generation.to_string()),
+                    ("last_seq", &loaded.last_seq.to_string()),
+                ],
+            );
+            Json(json!({
+                "ns": ns,
+                "generation": generation,
+                "last_seq": loaded.last_seq,
+                "objects": objects,
+                "timeline": loaded.manifest.timeline,
+                "ok": true,
+            }))
+            .into_response()
+        }
+        Err(e) => {
+            let status = if e.contains("not found") {
+                404
+            } else if e.contains("later than") {
+                400
+            } else {
+                503
+            };
+            json_error(status, "rollback_failed", &e)
+        }
+    }
+}
+
+async fn none_hash_reset(
+    State(st): State<Shared>,
+    headers: HeaderMap,
+    Json(v): Json<Value>,
+) -> Response {
+    if let Err(r) = check_admin_auth(&st, &headers) {
+        return r;
+    }
+    let _lane = match admit_lane(&st, "admin").await {
+        Some(p) => p,
+        None => return overload_resp(&st, "admin"),
+    };
+    match crate::admin::none_hash_reset(&st.state, &v, real_now_ms()).await {
+        Ok(body) => Json(body).into_response(),
+        Err((status, body)) => {
+            let code = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST);
+            (code, Json(body)).into_response()
+        }
+    }
 }
 
 async fn admin_instances(State(st): State<Shared>, headers: HeaderMap) -> Response {

@@ -97,6 +97,58 @@ async fn fencing_probe_passes_on_memory_store() {
     assert_eq!(p.status, FencingStatus::Ok, "{p:?}");
 }
 
+struct UncertainStore;
+
+#[async_trait]
+impl ObjectStore for UncertainStore {
+    async fn get(&self, _b: &str, _k: &str) -> Result<GetObject, StoreError> {
+        Err(StoreError::Uncertain("probe".into()))
+    }
+    async fn put(
+        &self,
+        _b: &str,
+        _k: &str,
+        _body: &[u8],
+        _meta: &BTreeMap<String, String>,
+    ) -> Result<PutObjectResult, StoreError> {
+        Err(StoreError::Uncertain("probe".into()))
+    }
+    async fn put_if_absent(
+        &self,
+        _b: &str,
+        _k: &str,
+        _body: &[u8],
+        _meta: &BTreeMap<String, String>,
+        _o: &CallOpts,
+    ) -> Result<CondPut, StoreError> {
+        Err(StoreError::Uncertain("probe".into()))
+    }
+    async fn head(&self, _b: &str, _k: &str) -> Result<GetObject, StoreError> {
+        Err(StoreError::Uncertain("probe".into()))
+    }
+    async fn delete_objects(&self, _b: &str, _keys: &[String]) -> Result<DeleteResult, StoreError> {
+        Err(StoreError::Uncertain("probe".into()))
+    }
+    async fn list(
+        &self,
+        _b: &str,
+        _prefix: Option<&str>,
+        _max: Option<u32>,
+        _token: Option<&str>,
+    ) -> Result<ListResult, StoreError> {
+        Err(StoreError::Uncertain("probe".into()))
+    }
+}
+
+#[tokio::test]
+async fn c018_uncertain_is_transient_for_fencing_probe() {
+    let err = StoreError::Uncertain("lost reply".into());
+    assert!(transient(&err));
+    assert!(crate::persist2::io::is_transient_store_error(&err));
+    let p = probe_fencing(&UncertainStore, "meta", "bucket").await;
+    assert_eq!(p.status, FencingStatus::Unknown, "{p:?}");
+}
+
 use crate::lease::{AcquireError, LeaseClient, RenewOutcome};
 
 #[tokio::test]
@@ -162,4 +214,55 @@ async fn lease_acquire_standby_takeover_renew_and_release() {
     );
     let doc3 = c3.acquire_once().await.unwrap().unwrap();
     assert_eq!(doc3.writer_epoch, doc2.writer_epoch + 1);
+}
+
+#[tokio::test]
+async fn deferred_activation_keeps_loading_until_mark_active() {
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let lease = Arc::new(LeaseState::new(LeaseMode::Enforce, 0));
+    lease.set_clock_ms(Some(10_000));
+    let mut c = LeaseClient::new(store, "meta", "bkt", "h", "http://a", lease.clone())
+        .with_deferred_activation();
+    assert!(c.acquire_once().await.unwrap().is_some());
+    // C132: acquisition alone must not expose Active writes before the caller
+    // finishes authoritative reload.
+    assert_eq!(lease.role(), Role::Loading);
+    c.mark_active();
+    assert_eq!(lease.role(), Role::Active);
+}
+
+#[test]
+fn fencing_gate_refuses_ha_and_v2_when_degraded_or_unknown() {
+    use crate::lease::{fencing_startup_gate, FencingGate, FencingStatus, LeaseMode};
+    for st in [FencingStatus::Degraded, FencingStatus::Unknown] {
+        assert!(matches!(
+            fencing_startup_gate(st, LeaseMode::Off, true, "v1"),
+            FencingGate::Refuse(_)
+        ));
+        assert!(matches!(
+            fencing_startup_gate(st, LeaseMode::Off, false, "v2"),
+            FencingGate::Refuse(_)
+        ));
+        assert!(matches!(
+            fencing_startup_gate(st, LeaseMode::Off, false, "shadow"),
+            FencingGate::Refuse(_)
+        ));
+        // Default lease=off single-node observe remains allowed.
+        assert!(matches!(
+            fencing_startup_gate(st, LeaseMode::Off, false, "v1"),
+            FencingGate::AllowObserve(_)
+        ));
+        assert!(matches!(
+            fencing_startup_gate(st, LeaseMode::Warn, false, "v1"),
+            FencingGate::AllowObserve(_)
+        ));
+        assert!(matches!(
+            fencing_startup_gate(st, LeaseMode::Enforce, false, "v1"),
+            FencingGate::AllowFlocked(_)
+        ));
+    }
+    assert_eq!(
+        fencing_startup_gate(FencingStatus::Ok, LeaseMode::Enforce, true, "v2"),
+        FencingGate::Allow
+    );
 }

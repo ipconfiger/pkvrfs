@@ -33,7 +33,11 @@ run_cmd() {
 NS="${NS:-kv-tier1}"
 [ -n "${PREV_GENERATION:-}" ] || { echo "PREV_GENERATION is required" >&2; exit 2; }
 command -v kvcat >/dev/null 2>&1 || [ "$DRY_RUN" = "1" ] || { echo "kvcat not found" >&2; exit 2; }
-run_cmd kvcat restore --ns "$NS" --generation "${PREV_GENERATION}"
+RESTORE_ARGS=(restore --ns "$NS" --generation "${PREV_GENERATION}")
+if [ -n "${RESTORE_UNTIL_MS:-}" ]; then
+  RESTORE_ARGS+=(--until "$RESTORE_UNTIL_MS")
+fi
+run_cmd kvcat "${RESTORE_ARGS[@]}"
 
 end="$(date +%s)"
 if [ "$DRY_RUN" = "1" ]; then

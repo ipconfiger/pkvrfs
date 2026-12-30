@@ -83,6 +83,22 @@ pub enum WalEnd {
         last_good: u64,
         reason: String,
     },
+    /// A transient GET failure (timeout/5xx/connection/403). Must not be
+    /// treated as a truncated/damaged WAL; caller retries or stays Loading.
+    Transient {
+        last_good: u64,
+        reason: String,
+    },
+}
+
+pub fn is_transient_store_error(e: &StoreError) -> bool {
+    match e {
+        StoreError::Timeout(_) | StoreError::Http(_) | StoreError::Uncertain(_) => true,
+        StoreError::Status { status, .. } => {
+            *status == 403 || *status == 408 || *status == 429 || *status >= 500
+        }
+        _ => false,
+    }
 }
 
 #[derive(Clone)]
@@ -294,35 +310,57 @@ impl NsIo {
                     }
                 },
                 Ok(None) => {
-                    // If a later segment exists, this is a gap/damage.
-                    let next_exists =
-                        matches!(self.get_bytes(&self.paths.wal(id + 1)).await, Ok(Some(_)));
-                    if next_exists {
+                    // If a later segment exists, this is a gap/damage. A
+                    // transient error on the look-ahead must not be treated as
+                    // a clean end (would silently drop later records).
+                    match self.get_bytes(&self.paths.wal(id + 1)).await {
+                        Ok(Some(_)) => {
+                            return (
+                                out,
+                                WalEnd::Damaged {
+                                    last_good: id.saturating_sub(1),
+                                    reason: "gap in WAL".into(),
+                                },
+                            );
+                        }
+                        Ok(None) => {
+                            return (
+                                out,
+                                WalEnd::Clean {
+                                    next_id: id,
+                                    prev_crc,
+                                    last_seq,
+                                },
+                            );
+                        }
+                        Err(e) => {
+                            return (
+                                out,
+                                WalEnd::Transient {
+                                    last_good: id.saturating_sub(1),
+                                    reason: e.to_string(),
+                                },
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    if is_transient_store_error(&e) {
                         return (
                             out,
-                            WalEnd::Damaged {
+                            WalEnd::Transient {
                                 last_good: id.saturating_sub(1),
-                                reason: "gap in WAL".into(),
+                                reason: e.to_string(),
                             },
                         );
                     }
-                    return (
-                        out,
-                        WalEnd::Clean {
-                            next_id: id,
-                            prev_crc,
-                            last_seq,
-                        },
-                    );
-                }
-                Err(e) => {
                     return (
                         out,
                         WalEnd::Damaged {
                             last_good: id.saturating_sub(1),
                             reason: e.to_string(),
                         },
-                    )
+                    );
                 }
             }
         }

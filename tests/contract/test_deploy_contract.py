@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import stat
+import subprocess
 import tomllib
 from pathlib import Path
 
@@ -209,3 +212,358 @@ def test_version_single_source_and_build_id_wiring():
     harness = (ROOT / "tests" / "support" / "harness.py").read_text(encoding="utf-8")
     assert "--short" not in harness
     assert '"rev-parse", "HEAD"' in harness
+
+
+def test_vllm_watchdog_and_stop_run_inside_container_not_host():
+    live = (DEPLOY / "vllm" / "kvs3-vllm-live@.service").read_text(encoding="utf-8")
+    assert "docker exec --user 2000:0 kvs3-%i kvs3 probe live" in live
+    assert 'if [ "$rc" -eq 10 ]' in live
+    assert "docker kill kvs3-%i" in live
+    stop = (DEPLOY / "vllm" / "vllm-stop.sh").read_text(encoding="utf-8")
+    assert "docker inspect" in stop
+    assert 'docker exec --user 2000:0 "$container" cat /run/kvs3-serve/state.json' in stop
+    assert 'docker exec --user 2000:0 "$container" kvs3 drain --port "$port" --timeout 60' in stop
+    assert "command -v kvs3" not in stop
+    assert "kvs3 drain >" not in stop
+    sts = (DEPLOY / "vllm" / "k8s" / "statefulset.yaml").read_text(encoding="utf-8")
+    assert '["kvs3", "drain", "--port", "8000", "--timeout", "60"]' in sts
+    assert (DEPLOY / "vllm" / "vllm-stop.sh").stat().st_mode & stat.S_IXUSR
+
+
+def _write_fake_tool(path: Path, body: str) -> Path:
+    path.write_text(body, encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def test_vllm_stop_script_drains_via_docker_exec_with_container_port(tmp_path):
+    log = tmp_path / "docker.log"
+    body = """#!/usr/bin/env bash
+printf '%s\n' "$*" >> "__LOG__"
+case "$1" in
+  inspect) exit 0 ;;
+  exec)
+    case "$*" in
+      *"cat /run/kvs3-serve/state.json"*) printf '%s\n' '{"pid":1,"port":8123,"draining":false}'; exit 0 ;;
+      *"kvs3 drain"*) exit 0 ;;
+      *) exit 1 ;;
+    esac ;;
+  stop) exit 0 ;;
+esac
+exit 1
+""".replace("__LOG__", str(log))
+    fake = _write_fake_tool(tmp_path / "docker", body)
+    env = {**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}"}
+    res = subprocess.run(["bash", str(DEPLOY / "vllm" / "vllm-stop.sh"), "A"],
+                         capture_output=True, text=True, env=env)
+    assert res.returncode == 0, res.stderr
+    calls = log.read_text(encoding="utf-8").splitlines()
+    assert calls[0] == "inspect kvs3-A"
+    assert "exec --user 2000:0 kvs3-A cat /run/kvs3-serve/state.json" in calls
+    assert "exec --user 2000:0 kvs3-A kvs3 drain --port 8123 --timeout 60" in calls
+    assert calls[-1] == "stop -t 170 kvs3-A"
+    # Missing container exits 0 and never calls drain/stop.
+    log.write_text("", encoding="utf-8")
+    fake.write_text("#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"" + str(log) + "\"\nexit 1\n",
+                    encoding="utf-8")
+    fake.chmod(0o755)
+    res = subprocess.run(["bash", str(DEPLOY / "vllm" / "vllm-stop.sh"), "A"],
+                         capture_output=True, text=True, env=env)
+    assert res.returncode == 0
+    assert log.read_text(encoding="utf-8").splitlines() == ["inspect kvs3-A"]
+
+
+def test_vllm_live_unit_kills_only_on_explicit_10_not_timeout(tmp_path):
+    unit = (DEPLOY / "vllm" / "kvs3-vllm-live@.service").read_text(encoding="utf-8")
+    line = next(ln for ln in unit.splitlines() if ln.startswith("ExecStart="))
+    cmd = line[len("ExecStart="):]
+    log = tmp_path / "live.log"
+    body = """#!/usr/bin/env bash
+printf '%s\n' "$*" >> "__LOG__"
+case "$1" in
+  exec) exit "${FAKE_PROBE_RC:-0}" ;;
+  kill) exit 0 ;;
+esac
+exit 1
+""".replace("__LOG__", str(log))
+    fake = _write_fake_tool(tmp_path / "docker", body)
+    cmd = cmd.replace("/usr/bin/docker", str(fake))
+    for rc, expect_kill in ((3, False), (124, False), (0, False), (10, True)):
+        log.write_text("", encoding="utf-8")
+        env = {**os.environ, "FAKE_PROBE_RC": str(rc)}
+        res = subprocess.run(["/bin/sh", "-c", cmd], capture_output=True, text=True, env=env)
+        assert res.returncode == 0, res.stderr
+        calls = log.read_text(encoding="utf-8").splitlines()
+        assert any("exec --user 2000:0 kvs3-%i kvs3 probe live" in c for c in calls), calls
+        kills = [c for c in calls if c.startswith("kill ")]
+        assert bool(kills) is expect_kill, (rc, calls)
+
+
+_FAKE_CURL = """#!/usr/bin/env python3
+import json
+import os
+import re
+import sys
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+argv = sys.argv[1:]
+if "--version" in argv:
+    print("curl 8.10.0")
+    sys.exit(0)
+method = "GET"
+out = None
+write_out = None
+data_file = None
+url = None
+i = 0
+while i < len(argv):
+    a = argv[i]
+    if a == "-X":
+        method = argv[i + 1]; i += 2
+    elif a == "-o":
+        out = argv[i + 1]; i += 2
+    elif a == "-w":
+        write_out = argv[i + 1]; i += 2
+    elif a == "--data-binary":
+        data_file = argv[i + 1]; i += 2
+    elif a in ("-H", "--aws-sigv4", "-K"):
+        i += 2
+    elif a.startswith("-"):
+        i += 1
+    else:
+        url = a; i += 1
+stdin = sys.stdin.read()
+m = re.search(r'user\\s*=\\s*"([^:]+):([^"]*)"', stdin)
+ak, sk = (m.group(1), m.group(2)) if m else ("", "")
+body_text = ""
+if data_file:
+    p = data_file[1:] if data_file.startswith("@") else data_file
+    try:
+        body_text = Path(p).read_text(encoding="utf-8")
+    except OSError:
+        body_text = ""
+state_dir = Path(os.environ["FAKE_RUSTFS_STATE"])
+state_dir.mkdir(parents=True, exist_ok=True)
+state_path = state_dir / "state.json"
+state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {"users": {}}
+state.setdefault("users", {})
+with (state_dir / "calls.jsonl").open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({"method": method, "url": url, "ak": ak, "sk": sk, "body": body_text}) + "\\n")
+u = urlparse(url or "")
+path = u.path
+qs = parse_qs(u.query)
+status = 404
+resp = ""
+if path == "/rustfs/admin/v3/add-canned-policy":
+    status = 200
+elif path == "/rustfs/admin/v3/add-user":
+    user = qs.get("accessKey", [""])[0]
+    try:
+        body = json.loads(body_text or "{}")
+    except json.JSONDecodeError:
+        body = {}
+    if user and body.get("secretKey"):
+        old = state["users"].get(user, {})
+        state["users"][user] = {"sk": body["secretKey"], "status": body.get("status", "enabled"),
+                                "policy": old.get("policy")}
+        state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+        status = 200
+    else:
+        status = 400
+elif path == "/rustfs/admin/v3/set-user-or-group-policy":
+    user = qs.get("userOrGroup", [""])[0]
+    policy = qs.get("policyName", [""])[0]
+    if user in state["users"]:
+        state["users"][user]["policy"] = policy
+        state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+        status = 200
+    else:
+        status = 404
+elif path == "/rustfs/admin/v3/user-info":
+    user = qs.get("accessKey", [""])[0]
+    if user in state["users"]:
+        status = 200
+        resp = json.dumps({"accessKey": user, "status": state["users"][user]["status"]})
+    else:
+        status = 404
+        resp = "{}"
+elif path == "/rustfs/admin/v3/set-user-status":
+    user = qs.get("accessKey", [""])[0]
+    new_status = qs.get("status", [""])[0]
+    if user in state["users"] and new_status in ("enabled", "disabled"):
+        state["users"][user]["status"] = new_status
+        state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+        status = 200
+    else:
+        status = 404
+elif path.startswith("/rustfs/"):
+    status = 404
+elif path == "/":
+    status = 403 if ak == "rustfsadmin" else 404
+else:
+    user = state["users"].get(ak)
+    reject_new = os.environ.get("FAKE_REJECT_NEW") == "1" and ak != "rustfsadmin"
+    if user and user.get("status") == "enabled" and user.get("sk") == sk and not reject_new:
+        status = 200
+        resp = "{}"
+    else:
+        status = 403
+if out:
+    try:
+        Path(out).write_text(resp, encoding="utf-8")
+    except OSError:
+        pass
+if write_out is not None:
+    sys.stdout.write(str(status))
+else:
+    sys.stdout.write(resp)
+"""
+
+
+def _iam_env(tmp_path: Path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _write_fake_tool(bin_dir / "curl", _FAKE_CURL)
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    creds_dir = tmp_path / "creds"
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+        "FAKE_RUSTFS_STATE": str(state_dir),
+        "RUSTFS_ENDPOINT": "http://fake-rustfs:9000",
+        "RUSTFS_ADMIN_AK": "admin-ak",
+        "RUSTFS_ADMIN_SK": "admin-sk-0123456789abcdef0123456789",
+        "KVS3_BUCKETS": "kv-test",
+        "KVS3_META_BUCKET": "kvcat-meta",
+        "KVS3_INSTANCE_CREDS_FILE": str(creds_dir / "creds.json"),
+        "KVS3_KVCAT_ENV_FILE": str(creds_dir / "kvcat.env"),
+        "KVS3_IAM_OUT_DIR": str(creds_dir / "iam"),
+    }
+    return env, state_dir, creds_dir
+
+
+def _iam_calls(state_dir: Path):
+    path = state_dir / "calls.jsonl"
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def _iam_read_instance(path: Path):
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return data["access_key_id"], data["secret_access_key"]
+
+
+def _iam_read_kvcat(path: Path):
+    vals = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            vals[k] = v
+    return vals["AWS_ACCESS_KEY_ID"], vals["AWS_SECRET_ACCESS_KEY"]
+
+
+def test_iam_init_rotate_validates_new_keys_before_disabling_old(tmp_path):
+    env, state_dir, creds_dir = _iam_env(tmp_path)
+    script = str(DEPLOY / "rustfs" / "iam-init.sh")
+    inst_file = creds_dir / "creds.json"
+    kvcat_file = creds_dir / "kvcat.env"
+    res = subprocess.run(["bash", script], env=env, capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+    old_i_ak, old_i_sk = _iam_read_instance(inst_file)
+    old_k_ak, old_k_sk = _iam_read_kvcat(kvcat_file)
+    assert stat.S_IMODE(inst_file.stat().st_mode) == 0o600
+    assert stat.S_IMODE(kvcat_file.stat().st_mode) == 0o600
+    state = json.loads((state_dir / "state.json").read_text(encoding="utf-8"))
+    assert state["users"][old_i_ak]["status"] == "enabled"
+    assert state["users"][old_k_ak]["status"] == "enabled"
+    # Idempotent rerun without --rotate keeps keys and never disables users.
+    before = len(_iam_calls(state_dir))
+    res = subprocess.run(["bash", script], env=env, capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+    assert _iam_read_instance(inst_file) == (old_i_ak, old_i_sk)
+    assert _iam_read_kvcat(kvcat_file) == (old_k_ak, old_k_sk)
+    assert not [c for c in _iam_calls(state_dir)[before:] if "set-user-status" in c["url"]]
+
+    before = len(_iam_calls(state_dir))
+    res = subprocess.run(["bash", script, "--rotate"], env=env, capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+    new_i_ak, new_i_sk = _iam_read_instance(inst_file)
+    new_k_ak, new_k_sk = _iam_read_kvcat(kvcat_file)
+    assert new_i_ak != old_i_ak and new_k_ak != old_k_ak
+    state = json.loads((state_dir / "state.json").read_text(encoding="utf-8"))
+    assert state["users"][old_i_ak]["status"] == "disabled"
+    assert state["users"][old_k_ak]["status"] == "disabled"
+    assert state["users"][new_i_ak]["status"] == "enabled"
+    assert state["users"][new_k_ak]["status"] == "enabled"
+    assert state["users"][new_i_ak]["sk"] == new_i_sk
+    assert state["users"][new_k_ak]["sk"] == new_k_sk
+    rot = _iam_calls(state_dir)[before:]
+
+    def first(pred):
+        return next(i for i, c in enumerate(rot) if pred(c))
+
+    add_i = first(lambda c: "add-user?accessKey=" + new_i_ak in c["url"])
+    add_k = first(lambda c: "add-user?accessKey=" + new_k_ak in c["url"])
+    pol_i = first(lambda c: "set-user-or-group-policy" in c["url"] and new_i_ak in c["url"])
+    pol_k = first(lambda c: "set-user-or-group-policy" in c["url"] and new_k_ak in c["url"])
+    val_i = first(lambda c: c["ak"] == new_i_ak and "/kv-test?" in c["url"])
+    val_k = first(lambda c: c["ak"] == new_k_ak and "/kvcat-meta?" in c["url"])
+    dis_i = first(lambda c: "set-user-status" in c["url"] and old_i_ak in c["url"])
+    dis_k = first(lambda c: "set-user-status" in c["url"] and old_k_ak in c["url"])
+    assert add_i < pol_i < val_i
+    assert add_k < pol_k < val_k
+    assert max(val_i, val_k) < min(dis_i, dis_k)
+    # Old keys were probed after disable and must have returned non-200.
+    denied_i = [c for c in rot[dis_i:] if c["ak"] == old_i_ak and "/kv-test?" in c["url"]]
+    denied_k = [c for c in rot[dis_k:] if c["ak"] == old_k_ak and "/kvcat-meta?" in c["url"]]
+    assert denied_i and denied_k
+
+
+def test_iam_init_rotate_validation_failure_keeps_old_keys_valid(tmp_path):
+    env, state_dir, creds_dir = _iam_env(tmp_path)
+    script = str(DEPLOY / "rustfs" / "iam-init.sh")
+    inst_file = creds_dir / "creds.json"
+    kvcat_file = creds_dir / "kvcat.env"
+    res = subprocess.run(["bash", script], env=env, capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+    old_i = _iam_read_instance(inst_file)
+    old_k = _iam_read_kvcat(kvcat_file)
+    inst_bytes = inst_file.read_bytes()
+    kvcat_bytes = kvcat_file.read_bytes()
+    before = len(_iam_calls(state_dir))
+    res = subprocess.run(["bash", script, "--rotate"], env={**env, "FAKE_REJECT_NEW": "1"},
+                         capture_output=True, text=True)
+    assert res.returncode != 0
+    assert inst_file.read_bytes() == inst_bytes
+    assert kvcat_file.read_bytes() == kvcat_bytes
+    state = json.loads((state_dir / "state.json").read_text(encoding="utf-8"))
+    assert state["users"][old_i[0]]["status"] == "enabled"
+    assert state["users"][old_k[0]]["status"] == "enabled"
+    assert not [c for c in _iam_calls(state_dir)[before:] if "set-user-status" in c["url"]]
+
+
+def test_iam_init_rotate_reset_paths_without_old_credentials(tmp_path):
+    # Fresh install with --rotate and no previous files creates keys without disabling anything.
+    env, state_dir, creds_dir = _iam_env(tmp_path)
+    script = str(DEPLOY / "rustfs" / "iam-init.sh")
+    res = subprocess.run(["bash", script, "--rotate"], env=env, capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+    assert (creds_dir / "creds.json").is_file()
+    assert (creds_dir / "kvcat.env").is_file()
+    assert not [c for c in _iam_calls(state_dir) if "set-user-status" in c["url"]]
+    # Lost credential files: --rotate still succeeds (new users validated, files rewritten).
+    old_i = _iam_read_instance(creds_dir / "creds.json")
+    old_k = _iam_read_kvcat(creds_dir / "kvcat.env")
+    (creds_dir / "creds.json").unlink()
+    (creds_dir / "kvcat.env").unlink()
+    res = subprocess.run(["bash", script, "--rotate"], env=env, capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+    new_i = _iam_read_instance(creds_dir / "creds.json")
+    new_k = _iam_read_kvcat(creds_dir / "kvcat.env")
+    assert new_i[0] != old_i[0] and new_k[0] != old_k[0]
+    state = json.loads((state_dir / "state.json").read_text(encoding="utf-8"))
+    assert state["users"][new_i[0]]["status"] == "enabled"
+    assert state["users"][new_k[0]]["status"] == "enabled"

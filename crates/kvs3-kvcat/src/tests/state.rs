@@ -1326,10 +1326,10 @@ fn claim_reaper_revokes_lost_writer_and_boot_change() {
             boot_id: "new".into(),
             ..Default::default()
         },
-        20,
+        6000,
     );
     assert_eq!(
-        s2.claim_full("n", "j", "b", 60, 0, &["k".into()], 21),
+        s2.claim_full("n", "j", "b", 60, 0, &["k".into()], 6001),
         vec!["granted"]
     );
 }
@@ -1492,8 +1492,9 @@ fn duplicate_boot_id_disables_heartbeat_rw() {
             boot_id: "otherboot".into(),
             ..Default::default()
         },
-        120,
+        120_000,
     );
+    // Same instance id new boot within 5s is a duplicate (409); advance time.
     assert!(r3.base.read_enabled && r3.base.write_enabled);
 }
 

@@ -1,0 +1,203 @@
+[
+  {
+    "title": "Shipped token/credential ownership (root:root 0600) incompatible with non-root runtime users",
+    "severity": "high",
+    "category": "credential-handling/deploy",
+    "area": "B5a (Deploy/CI)",
+    "claim": "Shipped kvcat service/template and Docker/install docs instruct creating auth tokens and creds as root:root 0600, but kvcat.service runs as User=kvs3-kvcat and the image runs as UID 2000:0, so the service/image cannot read tokens or write generated config. ALSO: kvcat.toml instructs 0600 root:root token files while kvcat.service runs as User=kvs3-kvcat and read_token_file requires mode 0600; following the deploy comment makes mandatory token files unreadable at startup.",
+    "evidence": "deploy/kvcat/kvcat.service:8-9 User=kvs3-kvcat; deploy/kvcat/kvcat.toml:7-14 root:root 0600 openssl commands; docs/install-deploy.md:161-166,320-321; deploy/docker/Dockerfile:96 USER 2000:0; deploy/docker/README.md:50-58,171-176. | deploy/kvcat/kvcat.toml:7-14; deploy/kvcat/kvcat.service:7-11; config.rs:429-446,599-609; EnvironmentFile mandatory while comment suggests optional.",
+    "source_findings": [
+      "R16-F1",
+      "R16-F4",
+      "R10-F19"
+    ],
+    "source_claim_ids": [
+      "B5a-C01",
+      "B3b-C19"
+    ],
+    "merge_reason": "Same root:root 0600 token ownership unreadable by non-root runtime users.",
+    "impact": "Following shipped instructions gives EACCES reading token/cred files and writing /etc/kvs3/vllm-config.json; kvcat exits 2 and restarts forever, and configure generate/vLLM startup fail. | Default install fails startup with Permission denied and Restart=always loops; credential-less configs still require env file.",
+    "recommended_fix": "Create token/cred files owned by runtime user (kvs3-kvcat or 2000:0) mode 0600, kvcat.toml 0640 root:kvs3-kvcat, fix README/install-deploy ownership, and add non-root read smoke tests. | Chown token files to kvs3-kvcat or accept group mode consistently, mark EnvironmentFile optional or required in docs, add install smoke test.",
+    "verification": "Run kvcat --check-config as kvs3-kvcat with root-owned 0600 token, or docker run --user 2000:0 cat creds; expect Permission denied. | Run unit user against generated 0600 root:root file fails; chown kvs3-kvcat succeeds.",
+    "id": "C211",
+    "verdict": {
+      "claim_id": "C211",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "kvcat.service:8-9 runs as kvs3-kvcat; kvcat.toml:7 says tokens are \"0600, root:root\" and read_token_file (config.rs:599-611) demands exact 0600 then read_to_string, so a root-owned file is EACCES for the service. Dockerfile:96 is USER 2000:0 while docker/README.md:51-58 installs creds/tokens root:root 0600 (its own :171-177 says 2000:0); install-deploy.md:321 uses -o root -g root under a comment saying owner=vLLM user; config.py:784-785 rejects creds not owned by euid. EnvironmentFile= (service:10) is mandatory; kvcat.toml:57 shows the optional '-' form.",
+      "corrected_claim": "Shipped kvcat.toml/install-deploy/docker-README instructions create token/cred files as root:root 0600, which the kvs3-kvcat service user and the image's UID 2000 cannot read; the python loader additionally requires creds owned by the running user. Docs are internally inconsistent (README.md:41 and docker README:171-177 state the correct ownership).",
+      "evidence": "deploy/kvcat/kvcat.service:8-10; deploy/kvcat/kvcat.toml:7,9-12,57; crates/kvs3-kvcat/src/config.rs:599-611; deploy/docker/Dockerfile:96; deploy/docker/README.md:51-58,173-177; docs/install-deploy.md:161-164,320-321; python/kvs3/config.py:784-785",
+      "notes": "sed -n 599,611p crates/kvs3-kvcat/src/config.rs (mode==0600 check then read); grep -n 'root:root|root -g root|2000:0' deploy/docker/README.md shows contradictory ownership guidance."
+    }
+  },
+  {
+    "title": "vLLM watchdog and stop scripts invoke host kvs3 against container-private state; drain/port args broken",
+    "severity": "high",
+    "category": "systemd/lifecycle",
+    "area": "B5a (Deploy/CI)",
+    "claim": "kvs3-vllm-live@.service and vllm-stop.sh run host /usr/local/bin/kvs3 against container-private state under --tmpfs /run/kvs3-serve; the host CLI/state are absent and Python kvs3 drain also requires --port, which vllm-stop.sh omits. ALSO: The service mounts /run/kvs3-serve as container tmpfs, but host systemd liveness timer and vllm-stop.sh run host /usr/local/bin/kvs3 probe/drain, so they cannot see container state.json (and host kvs3 may be absent).",
+    "evidence": "deploy/vllm/kvs3-vllm-live@.service:7 host probe then docker kill; kvs3-vllm@.service:15 --tmpfs /run/kvs3-serve; vllm-stop.sh:9-10 timeout 60 kvs3 drain; deploy/docker/Dockerfile:44 image-only CLI; rootfs kvs3:171-198; python/kvs3/tools/serve.py:228-236 requires --port. | deploy/vllm/kvs3-vllm@.service:15; kvs3-vllm-live@.service:7; vllm-stop.sh:9-10; k8s/statefulset.yaml:56-63.",
+    "source_findings": [
+      "R16-F2",
+      "R15-F15"
+    ],
+    "source_claim_ids": [
+      "B5a-C02",
+      "B4c-C14"
+    ],
+    "merge_reason": "Same host probe/stop scripts access container-private state instead of container state.",
+    "impact": "Wedged vLLM instances are never killed/restarted, and stop never drains requests or clears readiness before docker stop/SIGTERM. | Watchdog never gets 10 for hung instance and never kills; stop drain silently no-ops; tests only check literal strings.",
+    "recommended_fix": "Run probe and drain inside the container via docker exec (or share state dir), make vllm-stop.sh handle missing container, align drain argparse, and test with fake docker. | Run probes/drain inside container via docker exec, or bind-mount shared state; add state-visibility test.",
+    "verification": "Run vllm-stop.sh with stub docker and no host kvs3; observe no drain; run drain without --port; exits 2. | Check host /run/kvs3-serve/state.json absent with running container; after fix docker exec sees state and returns 10 for hung fixture.",
+    "id": "C212",
+    "verdict": {
+      "claim_id": "C212",
+      "verdict": "PARTIAL",
+      "severity_assessment": "high",
+      "fact_check": "kvs3-vllm@.service:15 mounts /run/kvs3-serve as container-private tmpfs. kvs3-vllm-live@.service:7 runs host /usr/local/bin/kvs3 probe live; with no host state.json the rootfs CLI returns 3 (never 10), so docker kill never fires. vllm-stop.sh:9-10 silently skips drain when host kvs3 is absent; nothing installs the CLI on the host (Dockerfile:44 is image-only; no install doc for /usr/local/bin/kvs3 or /usr/local/lib/kvs3/vllm-stop.sh). The --port detail is wrong for the invoked binary: rootfs CLI _cmd_drain takes no --port; only python kvs3.tools.serve drain (serve.py:230-231) requires it.",
+      "corrected_claim": "Host watchdog and stop scripts invoke host kvs3 against container-private /run/kvs3-serve state (and the CLI is not installed on the host), so probe never returns 10 and drain never runs. The --port requirement applies only to `python -m kvs3.tools.serve drain`, not to the `kvs3 drain` wrapper.",
+      "evidence": "deploy/vllm/kvs3-vllm@.service:15,19; deploy/vllm/kvs3-vllm-live@.service:7; deploy/vllm/vllm-stop.sh:6-12; deploy/docker/rootfs/usr/local/bin/kvs3:146-173,201-214; python/kvs3/tools/serve.py:228-234; tests/contract/test_en28_supervision.py:33-37",
+      "notes": "KVS3_SERVE_STATE_FILE=/nonexistent python3 deploy/docker/rootfs/usr/local/bin/kvs3 probe live -> rc 3 (test_en28_supervision.py:76 asserts this). grep for host install of /usr/local/bin/kvs3 finds none."
+    }
+  },
+  {
+    "title": "iam-init --rotate leaves old access-key users active",
+    "severity": "high",
+    "category": "iam/credential-rotation",
+    "area": "B5a (Deploy/CI)",
+    "claim": "iam-init.sh --rotate generates new INSTANCE_AK/KVCAT_AK keys, writes new creds, and creates/policies only new users; it never disables or deletes the previous access-key users.",
+    "evidence": "deploy/rustfs/iam-init.sh:49 rotation usage; :279-284 reads old creds only when ROTATE=0; :286-296 new keys and overwrite creds; :364-371 add-user/set-user-or-group-policy for new keys only; no delete-user/disabled call.",
+    "source_findings": [
+      "R16-F5"
+    ],
+    "source_claim_ids": [
+      "B5a-C04"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Retired or compromised access keys remain enabled with full least-privilege platform access after rotation.",
+    "recommended_fix": "Rotate secret on same accessKey or disable/delete old users after new account/policy succeeds; test old key 403, new key 200 on RustFS 1.1.0.",
+    "verification": "Run iam-init.sh --rotate against RustFS fixture and request with old keys; current script still authorizes.",
+    "id": "C213",
+    "verdict": {
+      "claim_id": "C213",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "--rotate sets ROTATE=1 (line 58), so old creds are not read (:279-284); new access keys get a random suffix (:286-293), creds files are overwritten (:295-296), then only add-user/set-user-or-group-policy for the new keys run (:364-371). No delete-user, set-user-status or list-users call exists anywhere in the script; old users remain enabled with their policies.",
+      "corrected_claim": "iam-init.sh --rotate creates new access-key users and never disables or deletes the previous ones, so retired keys stay active after rotation.",
+      "evidence": "deploy/rustfs/iam-init.sh:58,279-296,348-371",
+      "notes": "grep -n 'delete-user|remove-user|disable|set-user-status|list-users' deploy/rustfs/iam-init.sh -> no matches. Only test is tests/contract/test_deploy_contract.py:139 asserting the flag string exists."
+    }
+  },
+  {
+    "title": "Release publish job has no checkout step and calls missing deploy/verify-release.sh",
+    "severity": "high",
+    "category": "release-correctness",
+    "area": "B5a (Deploy/CI)",
+    "claim": "release.yml publish job has no actions/checkout but runs deploy/verify-release.sh release; the downloaded release-signed artifact contains only release/ tree and not the script.",
+    "evidence": ".github/workflows/release.yml:189-204 (download-artifact :196, script :204, no checkout); :183-187 uploads only release; deploy/docker/scripts/build-artifacts.sh:107-108.",
+    "source_findings": [
+      "R17-F1"
+    ],
+    "source_claim_ids": [
+      "B5a-C14"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Publish always fails before upload with No such file or directory; no tag release can ever be published.",
+    "recommended_fix": "Add pinned actions/checkout with persist-credentials:false in publish (or ship script in signed artifact) before verify.",
+    "verification": "Inspect publish steps or simulate ls deploy/verify-release.sh after download-artifact; script absent.",
+    "id": "C222",
+    "verdict": {
+      "claim_id": "C222",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "The publish job (:189-216) has no actions/checkout step; its only artifact is release-signed downloaded into ./release (:196-199), which attest uploads from the `release` directory only (:183-187). It then runs deploy/verify-release.sh release (:204), a path that does not exist in the downloaded tree, so the step fails before any gh release call.",
+      "corrected_claim": "release.yml publish job runs deploy/verify-release.sh without checking out the repository, so publish always fails with 'No such file or directory'.",
+      "evidence": ".github/workflows/release.yml:183-187,189-204",
+      "notes": "Read release.yml; no 'uses: actions/checkout' between lines 189-216."
+    }
+  },
+  {
+    "title": "cosign is never installed in release attest/publish jobs",
+    "severity": "high",
+    "category": "release-correctness",
+    "area": "B5a (Deploy/CI)",
+    "claim": "attest and publish steps abort if `command -v cosign` fails, but no workflow installs cosign and the ubuntu-24.04 runner image does not include it.",
+    "evidence": ".github/workflows/release.yml:177-182,200-204; deploy/verify-release.sh:12-16; no cosign install step found; runner-image tools omit cosign.",
+    "source_findings": [
+      "R17-F2"
+    ],
+    "source_claim_ids": [
+      "B5a-C15"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Release signing and verification fail on standard hosted runners, blocking every release.",
+    "recommended_fix": "Install pinned hash-verified cosign or pinned sigstore/cosign-installer in attest and publish; document tool setup.",
+    "verification": "Check command -v cosign on ubuntu-24.04 image or dry-run release workflow; attest fails at signing.",
+    "id": "C223",
+    "verdict": {
+      "claim_id": "C223",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "attest (:177-182) and publish (:200-204) abort if `command -v cosign` fails; verify-release.sh:12 also requires cosign. No workflow or composite action installs cosign (only references are the two checks and sign/verify calls). The actions/runner-images Ubuntu2404-Readme.md installed-software list contains no cosign/sigstore.",
+      "corrected_claim": "cosign is never installed in the release attest/publish jobs and is absent from the ubuntu-24.04 runner image, so signing and verification always fail.",
+      "evidence": ".github/workflows/release.yml:177-182,200-204; deploy/verify-release.sh:12; .github/actions/setup (no cosign)",
+      "notes": "grep -rn cosign .github/ -> only release.yml:180-181,203; fetched https://raw.githubusercontent.com/actions/runner-images/main/images/ubuntu/Ubuntu2404-Readme.md: /cosign/i no match."
+    }
+  },
+  {
+    "title": "Release artifacts uploaded via upload-artifact lose executable bits",
+    "severity": "high",
+    "category": "artifact-integrity",
+    "area": "B5a (Deploy/CI)",
+    "claim": "release.yml uploads out-a/out-b trees with upload-artifact default archive mode, which strips executable bits (0644), but downstream build-image.sh and verify-release.sh require and execute bin/kvcat and bin/mocks3.",
+    "evidence": ".github/workflows/release.yml:67-71,86-90 uploads; :125-135,:152-155 downloads; deploy/docker/build-image.sh:157-158 -x checks, :229-234 execute; deploy/verify-release.sh:53 ./bin/kvcat; upload-artifact Permission Loss docs.",
+    "source_findings": [
+      "R17-F3"
+    ],
+    "source_claim_ids": [
+      "B5a-C16"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Image job fails executable checks after download, and release verification cannot execute kvcat even if the image built.",
+    "recommended_fix": "Upload tar with archive:false/bundle preserving modes and extract, or chmod +x expected binaries after download; add roundtrip CI check.",
+    "verification": "Upload/download two 0755 files and inspect modes; run build-image.sh --prebuilt on downloaded tree; expect -x failure.",
+    "id": "C224",
+    "verdict": {
+      "claim_id": "C224",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "build-a/build-b upload out-a/out-b with upload-artifact@v7.0.1 in default (zipped) mode (:67-71, :86-90); the v7 README (Permission Loss, line 464) states files are restored 0644 after download. The image job downloads them (:125-128) and build-image.sh --prebuilt dies at `[ -x \"$KVCAT\" ]` (:157-158); verify-release.sh:53 executes ./bin/kvcat. No step tars/chmods after download.",
+      "corrected_claim": "Release artifacts pass through zipped upload-artifact, stripping executable bits, so build-image.sh -x checks and verify-release.sh's ./bin/kvcat fail on downloaded trees.",
+      "evidence": ".github/workflows/release.yml:67-71,86-90,125-135,152-155; deploy/docker/build-image.sh:151-158,229-234; deploy/verify-release.sh:53",
+      "notes": "Fetched actions/upload-artifact v7 README: 'File permissions are not maintained during zipped artifact upload... all files will have 644'. ci/check_prebuilt.py does not restore modes."
+    }
+  },
+  {
+    "title": "Publish glob skips nested release assets and publishes without draft/readback verification",
+    "severity": "high",
+    "category": "release-governance",
+    "area": "B5a (Deploy/CI)",
+    "claim": "publish runs `gh release create \"$TAG\" release/*`, expanding to top-level directories bin/wheel/config/sbom rather than nested files; readback skips non-regular entries; release is created immediately instead of draft-then-verify.",
+    "evidence": ".github/workflows/release.yml:205-216 (:211 glob, :213-214 [ -f ] || continue); release/sbom/*.json :159-164; design delivery.md:1406.",
+    "source_findings": [
+      "R17-F4"
+    ],
+    "source_claim_ids": [
+      "B5a-C17"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Release fails on directory arguments or publishes incomplete assets without all-asset hash readback, potentially leaving failed public releases.",
+    "recommended_fix": "Enumerate regular files recursively or upload explicitly; create draft, upload, read back/compare every hash, then publish; align notes.",
+    "verification": "Dry-run publish on temp release tree; nested files absent from asset list and readback incomplete.",
+    "id": "C225",
+    "verdict": {
+      "claim_id": "C225",
+      "verdict": "PARTIAL",
+      "severity_assessment": "high",
+      "fact_check": "`gh release create \"$TAG\" release/*` expands the shell glob non-recursively: verified with a stub gh that bin/, config/, sbom/, wheel/ directories are passed and nested files (bin/kvcat, wheel, sbom/*.json) are never enumerated; gh's AssetsFromArgs stats directories without filtering and upload fails reading them. The readback loop skips non-regular entries (:213-214). However current gh (runner has 2.106.0) creates a draft while uploading and deletes it on upload failure (cli/cli create.go:500-565), so 'created immediately instead of draft' is inaccurate; still, the workflow's hash readback runs only after gh has already published, contrary to delivery.md:1406.",
+      "corrected_claim": "publish passes top-level directories to gh and never uploads nested assets, so the step fails (gh cleans up its draft); the workflow's readback skips directories and occurs after publication rather than before.",
+      "evidence": ".github/workflows/release.yml:205-216 (:211,:213-214); dev-docs/review_r5/design/delivery.md:1406; cli/cli pkg/cmd/release/create/create.go:500-565, pkg/cmd/release/shared/upload.go:36-70",
+      "notes": "Simulated `gh release create v1.0.0 release/*` with stub gh: args included release/bin, release/config, release/sbom, release/wheel. Verified gh source for draft-while-uploading."
+    }
+  }
+]

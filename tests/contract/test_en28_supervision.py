@@ -77,9 +77,13 @@ def test_en28_serve_sweep_and_probe_codes(tmp_path):
     state.write_text(json.dumps({"pid": 99999999, "port": 1, "draining": False}), encoding="utf-8")
     r = subprocess.run([sys.executable, kvs3, "probe", "live"], env=env, capture_output=True)
     assert r.returncode == 10
-    r = subprocess.run([sys.executable, kvs3, "drain"], env=env, capture_output=True)
-    assert r.returncode == 0
+    r = subprocess.run([sys.executable, kvs3, "drain", "--timeout", "0.05"],
+                       env=env, capture_output=True)
+    assert r.returncode == 10  # no /metrics listener -> not-ready after timeout
     assert json.loads(state.read_text())["draining"] is True
     state.write_text(json.dumps({"pid": os.getpid(), "port": 1, "draining": False, "tier_ready": True}), encoding="utf-8")
     r = subprocess.run([sys.executable, kvs3, "probe", "tier"], env=env, capture_output=True)
     assert r.returncode == 0
+    state.write_text(json.dumps({"pid": os.getpid(), "port": 1, "draining": False}), encoding="utf-8")
+    r = subprocess.run([sys.executable, kvs3, "probe", "tier"], env=env, capture_output=True)
+    assert r.returncode == 3  # no metrics and no tier_ready -> unknown

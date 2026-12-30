@@ -1,3 +1,4 @@
+pub mod clock;
 pub mod fuse16;
 pub mod key;
 pub mod ns;

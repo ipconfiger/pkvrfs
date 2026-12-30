@@ -170,6 +170,60 @@ def test_hints_helper_all_validation_branches():
     assert rt.admit("nonce-8x", "other", "|", 0.0) is False
 
 
+def test_hints_reject_unicode_and_surrogates_without_raising():
+    from kvs3.request_state import ReqState
+    sur = chr(0xD800)
+    key = b"k"
+    now = 1_700_000_000
+    rid = "0123456789abcdef0123456789abcdef"
+    base = {"v": 2, "class": "shared", "tenant": "t", "persist": False,
+            "max_offload_tokens": None, "ts": now, "nonce": "nonce-8x",
+            "digest": "d", "rid": rid}
+    signed = hints.sign_hint(base, key)
+    assert hints.verify_hint(dict(signed, sig="é" * 64), key, now=now) == (False, "bad_fields")
+    assert hints.verify_hint(dict(signed, sig=sur * 64), key, now=now) == (False, "bad_fields")
+    assert hints.verify_hint(dict(signed, sig="ab" * 31), key, now=now) == (False, "bad_fields")
+    assert hints.verify_hint(dict(signed, tenant=sur), key, now=now) == (False, "bad_fields")
+    assert hints.verify_hint(dict(signed, **{"class": sur}), key, now=now) == (False, "bad_fields")
+    assert hints.verify_hint(dict(signed, nonce="nonce-" + sur), key, now=now) == (False, "bad_fields")
+    assert hints.verify_hint(dict(signed, digest=sur), key, now=now) == (False, "bad_fields")
+    # ReqState.parse rejects the same bad hints cleanly instead of raising.
+    from types import SimpleNamespace
+    from conftest import make_cfg
+    import json
+    import os
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        creds = os.path.join(td, "creds.json")
+        with open(creds, "w", encoding="utf-8") as fh:
+            json.dump({"access_key_id": "ak", "secret_access_key": "sk"}, fh)
+        os.chmod(creds, 0o600)
+        cfg = make_cfg(creds)
+        cfg.trust_client_hints = "signed"
+        os.environ["KVS3_GATEWAY_HMAC_KEY"] = key.decode()
+        try:
+            class M:
+                def __init__(self):
+                    self.calls = []
+                def inc(self, name, labels=None, value=1.0):
+                    self.calls.append((name, labels, value))
+            m = M()
+            st = ReqState.parse(
+                SimpleNamespace(req_id=f"chatcmpl-{rid}-deadbeef",
+                                kv_transfer_params={"kvs3": dict(signed, sig="é" * 64)},
+                                num_prompt_tokens=10), cfg, m)
+            assert st.cls == "auto"
+            assert ("hints_rejected_total", {"reason": "bad_fields"}, 1.0) in m.calls
+            m2 = M()
+            st2 = ReqState.parse(
+                SimpleNamespace(req_id=f"chatcmpl-{rid}-deadbeef",
+                                kv_transfer_params={"kvs3": dict(signed, tenant=sur)},
+                                num_prompt_tokens=10), cfg, m2)
+            assert st2.cls == "auto" and st2.tenant is None
+        finally:
+            os.environ.pop("KVS3_GATEWAY_HMAC_KEY", None)
+
+
 def test_gateway_rewrite_trusted_signed_and_defaults(creds_file):
     key = b"gw-secret"
     keys = {"t1": b"s1"}

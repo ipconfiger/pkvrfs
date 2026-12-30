@@ -27,6 +27,9 @@ toml.workspace = true
 hex.workspace = true
 hmac.workspace = true
 sha2.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+rustls-pemfile.workspace = true
 crc32fast.workspace = true
 async-trait.workspace = true
 

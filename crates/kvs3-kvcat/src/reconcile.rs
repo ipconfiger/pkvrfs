@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use kvs3_common::key::{
     deletable_row_key, deletable_seg_key, key_id, parse_object_key, parse_segment_object_key,
-    seg_prefix, DeletableKey,
+    seg_prefix,
 };
 use kvs3_common::proto::ObjMeta;
 use kvs3_common::s3::GetObject;
@@ -30,12 +30,12 @@ fn hdr<'a>(obj: &'a GetObject, name: &str) -> Option<&'a str> {
         .map(|s| s.as_str())
 }
 
-fn key_id_from_object_key(object_key: &str) -> Option<String> {
+pub(crate) fn key_id_from_object_key(object_key: &str) -> Option<String> {
     let (_ns, hash, group) = parse_object_key(object_key).ok()?;
     Some(format!("{}-g{}", hex::encode(&hash), group))
 }
 
-fn parse_adopt_meta(ns: &str, object_key: &str, head: &GetObject) -> Option<ObjMeta> {
+pub(crate) fn parse_adopt_meta(ns: &str, object_key: &str, head: &GetObject) -> Option<ObjMeta> {
     let (ns2, hash, group) = parse_object_key(object_key).ok()?;
     if ns2 != ns {
         return None;
@@ -103,7 +103,6 @@ pub async fn reconcile_ns(
     let main_bucket = state.cfg.s3_bucket.clone();
     let prefix = format!("kv/{ns}/");
     let mut report = ReconcileReport::default();
-    let mut invalid_keys: Vec<(String, DeletableKey)> = Vec::new();
     // Reconcile both the main bucket and (when configured and distinct) the
     // temp bucket. Temp-bucket objects are only adopted into state; orphan
     // isolation/deletion remains main-bucket only.
@@ -191,23 +190,22 @@ pub async fn reconcile_ns(
                     match outcome {
                         HeadOutcome::Error(e) => return Err(e),
                         HeadOutcome::Missing => {
-                            if !is_temp_bucket {
-                                if was_truncated {
-                                    report.isolated += 1;
-                                } else if let Ok(dk) = deletable_row_key(ns, &obj_key) {
-                                    invalid_keys.push((k_id, dk));
-                                } else {
-                                    report.isolated += 1;
-                                }
+                            // CP-13: HEAD 404 is ignored, never blindly deleted.
+                            if was_truncated && !is_temp_bucket {
+                                report.isolated += 1;
                             }
                         }
                         HeadOutcome::Transient => report.isolated += 1,
                         HeadOutcome::Invalid => {
                             if is_temp_bucket || was_truncated {
                                 report.isolated += 1;
-                            } else if let Ok(dk) = deletable_row_key(ns, &obj_key) {
+                            } else if deletable_row_key(ns, &obj_key).is_ok() {
+                                // CP-12/CP-13: invalid metadata becomes Tomb(Orphan)
+                                // handled by the delete state machine (grace +
+                                // intent + generation recheck), never a blind
+                                // batch delete from earlier HEAD observations.
+                                report.isolated += 1;
                                 orphan_keys.push(k_id.clone());
-                                invalid_keys.push((k_id, dk));
                             } else {
                                 report.isolated += 1;
                             }
@@ -245,44 +243,6 @@ pub async fn reconcile_ns(
         }
     }
 
-    if was_truncated {
-        report.isolated += invalid_keys.len() as u64;
-    }
-    for chunk in if was_truncated {
-        &[][..]
-    } else {
-        invalid_keys.as_slice()
-    }
-    .chunks(1000)
-    {
-        let keys: Vec<DeletableKey> = chunk.iter().map(|(_, k)| k.clone()).collect();
-        let outcomes = delete_checked(state, &main_bucket, &keys).await;
-        let mut removed = 0u64;
-        {
-            let mut map = state.namespaces.write().unwrap();
-            if let Some(st) = map.get_mut(ns) {
-                for ((k, _), outcome) in chunk.iter().zip(outcomes.iter()) {
-                    if matches!(outcome, KeyOutcome::Deleted | KeyOutcome::Missing)
-                        && st
-                            .objs
-                            .get(k)
-                            .map(|o| matches!(o.state, ObjState::Tomb { .. }))
-                            .unwrap_or(false)
-                        && st.purge(k)
-                    {
-                        removed += 1;
-                    }
-                }
-            }
-        }
-        report.isolated += chunk.len() as u64;
-        report.deleted += removed;
-        state
-            .metrics
-            .delete_objects_total
-            .fetch_add(removed, Ordering::Relaxed);
-        state.metrics.orphans.fetch_add(removed, Ordering::Relaxed);
-    }
     if state.cfg.parsed_features.segment_v1_unsafe && !was_truncated {
         sweep_segments(state, ns, now_ms, &mut report).await?;
     }
@@ -291,14 +251,10 @@ pub async fn reconcile_ns(
         let p: u64 = map.values().map(|s| s.present_count()).sum();
         state.metrics.objects.store(p, Ordering::Relaxed);
     }
+    // Truncated namespaces stay marked until an operator confirms recovery
+    // (POST /v1/admin/ns/{ns}/restore) or a rebuild; GC/reconcile deletes stay
+    // blocked for this namespace in the meantime.
     if was_truncated {
-        // One successful reconcile round adopts the namespace and clears the
-        // truncated marker so normal deletion may resume.
-        let mut map = state.namespaces.write().unwrap();
-        if let Some(st) = map.get_mut(ns) {
-            st.truncated = None;
-        }
-        drop(map);
         state.mark_dirty(ns, now_ms);
     }
     state.metrics.reconcile_seconds.observe(t0.elapsed());

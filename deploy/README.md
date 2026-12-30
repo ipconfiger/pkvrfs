@@ -54,6 +54,6 @@
 | tmpfiles.d/kvs3.conf | /etc/tmpfiles.d/kvs3.conf | /etc/kvs3、/var/log/kvs3、/var/lib/kvs3、/run/kvs3-serve 目录与属主 |
 | rustfs/migrate-owner.sh | 运维脚本 | 停 rustfs、第一块盘计时并外推，超维护窗口即停；并行 chown 到 rustfs 用户；支持 --dry-run |
 | vllm/kvs3-vllm@.service | /etc/systemd/system/kvs3-vllm@.service | 受监管的 vLLM 服务模板（EN-28）：Restart=always、journald 日志、三类探测、240s 停机预算 <!-- no-claim: 配置说明 --> |
-| vllm/kvs3-vllm-live@.timer | systemd timer | 每 60s 执行 kvs3 probe live，仅在返回 10 时重启 <!-- no-claim: 配置说明 --> |
+| vllm/kvs3-vllm-live@.timer | systemd timer | 每 60s 用 docker exec --user 2000:0 在容器内执行 kvs3 probe live，仅在返回 10 时重启 <!-- no-claim: 配置说明 --> |
 | vllm/k8s/ | Kubernetes 清单 | StatefulSet + 探针 + emptyDir /dev/shm + runAsUser 2000 + preStop drain |
 | monitoring/ | Prometheus 规则/告警/看板 | 由 ci/gen_slo_rules.py 从 slo.toml 生成；见 deploy/monitoring/README.md |

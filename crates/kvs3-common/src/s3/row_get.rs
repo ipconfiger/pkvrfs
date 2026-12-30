@@ -12,7 +12,7 @@ use tokio::net::TcpStream;
 use super::endpoints::EndpointLease;
 use super::http1::{
     build_head, contains_ascii_ci, headers_request_close, parse_content_range, raw_header_str,
-    raw_header_value, read_head, validate_kv_headers, HttpError, S3Store,
+    raw_header_value, read_head, validate_kv_headers, HeadRead, HttpError, S3Store,
 };
 use super::sigv4;
 use super::{GetSpec, StoreError};
@@ -515,9 +515,36 @@ impl S3Store {
                 return Err(GetErr::new(map_http_err(e, sink.filled)));
             }
 
-            let head_read =
-                match tokio::time::timeout(first_cap, read_head(&mut stream, first_cap)).await {
+            // Header wait driven by the 100 ms watchdog: Phase::Header emits
+            // on_idle probes for blackholed headers and signals the first-byte
+            // cap once instead of a single non-ticking timeout.
+            let head_read = {
+                let head_fut = read_head(&mut stream, first_cap);
+                tokio::pin!(head_fut);
+                let mut hwatch = Watch::new(
+                    start_ms,
+                    opts.first_byte_cap_ms,
+                    opts.body_stall_ms,
+                    Some(lease),
+                    true,
+                );
+                hwatch.set_phase(Phase::Header);
+                let wait_res: Result<Result<HeadRead, HttpError>, GetFail> = loop {
+                    tokio::select! {
+                        r = &mut head_fut => break Ok(r),
+                        t = hwatch.tick() => {
+                            if let Some(e) = t {
+                                break Err(e);
+                            }
+                        }
+                    }
+                };
+                match wait_res {
                     Ok(Ok(h)) => h,
+                    Ok(Err(HttpError::Timeout(_))) => {
+                        lease.set().on_no_first_byte(idx, start_ms, now_ms());
+                        return Err(GetErr::new(GetFail::Stalled { got: sink.filled }));
+                    }
                     Ok(Err(e)) => {
                         if from_pool && attempt == 0 && sink.filled == 0 {
                             continue;
@@ -526,11 +553,11 @@ impl S3Store {
                         lease.set().on_connect_fail(idx, now_ms(), refused);
                         return Err(GetErr::new(map_http_err(e, sink.filled)));
                     }
-                    Err(_) => {
-                        lease.set().on_no_first_byte(idx, start_ms, now_ms());
-                        return Err(GetErr::new(GetFail::Stalled { got: sink.filled }));
+                    Err(e) => {
+                        return Err(GetErr::new(e));
                     }
-                };
+                }
+            };
 
             // Parse the head into owned values before streaming the body.
             enum Parsed {
@@ -807,9 +834,7 @@ impl S3Store {
 }
 
 fn now_ms() -> u64 {
-    use std::time::Instant;
-    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+    crate::clock::now_ms()
 }
 
 /// Convert a StoreError from the legacy path for callers sharing classification.

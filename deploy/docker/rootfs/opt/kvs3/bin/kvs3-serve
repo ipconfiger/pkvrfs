@@ -1,158 +1,76 @@
 #!/usr/bin/env python3
 """Supervised foreground vLLM launcher (EN-28).
 
-Validates engine identity, holds an exclusive lock on /dev/shm/kvs3-<eid>.lock,
-sweeps stale shared-offload mmap files that belong to the same engine id, writes
-/probe state, and execs vllm.  Logs go to stdout/stderr (journald), no tee.
+Compatibility wrapper around kvs3.tools.serve (the package implementation owns
+engine identity injection, config linting, stale shared-memory sweeping and
+EN-28 state/probe semantics).
 """
 from __future__ import annotations
 
-import fcntl
-import json
 import os
-import re
-import subprocess
 import sys
-import time
-import glob
 
 SITE = os.environ.get("KVS3_SITE", "/opt/kvs3/site")
 if SITE not in sys.path:
     sys.path.insert(0, SITE)
 
-STATE_DIR = os.environ.get("KVS3_SERVE_STATE_DIR", "/run/kvs3-serve")
-STATE_FILE = os.path.join(STATE_DIR, "state.json")
+
+def _ensure_package_path() -> None:
+    if os.path.isdir(os.path.join(SITE, "kvs3")):
+        return
+    here = os.path.abspath(__file__)
+    parts = here.split(os.sep)
+    try:
+        root = os.sep.join(parts[:parts.index("deploy")])
+    except ValueError:
+        return
+    candidate = os.path.join(root, "python")
+    if os.path.isdir(os.path.join(candidate, "kvs3")) and candidate not in sys.path:
+        sys.path.insert(0, candidate)
 
 
-def fail(code: int, msg: str) -> int:
-    print(f"kvs3-serve: {msg}", file=sys.stderr)
-    return code
+_ensure_package_path()
+
+from kvs3.tools import serve as _serve  # noqa: E402
+
+pids_mapping = _serve.pids_mapping
+sweep_stale_shm = _serve.sweep_stale_shm
+parse_port = _serve.parse_port
+acquire_engine_lock = _serve.acquire_engine_lock
+load_and_lint = _serve.load_and_lint
 
 
-def pids_mapping(path: str) -> list[int]:
-    holders = []
-    for entry in os.listdir("/proc"):
-        if not entry.isdigit():
-            continue
-        try:
-            with open(f"/proc/{entry}/maps", "r", encoding="utf-8", errors="ignore") as fh:
-                if path in fh.read():
-                    holders.append(int(entry))
-        except OSError:
-            continue
-    return holders
-
-
-def sweep_stale_shm(eid: str, shm: str = "/dev/shm") -> int:
-    pat = re.compile(rf"vllm_offload_{re.escape(eid)}(?:_dp\d+)?\.mmap(?:\.\d+)?")
-    freed = 0
-    for name in os.listdir(shm):
-        if not pat.fullmatch(name):
-            continue
-        path = os.path.join(shm, name)
-        holders = pids_mapping(path)
-        if holders and any(p != os.getpid() for p in holders):
-            raise RuntimeError(f"busy: {path} mapped by {holders[:4]}")
-        try:
-            st = os.stat(path)
-            freed += getattr(st, "st_blocks", 0) * 512
-            os.unlink(path)
-        except PermissionError as exc:
-            raise PermissionError(f"stale file belongs to another user: {path}") from exc
-    return freed
-
-
-def parse_port(args: list[str]) -> int:
-    port = int(os.environ.get("VLLM_PORT", "8000"))
-    i = 0
-    while i < len(args):
-        a = args[i]
-        if a == "--port" and i + 1 < len(args):
-            try:
-                port = int(args[i + 1])
-            except ValueError:
-                pass
-        elif a.startswith("--port="):
-            try:
-                port = int(a.split("=", 1)[1])
-            except ValueError:
-                pass
-        i += 1
-    return port
+def write_state(port: int, eid: str, freed: int) -> None:
+    _serve.write_serve_state(
+        _serve.default_state_dir(), pid=os.getpid(), port=port,
+        engine_id=eid, freed=freed)
 
 
 def rewrite_args(args: list[str]) -> list[str]:
     out = list(args)
-    has_kv = any(a == "--kv-transfer-config" or a.startswith("--kv-transfer-config=") for a in out)
-    has_prefix = any(a == "--enable-prefix-caching" for a in out)
-    has_hash = any(a == "--prefix-caching-hash-algo" or a.startswith("--prefix-caching-hash-algo=") for a in out)
-    if os.environ.get("KVS3_AUTO_KV_CONFIG", "1") == "1":
-        cfg = os.environ.get("KVS3_VLLM_CONFIG", "/etc/kvs3/vllm-config.json")
-        if not has_kv:
-            if not os.path.isfile(cfg):
-                raise FileNotFoundError(f"cannot read {cfg} (run kvs3 configure generate first)")
-            if os.environ.get("KVS3_PREFLIGHT_LINT", "1") == "1":
-                rc = subprocess.call([sys.executable, "-m", "kvs3.tools.lint", "--config", cfg])
-                if rc != 0:
-                    raise RuntimeError("kvs3.tools.lint failed for vLLM config")
-            with open(cfg, "r", encoding="utf-8") as fh:
-                out += ["--kv-transfer-config", fh.read()]
-        if not has_prefix:
-            out.append("--enable-prefix-caching")
-        if not has_hash:
-            out += ["--prefix-caching-hash-algo", "sha256_cbor"]
-    return out
-
-
-def write_state(port: int, eid: str, freed: int) -> None:
-    os.makedirs(STATE_DIR, exist_ok=True)
-    state = {
-        "pid": os.getpid(),
-        "port": port,
-        "engine_id": eid,
-        "freed_bytes": freed,
-        "started_at": time.time(),
-        "draining": False,
-    }
-    tmp = STATE_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(state, fh)
-    os.replace(tmp, STATE_FILE)
+    has_kv = _serve._has_flag(out, "--kv-transfer-config")
+    auto = os.environ.get("KVS3_AUTO_KV_CONFIG", "1") == "1"
+    cfg_path = os.environ.get("KVS3_VLLM_CONFIG") or os.environ.get("KVS3_CONFIG_FILE")
+    if not cfg_path and auto:
+        cfg_path = "/etc/kvs3/vllm-config.json"
+    raw = None
+    if cfg_path and (not has_kv or auto):
+        if not has_kv and not os.path.isfile(cfg_path):
+            raise FileNotFoundError(
+                f"cannot read {cfg_path} (run kvs3 configure generate first)")
+        if os.path.isfile(cfg_path):
+            cfg = _serve.load_and_lint(cfg_path)
+            assert cfg is not None
+            eid = os.environ.get("KVS3_ENGINE_ID", "")
+            raw = _serve.inject_engine_identity(dict(cfg.get("raw") or {}), eid)
+    return _serve.with_defaults(out, raw)
 
 
 def main(argv: list[str]) -> int:
     if not argv or argv[0] in ("-h", "--help"):
         print("usage: kvs3-serve <vllm serve args...> (requires KVS3_ENGINE_ID)")
         return 0
-    eid = os.environ.get("KVS3_ENGINE_ID", "")
-    if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", eid):
-        return fail(78, "KVS3_ENGINE_ID is unset or invalid")
-    os.makedirs("/dev/shm", exist_ok=True)
-    lock_path = f"/dev/shm/kvs3-{eid}.lock"
-    try:
-        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        return fail(75, f"previous instance for engine {eid} is still alive")
-    except PermissionError as exc:
-        return fail(78, f"cannot lock {lock_path}: {exc}")
-    try:
-        freed = sweep_stale_shm(eid)
-    except PermissionError as exc:
-        return fail(78, f"{exc}; run shm-sweep.sh as root")
-    except RuntimeError as exc:
-        return fail(75, str(exc))
-    try:
-        args = rewrite_args(argv)
-    except (FileNotFoundError, RuntimeError) as exc:
-        return fail(78, str(exc))
-    port = parse_port(args)
-    os.set_inheritable(lock_fd, True)
-    os.environ.setdefault("VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS", "150")
-    write_state(port, eid, freed)
-    vllm = os.environ.get("KVS3_VLLM_BIN", "vllm")
-    os.execvp(vllm, [vllm, "serve", *args])
-    return 0
+    return _serve.main(["serve", *argv], env=os.environ)
 
 
 if __name__ == "__main__":

@@ -4,5 +4,6 @@ pub mod codec;
 pub mod fence;
 pub mod format;
 pub mod io;
+pub mod rebuild;
 pub mod runtime;
 pub mod wal;

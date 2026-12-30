@@ -28,6 +28,11 @@ def _validate_hint_fields(raw: Any) -> tuple[dict, bool]:
             or (dtenant is not None and not isinstance(dtenant, str))
             or not isinstance(dpersist, bool)):
         return _default_hint(), True
+    if isinstance(dtenant, str):
+        try:
+            dtenant.encode("utf-8")
+        except UnicodeError:
+            return _default_hint(), True
     return {"cls": dcls, "tenant": dtenant, "persist": dpersist}, False
 
 
@@ -85,7 +90,8 @@ class ReadPlan:
 class PrefixChain:
     """Append-only single-group key chain for a request (DP-16)."""
 
-    __slots__ = ("tpc", "keys", "index", "blob", "seen", "group", "single_group")
+    __slots__ = ("tpc", "keys", "index", "blob", "seen", "group", "single_group",
+                 "revision")
 
     def __init__(self, tpc: int, group: bytes = b"\x00\x00\x00\x00"):
         self.tpc = max(1, int(tpc))
@@ -95,12 +101,14 @@ class PrefixChain:
         self.seen = 0
         self.group = group
         self.single_group = True
+        self.revision = 0
 
     def _clear(self) -> None:
         self.keys = []
         self.index = {}
         self.blob = bytearray()
         self.seen = 0
+        self.revision += 1
 
     def truncate_at(self, pos_idx: int) -> None:
         if pos_idx < 0:
@@ -111,9 +119,11 @@ class PrefixChain:
         self.blob = bytearray(b"".join(self.keys))
         self.index = {k: i for i, k in enumerate(self.keys)}
         self.seen = len(self.index)
+        self.revision += 1
 
     def extend(self, keys: list[bytes], positions: Optional[dict] = None) -> bool:
         """Push keys in order; raises/returns False for multi-group requests."""
+        changed = False
         for k in keys:
             if not isinstance(k, (bytes, bytearray, memoryview)):
                 return False
@@ -131,6 +141,9 @@ class PrefixChain:
             self.index[kb] = len(self.keys)
             self.keys.append(kb)
             self.blob += kb
+            changed = True
+        if changed:
+            self.revision += 1
         return True
 
     def sync(self, positions: dict) -> bool:
@@ -142,12 +155,36 @@ class PrefixChain:
             if not positions or not self.keys:
                 return True
             try:
+                first_k, first_pos = next(iter(positions.items()))
                 last_k, last_pos = next(reversed(positions.items()))
-            except (StopIteration, TypeError):
+                first_pos = int(first_pos)
+                last_pos = int(last_pos)
+            except (StopIteration, TypeError, ValueError):
                 return True
-            if bytes(last_k) != self.keys[-1] or int(last_pos) != len(self.keys) * self.tpc:
+            # Same-length in-place rewrite: compare both ends cheaply, then
+            # rebuild from the authoritative positions map when they differ.
+            if (bytes(first_k) != self.keys[0]
+                    or first_pos != self.tpc
+                    or bytes(last_k) != self.keys[-1]
+                    or last_pos != len(self.keys) * self.tpc):
                 return self._rebuild(positions)
+            if len(self.keys) <= 64:
+                current = set()
+                try:
+                    for k, pos in positions.items():
+                        kb = bytes(k)
+                        p = int(pos)
+                        if p % self.tpc:
+                            continue
+                        current.add((kb, p))
+                except (TypeError, ValueError):
+                    return self._rebuild(positions)
+                expected = {(k, (i + 1) * self.tpc)
+                            for i, k in enumerate(self.keys)}
+                if current != expected:
+                    return self._rebuild(positions)
             return True
+        added = False
         if new < 0:
             self._clear()
             new = len(positions)
@@ -170,8 +207,11 @@ class PrefixChain:
                 self.index[kb] = len(self.keys)
                 self.keys.append(kb)
                 self.blob += kb
+                added = True
             want += self.tpc
         self.seen = len(positions)
+        if added:
+            self.revision += 1
         return True
 
     def _rebuild(self, positions: dict) -> bool:
@@ -245,7 +285,7 @@ class ReqState:
     chain_synced: bool = field(default=False, repr=False, compare=False)
     chain_seen_len: int = field(default=-1, repr=False, compare=False)
     v1_step: int = field(default=-1, repr=False, compare=False)
-    v1_hit_or_retry: bool = field(default=False, repr=False, compare=False)
+    v1_retry: bool = field(default=False, repr=False, compare=False)
     disc_step: int = field(default=-1, repr=False, compare=False)
     disc_ok: bool = field(default=False, repr=False, compare=False)
     hints_checked: bool = field(default=False, repr=False, compare=False)
@@ -262,11 +302,41 @@ class ReqState:
 
     def prefix_info(self, ctx: Any, cfg: TierConfig) -> tuple:
         positions = getattr(ctx, "_offload_key_positions", None)
-        sig = (id(positions), len(positions)) if isinstance(positions, dict) else ("ctx", id(ctx))
+        use_chain = False
+        ordered0: tuple[bytes, ...] = ()
+        if isinstance(positions, dict):
+            # Sync the append-only chain first; its revision then identifies
+            # any key/position change (including same-length rewrites).
+            self.sync_chain(ctx, cfg)
+            try:
+                pos_sig: Any = (len(positions), hash(tuple(positions.items())))
+            except TypeError:
+                pos_sig = (len(positions), tuple(positions.items()))
+            sig: Any = ("positions", self.chain.revision, pos_sig)
+        elif self.chain.keys and self.chain.single_group:
+            use_chain = True
+            sig = ("chain", self.req_id, self.chain.revision, len(self.chain.keys))
+        else:
+            ordered0 = tuple(compat.prefix_keys(ctx, cfg.tokens_per_chunk))
+            sig = ("keys", self.req_id, ordered0)
         if self._prefix_cache is not None and self._prefix_sig == sig:
             return self._prefix_cache
-        ordered = tuple(compat.prefix_keys(ctx, cfg.tokens_per_chunk))
-        pos_map = {k: int(ctx.get_offload_key_position(k) or 0) for k in ordered}
+        if isinstance(positions, dict):
+            ordered = tuple(compat.prefix_keys(ctx, cfg.tokens_per_chunk))
+        elif use_chain:
+            ordered = tuple(self.chain.keys)
+        else:
+            ordered = ordered0
+        tpc = max(1, int(cfg.tokens_per_chunk))
+        getter = getattr(ctx, "get_offload_key_position", None)
+        pos_map: dict[bytes, int] = {}
+        for i, k in enumerate(ordered):
+            p = getter(k) if getter is not None else None
+            if p is None and k in self.chain.index:
+                p = (self.chain.index[k] + 1) * self.chain.tpc
+            if p is None:
+                p = (i + 1) * tpc
+            pos_map[k] = int(p)
         prev_map = group_parent_map(list(ordered), cfg.sliding_groups)
         index_map = {k: i for i, k in enumerate(ordered)}
         self._prefix_cache = (ordered, pos_map, prev_map, index_map)
@@ -306,8 +376,8 @@ class ReqState:
             self.chain_seen_len = -1
         positions = getattr(ctx, "_offload_key_positions", None)
         cur_len = len(positions) if isinstance(positions, dict) else -1
-        if self.chain_synced and cur_len == self.chain_seen_len:
-            return self.chain
+        # Always run the cheap sync check: PrefixChain.sync detects same-length
+        # in-place rewrites via its tail/head comparison and rebuilds.
         try:
             ok = compat.API.sync_chain(self, ctx)
         except (AttributeError, TypeError):

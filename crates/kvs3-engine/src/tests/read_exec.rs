@@ -439,13 +439,15 @@ fn setup_v2(cfg: Value, rows: usize) -> (Engine, Vec<u8>) {
     let inner = engine.inner.clone();
     inner.ready.store(true, Ordering::SeqCst);
     let hc = s3_http_config(&inner.cfg);
-    inner.control.lock().unwrap().s3 = Some(Arc::new(S3Store::with_http_config(
+    let s3 = Arc::new(S3Store::with_http_config(
         inner.cfg.endpoints.clone(),
         &inner.cfg.bucket,
         &inner.cfg.region,
         s3_creds(),
         hc,
-    )));
+    ));
+    crate::attach_engine_endpoints(&inner, &s3);
+    inner.control.lock().unwrap().s3 = Some(s3);
     let mut buf = vec![0u8; rows * inner.row_bytes];
     // SAFETY: buf lives for the duration of the test and is not resized.
     let region = Arc::new(unsafe { SlotRegion::new(buf.as_mut_ptr(), rows, inner.row_bytes) });
@@ -1483,6 +1485,225 @@ fn dp15_write_ok_atomic_updated_without_refresh() {
     let _ = inner.try_take_write_bytes(8);
     assert!(!inner.is_write_ready());
     assert_eq!(inner.hot.load(Ordering::Acquire) & HOT_FAILED, 0);
+}
+
+fn row_ok_resp(req: &RowReq) -> RowResp {
+    let row_bytes = 8usize;
+    let parts: Vec<&str> = req.path.split('/').collect();
+    let ns = parts.get(3).copied().unwrap_or("");
+    let kid = parts
+        .last()
+        .copied()
+        .unwrap_or("")
+        .trim_end_matches(".kv")
+        .to_string();
+    let body = vec![9u8; row_bytes];
+    let xxh = xxh3_hex(&body);
+    RowResp {
+        status: 200,
+        headers: vec![
+            ("etag".to_string(), "\"etag-1\"".to_string()),
+            ("x-amz-meta-kv-ns".to_string(), ns.to_string()),
+            ("x-amz-meta-kv-key".to_string(), kid),
+            ("x-amz-meta-kv-parent".to_string(), "-".to_string()),
+            ("x-amz-meta-kv-xxh3".to_string(), xxh),
+        ],
+        body,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c001_single_503_retries_under_observe() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h2 = hits.clone();
+    let server = spawn_row_server(move |req| {
+        let n = h2.fetch_add(1, Ordering::SeqCst);
+        if n == 0 {
+            RowResp {
+                status: 503,
+                headers: vec![],
+                body: b"<Error><Code>SlowDown</Code></Error>".to_vec(),
+            }
+        } else {
+            row_ok_resp(req)
+        }
+    })
+    .await;
+    let cfg = v2_cfg(
+        &server,
+        json!({"read_exec": "v2", "read_stop": false, "endpoint_health": "observe", "get_retries": 1}),
+    );
+    let (engine, _buf) = setup_v2(cfg, 4);
+    let inner = engine.inner.clone();
+    spawn_exec(&inner);
+    let job = make_get_job(&inner, vec![offload_key(1)]);
+    inner.exec.submit(&inner, job);
+    let comp = wait_completion(&inner).await;
+    assert_eq!(comp.failures, vec![FAIL_OK]);
+    assert_eq!(comp.retries, 1);
+    assert_eq!(inner.exec.retry_denied.load(Ordering::Relaxed), 0);
+    assert_eq!(inner.exec.endpoints().congested_total(), 1);
+    assert!(hits.load(Ordering::SeqCst) >= 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c003_shared_signed_prober_recovers_ejected_endpoint() {
+    use std::collections::HashMap;
+    let probe_store: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
+    let ps = probe_store.clone();
+    let server = spawn_row_server(move |req| {
+        if req.path.contains("_kvs3_probe") {
+            if req.method == "PUT" {
+                // Body arrives after headers; probe PUT body is 16 bytes.
+                ps.lock().unwrap().insert(req.path.clone(), vec![0u8; 0]);
+                return RowResp {
+                    status: 200,
+                    headers: vec![],
+                    body: vec![],
+                };
+            }
+            if req.method == "HEAD" {
+                return RowResp {
+                    status: 200,
+                    headers: vec![],
+                    body: vec![],
+                };
+            }
+            return RowResp {
+                status: 200,
+                headers: vec![],
+                body: b"kvs3-probe-00001".to_vec(),
+            };
+        }
+        row_ok_resp(req)
+    })
+    .await;
+    let cfg = v2_cfg(
+        &server,
+        json!({"read_exec": "v2", "read_stop": false, "endpoint_health": "on"}),
+    );
+    let (engine, _buf) = setup_v2(cfg, 4);
+    let inner = engine.inner.clone();
+    spawn_exec(&inner);
+    let eps = inner.exec.endpoints();
+    assert_eq!(eps.len(), 1);
+    // Eject via 10 consecutive 500 statuses on the shared S3Store set.
+    for _ in 0..10 {
+        eps.on_status(0, 500, mono_now_ms());
+    }
+    assert_eq!(eps.state(0), kvs3_common::s3::endpoints::EpState::Ejected);
+    // Signed recovery probe: GET probe key (404/200) or PUT-then-GET.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if eps.state(0) == kvs3_common::s3::endpoints::EpState::Healthy {
+            break;
+        }
+        assert!(Instant::now() < deadline, "endpoint did not recover");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let job = make_get_job(&inner, vec![offload_key(1)]);
+    inner.exec.submit(&inner, job);
+    let comp = wait_completion(&inner).await;
+    assert_eq!(comp.failures, vec![FAIL_OK]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c004_blackhole_signals_no_first_byte_once_per_endpoint_and_ejects() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                use tokio::io::AsyncReadExt;
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            });
+        }
+    });
+    let server = format!("http://{addr}");
+    let mut cfg = v2_cfg(
+        &server,
+        json!({"read_exec": "v2", "read_stop": false, "endpoint_health": "on"}),
+    );
+    cfg["io"]["get_timeout_ms"] = json!(5000);
+    let (engine, _buf) = setup_v2(cfg, 4);
+    let inner = engine.inner.clone();
+    spawn_exec(&inner);
+    inner
+        .exec
+        .submit(&inner, make_get_job(&inner, vec![offload_key(1)]));
+    let comp = wait_completion(&inner).await;
+    assert_eq!(comp.outcome, Outcome::NoFirstByte);
+    let eps = inner.exec.endpoints();
+    // One no-first-byte job is not enough: the job-end signal fires once.
+    assert_eq!(
+        eps.state(0),
+        kvs3_common::s3::endpoints::EpState::Healthy,
+        "single job must not eject on first signal"
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    inner
+        .exec
+        .submit(&inner, make_get_job(&inner, vec![offload_key(2)]));
+    let comp2 = wait_completion(&inner).await;
+    assert_eq!(comp2.outcome, Outcome::NoFirstByte);
+    assert_eq!(eps.state(0), kvs3_common::s3::endpoints::EpState::Ejected);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c005_rate_meter_fed_by_chunk_receipts_not_row_completion() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let body = vec![7u8; 8];
+                let xxh = xxh3_hex(&body);
+                let path = String::from_utf8_lossy(&buf);
+                let first = path.lines().next().unwrap_or("");
+                let p = first.split(' ').nth(1).unwrap_or("");
+                let parts: Vec<&str> = p.split('/').collect();
+                let ns = parts.get(3).copied().unwrap_or("");
+                let kid = parts.last().copied().unwrap_or("").trim_end_matches(".kv");
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\netag: \"e1\"\r\nx-amz-meta-kv-ns: {ns}\r\nx-amz-meta-kv-key: {kid}\r\nx-amz-meta-kv-parent: -\r\nx-amz-meta-kv-xxh3: {xxh}\r\n\r\n"
+                );
+                let _ = s.write_all(head.as_bytes()).await;
+                let _ = s.write_all(&body[..4]).await;
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                let _ = s.write_all(&body[4..]).await;
+            });
+        }
+    });
+    let server = format!("http://{addr}");
+    let cfg = v2_cfg(
+        &server,
+        json!({"read_exec": "v2", "read_stop": false, "endpoint_health": "off"}),
+    );
+    let (engine, _buf) = setup_v2(cfg, 4);
+    let inner = engine.inner.clone();
+    spawn_exec(&inner);
+    inner
+        .exec
+        .submit(&inner, make_get_job(&inner, vec![offload_key(1)]));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while inner.exec.rx_chunk_total.load(Ordering::Relaxed) < 4 {
+        assert!(Instant::now() < deadline, "no chunk receipt observed");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // The meter saw received bytes before the row completed.
+    assert_eq!(inner.exec.rx_total.load(Ordering::Relaxed), 0);
+    let comp = wait_completion(&inner).await;
+    assert_eq!(comp.failures, vec![FAIL_OK]);
+    assert_eq!(inner.exec.rx_chunk_total.load(Ordering::Relaxed), 8);
+    assert_eq!(inner.exec.rx_total.load(Ordering::Relaxed), 8);
 }
 
 #[test]

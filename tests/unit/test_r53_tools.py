@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from conftest import make_job, make_key, make_req_ctx, build_tier
+from conftest import tier_cfg_dict, make_job, make_key, make_req_ctx, build_tier
 from kvs3 import obslog
 from kvs3.tools import describe, logs, probe, serve
 
@@ -96,8 +96,8 @@ def test_en28_probe_truth_table_and_drain(tmp_path):
     def now_fn():
         return now[0]
 
-    # Missing state -> unknown (2).
-    assert probe.probe_live(state_dir, now_fn=now_fn) == 2
+    # Missing state -> unknown (3, C212 CLI contract).
+    assert probe.probe_live(state_dir, now_fn=now_fn) == 3
     serve.write_serve_state(state_dir, pid=os.getpid(), port=8000, engine_id="e",
                             freed=0, now=0.0)
     # Not listening before startup timeout -> live 0.
@@ -141,13 +141,13 @@ def test_en28_probe_truth_table_and_drain(tmp_path):
                             is_listening=lambda p: True, pid_alive=lambda p: True) == 0
     st = probe.read_state(state_dir)
     assert st["deep_first_timeout_at"] is None
-    # Internal probe exception returns unknown (not 10).
+    # Internal probe exception returns unknown (3, not 10).
     http_state["mode"] = "deep_error"
     st["last_probe_at"] = None
     probe.write_state(state_dir, st)
     now[0] = 300.0
     assert probe.probe_live(state_dir, now_fn=now_fn, http_get=http_get,
-                            is_listening=lambda p: True, pid_alive=lambda p: True) == 2
+                            is_listening=lambda p: True, pid_alive=lambda p: True) == 3
     # 503 /health is dead.
     http_state["mode"] = "health503"
     assert probe.probe_live(state_dir, now_fn=now_fn, http_get=http_get,
@@ -159,6 +159,140 @@ def test_en28_probe_truth_table_and_drain(tmp_path):
     # CLI dispatch.
     assert probe.main(["tier", "--state-dir", state_dir],
                       http_get=http_get) == 0
+
+
+def _full_vllm_config(creds_file: str) -> dict:
+    cfg = {
+        "kv_connector": "OffloadingConnector",
+        "kv_role": "kv_both",
+        "kv_load_failure_policy": "recompute",
+        "kv_connector_extra_config": {
+            "spec_name": "TieringOffloadingSpec",
+            "cpu_bytes_to_use": 4096,
+            "secondary_tiers": [tier_cfg_dict(creds_file)],
+        },
+    }
+    cfg["kv_connector_extra_config"]["secondary_tiers"][0]["instance_id"] = ""
+    return cfg
+
+
+def test_en28_prepare_serve_full_vllm_config_injects_identity(tmp_path, creds_file):
+    full = _full_vllm_config(creds_file)
+    cfgp = tmp_path / "vllm-config.json"
+    cfgp.write_text(json.dumps(full), encoding="utf-8")
+    shm = tmp_path / "shm"
+    shm.mkdir()
+    state_dir = tmp_path / "state"
+    env = {
+        "KVS3_ENGINE_ID": "eng-c198",
+        "KVS3_VLLM_CONFIG": str(cfgp),
+        "KVS3_VLLM_BIN": "/opt/fake/vllm",
+    }
+    code, argv = serve.prepare_serve(
+        ["--port", "8012"], env=env, shm=str(shm), state_dir=str(state_dir))
+    assert code == 0 and argv
+    assert argv[0] == "/opt/fake/vllm" and argv[1] == "serve"
+    i = argv.index("--kv-transfer-config")
+    payload = json.loads(argv[i + 1])
+    assert payload["engine_id"] == "eng-c198"
+    assert payload["kv_connector_extra_config"]["secondary_tiers"][0]["instance_id"] == "eng-c198"
+    assert "--enable-prefix-caching" in argv
+    assert argv[argv.index("--prefix-caching-hash-algo") + 1] == "sha256_cbor"
+    assert "--port" in argv and argv[argv.index("--port") + 1] == "8012"
+    state = probe.read_state(str(state_dir))
+    assert state and state["port"] == 8012
+    assert state["tier_ready"] is False
+    # Existing explicit vLLM flags are not duplicated.
+    shm2 = tmp_path / "shm2"
+    shm2.mkdir()
+    env2 = dict(env, KVS3_ENGINE_ID="eng-c198-b")
+    code2, argv2 = serve.prepare_serve(
+        ["--port", "8013", "--kv-transfer-config", "{}", "--enable-prefix-caching",
+         "--prefix-caching-hash-algo", "sha256_cbor"],
+        env=env2, shm=str(shm2), state_dir=str(tmp_path / "state2"))
+    assert code2 == 0 and argv2
+    assert argv2.count("--enable-prefix-caching") == 1
+    assert argv2.count("--prefix-caching-hash-algo") == 1
+    assert argv2.count("--kv-transfer-config") == 1
+    # Invalid config returns 78 and releases the engine lock for a retry.
+    badp = tmp_path / "bad.json"
+    badp.write_text(json.dumps({"kv_connector_extra_config": {
+        "secondary_tiers": [{"type": "RustFSKVTier"}]}}), encoding="utf-8")
+    shm3 = tmp_path / "shm3"
+    shm3.mkdir()
+    bad_env = {"KVS3_ENGINE_ID": "eng-retry", "KVS3_VLLM_CONFIG": str(badp)}
+    code3, argv3 = serve.prepare_serve(
+        [], env=bad_env, shm=str(shm3), state_dir=str(tmp_path / "state3"))
+    assert code3 == 78 and argv3 is None
+    good_env = {"KVS3_ENGINE_ID": "eng-retry", "KVS3_VLLM_CONFIG": str(cfgp)}
+    code4, argv4 = serve.prepare_serve(
+        [], env=good_env, shm=str(shm3), state_dir=str(tmp_path / "state3"))
+    assert code4 == 0 and argv4
+
+
+def test_en28_rootfs_serve_wrapper_matches_package(tmp_path, creds_file, monkeypatch):
+    import importlib.machinery
+    import importlib.util
+    root = Path(__file__).resolve().parents[2]
+    script = root / "deploy" / "docker" / "rootfs" / "opt" / "kvs3" / "bin" / "kvs3-serve"
+    spec = importlib.util.spec_from_loader(
+        "rootfs_kvs3_serve", importlib.machinery.SourceFileLoader("rootfs_kvs3_serve", str(script)))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    cfgp = tmp_path / "vllm-config.json"
+    cfgp.write_text(json.dumps(_full_vllm_config(creds_file)), encoding="utf-8")
+    monkeypatch.setenv("KVS3_VLLM_CONFIG", str(cfgp))
+    monkeypatch.setenv("KVS3_ENGINE_ID", "eng-rootfs")
+    monkeypatch.delenv("KVS3_CONFIG_FILE", raising=False)
+    args = mod.rewrite_args(["--port", "8125"])
+    i = args.index("--kv-transfer-config")
+    payload = json.loads(args[i + 1])
+    assert payload["engine_id"] == "eng-rootfs"
+    assert payload["kv_connector_extra_config"]["secondary_tiers"][0]["instance_id"] == "eng-rootfs"
+    assert "--enable-prefix-caching" in args
+    assert mod.parse_port(args) == 8125
+
+
+def test_probe_tier_updates_state_and_fallback(tmp_path):
+    state_dir = str(tmp_path / "state")
+    serve.write_serve_state(state_dir, pid=os.getpid(), port=8000, engine_id="e",
+                            freed=0, now=0.0)
+    def http_ok(url, timeout=2.0):
+        return 200, "vllm:kv_offload_rustfs_ready 1\nvllm:kv_offload_rustfs_miss_only 0\n"
+    assert probe.probe_tier(state_dir, http_get=http_ok) == 0
+    assert probe.read_state(state_dir)["tier_ready"] is True
+    def http_bad(url, timeout=2.0):
+        raise RuntimeError("metrics down")
+    assert probe.probe_tier(state_dir, http_get=http_bad) == 0  # state fallback
+    assert probe.probe_tier(str(tmp_path / "missing"), http_get=http_bad) == 3
+    def http_not_ready(url, timeout=2.0):
+        return 200, "vllm:kv_offload_rustfs_ready 0\nvllm:kv_offload_rustfs_miss_only 0\n"
+    assert probe.probe_tier(state_dir, http_get=http_not_ready) == 10
+    assert probe.read_state(state_dir)["tier_ready"] is False
+
+
+def test_drain_optional_port_and_state_update(tmp_path):
+    state_dir = tmp_path / "state"
+    serve.write_serve_state(str(state_dir), pid=os.getpid(), port=8111,
+                            engine_id="e", freed=0, now=0.0)
+    calls = []
+    def http_done(url, timeout=2.0):
+        calls.append(url)
+        return 200, "vllm:num_requests_running 0\nvllm:num_requests_waiting 0\n"
+    rc = serve.drain(timeout=0.1, state_dir=str(state_dir), http_get=http_done)
+    assert rc == 0 and calls and calls[0].startswith("http://127.0.0.1:8111/")
+    st = probe.read_state(str(state_dir))
+    assert st["draining"] is True and st["tier_ready"] is False
+    assert serve.resolve_port(None, state_dir=str(tmp_path / "none"),
+                              env={"VLLM_PORT": "9123"}) == 9123
+    assert serve.resolve_port(None, state_dir=str(tmp_path / "none"), env={}) == 8000
+    serve.write_serve_state(str(state_dir), pid=os.getpid(), port=8111,
+                            engine_id="e", freed=0, now=0.0)
+    calls.clear()
+    assert serve.main(["drain", "--timeout", "0.1", "--state-dir", str(state_dir)],
+                      http_get=http_done) == 0
+    assert calls and "8111" in calls[0]
+    assert probe.read_state(str(state_dir))["draining"] is True
 
 
 # ---------------------------------------------------------------------------

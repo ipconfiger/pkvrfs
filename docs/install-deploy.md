@@ -147,7 +147,7 @@ $PY -m kvs3.tools.configure check --config vllm-config.json --model-dir /path/to
 - namespace.model_fp 必须与 kvs3-fingerprint 一致；同一 fleet 必须共享 endpoints、bucket、model_fp（kvs3-lint --fleet 检查）。
 - 共享 kvcat 时，A/B 两份配置仅 catalog_url（各自可达地址）及必要的 endpoints 不同；两者必须写同一 bucket、namespace、kvcat_meta_bucket 对应目录。
 - 当前实现只支持 HTTP S3；endpoints 不要写路径；catalog_url 必须是 http://host:port 且不带尾部斜杠。
-- kvcat 鉴权：在 kvcat 主机生成 0600 文件 /etc/kvs3/kvcat.token 与 /etc/kvs3/kvcat-admin.token（生成前 `umask 077`，确保文件即 0600；两者应为不同的随机 token），
+- kvcat 鉴权：在 kvcat 主机生成 0600 文件 /etc/kvs3/kvcat.token 与 /etc/kvs3/kvcat-admin.token（属主为运行 kvcat 的 kvs3-kvcat:kvs3-kvcat，容器内为 2000:0；生成前 `umask 077` 并用 `chown kvs3-kvcat:kvs3-kvcat`，确保文件即 0600 且运行用户可读；两者应为不同的随机 token），
   kvcat.toml 配置 auth_token_file/admin_token_file（均必配，insecure 仅测试）；每个 vLLM 配置增加 catalog_token_file（同一 data token 文件，0600）与 catalog_meta_bucket（与 kvcat_meta_bucket 相同）。
 - kvcat 默认监听 127.0.0.1:7070；多机部署显式设置 listen = "0.0.0.0:7070" 并限制端口访问。
 - read_policy.mode=ttft 用 gamma × T_rec 准入；throughput 用 ttft_budget_s 准入（GPU 饱和时用）。deadline_floor_ms <= deadline_cap_ms <= 50000，prefill_cost 必填。
@@ -158,10 +158,13 @@ kvcat 配置 /etc/kvs3/kvcat.toml 最少需要：
 ~~~toml
 # 单机默认仅本机监听；多机部署改为 "0.0.0.0:7070" 并限制访问
 listen = "127.0.0.1:7070"
-# 生成 token（umask 077 保证文件权限为 0600；data 与 admin token 必须不同）
+# 生成 token（umask 077 保证文件权限为 0600；必须 chown 给运行用户 kvs3-kvcat，
+# 容器内为 2000:0；data 与 admin token 必须不同）
 #   umask 077
 #   openssl rand -hex 32 > /etc/kvs3/kvcat.token
+#   sudo chown kvs3-kvcat:kvs3-kvcat /etc/kvs3/kvcat.token
 #   openssl rand -hex 32 > /etc/kvs3/kvcat-admin.token
+#   sudo chown kvs3-kvcat:kvs3-kvcat /etc/kvs3/kvcat-admin.token
 auth_token_file = "/etc/kvs3/kvcat.token"
 admin_token_file = "/etc/kvs3/kvcat-admin.token"
 insecure = false
@@ -294,10 +297,17 @@ IAM：deploy/iam/instance-policy.json（实例账号：`kv/*` Get/Put、`_ns/*` 
 
 ~~~bash
 sudo cp target/release/kvcat /usr/local/bin/kvcat
-sudo mkdir -p /etc/kvs3
+sudo install -d -m 0750 -o root -g kvs3-kvcat /etc/kvs3
 sudo cp deploy/kvcat/kvcat.toml /etc/kvs3/kvcat.toml
 sudo cp deploy/kvcat/kvcat.service /etc/systemd/system/kvcat.service
-# 可选：/etc/kvs3/kvcat.env 写入 AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY
+# 生成 token 并交给运行用户（kvcat.service 以 User=kvs3-kvcat 运行；0600 必须属主为 kvs3-kvcat）
+sudo install -m 0600 -o kvs3-kvcat -g kvs3-kvcat /dev/null /etc/kvs3/kvcat.token
+sudo install -m 0600 -o kvs3-kvcat -g kvs3-kvcat /dev/null /etc/kvs3/kvcat-admin.token
+sudo sh -c 'umask 077; openssl rand -hex 32 > /etc/kvs3/kvcat.token; chown kvs3-kvcat:kvs3-kvcat /etc/kvs3/kvcat.token'
+sudo sh -c 'umask 077; openssl rand -hex 32 > /etc/kvs3/kvcat-admin.token; chown kvs3-kvcat:kvs3-kvcat /etc/kvs3/kvcat-admin.token'
+# 必需：/etc/kvs3/kvcat.env（kvcat.service 使用 EnvironmentFile=，缺失即启动失败；0600，属主 root 或 kvs3-kvcat）
+# 写入 AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY（IAM 步骤生成的最小权限 kvcat 账号）
+sudo install -m 0600 -o root -g kvs3-kvcat /path/to/kvcat.env /etc/kvs3/kvcat.env
 sudo systemctl daemon-reload
 sudo systemctl enable --now kvcat
 journalctl -u kvcat -f
@@ -317,8 +327,8 @@ journalctl -u kvcat -f
 
 ~~~bash
 # 1) 解包 wheel 到 /opt/kvs3/site（或 pip install 到 vLLM venv）
-# 2) 准备凭据（0600，属主=vLLM 运行用户）
-install -m 0600 -o root -g root /path/to/creds.json /opt/kvs3/env/rustfs-creds.json
+# 2) 准备凭据（0600，属主=vLLM 运行用户；容器内为 2000:0，不能用 root:root 0600）
+sudo install -m 0600 -o <vllm-user> -g <vllm-group> /path/to/creds.json /opt/kvs3/env/rustfs-creds.json
 # 3) 准备共享 vllm-config.json（复制 deploy/vllm/*.json 模板，替换 endpoint/bucket/model_fp/credentials_file）
 # 4) 启动
 export PYTHONPATH=/opt/kvs3/site
@@ -376,7 +386,7 @@ nohup /opt/deepseek/venv/bin/vllm serve /opt/deepseek/models/DeepSeek-R1-Distill
 | 实例 B | <gpu-host-b>，内网 <gpu-b-ip>，vLLM B 127.0.0.1:8002 |
 | RustFS | <rustfs-host>:9000（例如测试用 1.0.7 兼容实例；基线 1.1.0） |
 | SSH 中继（可选） | 无直连路由时使用 relay_client.py + relay_agent.py，远端监听 127.0.0.1:19200，转发到 <rustfs-host>:9000 |
-| 配置目录 | 两主机 /etc/kvs3/；vllm-config.json、kvcat.toml、creds.json（0600）、kvcat.token（0600）、vllm-config.mock.json（回滚用） |
+| 配置目录 | 两主机 /etc/kvs3/；vllm-config.json、kvcat.toml、creds.json（0600，属主=vLLM 运行用户/容器 2000:0）、kvcat.token（0600，属主=kvs3-kvcat 或容器 2000:0）、kvcat.env（0600，必需）、vllm-config.mock.json（回滚用） |
 | benchmark 桶 | kv-<benchmark> / kvcat-meta（测试桶名按环境设置；不以真实环境值硬编码） <!-- no-claim: 历史/流程说明，无归档证据；性能结论以 proof/claims.toml 为准 --> |
 | 运行脚本 | 按目标主机实际部署脚本管理；/opt/kvs3/ 或 /etc/kvs3/ 下只存 0600 凭据 |
 

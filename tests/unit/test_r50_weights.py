@@ -265,3 +265,35 @@ def test_tier_off_and_on_weights_integration(monkeypatch, creds_file):
     assert tier2._weights is not None
     tier2.drain_jobs()
     tier2.shutdown()
+
+
+def test_c050_cs05_ffi_path_is_used_only_with_weight_version_file(tmp_path):
+    class FfiEngine(_SyncEngine):
+        def __init__(self):
+            super().__init__()
+            self.fp_calls = []
+            self.submits = []
+
+        def fp_request(self, sig=None):
+            self.fp_calls.append(sig)
+            return (0, "", None)
+
+        def submit_weights_fp(self, drain_no, file_no, fp, sig=None):
+            self.submits.append((drain_no, file_no, fp, sig))
+
+    eng = FfiEngine()
+    m = Metrics()
+    v = weights.WeightsVerifier(
+        eng, "aaaaaaaaaaaaaaaa", None, mode="strict", metrics=m,
+        weights_version_file=str(tmp_path / "weights-version"),
+    )
+    assert v._new_ffi is True
+    v.start()
+    assert _wait_for(lambda: len(eng.fp_calls) >= 1)
+    assert m.gauges[("weights_state", ())] == 0.0
+    v.stop()
+    # Static/unversioned deployments keep the legacy path so missing model
+    # directories remain unverifiable rather than permanently fencing startup.
+    eng2 = FfiEngine()
+    v2 = weights.WeightsVerifier(eng2, "aaaaaaaaaaaaaaaa", None, mode="on", metrics=Metrics())
+    assert v2._new_ffi is False

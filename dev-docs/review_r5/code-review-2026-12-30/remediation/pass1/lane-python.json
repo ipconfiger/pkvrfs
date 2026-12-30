@@ -1,0 +1,203 @@
+[
+  {
+    "title": "Engine cumulative counters re-emitted as fresh increments every get_stats scrape",
+    "severity": "high",
+    "category": "metrics-correctness",
+    "area": "engine metrics (Rust stats_map + Python _fill_real_stats/vllm_tier)",
+    "claim": "stats_map returns cumulative engine counter values, but _fill_real_stats forwards every engine counter except verify_fail to increase_counter without differencing, so each 1 Hz get_stats flush adds the full cumulative value again. ALSO: Engine lacks stats_frame, so _get_stats uses stats() fallback; only verify_fail keys are deltad. Other cumulative stats_map counters (load_outcome_total, write_rows_total, register_rejected_total, etc.) pass unchanged to _fill_real_stats, which increases every scrape; duplicate register_rejected_total and register_rejected aliases are both matched, doubling values.",
+    "evidence": "crates/kvs3-engine/src/lib.rs:2483-2486, 2554-2583, 2619-2644 cumulative counters; python/kvs3/vllm_tier.py:1391-1397 only deltas verify_fail; python/kvs3/metrics.py:291-334 increase_counter for load_outcome_total/write_rows_total/register_rejected_total/get_retries_total/config_error/numa_bind_failures and counter defs. Two identical flushes of {config_error:2, log_dropped_total:3, load_outcome_total:ok:4, write_rows_total:written:5, get_retries_total:timeout:7} produced doubled values (4,6,8,10,14). | python/kvs3/vllm_tier.py:1388-1416; python/kvs3/metrics.py:291-334,299-309; crates/kvs3-engine/src/lib.rs:2227-2650,2635-2643.",
+    "source_findings": [
+      "R05-F1",
+      "R14-F4"
+    ],
+    "source_claim_ids": [
+      "B2-C01",
+      "B4b-C04"
+    ],
+    "merge_reason": "Same cumulative engine counters are re-added every scrape without differencing.",
+    "impact": "Prometheus counters for engine error/retry/write/publish/log/panic/register events grow multiple times faster than actual events; rate()/increase() and alerts such as Kvs3LogDropped, Kvs3ReadRetries and rollout gates fire spuriously or stay red; load/write outcome dashboards are wrong. | Prometheus counters over-count cumulatively each scrape (O(n^2) growth) and register_rejected doubles; dashboards and alerts on these counts are wrong.",
+    "recommended_fix": "Track previous cumulative engine counter value per key (or implement design frame/Emitter subtraction) and pass only deltas; reset baselines on engine generation change; apply same to per-label maps. | Delta every cumulative engine counter by name or implement stats_frame; dedupe register_rejected aliases; add two-scrape test asserting second report is delta/no-change.",
+    "verification": "Unit test calling _get_stats twice with unchanged cumulative stats and asserting zero deltas for every counter (except a real increase), and that one log_dropped_total event yields one increment. | Two-scrape unit test with non-zero stats: current code repeats full values; after fix second report delta only.",
+    "id": "C051",
+    "verdict": {
+      "claim_id": "C051",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "stats_map emits cumulative counters (config_error 2484, dropped_publishes 2488, log_dropped_total 2628, load_outcome_total/write_rows_total 2636-2639, get_retries_total 2597, panics/poisoned 2578-2582). vllm_tier._get_stats (1388-1398) deltas only verify_fail:* keys; _fill_real_stats (metrics.py:291-334) increase_counter()s every other cumulative key on each 1 Hz scrape. Rust has no stats_frame/drain_samples. Reproduced: two flushes of {config_error:2, log_dropped_total:3, load_outcome_total:ok:4, write_rows_total:written:5, get_retries_total:timeout:7} gave 4,6,8,10,14.",
+      "corrected_claim": "Same as claim.",
+      "evidence": "crates/kvs3-engine/src/lib.rs:2227-2650 stats_map; python/kvs3/vllm_tier.py:1388-1408; python/kvs3/metrics.py:278-334.",
+      "notes": "Ran python3 stub-Stats script calling kvs3.metrics._fill_real_stats twice; confirmed doubling. Counters grow O(n^2) in scrapes."
+    }
+  },
+  {
+    "title": "Non-ASCII sig / lone-surrogate hint fields raise instead of rejecting",
+    "severity": "high",
+    "category": "security/robustness",
+    "area": "python/kvs3/hints.py",
+    "claim": "verify_hint() passes unchecked Unicode sig to hmac.compare_digest and encodes tenant unguarded; a client hint with non-ASCII sig or JSON surrogate raises out of ReqState.parse/on_new_request instead of returning (False, bad_fields). ALSO: hints._check_common_fields accepts non-ASCII Unicode sig (only control chars <0x20/0x7F rejected); verify_hint calls hmac.compare_digest on str, raising TypeError. ReqState.parse and gateway _accept_client_hints do not catch it.",
+    "evidence": "hints.py:152-154 lacks ASCII/hex/64-char check; :133-136 tenant.encode('utf-8') unguarded; :182-188 compare_digest; request_state.py:353-355 no try/except. Default trust_client_hints='signed'. | python/kvs3/hints.py:152-154,182-189; callers request_state.py:353-355, gateway/plugin.py:49; repro sig='é' raises TypeError.",
+    "source_findings": [
+      "R12-F1",
+      "R14-F1"
+    ],
+    "source_claim_ids": [
+      "B4a-C01",
+      "B4b-C01"
+    ],
+    "merge_reason": "Same unvalidated Unicode hint sig/tenant raises instead of rejecting bad hint.",
+    "impact": "Unauthenticated request can force an unhandled exception on scheduler request creation (or gateway 500), bypassing reject-and-fallback-to-auto. | Any client sending kv_transfer_params.kvs3 triggers an uncaught exception in ReqState.parse/_on_new_request or gateway rewrite, yielding 500; rejection metrics and fallback bypassed.",
+    "recommended_fix": "Validate sig as 64 ASCII hex chars and UTF-8 encodability, or catch UnicodeError/TypeError in verify_hint returning bad_fields; add non-ASCII/surrogate tests. | Validate sig as 64 lowercase hex chars or compare ASCII bytes in try/except; return (False,'bad_sig') on Unicode/TypeError; add non-ASCII and wrong-length tests.",
+    "verification": "verify_hint with sig='é'*64 and tenant='\\\\ud800' should return (False,'bad_fields'), not raise; run request_state and hints security tests. | Call hints.verify_hint with sig='é' and valid fields; currently TypeError, after fix returns (False,'bad_sig' or 'bad_fields').",
+    "id": "C147",
+    "verdict": {
+      "claim_id": "C147",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "_check_common_fields rejects sig only if non-str/empty/control-char (hints.py:152-154); tenant.encode('utf-8') at hints.py:133 is unguarded. verify_hint calls hmac.compare_digest(sig, expected) on str (hints.py:183,187). Repro at HEAD: sig='é'*64 → TypeError 'comparing strings with non-ASCII characters is not supported'; tenant='\\ud800' → UnicodeEncodeError from tenant.encode. Callers request_state.py:353-355 (ReqState.parse) and gateway/plugin.py:49 do not catch. Default trust_client_hints='signed' (config.py:295).",
+      "corrected_claim": "As stated.",
+      "evidence": "python/kvs3/hints.py:133,152-154,183,187; request_state.py:353-355; gateway/plugin.py:49; config.py:295",
+      "notes": "Ran /tmp/opencode/hint_check.py against python/kvs3: both inputs raise; valid signed hint returns (True,'ok'). json.loads accepts lone-surrogate escapes."
+    }
+  },
+  {
+    "title": "Default v1 tentative path suppresses waiting after HIT and allows HITs after RETRY",
+    "severity": "high",
+    "category": "correctness/protocol/DP-10",
+    "area": "python/kvs3/vllm_tier.py",
+    "claim": "_lookup_v1 sets v1_hit_or_retry on any HIT, which _v1_tentative treats as already-RETRY returning None (turned into MISS without _try_wait). After a real RETRY, later present keys in the step are not suppressed and return HIT.",
+    "evidence": "vllm_tier.py:735-738 sets flag on HIT; :667-672 returns None on flag; :741-746 converts to MISS; :752-760/:727-738 lack RETRY suppression. FakeEngine: HIT then tentative=MISS; RETRY then present=HIT. Default read_exec/admission_bw='v1'; contract test_scan.py:114-121 expects RETRY.",
+    "source_findings": [
+      "R12-F2"
+    ],
+    "source_claim_ids": [
+      "B4a-C02"
+    ],
+    "merge_reason": "singleton",
+    "impact": "With defaults, cold-HIT+tentative requests never evaluate bounded waiting and return MISS; after RETRY extra keys report HIT, breaking DP-10 semantics and scan/HIT counting.",
+    "recommended_fix": "Track retry separately from hit; call _try_wait on first tentative even after earlier HITs; after RETRY return MISS for remaining step lookups without caching/FFI; add sequence tests.",
+    "verification": "FakeEngine test k1 present/k2 tentative: expect HIT then RETRY (tentative_probe once); k1 RETRY then k2 present: expect MISS.",
+    "id": "C148",
+    "verdict": {
+      "claim_id": "C148",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "_lookup_v1 sets st.v1_hit_or_retry=True on every HIT (vllm_tier.py:736-737). _v1_tentative returns None when the flag is set (668-672), converted to MISS at 744-746 without calling _try_wait. After a real RETRY (682) later present keys go through admit → HIT (727-737), no suppression. Repro with default features (admission_bw=v1, read_exec=v1): k1 present + k2 tentative → k1 HIT, k2 MISS, tentative_probe calls=0; k1 RETRY then k2 present → k2 HIT.",
+      "corrected_claim": "As stated; correct ref: tests/vllm_contract/test_scan.py is 53 lines; test_scan_a_retry_defers_after_hit is at lines 15-21.",
+      "evidence": "vllm_tier.py:668-672,682,727-737,744-746; request_state.py:248; features.py:103,105; tests/vllm_contract/test_scan.py:15-21",
+      "notes": "Reproduced with FakeEngine via /tmp/opencode/c148_repro2.py (no pytest available in env)."
+    }
+  },
+  {
+    "title": "sync_chain/prefix_info cache misses same-length position rewrites and main uses id(ctx)",
+    "severity": "high",
+    "category": "data-integrity/cache/lifecycle",
+    "area": "python/kvs3/request_state.py",
+    "claim": "sync_chain returns early when chain_synced and length unchanged, bypassing PrefixChain.sync same-length tail check/_rebuild. prefix_info keys on (id(positions), len), missing in-place same-length rewrites; without _offload_key_positions it uses id(ctx), stale for reused ctx and always-invalidating on main.",
+    "evidence": "request_state.py:309-310 early return; PrefixChain.sync :140-150 and _rebuild :177-215; prefix_info cache :263-275; EN-27 forbids id(ctx) on main. Verified {k1:4,k2:8}->{k1:4,k3:8} leaves chain [k1,k2].",
+    "source_findings": [
+      "R12-F4"
+    ],
+    "source_claim_ids": [
+      "B4a-C04"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Post-preemption/hash recompute lookups and loads use stale keys, positions, parents; v2 index_of misses new keys and main cache is ineffective.",
+    "recommended_fix": "Track source revision or always run cheap sync tail check; invalidate prefix_info on any key/position change; replace id(ctx) with chain/req_id state; add DP16-3 tests via ReqState.",
+    "verification": "Mutate positions same-length via ReqState and assert chain keys/ordered/parents update and lookup(k3) works; add same-length rewrite test.",
+    "id": "C150",
+    "verdict": {
+      "claim_id": "C150",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "sync_chain returns early when chain_synced and len(positions) unchanged (request_state.py:309-310), bypassing PrefixChain.sync's same-length tail check/_rebuild (request_state.py:140-150). prefix_info keys its cache on (id(positions), len) or ('ctx', id(ctx)) (264-265,271-274). Repro: positions {k1:4,k2:8}→{k1:4,k3:8} leaves chain [k1,k2], prefix_info stale, index_of(k3)=None; direct PrefixChain.sync correctly yields [k1,k3]. On vLLM main ReqContext is per-call (EN-27), so id(ctx) always differs and the cache never hits.",
+      "corrected_claim": "As stated.",
+      "evidence": "python/kvs3/request_state.py:264-275,309-310,140-150; repro /tmp/opencode/c150_repro.py; design tier-policy.md EN-27 (ReqContext rebuilt per call on main)",
+      "notes": "Ran repro with mock_vllm ReqContext."
+    }
+  },
+  {
+    "title": "RealContext leaves core check inputs permanently unpopulated",
+    "severity": "high",
+    "category": "verification",
+    "area": "B4c",
+    "claim": "RealContext leaves remote_build/numa/rdma/read_latency/read_throughput as None and main maps default cpu_bytes_to_use=0 to None, so build/numa/rdma/latency/throughput always SKIP and shm always OK by default.",
+    "evidence": "scripts/kvs3_doctor.py:411-425,591,608-615,626-629,79-87,149-155,187-195,229-236,265-287.",
+    "source_findings": [
+      "R15-F5"
+    ],
+    "source_claim_ids": [
+      "B4c-C05"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Real run exits 0 without checking build/NUMA/RDMA/latency/throughput; shm OK despite unset cpu bytes.",
+    "recommended_fix": "Populate inputs from build/config/NIC/RDMA/probes; derive cpu_bytes_to_use from config; make missing inputs explicit SKIPs.",
+    "verification": "Fake HTTP/S3 RealContext asserts each check level/value and shm FAIL with config bytes alone.",
+    "id": "C192",
+    "verdict": {
+      "claim_id": "C192",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "RealContext sets remote_build=None (413), numa=None (591), rdma=None (424), read_latency_p99_ms=None (420), read_throughput=None (421) and never reassigns them (grep confirms). main maps --cpu-bytes-to-use default 0 to None (627), so check_shm returns OK whenever /dev/shm is readable (187-195). build/numa/rdma_timeout/read_latency/read_throughput always SKIP in real mode.",
+      "corrected_claim": "In real mode the doctor never populates remote_build, numa, rdma, read latency or throughput, so five checks always SKIP; shm defaults to OK because cpu_bytes_to_use defaults to None.",
+      "evidence": "scripts/kvs3_doctor.py:413,420-424,591,627; checks at :79-87,149-155,187-195,229-236,265-287.",
+      "notes": "grep for '<attr> =' assignments shows only the None initialisations. Ran check_shm(shm_bytes=1024, cpu_bytes_to_use=None) -> OK. Doctor is manual (not a gate); rated high because most verification never runs."
+    }
+  },
+  {
+    "title": "serve.py vLLM config handling fails injection, validation, and flag forwarding",
+    "severity": "high",
+    "category": "lifecycle",
+    "area": "B4c",
+    "claim": "Neither rootfs kvs3-serve nor package serve.py injects engine_id/instance_id into vLLM config. serve.py load_and_lint runs TierConfig.parse on the whole config (rejecting kv_connector), reads KVS3_CONFIG_FILE not KVS3_VLLM_CONFIG, and with_defaults ignores config for --kv-transfer-config/prefix-caching.",
+    "evidence": "rootfs kvs3-serve:84-104,127-154; python/kvs3/tools/serve.py:101-130,143-187; vllm_tier.py:190-197; llama31-70b.json:1-5; Dockerfile:87.",
+    "source_findings": [
+      "R15-F11",
+      "R15-F12"
+    ],
+    "source_claim_ids": [
+      "B4c-C11"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Sweep pattern misses random-UUID shm files after kill -9, risking restart failure; package serve cannot replace rootfs script (fails 78 or launches without tier config).",
+    "recommended_fix": "Parse full vLLM config; validate secondary tier with TierConfig; inject engine_id/instance_id; build --kv-transfer-config and prefix-caching flags; honor KVS3_VLLM_CONFIG/BIN.",
+    "verification": "Test prepare_serve with real template; assert code 0 and argv JSON contains KVS3_ENGINE_ID and secondary_tiers[0].instance_id; assert /dev/shm filename contains eid.",
+    "id": "C198",
+    "verdict": {
+      "claim_id": "C198",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "rootfs kvs3-serve.rewrite_args appends the config file verbatim to --kv-transfer-config with no engine_id/instance_id injection (grep engine_id in python/kvs3/{vllm_tier,compat,identity,config}.py → none). serve.load_and_lint runs TierConfig.parse on the whole file: verified 'kv_connector: unknown key' → ValueError → prepare_serve 78. It reads KVS3_CONFIG_FILE, not KVS3_VLLM_CONFIG; with only the latter set, code 0 and argv lacks kv-transfer-config/prefix-caching.",
+      "corrected_claim": "Neither launcher injects engine_id/instance_id into the vLLM config; package serve.py rejects real vLLM templates (78), ignores KVS3_VLLM_CONFIG, and never emits --kv-transfer-config/--enable-prefix-caching.",
+      "evidence": "deploy/docker/rootfs/opt/kvs3/bin/kvs3-serve:84-104,127-154; python/kvs3/tools/serve.py:101-109,119-130,143-187 (168 env key); python/kvs3/config.py:23-29,69-75; Dockerfile:87",
+      "notes": "Ran prepare_serve/load_and_lint against deploy/vllm/llama31-70b.json. The 'sweep misses UUID shm files' impact relies on design citation delivery.md:1187; vLLM source not available locally to verify."
+    }
+  },
+  {
+    "title": "Rootfs probe/drain keep old semantics and tier_ready is unwritten",
+    "severity": "high",
+    "category": "correctness",
+    "area": "B4c",
+    "claim": "Rootfs probe live returns 0 for any live pid with /health 200 (ignores /health_generate/180s timeout); probe ready returns 0 without deep_ok; probe tier reads unwritten state['tier_ready']; drain only sets draining=true without waiting for counters to zero.",
+    "evidence": "rootfs kvs3:158-215,146; rootfs kvs3-serve:107-116; python/kvs3/tools/serve.py:133-140; test_en28_supervision.py:80-85.",
+    "source_findings": [
+      "R15-F13"
+    ],
+    "source_claim_ids": [
+      "B4c-C12"
+    ],
+    "merge_reason": "singleton",
+    "impact": "60s watchdog misses hung vLLM; readiness true before deep probe; tier always unknown; stop aborts in-flight requests.",
+    "recommended_fix": "Delegate probe/drain to Python modules or port full truth table; populate tier_ready/deep_ok or query metrics; implement drain wait loop.",
+    "verification": "Fake HTTP health 200 plus generate timeout/503/startup timeout/draining state; assert 0/10/unknown and drain waits.",
+    "id": "C199",
+    "verdict": {
+      "claim_id": "C199",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "Rootfs _cmd_probe: live returns 10 only when pid is dead, otherwise 0 when /health is 200 (no /health_generate, no 180s logic); ready returns 0 on health 200 + alive, ignoring deep_ok; tier reads state['tier_ready'], which rootfs write_state never writes (keys: pid, port, engine_id, freed_bytes, started_at, draining) so it always returns 3. _cmd_drain sets draining=True and returns 0 without polling /metrics.",
+      "corrected_claim": "Rootfs probe live/ready omit the deep probe and 180s death logic, tier reads a never-written tier_ready key, and drain only flips a flag without waiting for in-flight requests to reach zero.",
+      "evidence": "deploy/docker/rootfs/usr/local/bin/kvs3:158-163,166-198,201-215,146; rootfs opt/kvs3/bin/kvs3-serve:107-116; python/kvs3/tools/serve.py:133-140; tests/contract/test_en28_supervision.py:80-85",
+      "notes": "Code reading; test injects tier_ready at line 83 to pass. Deployed paths (statefulset.yaml, kvs3-vllm-live@.service) use this rootfs probe."
+    }
+  }
+]

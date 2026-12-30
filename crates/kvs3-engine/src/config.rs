@@ -706,6 +706,42 @@ impl NsInfo {
         new_id
     }
 
+    /// CS-05 fenced namespace identity: epoch, kvcat generation, version and
+    /// recomputed model fingerprint all enter the namespace id.
+    pub fn recompute_weights_id(&mut self, id: &crate::fence::WeightsId) -> String {
+        if let Some(obj) = self.fields.as_object_mut() {
+            obj.insert(
+                "weights_epoch".to_string(),
+                Value::String(format!("fenced:{}", id.epoch)),
+            );
+            if id.gen.is_empty() {
+                obj.remove("kvcat_generation");
+            } else {
+                obj.insert(
+                    "kvcat_generation".to_string(),
+                    Value::String(id.gen.clone()),
+                );
+            }
+            if id.version.is_empty() {
+                obj.remove("weights_version");
+            } else {
+                obj.insert(
+                    "weights_version".to_string(),
+                    Value::String(id.version.clone()),
+                );
+            }
+            if id.fp.is_empty() {
+                obj.remove("model_fp");
+            } else {
+                obj.insert("model_fp".to_string(), Value::String(id.fp.clone()));
+            }
+            obj.remove("none_hash_fp");
+        }
+        let new_id = kvs3_common::ns::ns_id_from_fields(&self.fields);
+        self.ns_id = new_id.clone();
+        new_id
+    }
+
     pub fn clear_none_hash_fp(&mut self) -> bool {
         match self.fields.as_object_mut() {
             Some(obj) => obj.remove("none_hash_fp").is_some(),

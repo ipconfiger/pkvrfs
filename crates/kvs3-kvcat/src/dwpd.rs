@@ -280,6 +280,14 @@ pub fn parse_sysfs_write_sectors(text: &str) -> Option<u64> {
 
 fn block_stat_path(dev: &str) -> Option<(u32, u32)> {
     use std::os::unix::fs::MetadataExt;
+    // Mount-derived sources (and smart_devices templates) use the kernel
+    // "major:minor" form. Resolve it directly through sysfs, which works even
+    // with PrivateDevices=yes (no /dev node needed).
+    if let Some((maj, min)) = dev.split_once(':') {
+        let major = maj.trim().parse::<u32>().ok()?;
+        let minor = min.trim().parse::<u32>().ok()?;
+        return Some((major, minor));
+    }
     let name = dev.strip_prefix("/dev/").unwrap_or(dev);
     let st = std::fs::metadata(format!("/dev/{name}"))
         .or_else(|_| std::fs::metadata(dev))

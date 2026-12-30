@@ -34,6 +34,10 @@ impl Default for CallOpts {
 pub enum StoreError {
     #[error("http error: {0}")]
     Http(String),
+    /// The request bytes may already have been written but no response was
+    /// received. Non-idempotent callers must not blindly retry.
+    #[error("request outcome uncertain: {0}")]
+    Uncertain(String),
     #[error("timeout: {0}")]
     Timeout(String),
     #[error("chunked response is not supported")]

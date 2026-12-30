@@ -170,6 +170,22 @@ fn defaults_and_validation() {
 }
 
 #[test]
+fn multi_bucket_config_fails_closed() {
+    let cfg_toml = "s3_endpoint=\"http://x\"\ns3_bucket=\"b\"\nkvcat_meta_bucket=\"m\"\ninsecure=true\n[features]\nbuckets=[{name=\"b\"},{name=\"b2\"}]\n";
+    let cfg = Config::from_toml_str(cfg_toml).unwrap();
+    let err = cfg.validate().unwrap_err();
+    assert!(err.contains("more than one bucket"), "{err}");
+    let single_other = "s3_endpoint=\"http://x\"\ns3_bucket=\"b\"\nkvcat_meta_bucket=\"m\"\ninsecure=true\n[features]\nbuckets=[{name=\"other\"}]\n";
+    let cfg2 = Config::from_toml_str(single_other).unwrap();
+    assert!(cfg2
+        .validate()
+        .unwrap_err()
+        .contains("must match s3_bucket"));
+    let single_ok = "s3_endpoint=\"http://x\"\ns3_bucket=\"b\"\nkvcat_meta_bucket=\"m\"\ninsecure=true\n[features]\nbuckets=[{name=\"b\"}]\n";
+    assert!(Config::from_toml_str(single_ok).unwrap().validate().is_ok());
+}
+
+#[test]
 fn features_and_new_validation() {
     let parsed = Config::from_toml_str(
             "s3_endpoint=\"http://x\"\ns3_bucket=\"b\"\nkvcat_meta_bucket=\"m\"\n[features]\nsegment_v1_unsafe=true\nfoo=1\n",

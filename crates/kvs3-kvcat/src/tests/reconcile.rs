@@ -53,33 +53,34 @@ async fn adopt_valid_and_isolate_invalid() {
         valid_meta("other", &bad_k),
     );
     // Invalid: missing metadata.
-    let (bad2_obj, _bad2_k) = object_key_for("ns", 3);
+    let (bad2_obj, bad2_k) = object_key_for("ns", 3);
     store.put_sync("kv", &bad2_obj, b"data".to_vec(), BTreeMap::new());
     let r = reconcile_ns(&state, "ns", 1000).await.unwrap();
     assert_eq!(r.scanned, 3);
     assert_eq!(r.adopted, 1);
     assert_eq!(r.isolated, 2);
-    assert_eq!(r.deleted, 2);
+    assert_eq!(r.deleted, 0);
     {
         let map = state.namespaces.read().unwrap();
         let ns = map.get("ns").unwrap();
         assert!(ns.objs.contains_key(&ok_k));
-        assert!(!ns.objs.contains_key(&bad_k));
-        assert!(!ns.objs.values().any(|o| o.xxh3.is_empty()));
+        // CP-12/CP-13: invalid objects become Tomb(Orphan), not blind deletes.
+        assert!(matches!(ns.objs[&bad_k].state, ObjState::Tomb { .. }));
+        assert!(matches!(ns.objs[&bad2_k].state, ObjState::Tomb { .. }));
         assert_eq!(ns.objs[&ok_k].len, 4);
     }
     assert_eq!(state.metrics.objects.load(Ordering::Relaxed), 1);
     assert_eq!(
         state.metrics.delete_objects_total.load(Ordering::Relaxed),
-        2
+        0
     );
-    // Objects deleted from store.
-    assert_eq!(store.get_sync("kv", &bad_obj), None);
-    assert_eq!(store.get_sync("kv", &bad2_obj), None);
+    // Orphan objects remain in the store until CP-12 delete state machine.
+    assert!(store.get_sync("kv", &bad_obj).is_some());
+    assert!(store.get_sync("kv", &bad2_obj).is_some());
     assert!(store.get_sync("kv", &ok_obj).is_some());
     // Second reconcile skips already present object.
     let r2 = reconcile_ns(&state, "ns", 2000).await.unwrap();
-    assert_eq!(r2.scanned, 1);
+    assert_eq!(r2.scanned, 3);
     assert_eq!(r2.adopted, 0);
     assert_eq!(state.metrics.reconcile_seconds.count(), 2);
 }

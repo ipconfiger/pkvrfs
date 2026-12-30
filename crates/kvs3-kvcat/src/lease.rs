@@ -370,9 +370,58 @@ pub struct FencingProbe {
     pub detail: String,
 }
 
+/// Startup policy for AV-02 fencing probe verdicts (C267).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FencingGate {
+    /// Conditional writes verified.
+    Allow,
+    /// Degraded/Unknown but explicit single-node observe mode (lease=off/warn,
+    /// v1 state) may continue with a warning.
+    AllowObserve(String),
+    /// Degraded/Unknown and the process must hold the local flock to serve.
+    AllowFlocked(String),
+    /// HA/v2 enabled or enforce mode cannot guarantee fencing: refuse startup.
+    Refuse(String),
+}
+
+pub fn fencing_startup_gate(
+    status: FencingStatus,
+    lease_mode: LeaseMode,
+    ha: bool,
+    state_format: &str,
+) -> FencingGate {
+    match status {
+        FencingStatus::Ok => FencingGate::Allow,
+        FencingStatus::Degraded | FencingStatus::Unknown => {
+            if ha || state_format != "v1" {
+                return FencingGate::Refuse(format!(
+                    "fencing probe {:?} with ha={} state_format={}; conditional writes are required for HA/v2",
+                    status, ha, state_format
+                ));
+            }
+            match lease_mode {
+                LeaseMode::Off => FencingGate::AllowObserve(format!(
+                    "fencing probe {:?}; continuing in single-node observe mode (lease=off)",
+                    status
+                )),
+                LeaseMode::Warn => FencingGate::AllowObserve(format!(
+                    "fencing probe {:?}; lease=warn continues with warnings",
+                    status
+                )),
+                LeaseMode::Enforce => FencingGate::AllowFlocked(format!(
+                    "fencing probe {:?}; lease=enforce requires local flock",
+                    status
+                )),
+            }
+        }
+    }
+}
+
 fn transient(e: &StoreError) -> bool {
-    matches!(e, StoreError::Timeout(_) | StoreError::Http(_))
-        || matches!(e, StoreError::Status { status, .. } if *status >= 500)
+    matches!(
+        e,
+        StoreError::Timeout(_) | StoreError::Http(_) | StoreError::Uncertain(_)
+    ) || matches!(e, StoreError::Status { status, .. } if *status >= 500)
 }
 
 /// Startup conditional-write self-check (AV-02), total budget 2 s.
@@ -528,8 +577,17 @@ pub async fn probe_fencing<S: ObjectStore + ?Sized>(
         }
     })
     .await;
-    // Best-effort probe cleanup (never fails the verdict).
-    let _ = store.delete_objects(meta_bucket, &[key]).await;
+    // Best-effort probe cleanup inside the same 2 s budget and via the
+    // sanitized DeletableKey helper (CP-01, C267).
+    let cleanup = async {
+        if let Ok(nonce_num) = u64::from_str_radix(&nonce, 16) {
+            let dk = kvs3_common::key::deletable_probe_key(bucket, nonce_num);
+            let _ =
+                crate::deleter::delete_on(store, Duration::from_millis(1500), meta_bucket, &[dk])
+                    .await;
+        }
+    };
+    let _ = tokio::time::timeout_at(deadline, cleanup).await;
     match timed {
         Ok(p) => p,
         Err(_) => FencingProbe {
@@ -712,6 +770,9 @@ pub struct LeaseClient {
     pub flock: Option<FlockFile>,
     pub call_timeout: Duration,
     pub took_over: bool,
+    /// When true, acquiring the lease keeps Role::Loading until the caller
+    /// finishes the authoritative reload+fence+persist (C132).
+    pub deferred_activation: bool,
 }
 
 impl LeaseClient {
@@ -737,7 +798,17 @@ impl LeaseClient {
             flock: FlockFile::default_for(bucket),
             call_timeout: Duration::from_millis(800),
             took_over: false,
+            deferred_activation: false,
         }
+    }
+
+    pub fn with_deferred_activation(mut self) -> Self {
+        self.deferred_activation = true;
+        self
+    }
+
+    pub fn mark_active(&self) {
+        self.lease.set_role(Role::Active);
     }
 
     pub fn with_flock_path(mut self, path: &str) -> Self {
@@ -753,7 +824,11 @@ impl LeaseClient {
         self.lease
             .set_valid_until(sent_ms.saturating_add(LEASE_TTL_MS));
         self.lease.set_holder(&self.holder, &self.addr);
-        self.lease.set_role(Role::Active);
+        self.lease.set_role(if self.deferred_activation {
+            Role::Loading
+        } else {
+            Role::Active
+        });
         if let Some(fl) = &mut self.flock {
             if !fl.is_held() {
                 let _ = fl.try_lock();

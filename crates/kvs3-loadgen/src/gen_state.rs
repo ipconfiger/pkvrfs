@@ -43,6 +43,8 @@ impl Serialize for StreamObjs<'_> {
                 seg: String::new(),
                 seg_off: 0,
                 mac: String::new(),
+                gen: 0,
+                deleting: false,
             };
             map.serialize_entry(&key, &obj)?;
         }

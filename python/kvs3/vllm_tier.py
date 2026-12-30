@@ -28,7 +28,10 @@ from . import _native, compat, identity, obslog, packed, registry
 from .config import TierConfig
 from .features import Note
 from .hints import HintKeys, ReplayTable
-from .metrics import Emitter, Metrics, make_connector_stats, vllm_metric_definitions
+from .metrics import (
+    Emitter, Metrics, delta_engine_stats, make_connector_stats,
+    vllm_metric_definitions,
+)
 from .namespace import Namespace, key_to_kid
 from .policies import Plan, ReadPolicy, WritePolicy
 from .request_state import ReqState
@@ -257,7 +260,8 @@ class RustFSKVTier(SecondaryTierManager):
                     msg=f"event=unsafe_feature_enabled feature={unsafe}",
                     kv={"feature": unsafe},
                 )
-        self._verify_fail_reported: dict[str, float] = {}
+        self._stats_baseline_engine: Any = None
+        self._stats_baseline: dict[str, float] = {}
         self._api = compat.API
         self._pushes_keys = bool(getattr(self._api, "PUSHES_KEYS", False))
         if self._api is None:
@@ -574,10 +578,8 @@ class RustFSKVTier(SecondaryTierManager):
             if not st.chain_synced:
                 return self._discover(key, ctx, st)
         else:
-            positions = getattr(ctx, "_offload_key_positions", None)
-            if (not st.chain_synced
-                    or (isinstance(positions, dict) and len(positions) != st.chain_seen_len)):
-                st.sync_chain(ctx, self._cfg)
+            # Cheap on every lookup; sync detects same-length rewrites too.
+            st.sync_chain(ctx, self._cfg)
         if self._admission_v2:
             i = st.index_of(ctx, key, self._cfg)
             if i is not None:
@@ -666,8 +668,8 @@ class RustFSKVTier(SecondaryTierManager):
 
     def _v1_tentative(self, key, ctx, st: ReqState, probe):
         if st.v1_step != self._step:
-            st.v1_step, st.v1_hit_or_retry = self._step, False
-        if st.v1_hit_or_retry:
+            st.v1_step, st.v1_retry = self._step, False
+        if st.v1_retry:
             st.present_batch = None
             return None
         p = st.plan
@@ -679,7 +681,7 @@ class RustFSKVTier(SecondaryTierManager):
         now = self._clock()
         miss = self._try_wait(st, p, i, i, q, bw, blob, offs, now)
         if miss < 0:
-            st.v1_hit_or_retry = True
+            st.v1_retry = True
             st.present_batch = None
             self._metrics.inc("lookup_decisions_total", {"decision": "tentative"})
             return LookupResult.RETRY
@@ -689,6 +691,10 @@ class RustFSKVTier(SecondaryTierManager):
         return _TENTATIVE_MISS
 
     def _lookup_v1(self, key, ctx, st: ReqState):
+        if st.v1_step == self._step and st.v1_retry:
+            # A RETRY already ended this request's scan step: remaining keys
+            # return MISS without caching or further FFI probes.
+            return LookupResult.MISS
         pos = ctx.get_offload_key_position(key) or 0
         d = st.decided.get(key)
         rechecked_absent = False
@@ -733,8 +739,7 @@ class RustFSKVTier(SecondaryTierManager):
                         st.plan.hit_c = max(0, pos - tpc)
                         st.plan.hit_L = pos
                     if st.v1_step != self._step:
-                        st.v1_step, st.v1_hit_or_retry = self._step, False
-                    st.v1_hit_or_retry = True
+                        st.v1_step, st.v1_retry = self._step, False
                     self._metrics.inc("lookup_decisions_total", {"decision": "hit"})
                 elif st.plan.wait_t0 and not (probe is not None and int(probe(key)) & 8):
                     self._end_wait(st, st.plan, self._clock(), "revoked")
@@ -1285,7 +1290,7 @@ class RustFSKVTier(SecondaryTierManager):
             st.admitted = None
             st.present_batch = None
             st.v1_step = -1
-            st.v1_hit_or_retry = False
+            st.v1_retry = False
             st.disc_step = -1
             st.disc_ok = False
         if self._cfg.namespace.weights_epoch == "fenced":
@@ -1389,12 +1394,10 @@ class RustFSKVTier(SecondaryTierManager):
                 return make_connector_stats(Metrics(), {})
             return out
         eng_stats = self._eng.stats() or {}
-        for k in list(eng_stats):
-            if k.startswith("verify_fail:"):
-                cur = float(eng_stats[k])
-                prev = self._verify_fail_reported.get(k, 0.0)
-                self._verify_fail_reported[k] = cur
-                eng_stats[k] = max(0.0, cur - prev)
+        if self._stats_baseline_engine is not self._eng:
+            self._stats_baseline = {}
+            self._stats_baseline_engine = self._eng
+        eng_stats = delta_engine_stats(eng_stats, self._stats_baseline)
         self._fill_python_stats(eng_stats)
         snapshot = Metrics(
             counters=self._metrics.counters,

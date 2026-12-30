@@ -60,7 +60,7 @@ spec:
           lifecycle:
             preStop:
               exec:
-                command: ["kvs3", "drain"]
+                command: ["kvs3", "drain", "--port", "8000", "--timeout", "60"]
           resources:
             limits:
               memory: "200Gi"

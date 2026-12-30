@@ -739,11 +739,7 @@ pub fn normalize_authority(endpoint: &str) -> &str {
 }
 
 fn now_ms() -> u64 {
-    // EndpointSet lives inside async code; monotonic process clock matches the
-    // engine's mono_now_ms domain.
-    use std::time::Instant;
-    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+    crate::clock::now_ms()
 }
 
 pub struct EndpointLease {

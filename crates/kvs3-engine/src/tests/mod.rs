@@ -9,7 +9,7 @@ use kvs3_common::snapfmt::encode_snapshot_binary;
 use serde_json::{json, Value};
 use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::AtomicUsize;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -6357,15 +6357,81 @@ async fn get_segment_partial_row_xxh3_and_mac_verify() {
             c.mac_key_derived = Some(derived);
         }
         attach_segmap_kvcat(&inner, 200, segmap_body(entries), 0).await;
-        let job = make_get_job(&inner, vec![k1, k2]);
+        let job = make_get_job(&inner, vec![k1.clone(), k2]);
         let comp = get::run_get_job(inner.clone(), job).await;
-        assert_eq!(comp.failures, vec![FAIL_CORRUPT, FAIL_OK]);
+        // C026: MAC failure fails closed locally (FAIL_LOCAL), cools the key
+        // and does not mark absent/corrupt storm.
+        assert_eq!(comp.failures, vec![FAIL_LOCAL, FAIL_OK]);
         assert_eq!(inner.metrics.verify_fail_count("seg_mac"), 1);
         assert_eq!(
             inner.presence.read().unwrap().absent_count(mono_now_ms()),
-            1
+            0
         );
+        assert!(inner
+            .presence
+            .read()
+            .unwrap()
+            .in_cooldown_raw(&k1, mono_now_ms()));
         assert_eq!(&buf[8..16], row1.as_slice());
+        assert_eq!(&buf[0..8], &[0u8; 8]);
+    }
+    // Empty row.mac with mac_key configured must fail closed, not bypass.
+    {
+        let k3 = offload_key(155);
+        let kid3 = key_id_string(&k3).unwrap();
+        let seg = test_segment_key(ns_id, &k3, 0);
+        let row3: Vec<u8> = (0..8).map(|i| 0xD1u8 + i).collect();
+        let h3 = kvs3_common::xxh3::xxh3_hex(&row3);
+        let entries = vec![seg_entry(&kid3, &seg, 0, &h3, "", "")];
+        let cfg = set_segment_io(base_cfg(), 2, 268_435_456, 4);
+        let (url, _seen) = spawn_seg_s3(SegS3Mode::Range, row3.clone()).await;
+        let mut buf = Vec::new();
+        let (_engine, inner) = setup_get_engine(cfg, url, 1, &mut buf);
+        {
+            let mut c = inner.control.lock().unwrap();
+            c.mac_key = Some(mac_secret.to_vec());
+            c.mac_key_derived = Some(derived);
+        }
+        attach_segmap_kvcat(&inner, 200, segmap_body(entries), 0).await;
+        let job = make_get_job(&inner, vec![k3.clone()]);
+        let comp = get::run_get_job(inner.clone(), job).await;
+        assert_eq!(comp.failures, vec![FAIL_LOCAL]);
+        assert_eq!(comp.ok, vec![false]);
+        assert_eq!(inner.metrics.verify_fail_count("seg_mac"), 1);
+        assert_eq!(
+            inner.presence.read().unwrap().absent_count(mono_now_ms()),
+            0
+        );
+        assert!(inner
+            .presence
+            .read()
+            .unwrap()
+            .in_cooldown_raw(&k3, mono_now_ms()));
+        assert_eq!(&buf[0..8], &[0u8; 8]);
+    }
+    // Segment placement outside seg/{ns}/ must fail closed locally.
+    {
+        let k4 = offload_key(156);
+        let kid4 = key_id_string(&k4).unwrap();
+        let row4 = vec![0xE1u8; 8];
+        let h4 = kvs3_common::xxh3::xxh3_hex(&row4);
+        let entries = vec![seg_entry(
+            &kid4,
+            "seg/other-ns/aa/bb/1-inst-job-0.seg",
+            0,
+            &h4,
+            "",
+            "",
+        )];
+        let cfg = set_segment_io(base_cfg(), 2, 268_435_456, 4);
+        let (url, _seen) = spawn_seg_s3(SegS3Mode::Range, row4).await;
+        let mut buf = Vec::new();
+        let (_engine, inner) = setup_get_engine(cfg, url, 1, &mut buf);
+        attach_segmap_kvcat(&inner, 200, segmap_body(entries), 0).await;
+        let job = make_get_job(&inner, vec![k4]);
+        let comp = get::run_get_job(inner.clone(), job).await;
+        assert_eq!(comp.failures, vec![FAIL_LOCAL]);
+        assert_eq!(inner.metrics.verify_fail_count("seg_ns"), 1);
     }
 }
 
@@ -7614,6 +7680,494 @@ fn av01_authority_temp_bucket_sets_write_block_and_recovers() {
         0
     );
     assert!(inner.write_gate_ready());
+}
+
+#[test]
+fn c042_post_close_drain_failed_submits_complete_with_contract_codes() {
+    let engine = make_engine();
+    let inner = engine.inner.clone();
+    inner.ready.store(true, Ordering::SeqCst);
+    inner.exec.slots.configure(4);
+
+    // Closed v1 read admission: one FAIL_LOCAL completion, queue untouched.
+    inner.closed.store(true, Ordering::SeqCst);
+    engine
+        .submit_get(
+            70,
+            vec![0],
+            vec![offload_key(1)],
+            vec![4],
+            vec![vec![]],
+            0,
+            5.0,
+        )
+        .unwrap();
+    let comps = engine.poll();
+    assert_eq!(comps.len(), 1);
+    assert_eq!(comps[0].failures, vec![FAIL_LOCAL]);
+    assert!(inner.queue.lock().unwrap().reads.is_empty());
+    assert_eq!(inner.budget.lock().unwrap().inflight_write_bytes, 0);
+
+    // Draining write admission: one FAIL_SKIPPED completion.
+    inner.closed.store(false, Ordering::SeqCst);
+    inner.draining.store(true, Ordering::SeqCst);
+    engine
+        .submit_put(
+            71,
+            vec![0],
+            vec![offload_key(2)],
+            r#"[{"key":"","pos":0,"parent":"-","class":"auto"}]"#,
+        )
+        .unwrap();
+    let comps = engine.poll();
+    assert_eq!(comps.len(), 1);
+    assert_eq!(comps[0].failures, vec![FAIL_SKIPPED]);
+    assert!(inner.queue.lock().unwrap().puts.is_empty());
+    assert_eq!(inner.budget.lock().unwrap().inflight_write_bytes, 0);
+    engine
+        .submit_get(
+            72,
+            vec![0],
+            vec![offload_key(3)],
+            vec![4],
+            vec![vec![]],
+            0,
+            5.0,
+        )
+        .unwrap();
+    let comps = engine.poll();
+    assert_eq!(comps.len(), 1);
+    assert_eq!(comps[0].failures, vec![FAIL_LOCAL]);
+
+    // FAILED v2 executor admission: one FAIL_LOCAL, no active job.
+    inner.draining.store(false, Ordering::SeqCst);
+    inner.exec.set_bit(read_exec::EXEC_FAILED);
+    inner
+        .exec
+        .submit(&inner, make_get_job(&inner, vec![offload_key(4)]));
+    let comps = engine.poll();
+    assert_eq!(comps.len(), 1);
+    assert_eq!(comps[0].failures, vec![FAIL_LOCAL]);
+    assert_eq!(inner.exec.active(), 0);
+    assert!(!inner.exec.slots.is_held(0));
+}
+
+#[tokio::test]
+async fn c042_dispatcher_fails_queued_v1_reads_on_failed() {
+    let engine = make_engine();
+    let inner = engine.inner.clone();
+    inner.ready.store(true, Ordering::SeqCst);
+    let job = make_get_job(&inner, vec![offload_key(5)]);
+    inner.queue.lock().unwrap().reads.push(job);
+    inner.exec.set_bit(read_exec::EXEC_FAILED);
+    let h = tokio::spawn(dispatcher_loop(inner.clone()));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Some(c) = inner.completions.lock().unwrap().pop_front() {
+            assert_eq!(c.failures, vec![FAIL_LOCAL]);
+            break;
+        }
+        assert!(Instant::now() < deadline, "dispatcher did not complete job");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(inner.queue.lock().unwrap().reads.is_empty());
+    inner.closed.store(true, Ordering::SeqCst);
+    h.abort();
+}
+
+#[test]
+fn c043_lifecycle_state_machine_waits_and_rejects_region_conflicts() {
+    use std::sync::mpsc;
+    let life = Lifecycle::new();
+    let spec = RegionSpec {
+        addr: 0x1000,
+        rows: 4,
+        len: Some(64),
+    };
+    assert!(matches!(life.enter_start(&spec), EnterStart::Run));
+    let other = RegionSpec {
+        addr: 0x2000,
+        rows: 4,
+        len: Some(64),
+    };
+    // While Starting, another start/close waits rather than deadlocking.
+    let (tx, rx) = mpsc::channel();
+    std::thread::scope(|s| {
+        let l = &life;
+        s.spawn(move || {
+            let e = l.enter_close();
+            tx.send(matches!(e, EnterClose::Run)).unwrap();
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(rx.try_recv().is_err(), "close must wait during Starting");
+        life.finish_start(true);
+        assert!(rx.recv_timeout(Duration::from_secs(1)).unwrap());
+    });
+    assert_eq!(life.state_name(), "closing");
+    life.finish_close();
+    assert_eq!(life.state_name(), "closed");
+    assert!(matches!(life.enter_start(&spec), EnterStart::Closed));
+
+    // Duplicate start: same region idempotent, different region conflicts.
+    let life2 = Lifecycle::new();
+    assert!(matches!(life2.enter_start(&spec), EnterStart::Run));
+    life2.finish_start(true);
+    assert!(matches!(life2.enter_start(&spec), EnterStart::AlreadySame));
+    assert!(matches!(life2.enter_start(&other), EnterStart::Conflict));
+    assert_eq!(life2.state_name(), "started");
+
+    // Panic/unwind in start must reset Starting via the Drop guard so close
+    // does not block forever.
+    let life3 = Lifecycle::new();
+    assert!(matches!(life3.enter_start(&spec), EnterStart::Run));
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = StartFinish {
+            life: &life3,
+            ok: false,
+        };
+        panic!("start exploded");
+    }));
+    assert!(panicked.is_err());
+    assert_eq!(life3.state_name(), "created");
+    assert!(matches!(life3.enter_close(), EnterClose::Run));
+    life3.finish_close();
+}
+
+fn publish_obj(i: usize) -> ObjMeta {
+    ObjMeta {
+        key: format!("k{i}"),
+        len: 8,
+        pos: 0,
+        parent: "-".into(),
+        class: "auto".into(),
+        xxh3: "00".into(),
+        durability: String::new(),
+        seg: String::new(),
+        seg_off: 0,
+        mac: String::new(),
+    }
+}
+
+#[tokio::test]
+async fn c047_cancelled_flush_requeues_publish_and_release_batches() {
+    let (kv_url, _seen) = spawn_full_http_server(|req| {
+        if req.path.ends_with("/publish") || req.path.ends_with("/release") {
+            FullResp::new(200)
+                .body(br#"{"published":1,"skipped":0,"seq":1,"timeline":1}"#.to_vec())
+                .delay(Duration::from_millis(400))
+        } else {
+            FullResp::new(404).body(b"{}".to_vec())
+        }
+    })
+    .await;
+    let engine = make_engine();
+    let inner = engine.inner.clone();
+    inner.control.lock().unwrap().kvcat = Some(Arc::new(KvcatClient::new(&kv_url, None)));
+    let ns = inner.current_ns_id();
+    inner.enqueue_publishes(&ns, vec![publish_obj(1), publish_obj(2)]);
+    inner.enqueue_releases(&ns, vec!["rel-a".into(), "rel-b".into()]);
+    let t0 = Instant::now();
+    let _ = tokio::time::timeout(Duration::from_millis(30), flush_pending_publishes(&inner)).await;
+    assert!(t0.elapsed() < Duration::from_millis(200));
+    // Future cancellation must requeue taken publishes and releases.
+    let c = inner.control.lock().unwrap();
+    assert_eq!(c.pending_publishes.len(), 2);
+    assert_eq!(c.pending_releases.len(), 2);
+}
+
+#[tokio::test]
+async fn c047_close_flush_loop_drains_more_than_one_batch() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls2 = calls.clone();
+    let (kv_url, _seen) = spawn_full_http_server(move |req| {
+        if req.path.ends_with("/publish") {
+            calls2.fetch_add(1, Ordering::SeqCst);
+            FullResp::new(200)
+                .body(br#"{"published":32,"skipped":0,"seq":1,"timeline":1}"#.to_vec())
+        } else {
+            FullResp::new(404).body(b"{}".to_vec())
+        }
+    })
+    .await;
+    let engine = make_engine();
+    let inner = engine.inner.clone();
+    inner.control.lock().unwrap().kvcat = Some(Arc::new(KvcatClient::new(&kv_url, None)));
+    inner.publish_row_mode.store(true, Ordering::Relaxed);
+    let ns = inner.current_ns_id();
+    inner.enqueue_publishes(&ns, (0..100).map(publish_obj).collect());
+    flush_pending_until_empty_or(&inner, Duration::from_secs(3)).await;
+    assert!(inner.control.lock().unwrap().pending_publishes.is_empty());
+    assert!(
+        calls.load(Ordering::SeqCst) >= 4,
+        "expected repeated batches, got {}",
+        calls.load(Ordering::SeqCst)
+    );
+}
+
+#[test]
+fn c054_delta_token_discards_remaining_chunks_after_snapshot_change() {
+    let engine = make_engine();
+    let inner = engine.inner.clone();
+    inner.ready.store(true, Ordering::SeqCst);
+    {
+        let mut c = inner.control.lock().unwrap();
+        c.seq = 5;
+        c.local_generation = String::new();
+    }
+    inner.timeline.store(7, Ordering::Release);
+    let token = DeltaToken {
+        ns_id: inner.current_ns_id(),
+        generation: String::new(),
+        timeline: 7,
+        start_seq: 5,
+    };
+    let d = Delta {
+        seq: 6,
+        adds: (0..600)
+            .map(|i| ObjMeta {
+                key: format!("old-{i}"),
+                len: 8,
+                pos: 0,
+                parent: "-".into(),
+                class: "auto".into(),
+                xxh3: "00".into(),
+                durability: String::new(),
+                seg: String::new(),
+                seg_off: 0,
+                mac: String::new(),
+            })
+            .collect(),
+        removes: Vec::new(),
+        tentative: Vec::new(),
+    };
+    let mut fired = false;
+    let applied = apply_delta_batched(&inner, &d, 100, &token, || {
+        if !fired {
+            fired = true;
+            // Simulate a newer snapshot install between chunks.
+            let mut p = inner.presence.write().unwrap();
+            p.reset();
+            drop(p);
+            inner.control.lock().unwrap().seq = 100;
+        }
+    });
+    assert!(!applied);
+    assert_eq!(inner.control.lock().unwrap().seq, 100);
+    assert_eq!(inner.presence.read().unwrap().add_count(), 0);
+    assert!(!engine.maybe_present(b"old-0"));
+    // A stale starting sequence is rejected before applying anything.
+    let token2 = DeltaToken {
+        ns_id: inner.current_ns_id(),
+        generation: String::new(),
+        timeline: 7,
+        start_seq: 5,
+    };
+    let applied2 = apply_delta_batched(&inner, &d, 100, &token2, || {});
+    assert!(!applied2);
+    assert_eq!(inner.control.lock().unwrap().seq, 100);
+    assert_eq!(inner.presence.read().unwrap().add_count(), 0);
+}
+
+fn temp_weights_dir(tag: &str) -> std::path::PathBuf {
+    let n = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::path::PathBuf::from(format!(
+        "/tmp/opencode/kvs3-{tag}-{}-{n}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn c050_fp_request_drain_and_ack_contract() {
+    let dir = temp_weights_dir("c050");
+    let vf = dir.join("version.json");
+    std::fs::write(&vf, r#"{"state":"ready","version":"v1","model_fp":"aa"}"#).unwrap();
+    let mut cfg = base_cfg();
+    cfg["namespace"]["weights_epoch"] = json!("fenced");
+    cfg["namespace"]["weights_version_file"] = json!(vf.to_string_lossy().to_string());
+    let engine = make_engine_v(cfg);
+    let inner = engine.inner.clone();
+    inner.ready.store(true, Ordering::SeqCst);
+    {
+        let mut c = inner.control.lock().unwrap();
+        c.local_epoch = 0;
+        c.local_generation = "g0".into();
+        c.observed_epoch = 0;
+        c.observed_generation = "g0".into();
+        c.weights_epoch_obs = Some((0, "g0".into()));
+    }
+    // Startup/verify flow: ready file without verified result -> Verifying.
+    ensure_python();
+    let (state, nonce, pair) = Python::with_gil(|py| engine.fp_request(py, None).unwrap());
+    assert_eq!(state, Some(1));
+    assert_eq!(nonce, "");
+    let (dn, fn_) = pair.expect("ready file requests a recompute pair");
+    // Wrong fingerprint -> FpMismatch (state 2).
+    Python::with_gil(|py| engine.submit_weights_fp(py, dn, fn_, "ff", None).unwrap());
+    let (state2, _, _) = Python::with_gil(|py| engine.fp_request(py, None).unwrap());
+    assert_eq!(state2, Some(2));
+    // Correct fingerprint opens (first switch target queued; state 6).
+    Python::with_gil(|py| engine.submit_weights_fp(py, dn, fn_, "aa", None).unwrap());
+    let (state3, _, _) = Python::with_gil(|py| engine.fp_request(py, None).unwrap());
+    assert_eq!(state3, Some(6));
+    assert_ne!(inner.block.load(Ordering::Relaxed) & BLOCK_FENCED, 0);
+    {
+        let mut c = inner.control.lock().unwrap();
+        assert_eq!(
+            c.switch_weights_id.as_ref().map(|id| id.version.as_str()),
+            Some("v1")
+        );
+        // Simulate the successful switch commit for the next drain checks.
+        c.weights_open = Some(fence::Open {
+            id: fence::WeightsId {
+                epoch: 0,
+                gen: "g0".into(),
+                version: "v1".into(),
+                fp: "aa".into(),
+            },
+            drain_no: c.drain_counter,
+        });
+        c.weights_verified = None;
+        c.weights_armed = None;
+        c.switch_weights_id = None;
+        c.switch_target = None;
+    }
+    let (st, _, _) = Python::with_gil(|py| engine.fp_request(py, None).unwrap());
+    assert_eq!(st, Some(0));
+    assert_eq!(inner.block.load(Ordering::Relaxed) & BLOCK_FENCED, 0);
+
+    // fence_drain increments drain_no, clears verified/epoch observation.
+    let d0 = engine.fence_drain();
+    assert!(d0 >= 1);
+    assert!(inner.control.lock().unwrap().weights_epoch_obs.is_none());
+    assert!(inner.control.lock().unwrap().weights_verified.is_none());
+    // Loading JSON yields nonce + state 5 and writes the ack file.
+    std::fs::write(
+        &vf,
+        r#"{"state":"loading","version":"v2","nonce":"abcd1234abcd1234"}"#,
+    )
+    .unwrap();
+    let (st_load, nonce_load, pair_load) = Python::with_gil(|py| {
+        let b = PyBytes::new(py, &[1u8; 32]);
+        engine.fp_request(py, Some(&b)).unwrap()
+    });
+    assert_eq!(st_load, Some(5));
+    assert_eq!(nonce_load, "abcd1234abcd1234");
+    assert!(pair_load.is_none());
+    let inst = kvs3_common::key::inst16("inst-1");
+    assert_eq!(inst.len(), 16);
+    let ack_path = dir
+        .join("version.json.ack")
+        .join(&kvs3_common::ns::sha256_hex(b"inst-1")[..16]);
+    let ack: Value = serde_json::from_str(&std::fs::read_to_string(&ack_path).unwrap()).unwrap();
+    assert_eq!(ack["nonce"], json!("abcd1234abcd1234"));
+    assert_eq!(ack["state"], json!(5));
+    assert!(ack.get("boot").is_some());
+
+    // Ready after loading is confirmed; after drain requires verification.
+    std::fs::write(&vf, r#"{"state":"ready","version":"v2","model_fp":"bb"}"#).unwrap();
+    inner.control.lock().unwrap().weights_epoch_obs = Some((0, "g0".into()));
+    let (st_v, _, pair_v) = Python::with_gil(|py| engine.fp_request(py, None).unwrap());
+    assert_eq!(st_v, Some(1));
+    let (dn2, fn2) = pair_v.expect("drained ready file needs verification");
+    Python::with_gil(|py| engine.submit_weights_fp(py, dn2, fn2, "bb", None).unwrap());
+    let (st_sw, _, _) = Python::with_gil(|py| engine.fp_request(py, None).unwrap());
+    assert_eq!(st_sw, Some(6));
+    let c = inner.control.lock().unwrap();
+    let id = c.switch_weights_id.as_ref().unwrap();
+    assert_eq!(id.version, "v2");
+    assert_eq!(id.fp, "bb");
+    drop(c);
+    // Legacy raw text is accepted as a ready version and still requests a
+    // fresh verification pair after another drain.
+    std::fs::write(&vf, "raw-legacy-version").unwrap();
+    engine.fence_drain();
+    let (st_raw, _, pair_raw) = Python::with_gil(|py| engine.fp_request(py, None).unwrap());
+    assert_eq!(st_raw, Some(5)); // NoEpoch after drain until heartbeat
+    assert!(pair_raw.is_some());
+    // Old fence APIs remain available for compatibility.
+    engine.fence();
+    assert!(inner.control.lock().unwrap().fenced);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn c050_legacy_static_fp_verification_bits_work_with_new_ffi() {
+    ensure_python();
+    let engine = make_engine();
+    let inner = engine.inner.clone();
+    let (st, _, pair) = Python::with_gil(|py| engine.fp_request(py, None).unwrap());
+    assert_eq!(st, Some(1));
+    assert_ne!(
+        inner.block.load(Ordering::Relaxed) & BLOCK_WEIGHTS_UNVERIFIED,
+        0
+    );
+    let (dn, fn_) = pair.unwrap();
+    Python::with_gil(|py| engine.submit_weights_fp(py, dn, fn_, "aa", None).unwrap());
+    assert_eq!(
+        inner.block.load(Ordering::Relaxed) & BLOCK_WEIGHTS_UNVERIFIED,
+        0
+    );
+    let (st2, _, _) = Python::with_gil(|py| engine.fp_request(py, None).unwrap());
+    assert_eq!(st2, Some(0));
+    Python::with_gil(|py| engine.submit_weights_fp(py, dn, fn_, "cc", None).unwrap());
+    assert_ne!(
+        inner.block.load(Ordering::Relaxed) & BLOCK_WEIGHTS_MISMATCH,
+        0
+    );
+}
+
+#[tokio::test]
+async fn c050_initial_init_fenced_ready_file_does_not_block_without_verifier() {
+    let dir = temp_weights_dir("c050-init");
+    let vf = dir.join("version.json");
+    std::fs::write(&vf, r#"{"state":"ready","version":"v1","model_fp":"aa"}"#).unwrap();
+    let (kv_url, _seen) = spawn_http_server(|req| {
+        if req.path.starts_with("/v1/epoch") {
+            return (200, br#"{"epoch":3,"generation":"gen3"}"#.to_vec());
+        }
+        if req.path.ends_with("/snapshot") {
+            let ns = ns_from_path(&req.path, "snapshot");
+            let body = format!(r#"{{"ns":"{ns}","seq":7,"keys":0,"filter":null,"built_at_ms":0}}"#);
+            return (200, body.into_bytes());
+        }
+        if req.path.ends_with("/register") {
+            return (200, br#"{"status":"ok"}"#.to_vec());
+        }
+        (404, b"{}".to_vec())
+    })
+    .await;
+    let (s3_url, _s3seen) =
+        spawn_http_server(|_| (200, b"<ListBucketResult></ListBucketResult>".to_vec())).await;
+    let mut cfg = base_cfg();
+    cfg["catalog_url"] = json!(kv_url);
+    cfg["endpoints"] = json!([s3_url.clone()]);
+    cfg["namespace"]["weights_epoch"] = json!("fenced");
+    cfg["namespace"]["weights_version_file"] = json!(vf.to_string_lossy().to_string());
+    let engine = make_engine_v(cfg);
+    let inner = engine.inner.clone();
+    inner.control.lock().unwrap().s3 = Some(Arc::new(S3Store::new(
+        vec![s3_url],
+        "kv-test-bucket",
+        "us-east-1",
+        s3_creds(),
+    )));
+    tokio::time::timeout(Duration::from_secs(3), initial_init(&inner))
+        .await
+        .expect("initial_init must not block without a verifier")
+        .unwrap();
+    assert!(inner.ready.load(Ordering::SeqCst));
+    let c = inner.control.lock().unwrap();
+    assert_eq!(
+        c.weights_open.as_ref().map(|op| op.id.version.as_str()),
+        Some("v1")
+    );
+    assert!(!c.fenced);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

@@ -1,0 +1,154 @@
+{
+  "lane": "rust-core",
+  "status": "completed",
+  "summary": "Implemented all 12 rust-core pass1 claims in scope.\n\nKey changes:\n- C064: Added kvs3_common::clock (single process monotonic clock with per-thread injectable test clock); endpoints/http1/row_get/obs/kvcat_client/engine now share it.\n- C003: ReadExec now adopts the S3Store EndpointSet (signed S3Prober, pool-clear + read event hook) via attach_engine_endpoints on build/init/refresh; recovery probe works against mocks3 through existing PUT-then-GET fallback (mocks3/api.rs unchanged). Pool clear runs in hook with no EndpointSet lock held.\n- C001: Retry overload gate now requires >=4 503/429 in the last second and >5% ratio; single 503 still emits Congested for metrics/window but does not deny its own retry under observe.\n- C004: Per-job per-endpoint first-GET timestamp tracking and job-end on_no_first_byte signaling (deduped against header-watchdog signal); get_row header wait now runs Watch ticks so Phase::Header/probing/no-first-byte watchdog is live.\n- C005: Added ReadExec.rx_chunk_total updated from RowSink on_bytes; ticker rate meter consumes chunk receipt deltas instead of row-completion totals.\n- C018: Added typed HttpError::Uncertain and StoreError::Uncertain; post-write PUT/POST/RDMA failures map to uncertainty and are not transparently retried; GET/HEAD stale-pool retry remains; send_raw only fails over non-idempotent methods on pre-send connect errors; kv PUT opts in to idempotent retry; pooled acquire peeks MSG_PEEK|MSG_DONTWAIT to discard idle-closed sockets before writing.\n- C026: Segment reads fail closed when mac_key is configured and row.mac is empty or wrong: verify_fail(\"seg_mac\"), key cooldown, FAIL_LOCAL, zero slot, no mark_absent/corrupt storm; seg placement must start with seg/{ns}/ (verify_fail(\"seg_ns\"), FAIL_LOCAL).\n- C042: Post-close/drain/FAILED submits now push exactly one completion (reads FAIL_LOCAL=5, writes FAIL_SKIPPED=7) without touching queue/budget/slots; v2 admission maps CLOSED/DRAIN/FAILED to FAIL_LOCAL; dispatcher fails queued v1 reads 5/writes 7 on FAILED and v1 fetch_one returns FAIL_LOCAL under FAILED; close/drain queued jobs use 5/7. Behavior code changes reported.\n- C043: Replaced Mutex<()> with Lifecycle state machine (Created/Starting/Started/Closing/Closed + Condvar), entered inside py.allow_threads; duplicate start is idempotent for same region, ValueError for different region, RuntimeError after close; close waits/cancels Starting and runs cleanup once.\n- C047: Publish/release batches held in Drop guards that requeue (or account stale/orphan) on future cancellation; close loops flush until empty or 5s via flush_pending_until_empty_or without wrapping in-flight RPC in an outer timeout.\n- C054: DeltaToken (ns_id, generation, timeline, start_seq) re-verified under every presence write lock; remaining chunks discarded on mismatch; ctrl.seq advanced under the same presence lock; snapshot/switch commits update ctrl.seq under the presence lock.\n- C050: Added fence.rs pure decide/parser/state mapping and FFI fence_drain() -> int (u64), fp_request(sig: bytes|None) -> (state: int|None, nonce: str, (drain_no, file_no)|None), submit_weights_fp(drain_no, file_no, fp, sig: bytes|None). File reads/writes occur inside py.allow_threads; JSON loading/ready and legacy raw text accepted; ack files written atomically to <version_file>.ack/<sha256(instance_id)[:16]> with JSON {nonce,boot,state}. Static/non-fenced fenced-versionless engines retain legacy weights_unverified/weights_mismatch behavior via the same FFI. Heartbeat passes through fence_tick for fenced engines with version files; switch supports version/model_fp namespace identity; startup does not block without a verifier; fence/fence_for_epoch retained intact.",
+  "claims": [
+    {
+      "id": "C064",
+      "status": "fixed",
+      "summary": "Single shared monotonic clock in kvs3-common (clock::now_ms) replacing private OnceLock clocks in endpoints/http1/row_get plus obs/kvcat/engine; per-thread injectable test clock.",
+      "behavior_changes": "Timing timestamps now share one monotonic base; tests can inject a virtual clock.",
+      "tests_added": "kvs3_common dp_common::c064_shared_clock_idle_probe_ejects_silent_endpoint"
+    },
+    {
+      "id": "C003",
+      "status": "fixed",
+      "summary": "ReadExec adopts shared S3Store EndpointSet with signed S3Prober and hook-embedded pool clear (outside EndpointSet locks); initial_init/build_s3/refresh/tests attach it. Mocks3 answer signed probe via existing signed PUT-then-GET path; no mocks3 edit needed.",
+      "behavior_changes": "v2 reads now use the same endpoint health set as S3Store; ejection clears idle pooled connections; signed recovery probe can re-admit ejected endpoints.",
+      "tests_added": "kvs3_engine read_exec_tests::c003_shared_signed_prober_recovers_ejected_endpoint"
+    },
+    {
+      "id": "C001",
+      "status": "fixed",
+      "summary": "Retry overloaded gate now requires >=4 503/429 and >5% ratio in the 1s window; Congested remains emitted for 503/429.",
+      "behavior_changes": "One 503/429 no longer denies its own retry under observe/on.",
+      "tests_added": "kvs3_engine read_exec_tests::c001_single_503_retries_under_observe"
+    },
+    {
+      "id": "C004",
+      "status": "fixed",
+      "summary": "Added per-job per-endpoint first-sent tracking and job-end on_no_first_byte (once per endpoint/job, skipping endpoints already signaled by header watchdog); header wait now uses Watch ticks/Phase::Header with idle probing and cap.",
+      "behavior_changes": "Blackholed v2 GETs now accumulate no-first-byte endpoint signals and can eject endpoints.",
+      "tests_added": "kvs3_engine read_exec_tests::c004_blackhole_signals_no_first_byte_once_per_endpoint_and_ejects"
+    },
+    {
+      "id": "C005",
+      "status": "fixed",
+      "summary": "Added ReadExec.rx_chunk_total updated by RowSink on_bytes; ticker feeds RateMeter from chunk receipt deltas; rx_total remains row-completion metric.",
+      "behavior_changes": "Rate meter B/gap reflect actual received byte arrivals.",
+      "tests_added": "kvs3_engine read_exec_tests::c005_rate_meter_fed_by_chunk_receipts_not_row_completion"
+    },
+    {
+      "id": "C018",
+      "status": "fixed",
+      "summary": "Added HttpError::Uncertain and StoreError::Uncertain. Post-write PUT/POST/RDMA failures surface typed uncertainty and are not transparently retried; GET/HEAD stale retry retained; send_raw non-idempotent failover only on pre-send connect errors; put_opts opts in to idempotent retry; pooled acquire peeks kernel state to discard idle-closed sockets before writing.",
+      "behavior_changes": "PUT/POST whose request bytes may have been written now return uncertain errors instead of being replayed; RDMA headers are never transparently replayed.",
+      "tests_added": "kvs3_common c018_post_write_put_close_is_uncertain_and_not_retried; c018_cond_put_surfaces_uncertain_after_write; c018_stale_pooled_idle_put_reconnects_without_uncertainty; c018_rdma_pooled_eof_not_transparently_retried"
+    },
+    {
+      "id": "C026",
+      "status": "fixed",
+      "summary": "Segment read fails closed when mac_key is configured and row.mac is empty or mismatched: verify_fail(seg_mac), cooldown, FAIL_LOCAL, slot zeroed, no mark_absent. Seg namespace prefix validated (verify_fail(seg_ns), FAIL_LOCAL).",
+      "behavior_changes": "Empty/bad segment MAC now FAIL_LOCAL with key cooldown rather than empty-MAC bypass or FAIL_CORRUPT/absent marking; updated existing bad-MAC regression expectations.",
+      "tests_added": "Updated kvs3_engine get_segment_partial_row_xxh3_and_mac_verify with empty-MAC fail-closed and cross-namespace seg cases"
+    },
+    {
+      "id": "C042",
+      "status": "fixed",
+      "summary": "Admission checks in enqueue_get/submit_put_items for closed/draining/EXEC_FAILED emit one contract completion (reads FAIL_LOCAL=5, writes FAIL_SKIPPED=7) without touching queue/budget/slots; ReadExec maps CLOSED/DRAIN/FAILED to FAIL_LOCAL; dispatcher fails queued v1 reads 5/writes 7 on FAILED and v1 fetch_one returns FAIL_LOCAL under FAILED; close/drain queued failure codes use 5/7.",
+      "behavior_changes": "Post-close/drain/FAILED submits no longer strand or execute; v2 and v1 closed/drain/FAILED completion codes changed to 5/7 per AV-06.",
+      "tests_added": "kvs3_engine c042_post_close_drain_failed_submits_complete_with_contract_codes; c042_dispatcher_fails_queued_v1_reads_on_failed"
+    },
+    {
+      "id": "C043",
+      "status": "fixed",
+      "summary": "Replaced lifecycle Mutex<()> with Condvar state machine; start/close lock/wait only inside py.allow_threads; duplicate start idempotent for same region and rejects different regions with ValueError; close waits for Starting, transitions once, cleanup runs outside lifecycle mutex.",
+      "behavior_changes": "Concurrent start/close no longer holds lifecycle mutex across GIL/allow_threads or runtime joins; duplicate start region conflicts raise ValueError; closed start raises RuntimeError.",
+      "tests_added": "kvs3_engine c043_lifecycle_state_machine_waits_and_rejects_region_conflicts"
+    },
+    {
+      "id": "C047",
+      "status": "fixed",
+      "summary": "PublishBatchGuard/ReleaseBatchGuard requeue taken batches on Drop unless committed (handling stale ns/orphan accounting); close loops flush_pending_until_empty_or(5s) without cancelling in-flight publish RPC.",
+      "behavior_changes": "Cancelled flush/close no longer silently loses taken publish/release batches; close drains multiple batches up to 5s.",
+      "tests_added": "kvs3_engine c047_cancelled_flush_requeues_publish_and_release_batches; c047_close_flush_loop_drains_more_than_one_batch"
+    },
+    {
+      "id": "C054",
+      "status": "fixed",
+      "summary": "Added DeltaToken(ns_id,generation,timeline,start_seq) revalidated under each presence write lock; remaining chunks/tentative discarded on mismatch; ctrl.seq set under the same presence lock in delta apply, snapshot apply and switch commit.",
+      "behavior_changes": "Stale delta remainder cannot pollute newer snapshots/namespaces or overwrite ctrl.seq.",
+      "tests_added": "kvs3_engine c054_delta_token_discards_remaining_chunks_after_snapshot_change"
+    },
+    {
+      "id": "C050",
+      "status": "fixed",
+      "summary": "Added fence.rs pure decide/parse/state mapping and FFI: fence_drain() -> int (u64); fp_request(sig: bytes|None) -> (state:int|None, nonce:str, (drain_no,file_no)|None); submit_weights_fp(drain_no,file_no,fp:str,sig:bytes|None). I/O done inside py.allow_threads; JSON loading/ready and legacy raw text accepted; ack atomically written to <weights_version_file>.ack/<sha256(instance_id)[:16]> as {nonce,boot,state}. Heartbeat/fp_request/submit/fence_drain drive fence_tick; CS-05 switch includes weights_version/model_fp namespace identity; startup does not wait forever for verifier; non-CS05 legacy fp bit behavior preserved via new FFI; fence/fence_for_epoch retained.",
+      "behavior_changes": "Real Engine now exposes fp_request/fence_drain/submit_weights_fp so Python new FFI path activates; JSON weights version files parse and confirm; ack files written matching Python/tool format.",
+      "tests_added": "kvs3_engine c050_fp_request_drain_and_ack_contract; c050_legacy_static_fp_verification_bits_work_with_new_ffi; c050_initial_init_fenced_ready_file_does_not_block_without_verifier"
+    }
+  ],
+  "changed_files": [
+    "crates/kvs3-common/src/clock.rs",
+    "crates/kvs3-common/src/lib.rs",
+    "crates/kvs3-common/src/obs.rs",
+    "crates/kvs3-common/src/s3/endpoints.rs",
+    "crates/kvs3-common/src/s3/http1.rs",
+    "crates/kvs3-common/src/s3/mod.rs",
+    "crates/kvs3-common/src/s3/row_get.rs",
+    "crates/kvs3-common/src/tests/dp_common.rs",
+    "crates/kvs3-common/src/tests/s3_http1.rs",
+    "crates/kvs3-engine/src/config.rs",
+    "crates/kvs3-engine/src/fence.rs",
+    "crates/kvs3-engine/src/get.rs",
+    "crates/kvs3-engine/src/kvcat_client.rs",
+    "crates/kvs3-engine/src/lib.rs",
+    "crates/kvs3-engine/src/read_exec.rs",
+    "crates/kvs3-engine/src/tests/mod.rs",
+    "crates/kvs3-engine/src/tests/read_exec.rs"
+  ],
+  "commands": [
+    {
+      "command": "rustfmt --edition 2021 <changed rust files>",
+      "exit_code": 0,
+      "summary": "Formatted only changed Rust files (no workspace-wide cargo fmt)."
+    },
+    {
+      "command": "cargo test -p kvs3-common -p kvs3-engine -p kvs3-sync",
+      "exit_code": 0,
+      "summary": "All unit/doc tests pass: common 94 passed (1 ignored), engine 226 passed (2 ignored), sync 9 passed."
+    },
+    {
+      "command": "cargo clippy -p kvs3-common -p kvs3-engine -p kvs3-sync --lib --tests -- -D warnings",
+      "exit_code": 0,
+      "summary": "Clippy clean with warnings denied for all three packages."
+    }
+  ],
+  "new_tests": [
+    "kvs3_common dp_common::c064_shared_clock_idle_probe_ejects_silent_endpoint",
+    "kvs3_common c018_post_write_put_close_is_uncertain_and_not_retried",
+    "kvs3_common c018_cond_put_surfaces_uncertain_after_write",
+    "kvs3_common c018_stale_pooled_idle_put_reconnects_without_uncertainty",
+    "kvs3_common c018_rdma_pooled_eof_not_transparently_retried",
+    "kvs3_engine read_exec_tests::c001_single_503_retries_under_observe",
+    "kvs3_engine read_exec_tests::c003_shared_signed_prober_recovers_ejected_endpoint",
+    "kvs3_engine read_exec_tests::c004_blackhole_signals_no_first_byte_once_per_endpoint_and_ejects",
+    "kvs3_engine read_exec_tests::c005_rate_meter_fed_by_chunk_receipts_not_row_completion",
+    "kvs3_engine c042_post_close_drain_failed_submits_complete_with_contract_codes",
+    "kvs3_engine c042_dispatcher_fails_queued_v1_reads_on_failed",
+    "kvs3_engine c043_lifecycle_state_machine_waits_and_rejects_region_conflicts",
+    "kvs3_engine c047_cancelled_flush_requeues_publish_and_release_batches",
+    "kvs3_engine c047_close_flush_loop_drains_more_than_one_batch",
+    "kvs3_engine c054_delta_token_discards_remaining_chunks_after_snapshot_change",
+    "kvs3_engine c050_fp_request_drain_and_ack_contract",
+    "kvs3_engine c050_legacy_static_fp_verification_bits_work_with_new_ffi",
+    "kvs3_engine c050_initial_init_fenced_ready_file_does_not_block_without_verifier",
+    "Updated kvs3_engine get_segment_partial_row_xxh3_and_mac_verify for C026 fail-closed semantics and cross-namespace seg placement"
+  ],
+  "cross_lane_needs": [],
+  "remaining": [
+    "tests/engine/test_engine.py was not edited (signed-probe recovery verified in Rust; no mocks3 change was needed).",
+    "Cargo.lock showed concurrent modifications from another lane; this lane did not touch Cargo.lock."
+  ],
+  "notes": "Behavior-code changes to report: C042 post-close/drain/FAILED reads now complete with FAIL_LOCAL(5), writes FAIL_SKIPPED(7) (previously stranded or FAIL_CANCELLED(4) on v2/queued paths); C026 empty/bad seg MAC now FAIL_LOCAL + seg_mac verify_fail + key cooldown with no absent/corrupt marking (previously empty MAC bypassed or bad MAC became FAIL_CORRUPT/absent); C018 adds StoreError::Uncertain/HttpError::Uncertain and stops transparent PUT/POST/RDMA replay after bytes may be written. C050 FFI shapes: fence_drain(&self) -> u64; fp_request(&self, py, sig: Option<&Bound<PyBytes>>) -> PyResult<(Option<u32>, String, Option<(u64,u64)>)>; submit_weights_fp(&self, py, drain_no: u64, file_no: u64, fp: &str, sig: Option<&Bound<PyBytes>>) -> PyResult<()> (all with sig default None)."
+}

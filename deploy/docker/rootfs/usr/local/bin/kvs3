@@ -14,6 +14,23 @@ SITE = os.environ.get("KVS3_SITE", "/opt/kvs3/site")
 if SITE not in sys.path:
     sys.path.insert(0, SITE)
 
+
+def _ensure_package_path() -> None:
+    if os.path.isdir(os.path.join(SITE, "kvs3")):
+        return
+    here = os.path.abspath(__file__)
+    parts = here.split(os.sep)
+    try:
+        root = os.sep.join(parts[:parts.index("deploy")])
+    except ValueError:
+        return
+    candidate = os.path.join(root, "python")
+    if os.path.isdir(os.path.join(candidate, "kvs3")) and candidate not in sys.path:
+        sys.path.insert(0, candidate)
+
+
+_ensure_package_path()
+
 USAGE = """kvs3 <command> [args...]
 
 Commands:
@@ -21,8 +38,9 @@ Commands:
   plan|generate|check ...             shorthand for configure <subcommand>
   check [configure-check args...]     wait for /health, then run configure check with image defaults
   serve [vllm serve args...]          start vLLM with --kv-transfer-config and prefix caching
-  probe live|ready|tier               liveness/readiness/tier probe (0 yes, 10 no, other unknown)
-  drain                               mark instance draining before stop
+  probe live|ready|tier [--state-dir DIR]
+                                      liveness/readiness/tier probe (0 yes, 10 no, 3 unknown)
+  drain [--port P] [--timeout S]      mark draining, wait until requests reach zero
   lint|fingerprint|warmup ...         run kvs3 tools
   hold                                PID1 idle loop for docker exec workflows
   doctor [args...]                    run read-only deployment self-check
@@ -31,11 +49,13 @@ Commands:
   version                             show versions and provenance path
 """
 
+
 def _module(module, args):
     env = os.environ.copy()
     pp = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = SITE + (":" + pp if pp else "")
     os.execvpe(sys.executable, [sys.executable, "-m", module, *args], env)
+
 
 def _version(name):
     try:
@@ -46,6 +66,7 @@ def _version(name):
         except Exception:
             return "unknown"
 
+
 def _tail_log(path, lines=40):
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as fh:
@@ -54,19 +75,27 @@ def _tail_log(path, lines=40):
     except OSError:
         pass
 
+
 def _has_flag(args, flag):
     return any(a == flag or a.startswith(flag + "=") for a in args)
+
+
+def _state_port(default="8000"):
+    from kvs3.tools import probe
+    port = os.environ.get("KVS3_VLLM_PORT") or os.environ.get("VLLM_PORT")
+    if port:
+        return str(port)
+    state = probe.read_state(probe.default_state_dir())
+    if state and state.get("port"):
+        return str(state["port"])
+    return default
+
 
 def _cmd_check(rest):
     if rest and rest[0] in ("-h", "--help"):
         return _module("kvs3.tools.configure", ["check", *rest])
     if os.environ.get("KVS3_CHECK_WAIT_HEALTH", "1") != "0":
-        port = os.environ.get("KVS3_VLLM_PORT") or os.environ.get("VLLM_PORT")
-        if not port:
-            try:
-                port = open("/run/kvs3/vllm.port", encoding="utf-8").read().strip()
-            except OSError:
-                port = "8000"
+        port = _state_port()
         host = os.environ.get("KVS3_CHECK_HOST", "127.0.0.1")
         timeout = float(os.environ.get("KVS3_CHECK_TIMEOUT", "30"))
         url = f"http://{host}:{port}/health"
@@ -104,6 +133,7 @@ def _cmd_check(rest):
         print("kvs3 check: configure check failed; recent runtime log:", file=sys.stderr)
         _tail_log(os.environ.get("KVS3_VLLM_LOG", "/var/log/kvs3/vllm.log"))
     return rc
+
 
 def _cmd_hold():
     stop = {"flag": False}
@@ -143,76 +173,34 @@ def _cmd_hold():
     return 0
 
 
-STATE_FILE = os.environ.get("KVS3_SERVE_STATE_FILE", "/run/kvs3-serve/state.json")
-
-
-def _read_state():
-    import json
-    try:
-        with open(STATE_FILE, encoding="utf-8") as fh:
-            return json.load(fh)
-    except Exception:
-        return None
-
-
-def _health(port):
-    try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=3) as resp:
-            return 200 <= getattr(resp, "status", 200) < 300
-    except Exception:
-        return None
-
-
 def _cmd_probe(rest):
+    from kvs3.tools import probe as _probe
     if rest and rest[0] in ("-h", "--help"):
-        print("usage: kvs3 probe live|ready|tier")
+        print("usage: kvs3 probe live|ready|tier [--state-dir DIR]")
         return 0
-    which = rest[0] if rest else "live"
-    st = _read_state()
-    if st is None:
-        return 3
-    port = int(st.get("port") or os.environ.get("VLLM_PORT") or 8000)
-    pid = int(st.get("pid") or 0)
-    alive = bool(pid)
-    if alive:
-        try:
-            os.kill(pid, 0)
-        except OSError:
-            alive = False
-    if which == "tier":
-        tier = st.get("tier_ready")
-        if tier is None:
-            return 3
-        return 0 if tier else 10
-    health = _health(port)
-    if which == "ready":
-        if st.get("draining"):
-            return 10
-        if health is True and alive:
-            return 0
-        return 10 if alive else 3
-    if not alive:
-        return 10
-    if health in (True, False):
-        return 0
-    return 3
+    args = list(rest)
+    if not args or args[0].startswith("-"):
+        args = ["live", *args]
+    try:
+        return _probe.main(args)
+    except SystemExit as exc:
+        return int(exc.code or 0)
 
 
 def _cmd_drain(rest):
-    state = _read_state()
-    if state is None:
-        return 0
-    state["draining"] = True
-    import json
+    from kvs3.tools import serve as _serve
     try:
-        tmp = STATE_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(state, fh)
-        os.replace(tmp, STATE_FILE)
-    except OSError as exc:
-        print(f"kvs3 drain: cannot update state: {exc}", file=sys.stderr)
-        return 1
-    return 0
+        return _serve.main(["drain", *rest])
+    except SystemExit as exc:
+        return int(exc.code or 0)
+
+
+def _cmd_serve(rest):
+    from kvs3.tools import serve as _serve
+    try:
+        return _serve.main(list(rest))
+    except SystemExit as exc:
+        return int(exc.code or 0)
 
 
 def main(argv):
@@ -246,7 +234,7 @@ def main(argv):
             return 2
         _module("kvs3.tools.doctor", rest)
     if cmd == "serve":
-        os.execv("/opt/kvs3/bin/kvs3-serve", ["/opt/kvs3/bin/kvs3-serve", *rest])
+        return _cmd_serve(rest)
     if cmd in ("hold", "idle"):
         return _cmd_hold()
     if cmd == "kvcat":
@@ -262,6 +250,7 @@ def main(argv):
         return 0
     print(f"kvs3: unknown command {cmd!r}\n{USAGE}", file=sys.stderr)
     return 2
+
 
 if __name__ == "__main__":
     raise SystemExit(main(sys.argv[1:]))

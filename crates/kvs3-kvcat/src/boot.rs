@@ -167,6 +167,7 @@ async fn finish_loaded(state: &Arc<KvcatState>, ns: &str, outcome: BootLoadOutco
     let seq = outcome.ns_state.seq;
     let objects = outcome.ns_state.present_count;
     let truncated = outcome.truncated.clone();
+    let readonly_reason = outcome.readonly_reason.clone();
     let first_at = now_ms;
     {
         let mut map = state.namespaces.write().unwrap();
@@ -208,6 +209,16 @@ async fn finish_loaded(state: &Arc<KvcatState>, ns: &str, outcome: BootLoadOutco
             }
         }
         load.gate = Gate::Ready;
+        state.boot.put_ns(ns, load, Some(&state.ns_stat(ns)));
+    } else if let Some(reason) = readonly_reason {
+        let load = NsLoad {
+            gate: Gate::ReadOnly("frozen"),
+            truncated: None,
+            attempts: 1,
+            next_at_ms: 0,
+            first_at_ms: first_at,
+        };
+        eprintln!("ns_readonly ns={ns} reason={reason}");
         state.boot.put_ns(ns, load, Some(&state.ns_stat(ns)));
     } else {
         // Build the first snapshot before transitioning to Ready (CP-02).
@@ -476,6 +487,18 @@ impl Boot {
             crate::lease::Role::Suspended => reasons.push("lease_expired".to_string()),
             crate::lease::Role::Draining => reasons.push("draining".to_string()),
             crate::lease::Role::Active => {}
+        }
+        let fencing = st.fencing_mode.load(Ordering::Relaxed);
+        let requires_fencing = st.cfg.parsed_features.ha
+            || st.cfg.parsed_features.state_format != "v1"
+            || crate::lease::LeaseMode::parse(&st.cfg.parsed_features.lease)
+                != crate::lease::LeaseMode::Off;
+        if requires_fencing {
+            match fencing {
+                1 => {}
+                2 => degraded.push("fencing_degraded".to_string()),
+                _ => degraded.push("fencing_unknown".to_string()),
+            }
         }
         let gate = st.write_gate_bits();
         if gate & crate::state::WRITE_GATE_METER_USAGE != 0 {

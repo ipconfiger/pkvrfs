@@ -238,3 +238,86 @@ async fn claim_publish_report_register_heartbeat() {
     let e = c.segmap("ns", &["k".into()]).await.unwrap_err();
     assert!(e.contains("500"), "{e}");
 }
+
+#[tokio::test]
+async fn c124_two_line_token_reloads_after_401() {
+    use std::os::unix::fs::PermissionsExt;
+    let path = std::env::temp_dir().join(format!(
+        "kvs3-token-{}-{}.txt",
+        std::process::id(),
+        kvs3_common::clock::now_ms()
+    ));
+    std::fs::write(
+        &path,
+        "tok-new
+tok-old
+",
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen2 = seen.clone();
+    tokio::spawn(async move {
+        for status in ["401 Unauthorized", "200 OK"] {
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                seen2
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[..n]).to_string());
+                let body = if status.starts_with("200") {
+                    r#"{"ns":"n","seq":1,"keys":0,"filter":null}"#
+                } else {
+                    r#"{"error":"unauthorized"}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        }
+    });
+    let c = KvcatClient::with_endpoints_tls_token_path(
+        vec![format!("http://{addr}")],
+        Some("tok-stale".into()),
+        2000,
+        None,
+        Some(path.to_string_lossy().into_owned()),
+    )
+    .unwrap();
+    assert_eq!(c.snapshot("n").await.unwrap().seq, 1);
+    let reqs = seen.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 2);
+    assert!(reqs[0]
+        .to_ascii_lowercase()
+        .contains("authorization: bearer tok-stale"));
+    assert!(reqs[1]
+        .to_ascii_lowercase()
+        .contains("authorization: bearer tok-new"));
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn c120_c121_register_error_bodies_parse_without_descriptor_block() {
+    let url = one_shot(r#"{"error":"duplicate_instance"}"#, "409 Conflict").await;
+    let c = KvcatClient::new(&url, None);
+    let (status, resp) = c
+        .register_req("n", &RegisterRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(status, 409);
+    assert_eq!(resp.status, "duplicate_instance");
+    assert_eq!(resp.fields, vec!["instance".to_string()]);
+    let url = one_shot(r#"{"error":"identity_mismatch"}"#, "403 Forbidden").await;
+    let c = KvcatClient::new(&url, None);
+    let e = c
+        .register_req("n", &RegisterRequest::default())
+        .await
+        .unwrap_err();
+    assert!(e.contains("identity_mismatch"), "{e}");
+}

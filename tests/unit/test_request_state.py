@@ -112,6 +112,67 @@ def test_prefix_info_and_packed_cache(cfg, monkeypatch):
     # encode_keys happened once for the cached prefix.
     assert len(calls) == 1
 
+def test_sync_chain_and_prefix_info_same_length_rewrite(cfg):
+    from conftest import make_key, make_req_ctx
+    k1, k2, k3, k4 = (make_key(i) for i in (1, 2, 3, 4))
+    ctx = make_req_ctx("r1", positions={k1: 4, k2: 8})
+    st = ReqState("r1")
+    ch = st.sync_chain(ctx, cfg)
+    assert ch.keys == [k1, k2]
+    # Same-length tail rewrite: k2 -> k3 at position 8.
+    ctx._offload_key_positions.pop(k2)
+    ctx.set_offload_key_position(k3, 8)
+    ch2 = st.sync_chain(ctx, cfg)
+    assert ch2.keys == [k1, k3]
+    assert st.index_of(ctx, k3, cfg) == 1
+    info = st.prefix_info(ctx, cfg)
+    assert info[0] == (k1, k3)
+    assert k3 in info[2] and k2 not in info[2]
+    # Same-length head rewrite keeping the same tail is also detected.
+    ctx._offload_key_positions.pop(k1)
+    ctx.set_offload_key_position(k4, 4)
+    ch3 = st.sync_chain(ctx, cfg)
+    assert ch3.keys == [k4, k3]
+    # Middle-key same-length rewrite (three keys) also updates chain/prefix.
+    k5 = make_key(5)
+    ctxm = make_req_ctx("r3", positions={k1: 4, k2: 8, k3: 12})
+    stm = ReqState("r3")
+    assert stm.sync_chain(ctxm, cfg).keys == [k1, k2, k3]
+    o1 = stm.prefix_info(ctxm, cfg)[0]
+    assert o1 == (k1, k2, k3)
+    ctxm._offload_key_positions.pop(k2)
+    ctxm.set_offload_key_position(k5, 8)
+    assert stm.sync_chain(ctxm, cfg).keys == [k1, k5, k3]
+    o2 = stm.prefix_info(ctxm, cfg)[0]
+    assert o2 == (k1, k5, k3)
+    assert stm.index_of(ctxm, k5, cfg) == 1
+
+
+def test_prefix_info_cache_invalidates_rewrite_and_main_no_id_ctx(cfg, monkeypatch):
+    from conftest import make_key, make_req_ctx
+    from vllm.v1.kv_offload.tiering.base import MainReqContext
+    k1, k2, k3 = (make_key(i) for i in (1, 2, 3))
+    ctx = make_req_ctx("r2", positions={k1: 4, k2: 8})
+    st = ReqState("r2")
+    o1 = st.prefix_info(ctx, cfg)[0]
+    assert o1 == (k1, k2)
+    ctx._offload_key_positions.pop(k2)
+    ctx.set_offload_key_position(k3, 8)
+    o2 = st.prefix_info(ctx, cfg)[0]
+    assert o2 == (k1, k3)
+    assert st.index_of(ctx, k3, cfg) == 1
+    # main-shaped per-call ReqContext objects reuse the cache via req_id state.
+    stm = ReqState("main-req")
+    c1 = MainReqContext("main-req", keys=[k1, k2], positions={k1: 4, k2: 8})
+    info1 = stm.prefix_info(c1, cfg)
+    sig1 = stm._prefix_sig
+    c2 = MainReqContext("main-req", keys=[k1, k2], positions={k1: 4, k2: 8})
+    info2 = stm.prefix_info(c2, cfg)
+    assert info1 is info2
+    assert stm._prefix_sig == sig1
+    assert not (isinstance(sig1, tuple) and len(sig1) > 1 and sig1[0] == "ctx")
+
+
 def test_signed_none_hints_and_hmac_key_sources(cfg, tmp_path, monkeypatch):
     from kvs3 import hints
     now = 1_700_000_000.0

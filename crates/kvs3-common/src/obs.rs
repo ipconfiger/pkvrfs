@@ -50,9 +50,7 @@ pub fn should_retry_credentials(
 }
 
 fn now_ms() -> u64 {
-    use std::time::Instant;
-    static START: OnceLock<Instant> = OnceLock::new();
-    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+    crate::clock::now_ms()
 }
 
 fn esc(s: &str, max_chars: usize) -> String {

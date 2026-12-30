@@ -44,8 +44,8 @@ fn classify(res: &DeleteResult, key: &str) -> KeyOutcome {
 }
 
 /// The only function in kvcat that calls `ObjectStore::delete_objects`.
-pub(crate) async fn delete_on(
-    store: &dyn ObjectStore,
+pub(crate) async fn delete_on<S: ObjectStore + ?Sized>(
+    store: &S,
     timeout: Duration,
     bucket: &str,
     keys: &[DeletableKey],
@@ -83,6 +83,17 @@ pub async fn delete_checked(
     };
     let timeout = Duration::from_millis(st.cfg.s3_timeout_ms.max(1));
     delete_on(store.as_ref(), timeout, bucket, keys).await
+}
+
+/// CLI-only meta-bucket cleanup (v1 WAL after export-v1). Caller must have
+/// verified the lease is released; keys must still be sanitized DeletableKeys.
+pub async fn delete_cli_meta(
+    store: &dyn ObjectStore,
+    timeout: Duration,
+    bucket: &str,
+    keys: &[DeletableKey],
+) -> Vec<KeyOutcome> {
+    delete_on(store, timeout, bucket, keys).await
 }
 
 /// Convenience for callers that need per-key outcome lookup.

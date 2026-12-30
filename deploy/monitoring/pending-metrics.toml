@@ -16,12 +16,6 @@ reason = "delete audit mismatch counter not exported yet"
 work_item = "CP-12"
 
 [[pending]]
-metric = "kvs3_kvcat_meter_failures_total"
-owner = "kvcat/AV-05"
-reason = "write-meter failure counter not exported yet"
-work_item = "AV-05"
-
-[[pending]]
 metric = "kvs3_kvcat_write_gate"
 owner = "kvcat/AV-05"
 reason = "write gate bitmask gauge not exported yet"

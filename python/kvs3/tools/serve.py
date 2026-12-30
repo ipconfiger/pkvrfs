@@ -83,7 +83,20 @@ def acquire_engine_lock(eid: str, shm: str = DEFAULT_SHM) -> int:
     return fd
 
 
-def parse_port(argv: list[str], default: int = 8000) -> int:
+def default_state_dir(env: Any = None) -> str:
+    envd = os.environ if env is None else env
+    explicit_file = envd.get("KVS3_SERVE_STATE_FILE")
+    if explicit_file:
+        return os.path.dirname(os.path.abspath(explicit_file))
+    return envd.get("KVS3_SERVE_STATE_DIR", DEFAULT_STATE_DIR)
+
+
+def parse_port(argv: list[str], default: Optional[int] = None) -> int:
+    if default is None:
+        try:
+            default = int(os.environ.get("VLLM_PORT", "8000"))
+        except ValueError:
+            default = 8000
     for i, arg in enumerate(argv):
         if arg == "--port" and i + 1 < len(argv):
             try:
@@ -98,13 +111,32 @@ def parse_port(argv: list[str], default: int = 8000) -> int:
     return default
 
 
+def _has_flag(args: list[str], flag: str) -> bool:
+    return any(a == flag or a.startswith(flag + "=") for a in args)
+
+
 def with_defaults(argv: list[str], cfg: Optional[dict[str, Any]] = None) -> list[str]:
     args = list(argv)
-    if cfg is not None:
-        if cfg.get("engine_id"):
-            os.environ["KVS3_ENGINE_ID"] = str(cfg["engine_id"])
+    raw: Optional[dict[str, Any]] = None
+    if isinstance(cfg, dict):
+        if isinstance(cfg.get("raw"), dict):
+            raw = cfg["raw"]
+        else:
+            raw = cfg
+        if raw.get("engine_id"):
+            os.environ["KVS3_ENGINE_ID"] = str(raw["engine_id"])
+    if raw is not None and "kv_connector_extra_config" in raw:
+        if not _has_flag(args, "--kv-transfer-config"):
+            import json
+            payload = json.dumps(raw, sort_keys=True, separators=(",", ":"),
+                                 ensure_ascii=False, allow_nan=False)
+            args.extend(["--kv-transfer-config", payload])
+        if not _has_flag(args, "--enable-prefix-caching"):
+            args.append("--enable-prefix-caching")
+        if not _has_flag(args, "--prefix-caching-hash-algo"):
+            args.extend(["--prefix-caching-hash-algo", "sha256_cbor"])
     if not any(a == "--port" or a.startswith("--port=") for a in args):
-        port = int((cfg or {}).get("port", 8000))
+        port = int(raw.get("port", 8000)) if isinstance(raw, dict) else 8000
         args.extend(["--port", str(port)])
     return args
 
@@ -116,6 +148,26 @@ def set_default_instance_id(cfg: dict[str, Any], engine_id: str) -> dict[str, An
     return out
 
 
+def inject_engine_identity(raw: dict[str, Any], engine_id: str) -> dict[str, Any]:
+    """Return a copy of the vLLM config with engine_id and tier instance_id set."""
+    import json
+    out = json.loads(json.dumps(raw))
+    extra = out.get("kv_connector_extra_config")
+    if isinstance(extra, dict) and isinstance(extra.get("secondary_tiers"), list):
+        out["engine_id"] = engine_id
+        for tier in extra["secondary_tiers"]:
+            if not isinstance(tier, dict):
+                continue
+            if tier.get("type", "RustFSKVTier") != "RustFSKVTier":
+                continue
+            if not tier.get("instance_id"):
+                tier["instance_id"] = engine_id
+        return out
+    # Direct tier-config shape (legacy KVS3_CONFIG_FILE).
+    out = set_default_instance_id(out, engine_id)
+    return out
+
+
 def load_and_lint(cfg_path: Optional[str]) -> Optional[dict[str, Any]]:
     if not cfg_path:
         return None
@@ -124,10 +176,30 @@ def load_and_lint(cfg_path: Optional[str]) -> Optional[dict[str, Any]]:
     try:
         with open(cfg_path, "r", encoding="utf-8") as fh:
             raw = json.load(fh)
-        tier = TierConfig.parse(raw)
+        if not isinstance(raw, dict):
+            raise ValueError("config: expected JSON object")
+        if "kv_connector_extra_config" in raw:
+            from .lint import lint_config
+            errors = lint_config(
+                raw, require_credentials_file=True, check_credentials_file=False)
+            if errors:
+                raise ValueError("; ".join(errors))
+            extra = raw.get("kv_connector_extra_config")
+            tiers = extra.get("secondary_tiers") if isinstance(extra, dict) else None
+            parsed = []
+            if isinstance(tiers, list):
+                for tier in tiers:
+                    if isinstance(tier, dict) and tier.get("type", "RustFSKVTier") == "RustFSKVTier":
+                        parsed.append(TierConfig.parse(
+                            tier, require_credentials_file=True, check_credentials_file=False))
+            first = parsed[0] if parsed else None
+        else:
+            first = TierConfig.parse(
+                raw, require_credentials_file=True, check_credentials_file=False)
+            parsed = [first]
     except (OSError, ValueError, ConfigError) as exc:
         raise ValueError(str(exc)) from exc
-    return {"tier": tier, "raw": raw}
+    return {"tier": first, "tiers": parsed, "raw": raw, "config": raw}
 
 
 def write_serve_state(state_dir: str, *, pid: int, port: int, engine_id: str,
@@ -136,22 +208,36 @@ def write_serve_state(state_dir: str, *, pid: int, port: int, engine_id: str,
         "pid": int(pid), "port": int(port), "engine_id": engine_id,
         "freed": int(freed), "started_at": float(time.monotonic() if now is None else now),
         "draining": False, "deep_ok": False, "deep_first_timeout_at": None,
-        "last_probe_at": None, "last_probe_result": "",
+        "last_probe_at": None, "last_probe_result": "", "tier_ready": False,
     })
 
 
-def prepare_serve(argv: list[str], *, env: Optional[dict[str, str]] = None,
-                  shm: str = DEFAULT_SHM, state_dir: str = DEFAULT_STATE_DIR,
+def _config_path_from_env(envd: Any) -> Optional[str]:
+    explicit = envd.get("KVS3_VLLM_CONFIG") or envd.get("KVS3_CONFIG_FILE")
+    if explicit:
+        return explicit
+    if envd.get("KVS3_AUTO_KV_CONFIG", "1") == "1":
+        default = "/etc/kvs3/vllm-config.json"
+        if os.path.isfile(default):
+            return default
+    return None
+
+
+def prepare_serve(argv: list[str], *, env: Any = None,
+                  shm: str = DEFAULT_SHM, state_dir: Optional[str] = None,
                   hold_marker: str = "/run/kvs3-serve/hold",
                   now: Optional[float] = None) -> tuple[int, Optional[list[str]]]:
     """Validate/prepare and return (exit_code, vllm argv); code 0 means exec."""
     envd = os.environ if env is None else env
+    if state_dir is None:
+        state_dir = default_state_dir(envd)
     eid = envd.get("KVS3_ENGINE_ID", "")
     if not ENGINE_ID_RE.match(eid):
         if os.path.exists(hold_marker):
             eid = eid or f"vllm-{os.getpid()}"
         else:
             return 78, None
+    lock_fd: Optional[int] = None
     try:
         lock_fd = acquire_engine_lock(eid, shm)
         freed = sweep_stale_shm(eid, shm)
@@ -162,18 +248,22 @@ def prepare_serve(argv: list[str], *, env: Optional[dict[str, str]] = None,
         print(f"kvs3 serve: previous instance still running: {exc}", file=sys.stderr)
         return 75, None
     except PermissionError as exc:
+        if lock_fd is not None:
+            os.close(lock_fd)
         print(f"kvs3 serve: stale shm files owned by another user: {exc}", file=sys.stderr)
         return 78, None
-    os.set_inheritable(lock_fd, True)
-    cfg_path = envd.get("KVS3_CONFIG_FILE")
+    cfg_path = _config_path_from_env(envd)
     try:
         cfg = load_and_lint(cfg_path) if cfg_path else None
-    except ValueError:
+    except ValueError as exc:
+        if lock_fd is not None:
+            os.close(lock_fd)
+        print(f"kvs3 serve: invalid config {cfg_path}: {exc}", file=sys.stderr)
         return 78, None
-    raw_cfg: dict[str, Any] = dict((cfg or {}).get("raw") or {})
+    raw_cfg: Optional[dict[str, Any]] = None
     if cfg is not None:
-        raw_cfg = set_default_instance_id(raw_cfg, eid)
-        raw_cfg["engine_id"] = eid
+        raw_cfg = inject_engine_identity(dict(cfg.get("raw") or {}), eid)
+    os.set_inheritable(lock_fd, True)
     if "VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS" not in envd:
         os.environ.setdefault("VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS",
                               DEFAULT_SHUTDOWN_TIMEOUT)
@@ -183,7 +273,8 @@ def prepare_serve(argv: list[str], *, env: Optional[dict[str, str]] = None,
                           freed=freed, now=now)
     except OSError:
         pass
-    vllm_argv = ["vllm", "serve", *with_defaults(argv, raw_cfg or None)]
+    vllm_bin = envd.get("KVS3_VLLM_BIN") or "vllm"
+    vllm_argv = [vllm_bin, "serve", *with_defaults(argv, raw_cfg)]
     return 0, vllm_argv
 
 
@@ -196,15 +287,46 @@ def parse_requests_metrics(text: str) -> Optional[tuple[float, float]]:
     return run, wait
 
 
-def drain(port: int, *, timeout: float = 60.0, state_dir: str = DEFAULT_STATE_DIR,
+def resolve_port(port: Optional[int] = None, *,
+                 state_dir: Optional[str] = None,
+                 env: Any = None) -> int:
+    if port is not None:
+        return int(port)
+    sd = state_dir or default_state_dir(env)
+    state = probe.read_state(sd)
+    if state is not None:
+        try:
+            sp = int(state.get("port") or 0)
+        except (TypeError, ValueError):
+            sp = 0
+        if sp > 0:
+            return sp
+    envd = os.environ if env is None else env
+    for name in ("VLLM_PORT", "KVS3_VLLM_PORT"):
+        raw = envd.get(name)
+        if raw:
+            try:
+                return int(raw)
+            except ValueError:
+                pass
+    return 8000
+
+
+def drain(port: Optional[int] = None, *, timeout: float = 60.0,
+          state_dir: Optional[str] = None,
           http_get: Callable[[str, float], tuple[int, str]] = probe.default_http_get,
           sleep_fn: Callable[[float], None] = time.sleep,
           now_fn: Callable[[], float] = time.monotonic,
-          poll_s: float = 0.5) -> int:
+          poll_s: float = 0.5,
+          env: Any = None) -> int:
     """Set ready=false and wait until running+waiting requests reach zero."""
+    if state_dir is None:
+        state_dir = default_state_dir(env)
+    port = resolve_port(port, state_dir=state_dir, env=env)
     def mark(s: dict[str, Any]) -> None:
         s["draining"] = True
         s["ready"] = False
+        s["tier_ready"] = False
     try:
         probe.update_state(state_dir, mark)
     except Exception:  # noqa: BLE001
@@ -229,11 +351,12 @@ def main(argv: Optional[list[str]] = None, **kwargs: Any) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if args and args[0] == "drain":
         parser = argparse.ArgumentParser(prog="kvs3 drain")
-        parser.add_argument("--port", type=int, required=True)
+        parser.add_argument("--port", type=int, default=None)
         parser.add_argument("--timeout", type=float, default=60.0)
-        parser.add_argument("--state-dir", default=DEFAULT_STATE_DIR)
+        parser.add_argument("--state-dir", default=None)
         ns = parser.parse_args(args[1:])
-        return drain(ns.port, timeout=ns.timeout, state_dir=ns.state_dir, **kwargs)
+        sd = ns.state_dir or default_state_dir()
+        return drain(ns.port, timeout=ns.timeout, state_dir=sd, **kwargs)
     if args and args[0] == "probe":
         return probe.main(args[1:], **kwargs)
     if args and args[0] == "serve":

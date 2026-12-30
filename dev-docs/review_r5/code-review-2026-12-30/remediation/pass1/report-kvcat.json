@@ -1,0 +1,207 @@
+{
+  "lane": "kvcat",
+  "status": "completed",
+  "summary": "Implemented all 18 kvcat Pass-1 findings (C081,C082,C084,C096,C102,C106,C108,C109,C118,C120,C121,C124,C132,C133,C136,C139,C264,C267) in crates/kvs3-kvcat only. GC deletes honor audit/quarantine, persist durable delete intent + generation recheck, and reject publishes while deleting; reconcile ignores HEAD-404 and converts invalid metadata to Tomb(Orphan); persist2 clears stale empty-shard refs, maintains/uses manifest.prev, fails closed on missing/corrupt shards, classifies transient errors as Loading, seeds timeline history, rotates v2 boot seq, and enforces role/life/truncated + shadow promotion/v1 freeze guards; added rustls TLS listener with validation/expiry/hot-reload/metrics; instance-token Principal with identity_mismatch 403 and duplicate_instance 409 5s window; SecretFile hot reload/0600/owner validation + rotate-token/issue-token + secret_generation; deferred Active activation after authoritative reload; major:minor sysfs write meter; multi-bucket fail-closed config; timeline/fork_seq/delta 410; real rebuild/restore/rollback/none_hash routes and export-v1 safety.",
+  "claims": [
+    {
+      "id": "C081",
+      "status": "fixed",
+      "summary": "All GC data-bucket deletes route through delete_checked; audit mode and 20s takeover quarantine skip purge phase entirely (zero delete_objects calls).",
+      "behavior_changes": "GC due purge respects delete_mode=audit and deletes_allowed(); no direct delete_on use in gc.rs.",
+      "tests_added": "tests/gc.rs audit_and_quarantine_gc_suppresses_all_delete_calls"
+    },
+    {
+      "id": "C082",
+      "status": "fixed",
+      "summary": "GC marks due tombstones deleting with captured gen and persists durable intent (v1 state-latest, v2/shadow WAL REC_DEL_INTENT) before any S3 DELETE; resumes deleting entries without rewriting intent; rechecks gen/state before DELETE and on settle; publish over deleting tombstone rejected unless takeover quarantine.",
+      "behavior_changes": "Obj gains optional serde(default) gen/deleting; ObjRec maps deleting to STATE_DELETING; publish skips deleting keys normally; GC intent advances seq silently; failed intent persist blocks deletion.",
+      "tests_added": "tests/gc.rs publish_during_inflight_delete_is_rejected, gc_delete_intent_persist_failure_blocks_delete, v2_gc_writes_del_intent_wal_before_delete"
+    },
+    {
+      "id": "C084",
+      "status": "fixed",
+      "summary": "Reconcile ignores HEAD-404 and turns invalid-metadata objects into Tomb(Orphan) handled by CP-12 state machine; removed batch blind physical deletes.",
+      "behavior_changes": "No physical DELETE from reconcile HEAD observations; invalid objects wait GC grace/intent path.",
+      "tests_added": "tests/reconcile.rs adopt_valid_and_isolate_invalid (updated)"
+    },
+    {
+      "id": "C096",
+      "status": "fixed",
+      "summary": "persist_v2_ns rewrites empty shard ShardRec to n=0 (removing stale checkpoint refs) and commits manifest; empty shards no longer resurrect purged keys.",
+      "behavior_changes": "Empty shards persist n=0 base_seq current; previous-generation checkpoints retained for rollback.",
+      "tests_added": "tests/persist2_runtime.rs c096_empty_shard_clears_stale_checkpoint_ref"
+    },
+    {
+      "id": "C102",
+      "status": "fixed",
+      "summary": "manifest.prev maintained (last 4 generations) and manifest copies written; recover_v2 falls back to previous generations for missing/corrupt shards and otherwise fails closed; transient shard/manifest/WAL GET errors classify as Transient.",
+      "behavior_changes": "Recovery never treats missing shard as empty; typed V2LoadError distinguishes NoManifest/Transient/Corrupt.",
+      "tests_added": "tests/persist2_runtime.rs c102_missing_shard_recovers_from_prev_or_fails_closed, c108_transient_manifest_and_shard_errors_keep_loading"
+    },
+    {
+      "id": "C106",
+      "status": "fixed",
+      "summary": "export-v1 enforces LEASE release unless --force, requires matching --confirm-bucket with --force, parses --target r5.1|head (unknown=78), enforces 64MiB head limit, readback verifies, demotes MANIFEST role=shadow via CAS, honors --dry-run, cleans v1 WAL via sanitized keys.",
+      "behavior_changes": "export-v1 writes v1 state, verifies readback, demotes manifest, removes v1 WAL; dry-run performs no writes.",
+      "tests_added": "main.rs cli_tests::export_v1_contract_safety_and_manifest_demotion"
+    },
+    {
+      "id": "C108",
+      "status": "fixed",
+      "summary": "v2 boot uses typed recovery: transient MANIFEST/shard/WAL GET errors map to BootLoadErr::Transient (Loading retry), corrupt to Failed; v2 boot applies seq rotation/log reset/snapshot clear/truncated state and seeds manifest history.",
+      "behavior_changes": "v2 boot no longer maps transient errors to permanent Failed and rotates seq like v1.",
+      "tests_added": "tests/persist2_runtime.rs c108_transient_manifest_and_shard_errors_keep_loading, c108_v2_boot_rotates_seq_and_seeds_manifest_history"
+    },
+    {
+      "id": "C109",
+      "status": "fixed",
+      "summary": "Implements CP-11 role/life/truncated guards: primary MANIFEST under v1/shadow boots Failed with export-v1 instruction; v2 shadow loads v1 and promotes only on seq+256-shard digest match then freezes v1 (copy+verify+delete); mismatches log promote_refused and stay shadow; v2 primary resumes v1 freeze; manifest life!=active gates ReadOnly; lease epoch fence check prevents silent adoption of newer writer.",
+      "behavior_changes": "persist_v2_ns never rewrites existing role and refuses shadow write into primary; NsState carries optional manifest_role/life/truncated; boot propagates readonly_reason.",
+      "tests_added": "tests/persist2_runtime.rs c109_role_guards_and_shadow_promotion"
+    },
+    {
+      "id": "C118",
+      "status": "fixed",
+      "summary": "Added rustls/tokio-rustls TlsListener (axum Listener) with handshake permit semaphore, timeout, failure metric, cert/key PEM parsing, CertifiedKey keys_match, X.509 notAfter expiry validation, hot reload retaining last good generation, cert_not_after metric; plaintext remains default when TLS not configured, startup fails closed only when configured.",
+      "behavior_changes": "TLS control plane termination implemented; main serves TlsListener when tls_cert configured; secret watcher added.",
+      "tests_added": "tests/tls.rs tls_pair_validation_and_reload, tls_expired_certificate_is_rejected, tls_listener_rejects_plaintext_and_counts_metric"
+    },
+    {
+      "id": "C120",
+      "status": "fixed",
+      "summary": "check_auth returns Principal::{Instance(id),Shared}; shared tokens rejected in instance_tokens=require; instance token identity checked against heartbeat path id, claim/release/publish owner, report.instance, register.instance and delta query instance; mismatch returns 403 {\"error\":\"identity_mismatch\"} and logs identity_mismatch.",
+      "behavior_changes": "Auth binds verified X-KVS3-Instance HMAC identity to request identity; Shared only in off/accept.",
+      "tests_added": "tests/api.rs c120_instance_token_identity_binding_and_require_mode"
+    },
+    {
+      "id": "C121",
+      "status": "fixed",
+      "summary": "Implemented AV-09 admit windows (5s) for register and heartbeat: duplicate instance same id/new boot within 5s returns 409 {\"error\":\"duplicate_instance\"} leaving old claims/state intact; replacement after window revokes old boot claims; Authority reports configured state_format and ns row_bytes; register creates/updates instance metadata.",
+      "behavior_changes": "Register/heartbeat reject duplicates with exact 409 error body; stale boot claims revoked only on Replaced.",
+      "tests_added": "tests/api.rs c121_duplicate_instance_409_and_authority_fields"
+    },
+    {
+      "id": "C124",
+      "status": "fixed",
+      "summary": "SecretFile enforces 0600, runtime uid ownership, 1-2 lines/printable length and fleet-key 64-hex validation; invalid reload retains last-good; atomic rotation preserves 0600/owner; KvcatState hot-reloads auth/admin/fleet files every 1s and exports secret_generation metric; CLI rotate-token begin/finish and issue-token implemented; secret reload wired in main.",
+      "behavior_changes": "Tokens/fleet keys hot reload without restart; secret_generation metric/events exposed; token file validation stricter.",
+      "tests_added": "tests/secret.rs secret_file_parse_and_reload (updated), state_hot_reloads_secret_files_and_keeps_last_good; main.rs cli_tests::rotate_token_and_issue_token_are_real"
+    },
+    {
+      "id": "C132",
+      "status": "fixed",
+      "summary": "LeaseClient with deferred activation keeps Role::Loading on acquire; main activates only after boot completion or takeover_reauthoritative reload+persist completes, with retry batches, metric takeover_reload_failures_total, lease_acquired event and readyz loading signal; takeover also persists v2 shards.",
+      "behavior_changes": "No writes admitted between takeover and authoritative reload; never Active before reload/persist.",
+      "tests_added": "tests/lease.rs deferred_activation_keeps_loading_until_mark_active"
+    },
+    {
+      "id": "C133",
+      "status": "fixed",
+      "summary": "block_stat_path parses major:minor directly and reads /sys/dev/block/{maj:min}/stat (works with PrivateDevices=yes); write-meter failures increment meter_failures_total and log meter_failed instead of silently closing gate.",
+      "behavior_changes": "Mount-derived major:minor write meter works; failures observable via metric/log; gate still closes only per judge 30s rule.",
+      "tests_added": "tests/dwpd.rs major_minor_device_and_sysfs_path, write_meter_failure_is_visible_not_silent"
+    },
+    {
+      "id": "C136",
+      "status": "fixed",
+      "summary": "Decision: fail closed. Config::validate rejects features.buckets with >1 bucket or bucket name not matching s3_bucket with explicit unsupported error instead of silently serving single-bucket.",
+      "behavior_changes": "Multi-bucket config now fails config validation; single-bucket legacy layout unchanged.",
+      "tests_added": "tests/config.rs multi_bucket_config_fails_closed"
+    },
+    {
+      "id": "C139",
+      "status": "fixed",
+      "summary": "Timeline history seeded from MANIFEST on v2 boot; record_timeline called on acquisition/takeover/reload/rollback; heartbeat/register use client timeline for fork_seq; register_with uses RegisterRequest.timeline; timeline_acceptable rejects stale timelines; delta returns 410 TooFarBehind{error:\"timeline_changed\",oldest_seq} when stale timeline or since>safe_seq (shape fields preserved).",
+      "behavior_changes": "fork_seq now non-zero after recorded transitions; stale timelines rejected with 410 timeline_changed.",
+      "tests_added": "tests/api.rs c139_timeline_stale_delta_410_and_register_fork_seq; tests/persist2_runtime.rs c108_v2_boot_rotates_seq_and_seeds_manifest_history"
+    },
+    {
+      "id": "C264",
+      "status": "fixed",
+      "summary": "rebuild is real (lists kv/ objects, HEAD validates parse_adopt_meta/len, writes v2 shards/MANIFEST, supports --ns/--bucket/--concurrency/--dry-run/--force, refuses existing manifest without force); restore implements --list and --generation [--until] offline rollback; rotate-token/issue-token real; rollback and none_hash/reset admin routes implemented.",
+      "behavior_changes": "No ok:true no-op rebuild; admin routes exist with real effects; restore/rollback honor until_ms and LEASE checks.",
+      "tests_added": "tests/persist2_runtime.rs c264_rebuild_reconstructs_v2_from_object_metadata; tests/api.rs c264_admin_routes_exist_with_honest_behavior; main.rs cli_tests::restore_list_and_rebuild_are_real"
+    },
+    {
+      "id": "C267",
+      "status": "fixed",
+      "summary": "Fencing probe verdicts apply startup gate: Degraded/Unknown refuses HA or state_format!=v1 (sync probe exit 4), lease=off/warn v1 allows intentional single-node observe with warning, lease=enforce requires local flock or exits 4; Unknown retries probe before writes; Unsupported under enforce exits 4 instead of infinite Standby (warn serves observe); probe cleanup bounded by deadline and routed through deleter::delete_on with sanitized probe key; readyz reports fencing_degraded/unknown when required.",
+      "behavior_changes": "HA/v2 fail closed when conditional writes fail; default lease=off v1 unchanged; enforce unsupported no longer loops forever silently.",
+      "tests_added": "tests/lease.rs fencing_gate_refuses_ha_and_v2_when_degraded_or_unknown"
+    }
+  ],
+  "changed_files": [
+    "crates/kvs3-kvcat/Cargo.toml",
+    "crates/kvs3-kvcat/src/admin.rs",
+    "crates/kvs3-kvcat/src/api.rs",
+    "crates/kvs3-kvcat/src/boot.rs",
+    "crates/kvs3-kvcat/src/config.rs",
+    "crates/kvs3-kvcat/src/deleter.rs",
+    "crates/kvs3-kvcat/src/dwpd.rs",
+    "crates/kvs3-kvcat/src/gc.rs",
+    "crates/kvs3-kvcat/src/lease.rs",
+    "crates/kvs3-kvcat/src/main.rs",
+    "crates/kvs3-kvcat/src/persist2/io.rs",
+    "crates/kvs3-kvcat/src/persist2/mod.rs",
+    "crates/kvs3-kvcat/src/persist2/rebuild.rs",
+    "crates/kvs3-kvcat/src/persist2/runtime.rs",
+    "crates/kvs3-kvcat/src/reconcile.rs",
+    "crates/kvs3-kvcat/src/secret.rs",
+    "crates/kvs3-kvcat/src/snapshot.rs",
+    "crates/kvs3-kvcat/src/state.rs",
+    "crates/kvs3-kvcat/src/tls.rs",
+    "crates/kvs3-kvcat/src/tests/api.rs",
+    "crates/kvs3-kvcat/src/tests/config.rs",
+    "crates/kvs3-kvcat/src/tests/dwpd.rs",
+    "crates/kvs3-kvcat/src/tests/gc.rs",
+    "crates/kvs3-kvcat/src/tests/lease.rs",
+    "crates/kvs3-kvcat/src/tests/persist2_runtime.rs",
+    "crates/kvs3-kvcat/src/tests/reconcile.rs",
+    "crates/kvs3-kvcat/src/tests/secret.rs",
+    "crates/kvs3-kvcat/src/tests/state.rs",
+    "crates/kvs3-kvcat/src/tests/tls.rs",
+    "Cargo.lock (kvs3-kvcat dependency entries for workspace rustls/rustls-pemfile/tokio-rustls; required by Cargo.toml change)"
+  ],
+  "commands": [
+    {
+      "command": "cargo test -p kvs3-kvcat",
+      "exit_code": 0,
+      "summary": "196 lib tests + 3 bin CLI tests passed, 0 failed"
+    },
+    {
+      "command": "cargo clippy -p kvs3-kvcat --all-targets -- -D warnings",
+      "exit_code": 0,
+      "summary": "clean, no warnings/errors"
+    },
+    {
+      "command": "rustfmt --edition 2021 <changed kvcat .rs files>",
+      "exit_code": 0,
+      "summary": "formatted only files changed in this lane"
+    }
+  ],
+  "new_tests": [
+    "tests/gc.rs: audit_and_quarantine_gc_suppresses_all_delete_calls, publish_during_inflight_delete_is_rejected, gc_delete_intent_persist_failure_blocks_delete, v2_gc_writes_del_intent_wal_before_delete, truncated_namespace_blocks_gc_deletes_until_operator_restore",
+    "tests/reconcile.rs: adopt_valid_and_isolate_invalid updated for Tomb(Orphan)/ignored HEAD-404",
+    "tests/persist2_runtime.rs: c096_empty_shard_clears_stale_checkpoint_ref, c102_missing_shard_recovers_from_prev_or_fails_closed, c108_transient_manifest_and_shard_errors_keep_loading, c108_v2_boot_rotates_seq_and_seeds_manifest_history, c109_role_guards_and_shadow_promotion, c264_rebuild_reconstructs_v2_from_object_metadata",
+    "tests/api.rs: c120_instance_token_identity_binding_and_require_mode, c121_duplicate_instance_409_and_authority_fields, c139_timeline_stale_delta_410_and_register_fork_seq, c264_admin_routes_exist_with_honest_behavior",
+    "tests/lease.rs: deferred_activation_keeps_loading_until_mark_active, fencing_gate_refuses_ha_and_v2_when_degraded_or_unknown",
+    "tests/dwpd.rs: major_minor_device_and_sysfs_path, write_meter_failure_is_visible_not_silent",
+    "tests/config.rs: multi_bucket_config_fails_closed",
+    "tests/secret.rs: secret_file_parse_and_reload (updated for 0600/owner/validation/rotation), state_hot_reloads_secret_files_and_keeps_last_good",
+    "tests/tls.rs: tls_pair_validation_and_reload, tls_expired_certificate_is_rejected, tls_listener_rejects_plaintext_and_counts_metric",
+    "main.rs cli_tests: export_v1_contract_safety_and_manifest_demotion, rotate_token_and_issue_token_are_real, restore_list_and_rebuild_are_real"
+  ],
+  "cross_lane_needs": [
+    "scripts/drills: export_v1.sh still passes --out (unsupported; export-v1 prints JSON per ns and accepts --ns/--all/--target/--confirm-bucket/--force/--dry-run); manifest_restore.sh --generation now supported, verify --until/rollback expectations; rebuild.sh now real (needs --force for existing MANIFEST; --dry-run supported).",
+    "deploy templates: kvcat.service PrivateDevices=yes now compatible with major:minor sysfs reads; kvcat.toml smart_log template should either rely on usage_volumes major:minor or add [features] smart_devices; review TLS cert/key/mode and token file 0600/runtime-owner deployment.",
+    "engine client (kvs3-engine): send X-KVS3-Instance header with instance token, handle 409 duplicate_instance (retry 2s x5 then 60s) and 403 identity_mismatch as fatal, handle 410 timeline_changed/TooFarBehind shape {error,oldest_seq}, add catalog_token_file hot reload + 401 single reload/retry, TLS client trust for control_tls=on.",
+    "API wire shapes for downstream clients: 403 {\"error\":\"identity_mismatch\"}; 409 {\"error\":\"duplicate_instance\"}; rollback request {\"generation\":u64,\"until_ms\":u64?}; none_hash reset request {\"ns\":string,\"none_hash_fp\":\"<64 hex optional>\"}.",
+    "Persisted format additions are optional/backward compatible: v1 NsState Obj gains serde(default) gen/deleting; NsState gains optional manifest_role/manifest_life; v2 MANIFEST prev/maintained copies and DEL_INTENT replay use existing format fields; v1 export unchanged."
+  ],
+  "remaining": [
+    "v1-frozen entries are copied/verified and original v1 state/WAL deleted, but automatic 14-day purge of v1-frozen objects is not implemented.",
+    "rebuild uses per-object HEAD fallback (real behavior) because common ObjectStore lacks LIST user_metadata; a later common/mocks3 LIST metadata extension can speed it.",
+    "rotate-token finish verifies all --config instances report the new secret_generation before collapsing the file, but does not inspect per-instance old-token usage (requires engine/admin instances token_kind exposure); it returns 75 if any listed config has not adopted the new generation."
+  ],
+  "notes": "C136 decision: fail closed (explicit config error for >1 bucket or non-matching bucket). C267 decision: HA/v2 require Ok fencing; degraded/unknown v1 lease=off/warn allowed as intentional single-node observe; enforce requires flock; unsupported enforce exits 4. C139 410 keeps TooFarBehind{error,oldest_seq} fields (no added fields). No std RwLock guard held across .await in new paths. Cargo.lock changed only to record already-present workspace rustls dependencies for kvcat."
+}

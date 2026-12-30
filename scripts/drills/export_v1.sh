@@ -31,10 +31,11 @@ run_cmd() {
   timeout "$LIMIT" "$@"
 }
 NS="${NS:-kv-tier1}"
+TARGET="${TARGET:-r5.1}"
 TMP="${V1_DIR:-/tmp/kvs3-export-v1}"
 mkdir -p "$TMP"
 command -v kvcat >/dev/null 2>&1 || [ "$DRY_RUN" = "1" ] || { echo "kvcat not found" >&2; exit 2; }
-run_cmd kvcat export-v1 --ns "$NS" --out "$TMP"
+run_cmd kvcat export-v1 --ns "$NS" --target "$TARGET"
 
 end="$(date +%s)"
 if [ "$DRY_RUN" = "1" ]; then

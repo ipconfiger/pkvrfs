@@ -1757,6 +1757,187 @@ async fn range_stale_pooled_connection_retries_fresh() {
     assert_eq!(count.load(Ordering::SeqCst), 2);
 }
 
+async fn read_full_http_request(stream: &mut tokio::net::TcpStream) -> String {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let head_end = loop {
+        let n = stream.read(&mut tmp).await.unwrap_or(0);
+        if n == 0 {
+            return String::from_utf8_lossy(&buf).to_string();
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break p + 4;
+        }
+    };
+    let text = String::from_utf8_lossy(&buf[..head_end]).to_string();
+    let mut cl = 0usize;
+    for l in text.split("\r\n").skip(1) {
+        if let Some((k, v)) = l.split_once(':') {
+            if k.eq_ignore_ascii_case("content-length") {
+                cl = v.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+    while buf.len() < head_end + cl {
+        let n = stream.read(&mut tmp).await.unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+    String::from_utf8_lossy(&buf).to_string()
+}
+
+#[tokio::test]
+async fn c018_post_write_put_close_is_uncertain_and_not_retried() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let conns = Arc::new(AtomicUsize::new(0));
+    let c2 = conns.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            c2.fetch_add(1, Ordering::SeqCst);
+            let _ = read_full_http_request(&mut stream).await;
+            // Close without a response after the PUT bytes were written.
+            drop(stream);
+        }
+    });
+    let client = HttpClient::default();
+    let err = client
+        .request(
+            "PUT",
+            &format!("http://{addr}/b/k"),
+            &BTreeMap::new(),
+            Some(b"payload"),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, HttpError::Uncertain(_)), "err={err:?}");
+    assert_eq!(conns.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn c018_cond_put_surfaces_uncertain_after_write() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let conns = Arc::new(AtomicUsize::new(0));
+    let c2 = conns.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            c2.fetch_add(1, Ordering::SeqCst);
+            let req = read_full_http_request(&mut stream).await;
+            assert!(req.contains("if-none-match: *"), "req={req}");
+            drop(stream);
+        }
+    });
+    let store = S3Store::new(vec![format!("http://{addr}")], "b", "us-east-1", creds());
+    let err = store
+        .put_if_absent("b", "k", b"v", &BTreeMap::new(), &Default::default())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StoreError::Uncertain(_)), "err={err:?}");
+    assert_eq!(conns.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn c018_stale_pooled_idle_put_reconnects_without_uncertainty() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let conns = Arc::new(AtomicUsize::new(0));
+    let c2 = conns.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let n = c2.fetch_add(1, Ordering::SeqCst);
+            let _ = read_full_http_request(&mut stream).await;
+            if n == 0 {
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi")
+                    .await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                // Pooled idle close.
+                drop(stream);
+            } else {
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nETag: \"e\"\r\n\r\n")
+                    .await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    });
+    let client = HttpClient::default();
+    let r = client
+        .request("GET", &format!("http://{addr}/x"), &BTreeMap::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(r.body, b"hi");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let r2 = client
+        .request(
+            "PUT",
+            &format!("http://{addr}/y"),
+            &BTreeMap::new(),
+            Some(b"data"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.status, 200);
+    assert_eq!(conns.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn c018_rdma_pooled_eof_not_transparently_retried() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let r2 = requests.clone();
+    tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            // First request: normal GET response (keeps connection pooled).
+            let _ = read_full_http_request(&mut stream).await;
+            r2.fetch_add(1, Ordering::SeqCst);
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi")
+                .await;
+            // Second request on the same pooled connection: read the RDMA
+            // GET head, then close without any reply.
+            let _ = read_full_http_request(&mut stream).await;
+            r2.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let client = HttpClient::default();
+    let r = client
+        .request("GET", &format!("http://{addr}/a"), &BTreeMap::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(r.status, 200);
+    let spec = GetSpec {
+        expected_len: 0,
+        ns_id: "ns",
+        key_id: "k",
+        parent: "-",
+        mac_key: None,
+    };
+    let mut dst = [0u8; 0];
+    let headers = BTreeMap::new();
+    let err = client
+        .request_into_parts_rdma(
+            "GET",
+            &format!("{addr}"),
+            "/b/k",
+            "",
+            &headers,
+            None,
+            &spec,
+            &mut dst,
+            true,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, HttpError::Uncertain(_)), "err={err:?}");
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+}
+
 // EN08-3-like unit check: percent-encoded paths containing non-ASCII / illegal
 // escapes decode without panicking, and the six read functions are generic over
 // AsyncRead (fed here from an in-memory reader, no socket involved).

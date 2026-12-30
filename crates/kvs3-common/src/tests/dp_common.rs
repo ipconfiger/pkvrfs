@@ -1,3 +1,4 @@
+use crate::clock::{set_test_now, set_test_now_ms};
 use crate::s3::endpoints::{EndpointSet, EpEvent, EpState, Mode, ProbeErr, Prober, Timing};
 use crate::s3::row_get::{recv_body, GetFail, RowSink, SocketHint, Watch, CHUNK, LOWAT};
 use crate::xxh3::{select_kernel, xxh3_row, Kernel, RowXxh3};
@@ -273,6 +274,54 @@ async fn dp05_u1_row_sink_resume_keeps_bytes_and_hash() {
     let mut dst2 = vec![0u8; 8];
     let mut s2 = RowSink::new(&mut dst2, 8);
     assert!(matches!(s2.finish(), Err(GetFail::Truncated { got: 0 })));
+}
+
+#[tokio::test]
+async fn c064_shared_clock_idle_probe_ejects_silent_endpoint() {
+    // Virtual clock starts at 10_000 ms; endpoint timestamps are in the same
+    // domain. A NoReply probe must eventually eject the silent endpoint.
+    let _guard = set_test_now_ms(10_000);
+    let set = EndpointSet::with_timing(
+        &eps(1),
+        Mode::On,
+        Arc::new(NeverProber),
+        Box::new(|_| {}),
+        Timing::design(),
+        false,
+    );
+    set.on_idle(0, 10_000, 10_000, true);
+    assert_eq!(set.state(0), EpState::Suspect);
+    // Advance virtual time past dead_after_ms while the probe waits.
+    let adv = tokio::spawn(async {
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        set_test_now(10_450);
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(520)).await;
+    adv.await.unwrap();
+    assert_eq!(set.state(0), EpState::Ejected);
+    // Silence was computed against the shared clock, so Congested on a later
+    // alive probe is also observable.
+    let set2 = EndpointSet::with_timing(
+        &eps(1),
+        Mode::On,
+        Arc::new(AlwaysProber),
+        Box::new(|_| {}),
+        Timing::design(),
+        false,
+    );
+    set2.on_rx(0, 100_000);
+    set_test_now(100_500);
+    set2.on_idle(0, 100_000, 100_000, true);
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert_eq!(set2.congested_total(), 1);
+}
+
+struct AlwaysProber;
+#[async_trait]
+impl Prober for AlwaysProber {
+    async fn probe(&self, _authority: &str, _get: bool) -> Result<u16, ProbeErr> {
+        Ok(200)
+    }
 }
 
 #[test]

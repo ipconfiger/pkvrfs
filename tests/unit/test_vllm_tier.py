@@ -387,6 +387,102 @@ def test_lookup_tentative_bounded_wait_rules(monkeypatch, creds_file):
     assert tier._req["rt4"].decided[k2] is False
 
 
+def test_c051_get_stats_cumulative_two_scrape_deltas(monkeypatch, creds_file):
+    tier, eng, _ = build_tier(monkeypatch, creds_file)
+    stats = {
+        "config_error": 2,
+        "log_dropped_total": 3,
+        "load_outcome_total:ok": 4,
+        "write_rows_total:written": 5,
+        "get_retries_total:timeout": 7,
+        "register_rejected_total:busy": 2,
+        "register_rejected:busy": 2,
+        "probe_total": 6,
+        "catalog_timeline": 9,
+        "read_permits_in_use": 4,
+    }
+    P = "vllm:kv_offload_rustfs_"
+    eng.stats_data = dict(stats)
+    tier._next_emit = 0.0
+    s1 = tier.get_stats()
+    assert s1.counters[(P + "config_errors_total", ())] == 2
+    assert s1.counters[(P + "log_dropped_total", ())] == 3
+    assert s1.counters[(P + "load_outcome_total", ("ok",))] == 4
+    assert s1.counters[(P + "write_rows_total", ("written",))] == 5
+    assert s1.counters[(P + "get_retries_total", ("timeout",))] == 7
+    assert s1.counters[(P + "register_rejected_total", ("busy",))] == 2
+    assert s1.counters[(P + "probe_total", ())] == 6
+    assert s1.gauges[(P + "catalog_timeline", ())] == 9
+    assert s1.gauges[(P + "read_permits_in_use", ())] == 4
+    # Unchanged cumulative counters produce no second increment.
+    eng.stats_data = dict(stats)
+    tier._next_emit = 0.0
+    s2 = tier.get_stats()
+    for key in ((P + "config_errors_total", ()),
+                (P + "log_dropped_total", ()),
+                (P + "load_outcome_total", ("ok",)),
+                (P + "write_rows_total", ("written",)),
+                (P + "get_retries_total", ("timeout",)),
+                (P + "register_rejected_total", ("busy",)),
+                (P + "probe_total", ())):
+        assert s2.counters.get(key, 0.0) == 0.0, key
+    assert s2.gauges[(P + "catalog_timeline", ())] == 9
+    assert s2.gauges[(P + "read_permits_in_use", ())] == 4
+    # Only the real increase is emitted.
+    eng.stats_data = dict(stats, log_dropped_total=5)
+    tier._next_emit = 0.0
+    s3 = tier.get_stats()
+    assert s3.counters[(P + "log_dropped_total", ())] == 2
+    # New engine object resets the cumulative baseline.
+    eng2 = FakeEngine()
+    eng2.stats_data = {"config_error": 2, "probe_total": 6}
+    tier._eng = eng2
+    tier._next_emit = 0.0
+    s4 = tier.get_stats()
+    assert s4.counters[(P + "config_errors_total", ())] == 2
+    assert s4.counters[(P + "probe_total", ())] == 6
+    tier._eng = eng
+
+
+def test_v1_tentative_waits_after_hit_and_misses_after_retry(monkeypatch, creds_file):
+    tier, eng, _ = build_tier(monkeypatch, creds_file)
+    k1, k2 = make_key(1), make_key(2)
+    tier._cfg.read_policy.mode = "ttft"
+    tier._cfg.read_policy.min_load_tokens = 4
+    tier._cfg.read_policy.prefill_cost.a_s_per_tok = 0.2
+    tier._cfg.read_policy.prefill_cost.b_s_per_tok2 = 0.0
+    eng.b_share = 1e12
+    eng.inflight_read = 0
+    eng.tentative_rows = 1
+    eng.tentative_eta_ms = 100
+    # HIT then tentative in the same step still evaluates bounded waiting.
+    ctx = make_req_ctx("c148-a", positions={k1: 4, k2: 8})
+    tier.on_new_request(ctx)
+    eng.present = {k1}
+    eng.contiguous_map = {k1: True}
+    eng.lookup_probe = lambda key: 8 if key == k2 else 1
+    before = len(eng.tentative_calls)
+    assert tier.lookup(k1, ctx) == LookupResult.HIT
+    assert tier.lookup(k2, ctx) == LookupResult.RETRY
+    assert len(eng.tentative_calls) - before == 1
+    assert tier._req["c148-a"].plan.retry == 1
+    # RETRY suppresses later lookups in the step, including present keys.
+    ctx2 = make_req_ctx("c148-b", positions={k1: 4, k2: 8})
+    tier.on_new_request(ctx2)
+    stb = tier._req["c148-b"]
+    eng.present = {k2}
+    eng.contiguous_map = {k2: True}
+    eng.lookup_probe = lambda key: 8 if key == k1 else 1
+    before = len(eng.tentative_calls)
+    assert tier.lookup(k1, ctx2) == LookupResult.RETRY
+    assert tier.lookup(k2, ctx2) == LookupResult.MISS
+    assert k2 not in stb.decided
+    assert len(eng.tentative_calls) - before == 1
+    # Next step resumes normal lookup.
+    tier.on_schedule_end()
+    assert tier.lookup(k2, ctx2) == LookupResult.HIT
+
+
 def test_submit_load_store_and_finish_jobs(monkeypatch, creds_file):
     tier, eng, _ = build_tier(monkeypatch, creds_file, extra_cfg=None)
     k1, k2 = make_key(1), make_key(2)

@@ -2,14 +2,14 @@
 //! DP-05, DP-06, DP-08).
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use futures::FutureExt;
 use kvs3_common::key::{
     key_id_from_offload_into, object_key_from_offload, object_key_from_offload_into,
 };
-use kvs3_common::s3::endpoints::{EndpointSet, EpEvent, Mode, TcpProber};
+use kvs3_common::s3::endpoints::{EndpointSet, EpEvent, Hook, Mode, TcpProber};
 use kvs3_common::s3::row_get::{GetFail, GetRowRequest, RowGetOpts, RowSink};
 use kvs3_common::s3::GetSpec;
 use kvs3_sync::job_state::{Edge, JobState};
@@ -335,10 +335,15 @@ pub(crate) struct ReadJob {
     /// Packed (act as u8 << 16) | consecutive count.
     act: AtomicU32,
     pub submitted_ms: u64,
+    /// Per-endpoint timestamp of the first GET sent by this job.
+    ep_first: Mutex<Vec<u64>>,
+    /// Per-endpoint flag when the single-attempt header watchdog already
+    /// signaled on_no_first_byte for this job (avoid double counting).
+    ep_nofb_reported: Mutex<Vec<bool>>,
 }
 
 impl ReadJob {
-    fn new(spec: GetJob, ns: Arc<str>, plan: JobPlan) -> Self {
+    fn new(spec: GetJob, ns: Arc<str>, plan: JobPlan, ep_len: usize) -> Self {
         let n = spec.len();
         let submitted_ms = mono_now_ms();
         let codes = (0..n)
@@ -365,7 +370,55 @@ impl ReadJob {
             started: Mutex::new(None),
             act: AtomicU32::new(0),
             submitted_ms,
+            ep_first: Mutex::new(vec![0u64; ep_len]),
+            ep_nofb_reported: Mutex::new(vec![false; ep_len]),
         }
+    }
+
+    fn record_ep_first(&self, idx: usize, now: u64) {
+        let mut v = self.ep_first.lock().unwrap_or_else(|p| {
+            kvs3_sync::lock::note_poison();
+            p.into_inner()
+        });
+        if idx >= v.len() {
+            v.resize(idx + 1, 0);
+        }
+        if v[idx] == 0 {
+            v[idx] = now.max(1);
+        }
+    }
+
+    fn mark_nofb_reported(&self, idx: usize) {
+        let mut v = self.ep_nofb_reported.lock().unwrap_or_else(|p| {
+            kvs3_sync::lock::note_poison();
+            p.into_inner()
+        });
+        if idx >= v.len() {
+            v.resize(idx + 1, false);
+        }
+        v[idx] = true;
+    }
+
+    fn nofb_signals(&self) -> Vec<(usize, u64)> {
+        let firsts = self.ep_first.lock().unwrap_or_else(|p| {
+            kvs3_sync::lock::note_poison();
+            p.into_inner()
+        });
+        let rep = self.ep_nofb_reported.lock().unwrap_or_else(|p| {
+            kvs3_sync::lock::note_poison();
+            p.into_inner()
+        });
+        firsts
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &t)| {
+                if t != 0 && !rep.get(i).copied().unwrap_or(false) {
+                    Some((i, t))
+                } else {
+                    None
+                }
+            })
+            .collect()
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -376,13 +429,15 @@ impl ReadJob {
         End::from_u8(self.end.load(Ordering::Acquire))
     }
 
-    pub(crate) fn set_end(&self, why: End) {
-        let _ = self.end.compare_exchange(
-            End::None as u8,
-            why as u8,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
+    pub(crate) fn set_end(&self, why: End) -> bool {
+        self.end
+            .compare_exchange(
+                End::None as u8,
+                why as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
     }
 
     pub(crate) fn prio(&self, now: Instant) -> f64 {
@@ -484,6 +539,18 @@ struct HookState {
     congested_count: AtomicU64,
 }
 
+fn record_event(h: &HookState, ev: EpEvent) {
+    match ev {
+        EpEvent::AllDown => h.ep_down.store(true, Ordering::Release),
+        EpEvent::Usable => h.ep_down.store(false, Ordering::Release),
+        EpEvent::Congested(_) => {
+            h.congested_ms.store(mono_now_ms(), Ordering::Relaxed);
+            h.congested_count.fetch_add(1, Ordering::Relaxed);
+        }
+        _ => {}
+    }
+}
+
 #[derive(Default)]
 struct OverloadState {
     window_start_ms: u64,
@@ -497,13 +564,16 @@ pub(crate) struct ReadExec {
     ready_len: AtomicUsize,
     active: AtomicUsize,
     pub rx_total: AtomicU64,
+    /// Per-chunk received bytes fed to the DP-04 rate meter (not row
+    /// completion totals).
+    pub rx_chunk_total: AtomicU64,
     pub lanes: usize,
     wake: Notify,
     idle: Notify,
     live: Notify,
     pub gate: PermitGate,
     pub slots: SlotGuard,
-    pub endpoints: Arc<EndpointSet>,
+    endpoints: RwLock<Arc<EndpointSet>>,
     hooks: Arc<HookState>,
     overload: Mutex<OverloadState>,
     window: Mutex<ReadWindow>,
@@ -564,19 +634,13 @@ impl ReadExec {
         let prober = Arc::new(TcpProber {
             connect_timeout: Duration::from_millis(300),
         });
+        // Fallback set until an S3Store installs and is adopted via
+        // adopt_endpoints(); production v2 reads use the shared S3Store set.
         let endpoints = EndpointSet::new(
             &cfg.endpoints,
             mode,
             prober,
-            Box::new(move |ev| match ev {
-                EpEvent::AllDown => h2.ep_down.store(true, Ordering::Release),
-                EpEvent::Usable => h2.ep_down.store(false, Ordering::Release),
-                EpEvent::Congested(_) => {
-                    h2.congested_ms.store(mono_now_ms(), Ordering::Relaxed);
-                    h2.congested_count.fetch_add(1, Ordering::Relaxed);
-                }
-                _ => {}
-            }),
+            Box::new(move |ev| record_event(&h2, ev)),
         );
         let lanes = cfg.io.max_inflight_reads.max(1);
         Self {
@@ -588,13 +652,14 @@ impl ReadExec {
             ready_len: AtomicUsize::new(0),
             active: AtomicUsize::new(0),
             rx_total: AtomicU64::new(0),
+            rx_chunk_total: AtomicU64::new(0),
             lanes,
             wake: Notify::new(),
             idle: Notify::new(),
             live: Notify::new(),
             gate: PermitGate::new(lanes as u32),
             slots: SlotGuard::new(0),
-            endpoints,
+            endpoints: RwLock::new(endpoints),
             hooks,
             overload: Mutex::new(OverloadState::default()),
             window: Mutex::new(ReadWindow::new(lanes as u32)),
@@ -607,6 +672,31 @@ impl ReadExec {
             slot_gate: AtomicBool::new(true),
             fleet_limit: AtomicU32::new(lanes as u32),
         }
+    }
+
+    pub(crate) fn endpoints(&self) -> Arc<EndpointSet> {
+        self.endpoints
+            .read()
+            .unwrap_or_else(|p| {
+                kvs3_sync::lock::note_poison();
+                p.into_inner()
+            })
+            .clone()
+    }
+
+    /// Event hook forwarding EndpointSet events to the read executor state.
+    pub(crate) fn event_hook(&self) -> Hook {
+        let h = self.hooks.clone();
+        Box::new(move |ev| record_event(&h, ev))
+    }
+
+    /// Use the S3Store's shared DP-06 EndpointSet for v2 read leases.
+    pub(crate) fn adopt_endpoints(&self, set: Arc<EndpointSet>) {
+        *self.endpoints.write().unwrap_or_else(|p| {
+            kvs3_sync::lock::note_poison();
+            p.into_inner()
+        }) = set;
+        self.wake.notify_waiters();
     }
 
     /// Apply the fleet GET permit limit from heartbeat (DP-07). The effective
@@ -683,14 +773,14 @@ impl ReadExec {
             self.refuse(inner, job, FAIL_LOCAL);
             return;
         }
-        let rj = Arc::new(ReadJob::new(job, ns, plan));
+        let ep_len = self.endpoints().len();
+        let rj = Arc::new(ReadJob::new(job, ns, plan, ep_len));
         {
             let mut c = self.core.lock();
             let no = if self.bits.load(Ordering::Relaxed) & (EXEC_CLOSED | EXEC_DRAIN | EXEC_FAILED)
                 != 0
+                || c.live.len() >= 1024
             {
-                Some(FAIL_CANCELLED)
-            } else if c.live.len() >= 1024 {
                 Some(FAIL_LOCAL)
             } else {
                 None
@@ -715,7 +805,8 @@ impl ReadExec {
     fn refuse(self: &Arc<Self>, inner: &Arc<EngineInner>, job: GetJob, code: u8) {
         let plan = JobPlan::new(&inner.cfg, inner.row_bytes, &job, inner.feat.read_stop);
         let ns: Arc<str> = inner.current_ns_id().into();
-        let rj = Arc::new(ReadJob::new(job, ns, plan));
+        let ep_len = self.endpoints().len();
+        let rj = Arc::new(ReadJob::new(job, ns, plan, ep_len));
         self.refuse_spec(inner, rj, code);
     }
 
@@ -828,12 +919,30 @@ impl ReadExec {
         why: End,
         hard: bool,
     ) {
-        j.set_end(why);
+        let first_end = j.set_end(why);
         if hard {
             j.abort.set();
         }
+        if first_end && matches!(why, End::NoFirstByte | End::Stopped | End::Deadline) {
+            self.signal_job_nofb(j);
+        }
         if j.st.halt() == Edge::Final {
             self.finish(inner, j);
+        }
+    }
+
+    /// Signal on_no_first_byte once per endpoint used by this job (DP-04 §5).
+    fn signal_job_nofb(self: &Arc<Self>, j: &Arc<ReadJob>) {
+        let signals = j.nofb_signals();
+        if signals.is_empty() {
+            return;
+        }
+        let eps = self.endpoints();
+        let now = mono_now_ms();
+        for (idx, first_sent) in signals {
+            if idx < eps.len() {
+                eps.on_no_first_byte(idx, first_sent, now);
+            }
         }
     }
 
@@ -913,21 +1022,20 @@ impl ReadExec {
             o.s503 = 0;
         }
         o.total = o.total.saturating_add(1);
-        if code == 503 {
+        if code == 503 || code == 429 {
             o.s503 = o.s503.saturating_add(1);
         }
     }
 
+    /// Overload gate for retries (DP-05 §5): at least 4 congestion statuses
+    /// in the last second AND >5% of responses. A single 503 does not deny
+    /// its own retry; the first retry is still allowed under observe/on.
     fn overloaded(&self, now: u64) -> bool {
-        let congested = self.hooks.congested_ms.load(Ordering::Relaxed);
-        if congested != 0 && now.saturating_sub(congested) <= 1000 {
-            return true;
-        }
         let o = self.overload.lock().unwrap_or_else(|p| {
             kvs3_sync::lock::note_poison();
             p.into_inner()
         });
-        if now.saturating_sub(o.window_start_ms) > 1000 {
+        if o.window_start_ms == 0 || now.saturating_sub(o.window_start_ms) > 1000 {
             return false;
         }
         o.s503 >= 4 && o.s503 * 20 > o.total
@@ -1037,7 +1145,7 @@ impl Drop for RowLease<'_> {
             self.job.ok_rows.fetch_add(1, Ordering::Relaxed);
         } else {
             self.job.bad.fetch_min(self.row as u32, Ordering::Relaxed);
-            self.job.set_end(End::RowFailed);
+            let _ = self.job.set_end(End::RowFailed);
             self.job.st.halt();
         }
         if self.job.st.settle() == Edge::Final {
@@ -1141,8 +1249,10 @@ async fn get_object(
     {
         let j2 = j.clone();
         let base = j.submitted_ms;
+        let ex = inner.exec.clone();
         sink.set_on_bytes(Box::new(move |n| {
             j2.rx.fetch_add(n as u64, Ordering::Relaxed);
+            ex.rx_chunk_total.fetch_add(n as u64, Ordering::Relaxed);
             if n > 0 {
                 let rel = (mono_now_ms().saturating_sub(base) + 1) as u32;
                 let _ =
@@ -1164,7 +1274,7 @@ async fn get_object(
         body_stall_ms: 800,
         lowat: inner.feat.rcv_lowat,
     };
-    let eps = inner.exec.endpoints.clone();
+    let eps = inner.exec.endpoints();
     let ep_len = eps.len();
     let obj_start = Instant::now();
 
@@ -1176,12 +1286,20 @@ async fn get_object(
             return RowOut::transient();
         };
         let idx = lease.index();
+        j.record_ep_first(idx, mono_now_ms());
         let req = GetRowRequest {
             bucket: bucket.as_str(),
             object_key: obj_key,
             spec: &spec,
         };
         let res = s3.get_row(&req, &mut sink, &lease, &opts).await;
+        if let Err(e) = &res {
+            if matches!(e.kind, GetFail::Stalled { got: 0 }) {
+                // The single-attempt header watchdog already signaled this
+                // endpoint; skip the job-end signal to avoid double counting.
+                j.mark_nofb_reported(idx);
+            }
+        }
         drop(lease);
         let e = match res {
             Ok(()) => {
@@ -1452,7 +1570,7 @@ pub(crate) async fn ticker(inner: Arc<EngineInner>) {
         tokio::time::sleep(Duration::from_millis(20)).await;
         let now_ms = mono_now_ms();
         inner.refresh_hot();
-        let rx_total = ex.rx_total.load(Ordering::Relaxed);
+        let rx_total = ex.rx_chunk_total.load(Ordering::Relaxed);
         let delta = rx_total.saturating_sub(last_rx);
         last_rx = rx_total;
         let live = ex.live_snapshot();

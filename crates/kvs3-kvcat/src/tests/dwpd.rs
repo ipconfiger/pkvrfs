@@ -1,4 +1,42 @@
 use super::*;
+use std::sync::atomic::Ordering;
+
+#[test]
+fn major_minor_device_and_sysfs_path() {
+    // Mount-derived meter devices are "major:minor" strings; block_stat_path
+    // must parse them without /dev nodes (works with PrivateDevices=yes).
+    assert_eq!(block_stat_path("253:0"), Some((253, 0)));
+    assert_eq!(block_stat_path("8:17"), Some((8, 17)));
+    assert_eq!(block_stat_path("bad:dev"), None);
+    // No more "no block device for M:m": errors reference the sysfs stat path.
+    match read_sysfs_write_bytes("253:0") {
+        Ok(_) => {}
+        Err(e) => assert!(
+            e.contains("/sys/dev/block/253:0/stat") || !e.contains("no block device"),
+            "unexpected error: {e}"
+        ),
+    }
+}
+
+#[test]
+fn write_meter_failure_is_visible_not_silent() {
+    let cfg = crate::config::Config {
+        s3_endpoint: "http://127.0.0.1:1".into(),
+        s3_bucket: "kv".into(),
+        kvcat_meta_bucket: "meta".into(),
+        write_meter_source: "smart_log".into(),
+        ..Default::default()
+    };
+    let mut c = cfg;
+    c.parsed_features.smart_devices = vec!["9999:9999".into()];
+    let state = crate::state::KvcatState::new(c, None);
+    // Failure increments metric and logs; gate only closes after judge Failed.
+    let res = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(state.meter_tick(1000));
+    let _ = res;
+    assert!(state.metrics.meter_failures_total.load(Ordering::Relaxed) >= 1);
+}
 
 #[test]
 fn w_avg_formula() {

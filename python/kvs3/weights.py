@@ -96,8 +96,11 @@ class WeightsVerifier(threading.Thread):
         self._metrics = metrics
         self._compute_fn = compute_fn
         self._signature_fn = signature_fn
-        self._new_ffi = hasattr(engine, "fp_request")
+        # The CS-05 FFI is only active for fenced deployments with a version
+        # file; static/unversioned engines keep the legacy verifier path so
+        # an unverifiable model directory does not permanently fence startup.
         self._version_file = kwargs.pop("weights_version_file", None)
+        self._new_ffi = hasattr(engine, "fp_request") and bool(self._version_file)
         self._instance_id = kwargs.pop("instance_id", "")
         self._proc: Optional[subprocess.Popen] = None
         self._pending_pair: Optional[tuple[int, int]] = None

@@ -412,6 +412,8 @@ mod tests {
             seg: String::new(),
             seg_off: 0,
             mac: String::new(),
+            gen: 0,
+            deleting: false,
         }
     }
 

@@ -48,14 +48,15 @@ colocated/test use).
 
 ```bash
 sudo mkdir -p /srv/models /srv/kvs3/<model>/etc /srv/kvs3/<model>/logs
-sudo install -m 0600 -o root -g root creds.json /srv/kvs3/<model>/etc/creds.json
-sudo install -m 0600 -o root -g root kvcat.token /srv/kvs3/<model>/etc/kvcat.token
+sudo install -m 0600 -o 2000 -g 0 creds.json /srv/kvs3/<model>/etc/creds.json
+sudo install -m 0600 -o 2000 -g 0 kvcat.token /srv/kvs3/<model>/etc/kvcat.token
 # creds.json: {"access_key_id":"...","secret_access_key":"...","session_token":null}
 # kvcat.token: the kvcat data-plane bearer token (generate on the kvcat host with
 #   umask 077; openssl rand -hex 32 > kvcat.token), identical on hosts A and B and
 #   matching the kvcat server auth_token_file. The vLLM config's catalog_token_file
 #   must point to /etc/kvs3/kvcat.token inside the container (0600).
-# Image runs as root (matches upstream vLLM image), so credentials/tokens must be root:root 0600.
+# The image runs as UID 2000 (group 0), so bind-mounted credentials/tokens must be
+# owned by 2000:0 with mode 0600 (a root-owned 0600 file is unreadable by the runtime user).
 ```
 
 Load image on GPU hosts from the saved tar (air-gap friendly):
@@ -172,8 +173,8 @@ image digest. Upgrade kvcat before vLLM when the kvs3 engine/kvcat protocol chan
 
 The production image runs as UID 2000 (group 0) and does not contain `mocks3`;
 the test-only image is tagged with the `-test` suffix and adds `mocks3`.
-Credentials mounted into the container must be mode `0600` and owned by
-`2000:0` (or root/systemd credentials ACL). Run with:
+Credentials and tokens mounted into the container must be mode `0600` and owned
+by `2000:0`; a root-owned 0600 file is not readable by the non-root runtime user. Run with:
 
     docker run --user 2000:0 --cap-drop ALL --cap-add SYS_NICE \
       --security-opt no-new-privileges:true --ulimit memlock=-1:-1 ...
