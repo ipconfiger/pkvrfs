@@ -1,0 +1,147 @@
+{
+  "batch": "F01",
+  "verdicts": [
+    {
+      "claim_id": "C001",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "on_status (endpoints.rs:674-694) emits Congested for 503/429 in On/Observe (Off returns early). ReadExec hook (read_exec.rs:574-577) stores congested_ms; overloaded() (921-925) is true for 1000 ms; may_retry (944-970) denies when overloaded, so the same 503 is never retried even with get_retries>0; falls to FAIL_TRANSIENT (1329-1340) and RowLease::drop halts the job (1038-1041). Default endpoint_health=observe (config.rs:408-414). Blast radius: all retries engine-wide denied for 1 s after any 503/429.",
+      "corrected_claim": "A single 503/429 (observe/on) emits Congested, closes the retry gate for 1 s, and the row ends FAIL_TRANSIENT, halting the job; contradicts DP-05 §3/§5 and DP05-E3 (retries expected before gate closes).",
+      "evidence": "endpoints.rs:674-694 (emit at 688-691); read_exec.rs:574-577, 921-925, 944-970 (deny 961-965), 1295-1312, 1329-1340, 1028-1047; config.rs:408-414; design data-plane.md:724,755,791",
+      "notes": "Static trace; no test run (binaries predate HEAD). Existing dp05 test uses endpoint_health=off so never hits this. dp_common.rs:279-299 asserts 503->congested_total==1, confirming emission is intentional at set level."
+    },
+    {
+      "claim_id": "C002",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "tick_window (read_exec.rs:972-985) calls w.congested(now) when `congested || overloaded(now)`; overloaded stays true for 1000 ms after one Congested (921-925); ReadWindow::congested (539-544) only debounces 200 ms. Ticker calls it every ~20 ms (1520-1527), so one 503 yields 5-6 cuts: 32 -> 22.4 -> 15.7 -> 11.0 -> 7.7 -> 5.4 (->3.8 if a tick lands <=1000 ms). Gate limit follows (984). Design intends one cut per signal.",
+      "corrected_claim": "One Congested event is re-applied via the 1 s overloaded() window, cutting the window by 0.7 every 200 ms (5-6 times) instead of once; GET permits drop 32 -> ~5 for >1 s.",
+      "evidence": "read_exec.rs:972-985, 921-925, 539-544, 1520-1527; config.rs:469-470 (default 32 lanes); gate.rs:60-67 set_limit; design data-plane.md:941-946",
+      "notes": "Arithmetic: 32*0.7^5=5.38. Ticks only run while jobs are live (1447-1455), but any job arriving within 1 s still gets cut."
+    },
+    {
+      "claim_id": "C003",
+      "verdict": "PARTIAL",
+      "severity_assessment": "high",
+      "fact_check": "ReadExec::new (read_exec.rs:564-580) builds a private EndpointSet with TcpProber and a hook handling only AllDown/Usable/Congested; v2 leases from it (1167). EndpointSet::new sets recovery_get=true (endpoints.rs:201-204); recovery requires code==200 (726-731) while TcpProber sends unsigned `GET /` (788-816). mocks3 has no root route (api.rs:118-134) -> 404, so recovery never succeeds. RustFS 403 not verified here. S3Store installs a separate signed set (http1.rs:1675-1699; lib.rs:2764-2788); no clear_pool on ReadExec ejection. Overstated: ejection/recovery only matter with endpoint_health=on (default observe never ejects), and no-first-byte ejection is unreachable in v2.",
+      "corrected_claim": "With endpoint_health=on, v2 reads use a private TcpProber EndpointSet whose unsigned GET / recovery cannot succeed against mocks3 (404; RustFS likely 403), so endpoints ejected via 10x500/502/504 or connect failures are never re-admitted; its hook ignores Ejected so idle pooled sockets are not cleared; S3Store keeps a second, divergent set.",
+      "evidence": "read_exec.rs:564-580, 1167; endpoints.rs:201-204, 480-494, 726-731, 788-816; http1.rs:1675-1699, 1706-1716; lib.rs:2764-2788; mocks3 api.rs:118-134",
+      "notes": "grep: TcpProber used only by read_exec.rs:564; S3Store::endpoint_set() has no callers outside http1.rs. RustFS root-GET status not tested."
+    },
+    {
+      "claim_id": "C004",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "Engine never calls on_no_first_byte (grep: only row_get.rs:315,530). Ticker's first-byte budget (read_exec.rs:1583-1592) ends the job NoFirstByte hard (<=500 ms) without any endpoint signal; fetch_row's select (1398-1402) then drops get_object. get_row's header wait is a single timeout (row_get.rs:518-532); Watch ticks run only in recv_body (355-371); set_phase is only ever called with Body (769), so the Header branch (312-316) is dead. Thus blackholed header waits yield no on_idle/on_no_first_byte before abort.",
+      "corrected_claim": "Blackholed v2 GETs (accept, no response) produce no endpoint-health signal: the job is aborted by the <=500 ms first-byte budget before the 5 s header timeout, and the ticker never calls on_no_first_byte as DP-04 §5/DP-06 require, so no ejection occurs. Other eject paths (10x5xx, connect fails) still work.",
+      "evidence": "read_exec.rs:1583-1592, 1398-1402, 1610-1634; row_get.rs:289-322, 355-371, 518-532, 769; http1.rs:642-673 read_head",
+      "notes": "Existing test dp04_e2_blackhole_ends_with_no_first_byte uses endpoint_health=off and asserts no ejection."
+    },
+    {
+      "claim_id": "C005",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "Ticker feeds the meter from deltas of exec.rx_total (read_exec.rs:1455-1460), which increments only by full row_bytes on success (1219). Per-chunk receipts update only the per-job j.rx (1143-1152). RateMeter::rate (206-231) divides by non-empty cells only, so sparse row completions overestimate B; last_rx_ms (gap) tracks completions, not byte arrivals. Design (data-plane.md:570) requires per-cell received bytes.",
+      "corrected_claim": "RateMeter sees only whole-row completions, not received bytes; on slow links/large rows B is overestimated and gap reflects completion cadence, distorting decide/feasibility/Abort.",
+      "evidence": "read_exec.rs:1455-1460, 1219, 1143-1152, 206-231; data-plane.md:570",
+      "notes": "Example: 1 row/100 ms at 200 MB/s -> B computed ~1 GB/s. Only RateMeter itself is unit-tested (tests/read_exec.rs:74-107)."
+    },
+    {
+      "claim_id": "C006",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "get_object sets dup=sink.filled() for Reset/Stalled retries (read_exec.rs:1295-1300) although the next request is a Range resume (row_get.rs:494-499) that re-downloads nothing when 206 is returned; may_retry (944-970) checks only byte/count budgets, overload, and end/abort, with no row<bad or remaining-time>=bytes/B condition. Design (data-plane.md:754-756) says resume duplicates are 0 and lists all three conditions.",
+      "corrected_claim": "Resumed (206) retries are charged sink.filled() as duplicate bytes against the max(2 rows, 2% job) budget, and may_retry omits the row<bad and remaining-time conditions of DP-05 §5.",
+      "evidence": "read_exec.rs:1295-1312, 944-970; row_get.rs:494-499, 707-716; data-plane.md:754-756",
+      "notes": "Small jobs (budget=2 rows) exhaust after 2-3 resumed retries despite zero duplication."
+    },
+    {
+      "claim_id": "C007",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "submit refuses only on EXEC_CLOSED|EXEC_DRAIN|EXEC_FAILED (read_exec.rs:689-691); EXEC_BREAKER/EXEC_EP_DOWN omitted, while next_row refuses to issue under NO_ISSUE (729-731). Ticker ends jobs only on bit transitions using a live snapshot taken earlier (1458, 1478-1497); AllDown hook only stores an atomic flag (572). Such jobs sit until feasibility/deadline. Mitigation: is_read_ready gates the Python path (lib.rs:2121-2131), so exposure is the race window plus direct callers. Design requires refusal on any bit and AllDown under core lock.",
+      "corrected_claim": "Jobs submitted while EXEC_BREAKER/EXEC_EP_DOWN are already set are accepted, hold slots, are never dispatched, and end only by Infeasible/deadline (QueueExpired); read_ready gating limits this mostly to a race window.",
+      "evidence": "read_exec.rs:689-691, 729-731, 1458, 1478-1497, 572-573; lib.rs:5467-5473, 2121-2131; data-plane.md:361-363, 917",
+      "notes": "Downgraded from high: vLLM-side read_ready prevents the common case."
+    },
+    {
+      "claim_id": "C008",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "first_get_ms is set in get_object before pick/get_row (read_exec.rs:1134-1138 vs 1167-1184), not at socket write as DP-04 §5 says; ticker uses it as the no-GET proxy (1583-1608). Stop-rule Halt/Abort before any GET ends as Stopped (1625-1633), not Infeasible; feasibility trim only checks rows_fit (1610-1620). submit (654-707) has no feasibility check. Impact overstated: the pre-store race is microseconds, and pick->None yields RowFailed, not Deadline.",
+      "corrected_claim": "first_get_ms is recorded before endpoint pick; undispatched jobs Halt/Abort-ed by decide end Stopped instead of Infeasible; no submit-time feasibility check. Practical impact is mostly outcome mislabeling.",
+      "evidence": "read_exec.rs:1134-1138, 1167-1184, 1583-1608, 1610-1634, 654-707; data-plane.md:621-627",
+      "notes": "Race-dependent impacts are narrow; ticker trims infeasible jobs within one tick anyway."
+    },
+    {
+      "claim_id": "C009",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "Remaining bytes use len-done in prio (read_exec.rs:388-391), bytes_ahead (874-885), demand (890-900) and ticker ahead accumulation (1579,1591,1606,1632,1637). done counts only settled rows (job_state.rs:94-116); unissued rows after halt keep FAIL_CANCELLED and never settle, so a halted job draining in-flight rows still reports nearly full bytes. Design says ahead for halted jobs counts only in-flight bytes (data-plane.md:595). decide() handles halted correctly, but the ahead it receives does not.",
+      "corrected_claim": "Between halt and final settle, halted jobs contribute len-done bytes (not in-flight bytes) to prio, ahead, bytes_ahead and demand, inflating lower-priority decisions and heartbeat demand.",
+      "evidence": "read_exec.rs:388-391, 874-885, 890-900, 1579-1637; job_state.rs:94-116; data-plane.md:595",
+      "notes": "Window bounded by in-flight drain time (can be seconds for large rows on slow links)."
+    },
+    {
+      "claim_id": "C010",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "read_pending_since_ms and last_permit_ms are updated only on heartbeat Ok (lib.rs:4336-4337); the Err path (4484-4511) sets the degraded clamp but leaves pending set. A submit sets pending (5473-5478). Ticker's 50 ms fallback (read_exec.rs:1503-1519) then stays true and, for readers<=28, overwrites fleet_limit with min(2,lanes) every 20 ms, beating the clamp(56/readers,2,max_inflight_reads) set in the Err path.",
+      "corrected_claim": "After any submit followed by heartbeat failures, the 50 ms fallback condition stays true for the whole outage and pins fleet_limit to 2 for readers<=28, overriding the 5 s degraded clamp.",
+      "evidence": "lib.rs:4336-4337, 4484-4511, 5473-5478; read_exec.rs:1503-1519",
+      "notes": "Applies while jobs are live (ticker idles otherwise)."
+    },
+    {
+      "claim_id": "C011",
+      "verdict": "PARTIAL",
+      "severity_assessment": "medium",
+      "fact_check": "finish passes offer=b.offer (read_exec.rs:806); observe() rejects offer<0.9*link (budget.rs:42-50) with no grant fallback; b.offer is set only when kvcat supplies read_offer_bytes_per_s (budget.rs:285-300), else stays 0.0 (160). So legacy kvcat without the field yields zero valid samples. However, kvcat at HEAD does send read_offer_bytes_per_s: Some(arb.read_offer) (kvs3-kvcat state.rs:3651), so 'always rejected on HEAD kvcat' is false; multi-reader offers <0.9*link are rejected by design.",
+      "corrected_claim": "With a legacy kvcat that omits read_offer_bytes_per_s (offer=None), Sample.offer=0 and every BwEstimator sample is rejected; the design's grant>=0.9*link fallback is missing. Not triggered by HEAD-to-HEAD kvcat.",
+      "evidence": "read_exec.rs:794-817 (806); budget.rs:42-50, 160, 285-300; kvcat_client.rs:187,1069; kvs3-kvcat/src/state.rs:3651; data-plane.md:1059-1070",
+      "notes": "grep read_offer_bytes_per_s confirms kvcat populates it at HEAD."
+    },
+    {
+      "claim_id": "C012",
+      "verdict": "PARTIAL",
+      "severity_assessment": "medium",
+      "fact_check": "finish builds Sample with blocked:0.0 and rate=rx/secs where secs runs from `started` (first row issue) to finish (read_exec.rs:794-817); observe() rejects blocked>=0.05 but never sees nonzero (budget.rs:42-50). Design requires measured blocked fraction and rate from first body byte (data-plane.md:1056-1057). The sub-claim that cap() should grow after 30 s is wrong: design code uses valid_ms+40_000 and text says raises at 40..80 s (data-plane.md:1046-1048); only the doc comment says 30 s.",
+      "corrected_claim": "Sample.blocked is hardcoded 0.0 and rate is timed from first row dispatch (includes permit waits), so throttled jobs produce low-rate 'valid' samples that lower cap; the 40 s raise schedule matches design and is not a defect.",
+      "evidence": "read_exec.rs:794-817; budget.rs:42-50, 52-66; data-plane.md:1046-1048, 1056-1057",
+      "notes": "Also: rows>=8 ok_rows qualifies partial/aborted jobs (no all-ok check)."
+    },
+    {
+      "claim_id": "C013",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "pop_pooled checks only idle age (http1.rs:167-186); no MSG_PEEK/FIONREAD anywhere in crates. get_row retries transparently on a fresh connection only when `from_pool && attempt==0 && sink.filled==0` (row_get.rs:510,522), so a resumed GET (filled>0) on a stale pooled socket returns an error and consumes retry budget (or fails with get_retries=0). In the 200 branch sink.reset clears ident (733-734) before the ident comparison (735-739), so Changed is unreachable there. Design requires peek liveness and transparent resend before any response byte.",
+      "corrected_claim": "No pooled-connection liveness peek; transparent fresh-connection resend is limited to filled==0 so resumes on stale sockets fail; 200-ignore-Range path resets ident before comparison, making Changed detection dead.",
+      "evidence": "http1.rs:167-186; row_get.rs:494-499, 505-532, 728-740; data-plane.md:764-766",
+      "notes": "grep MSG_PEEK|FIONREAD returns nothing."
+    },
+    {
+      "claim_id": "C014",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "lane acquires permit, builds RowLease, then explicitly `drop(permit)` (read_exec.rs:1428) before the lease is dropped at loop end; RowLease::drop (1028-1047) stores the row code, sets bad/halt, settles JobState and may finish. Design declares permit before lease so reverse drop order settles first ('先结算，后还许可', data-plane.md:409-415). Window is microseconds; no memory-safety issue.",
+      "corrected_claim": "Permit is released before RowLease settles, reversing the documented order; a woken lane can briefly issue a row before the failed row's halt is visible.",
+      "evidence": "read_exec.rs:1396-1429 (1428), 1028-1047; data-plane.md:409-415",
+      "notes": "Static reading; impact is a tiny ordering race."
+    },
+    {
+      "claim_id": "C015",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "row_server_handler's truncate branch returns status 500 with empty body (tests/read_exec.rs:399-410), so dp05_resume_after_reset (610-629) never receives bytes, never sends Range/If-Match, and only asserts FAIL_OK and retries==1; it uses endpoint_health=off. dp04_decide_table ends with unasserted `let _ = decide(&p, &v3)` (139-155). No DP04-E*/DP05-E*/DP06-E* engine integration tests exist (only unit tests plus a handful of v2 tests). docs/handoff-r5.md:3 claims all code-level P1-P3 items are checked by local gates.",
+      "corrected_claim": "The resume test is false-green (500/empty body, endpoint_health=off), the decide table test lacks a final assertion, DP-04/05/06 matrix tests are absent, and handoff-r5.md overstates gate coverage.",
+      "evidence": "crates/kvs3-engine/src/tests/read_exec.rs:399-410, 610-629, 139-155; docs/handoff-r5.md:3; dp_common.rs:257-276",
+      "notes": "grep dp04_/dp05_/dp06_ finds only the listed tests."
+    }
+  ],
+  "notes": [
+    "Verification was static (read/grep/sed at HEAD c207e92); prebuilt test binaries predate HEAD so no tests were executed.",
+    "RustFS response to unsigned GET / (claimed 403) was not verified; mocks3 404 verified by absence of a root route.",
+    "C003 marked PARTIAL because ejection/recovery defects only apply with endpoint_health=on (default observe never ejects) and no-first-byte ejection is unreachable in v2; core mechanism confirmed.",
+    "C011 marked PARTIAL: kvcat at HEAD sends read_offer_bytes_per_s (state.rs:3651), so the offer=None rejection applies to legacy kvcat only.",
+    "C012 marked PARTIAL: blocked/rate deviations confirmed, but the 40 s raise schedule matches the design's own code."
+  ]
+}

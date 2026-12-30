@@ -1,0 +1,19 @@
+{
+  "batch": "F02-3-4",
+  "verdicts": [
+    {
+      "claim_id": "C029",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "Tried to refute via TTL refresh/extension, deadline-derived TTL, or alternate claim paths; none exist. claim_ttl_s at put.rs:1375 ignores job_deadline (captured 1367, used only for timeouts). Default put_timeout_ms=20000 yields max(60,30)=60. Partial-grant deadline clamps to [20,120]s. kvcat expires at now+ttl and frees keys for re-claim; publish skips on foreign live claim. DP-14 spec mandates ttl_s=clamp(D+10,60,600). All reviewer line refs accurate (lib.rs block ends 5585).",
+      "corrected_claim": "Claim TTL is hard-derived as max(60, put_timeout_ms/1000+10) (=60s by default), not from the DP-14 job deadline D; when write_partial_grant is enabled and D>50s, ttl_s < D+10 as DP-14 requires. Rows still uploading past 60s can lose their claim to a competing writer whose claim then causes publish skip (state.rs:2868), while engine reports FAIL_OK/bytes_put and own_write. No test covers TTL-from-deadline.",
+      "evidence": "put.rs:1375 claim_ttl_s; put.rs:1367 job_deadline (unused for TTL); put.rs:1487-1494,1701-1712 send claim_ttl_s; config.rs:13 CLAIM_TTL_S=60; config.rs:482 put_timeout_ms=20000; lib.rs:5569-5585 deadline clamp(20,120); data-plane.md:1563 ttl_s=clamp(D+10,60,600); claims.rs:74 exp_ms; claims.rs:243-257 expire-then-reclaim; claims.rs:551-557 conflict_owner; state.rs:2868 publish skip; put.rs:1589-1597,1640 FAIL_OK/own_write.",
+      "notes": "Gated: write_partial_grant defaults false (config.rs:425, features.py:112); claim_mode default sync (config.rs:97). Impact requires D>50s, actual upload >60s (window=max_inflight_puts, put.rs:1215), AND a competing writer claiming the same key after expiry; own expired claim does not block publish. Default sync mode publishes rows as they finish (put.rs:1226), so only late rows at risk. grep finds no claim extend/renew/heartbeat path in engine or kvcat."
+    }
+  ],
+  "notes": [
+    "HEAD verified c207e926; working tree clean except untracked review docs.",
+    "All reviewer file:line references validated against HEAD; only trivial drift (lib.rs 5569-5585 vs 5584).",
+    "No existing test asserts ttl_s coupling to deadline; recommended fix/test in claim are reasonable."
+  ]
+}

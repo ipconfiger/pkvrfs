@@ -1,0 +1,146 @@
+{
+  "batch": "F10",
+  "verdicts": [
+    {
+      "claim_id": "C136",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "features.buckets is validated (config.rs:538-560) but only allowed_bucket (state.rs:1905-1907, used at 3194 as register allowlist) reads it. main.rs:277-285 creates one LeaseClient for cfg.s3_bucket; authority() (state.rs:3138-3148), persist (snapshot.rs:673-680), rules (rules.rs:105) and readyz (boot.rs:530 buckets: None) all use s3_bucket. No BucketRt/BucketSet/anchor_mismatch anywhere. max_objects, delta_log_max_changes, ckpt_round_s, reconcile_pages_per_s, ha, read_focus, rule_bucket exist only in features.rs parsing; hier_share (shares.rs:161) has only test callers.",
+      "corrected_claim": "As stated; all sub-assertions verified at HEAD.",
+      "evidence": "config.rs:367-380,538-560; state.rs:1905-1907,3194,3138-3148; main.rs:277-285; boot.rs:530; snapshot.rs:673-680; features.rs:121-156,218-256; shares.rs:161 (callers: tests/shares.rs only)",
+      "notes": "grep -rn for each feature name outside features.rs/tests returns nothing; grep BucketRt|BucketSet|anchor_mismatch returns nothing; LeaseClient::new only in main.rs:277 and tests."
+    },
+    {
+      "claim_id": "C137",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "main.rs:244-245 initializes lease_client_slot=None; the only writes are `*slot.lock().await = None` (main.rs:309) after acquire. The LeaseClient is moved into the spawned loop and never stored in the slot. Shutdown (main.rs:832-835) takes the slot, always None, so release_once (lease.rs:997-1009) is unreachable in production; only tests/lease.rs:152 calls it. Design AV-03(5) requires persist then write state=released.",
+      "corrected_claim": "As stated.",
+      "evidence": "main.rs:244-245,252,277-285,309,832-835; lease.rs:997-1009",
+      "notes": "grep slot.lock|lease_client_slot|release_once in main.rs and src/."
+    },
+    {
+      "claim_id": "C138",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "become_active (lease.rs:748-762) does `if !fl.is_held() { let _ = fl.try_lock(); }` then unconditionally `fl.write_contents(nonce, epoch)` via std::fs::write (lease.rs:652-656, truncate+write, not blocked by advisory flock). renew_once (lease.rs:936+) never touches flock; the renew loop in main.rs:312-349 has no retry. acquire_once (lease.rs:870-878) treats held-flock+nonce match as immediate takeover, so a P3 acquiring the lock after P1 exits reads P2's nonce and usurps live P2. Design AV-03(3) requires holding flock and retrying every 200 ms.",
+      "corrected_claim": "As stated.",
+      "evidence": "lease.rs:652-656,748-762,870-878,936-960; main.rs:312-349",
+      "notes": "FlockFile::try_lock is LOCK_EX|LOCK_NB (lease.rs:620-632); no flock refs in renew_once. Design fleet.md AV-03(3) lines ~640-650."
+    },
+    {
+      "claim_id": "C139",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "record_timeline (state.rs:1737) has no production caller (only tests/state.rs:1413-1414); timeline_history stays empty. fence::safe_seq (fence.rs:16-26) returns 0 for empty history, so safe_seq_for is always 0 and heartbeat fork_seq (state.rs:3656) is 0; timeline_acceptable returns `history.is_empty() || ...` (state.rs:1793) so any timeline passes. main.rs:293-294 stores st.timeline without recording. register uses safe_seq_for(0) (state.rs:3271). Delta only checks timeline_acceptable (api.rs:435-443), no since>safe_seq 410. persist2 manifest.history (runtime.rs:778) is never fed into state (history_pairs only in tests).",
+      "corrected_claim": "As stated; minor ref: record_timeline test call is tests/state.rs:1413-1414.",
+      "evidence": "state.rs:1737-1795,3271,3656; fence.rs:16-26; api.rs:435-443; main.rs:293-294; persist2/runtime.rs:778-786; format.rs:236 (history_pairs, test-only)",
+      "notes": "grep -rn record_timeline|history_pairs crates/ → only definitions and tests."
+    },
+    {
+      "claim_id": "C140",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "meter_tick with empty vols returns (judge(0,0,stale), 0) = (Failed, 0) (state.rs:3366-3377; judge total==0 → Failed at dwpd.rs:255-256). Then `else if u_failed == 0 { MeterState::Ok }` (state.rs:3405-3407) converts it to Ok, and set_write_gate_bit(WRITE_GATE_METER_USAGE, false) (state.rs:3433) clears the gate. Design AV-05 §2/§配置 explicitly says zero sources = Failed and METER_USAGE must stay set when volumes are empty.",
+      "corrected_claim": "As stated.",
+      "evidence": "state.rs:3366-3377,3401-3408,3433-3434; dwpd.rs:254-266; design fleet.md AV-05 (2) and 配置段落",
+      "notes": "Traced by reading; judge(0,0,_) is Failed by inspection. tests/dwpd.rs:161-167 asserts read_usage with empty volumes returns Ok(0.0), i.e. the old semantics."
+    },
+    {
+      "claim_id": "C141",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "role_mw (api.rs:80-107) for Suspended passes only is_read routes (snapshot/delta/segmap/epoch); heartbeat/register fall to gate_error(503, lease_expired). Design fleet.md §1.2 table (lines 50-57) requires Suspended: register/heartbeat 正常 with write_enabled=false. heartbeat_ext write_enabled (state.rs:3633-3639) checks inst/ns/rules/duplicate_boot/write_gate_bits only; WRITE_GATE_LEASE (state.rs:1553) is never set anywhere, so lease validity is not reflected.",
+      "corrected_claim": "As stated.",
+      "evidence": "api.rs:80-107; state.rs:3633-3639,1553; design fleet.md:54",
+      "notes": "grep WRITE_GATE_LEASE → only the const definition."
+    },
+    {
+      "claim_id": "C142",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "load_rules has exactly one production caller: boot.rs:346 in run_boot. takeover_reauthoritative (snapshot.rs:1432-1459) reloads namespaces only; main.rs takeover path (289-307) never calls load_rules. state.load_rules (state.rs:1849-1867) and admin PUT (api.rs:836-853) use cfg.s3_bucket only. Rules changed on the primary after a standby's boot are therefore not re-read on takeover.",
+      "corrected_claim": "As stated; correct the rules.rs ref: RuleSet::load is rules.rs:140-162, store 164-189, key 103-106 (file is 194 lines; 197-201 does not exist).",
+      "evidence": "boot.rs:346; state.rs:1849-1867; api.rs:836-853; snapshot.rs:1432-1459; rules.rs:103-106,140-189",
+      "notes": "grep -rn load_rules → boot.rs:346 and definition only."
+    },
+    {
+      "claim_id": "C143",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "DwpdTracker::record (dwpd.rs:118-129) stores raw cumulative values; bytes_in_window (131-149) uses last_cum.saturating_sub(base_cum). After a reset (new value < previous) the window delta saturates to 0, dwpd_24h reads 0, and calibrate (176-193) takes the else branch restoring base_w_avg (full rate) and seven_day_alert is suppressed. Design AV-05(1) requires delta = new value on reset. tests/dwpd.rs:44-95 has no reset sequence.",
+      "corrected_claim": "As stated; note the 24h DWPD figure is masked up to 24h and the 7-day alert up to 7 days.",
+      "evidence": "dwpd.rs:118-129,131-149,176-193; tests/dwpd.rs:44-95; design fleet.md AV-05 (1) '计数器在重启或换盘后归零'",
+      "notes": "Traced by hand: record(0,1000); record(day,100) → base_cum=1000 → 100.saturating_sub(1000)=0."
+    },
+    {
+      "claim_id": "C144",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "KvcatState::new sets role Active for non-Enforce modes (state.rs:1655-1661), but acquire_once unconditionally calls lease.set_role(Role::Standby) when another holder is observed (lease.rs:933) without checking mode. LeaseState::role (lease.rs:233-241) returns the Standby base for any mode, and role_mw (api.rs:84-98) returns 421 for Standby on every non-health route. Design AV-03 config says warn must not stop writes or exit.",
+      "corrected_claim": "As stated.",
+      "evidence": "lease.rs:933,233-241; state.rs:1655-1661; api.rs:84-98; main.rs:329,343",
+      "notes": "grep mode in lease.rs: mode only consulted in check() and role() for Enforce/Suspended; acquire_once ignores it."
+    },
+    {
+      "claim_id": "C145",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "Config::total_capacity_bytes() defaults to 20*7.68TB and w_avg() derives from 20*7.68e12 (config.rs:399-410). The DWPD loop (main.rs:629-645) calls calibrate/seven_day_alert with cfg.total_capacity_bytes() and cfg.w_avg(), never the statvfs-measured capacity. gc::effective_total (gc.rs:72-90) uses min(total_bytes, statvfs_total). Design AV-05(4) requires min(statvfs,total_bytes) and w_avg derived from measured capacity.",
+      "corrected_claim": "As stated.",
+      "evidence": "config.rs:399-410; main.rs:629-645; gc.rs:72-90",
+      "notes": "Only applies when total_bytes/w_avg_bytes_per_s are unset; low severity agrees with reviewer."
+    },
+    {
+      "claim_id": "C146",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "lifecycle.rs helpers (can_freeze, frozen_expired, Life::data_routes_registered, shard_prefix) have no callers outside lifecycle.rs and tests/lifecycle.rs. tests/frontier.rs:16-26 comment admits the GEN_CAP swap (frontier.rs:97) is not exercised. tests/persist2_fence.rs is pure encode/decode; notably persist2::fence::fence_ns (fence.rs:108) has no production caller. tests/lease.rs:103-165 never uses with_flock_path or the shutdown slot. tests/dwpd.rs:161-167 asserts empty-volumes read_usage Ok(0.0). tests/rules.rs:54-95 is a store/load roundtrip only.",
+      "corrected_claim": "As stated.",
+      "evidence": "lifecycle.rs:41-59 (no callers); frontier.rs:9,97; tests/frontier.rs:16-26; persist2/fence.rs:108; tests/persist2_fence.rs:4-41; tests/lease.rs:103-165; tests/dwpd.rs:161-167; tests/rules.rs:54-95",
+      "notes": "grep -rn can_freeze|frozen_expired|data_routes_registered|shard_prefix and fence_ns outside definitions → none."
+    },
+    {
+      "claim_id": "C147",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "_check_common_fields rejects sig only if non-str/empty/control-char (hints.py:152-154); tenant.encode('utf-8') at hints.py:133 is unguarded. verify_hint calls hmac.compare_digest(sig, expected) on str (hints.py:183,187). Repro at HEAD: sig='é'*64 → TypeError 'comparing strings with non-ASCII characters is not supported'; tenant='\\ud800' → UnicodeEncodeError from tenant.encode. Callers request_state.py:353-355 (ReqState.parse) and gateway/plugin.py:49 do not catch. Default trust_client_hints='signed' (config.py:295).",
+      "corrected_claim": "As stated.",
+      "evidence": "python/kvs3/hints.py:133,152-154,183,187; request_state.py:353-355; gateway/plugin.py:49; config.py:295",
+      "notes": "Ran /tmp/opencode/hint_check.py against python/kvs3: both inputs raise; valid signed hint returns (True,'ok'). json.loads accepts lone-surrogate escapes."
+    },
+    {
+      "claim_id": "C148",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "_lookup_v1 sets st.v1_hit_or_retry=True on every HIT (vllm_tier.py:736-737). _v1_tentative returns None when the flag is set (668-672), converted to MISS at 744-746 without calling _try_wait. After a real RETRY (682) later present keys go through admit → HIT (727-737), no suppression. Repro with default features (admission_bw=v1, read_exec=v1): k1 present + k2 tentative → k1 HIT, k2 MISS, tentative_probe calls=0; k1 RETRY then k2 present → k2 HIT.",
+      "corrected_claim": "As stated; correct ref: tests/vllm_contract/test_scan.py is 53 lines; test_scan_a_retry_defers_after_hit is at lines 15-21.",
+      "evidence": "vllm_tier.py:668-672,682,727-737,744-746; request_state.py:248; features.py:103,105; tests/vllm_contract/test_scan.py:15-21",
+      "notes": "Reproduced with FakeEngine via /tmp/opencode/c148_repro2.py (no pytest available in env)."
+    },
+    {
+      "claim_id": "C149",
+      "verdict": "PARTIAL",
+      "severity_assessment": "medium",
+      "fact_check": "The stale wait_t0 effect is real: after a prefix-admitted wait (wait_t0 set, retry=hi), _replan returns early for inside keys with p.loads>0 (vllm_tier.py:611-614) or non-inside with p.loads>0 (598) without _end_wait; after the load completes, the next _replan hits _end_wait('hit') at 619-620 or _try_wait (520) and counts the load time as waited. Repro: 2.0s load → tentative_wait_seconds=2.01, wait_over=True. However _try_wait's p.loads early return (510-511) is unreachable from _replan in v2, and HIT-then-RETRY within a step is the DP-10 contract (test_scan.py:15-21), not a defect.",
+      "corrected_claim": "In v2, wait_t0 is not cleared when the step boundary or in-flight loads interrupt the wait; the subsequent _replan (v.ok → _end_wait('hit') or _try_wait) counts load/step time into waited, inflating tentative_wait_seconds and setting wait_over prematurely. Prefix HIT followed by RETRY for the tentative key is intended DP-10 behavior.",
+      "evidence": "vllm_tier.py:598,611-614,619-620,520; repro /tmp/opencode/c149_trace.py",
+      "notes": "Also observed (unclaimed): with a prefix, p.retry is reset at the next step's _replan and the inside-branch skips re-evaluation, so k2 goes RETRY→MISS after one step."
+    },
+    {
+      "claim_id": "C150",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "sync_chain returns early when chain_synced and len(positions) unchanged (request_state.py:309-310), bypassing PrefixChain.sync's same-length tail check/_rebuild (request_state.py:140-150). prefix_info keys its cache on (id(positions), len) or ('ctx', id(ctx)) (264-265,271-274). Repro: positions {k1:4,k2:8}→{k1:4,k3:8} leaves chain [k1,k2], prefix_info stale, index_of(k3)=None; direct PrefixChain.sync correctly yields [k1,k3]. On vLLM main ReqContext is per-call (EN-27), so id(ctx) always differs and the cache never hits.",
+      "corrected_claim": "As stated.",
+      "evidence": "python/kvs3/request_state.py:264-275,309-310,140-150; repro /tmp/opencode/c150_repro.py; design tier-policy.md EN-27 (ReqContext rebuilt per call on main)",
+      "notes": "Ran repro with mock_vllm ReqContext."
+    }
+  ],
+  "notes": [
+    "Verified at HEAD c207e926. No files modified; scratch repros written only under /tmp/opencode.",
+    "pytest is not installed in this environment (no venv/uv), so Python claims were reproduced with plain scripts using tests/support/fake_engine and the mock_vllm ReqContext; Rust claims were verified by reading code paths and grep.",
+    "All 15 claims are factually supported at HEAD; C149 is PARTIAL because its stated mechanism (_try_wait p.loads early-return) is not the reachable v2 path and its 'RETRY instead of HIT then MISS' assertion contradicts the DP-10 contract test. C142 and C148 contain one wrong evidence line ref each (noted), with the core claims fully true.",
+    "Extra observations not in the claims: persist2::fence::fence_ns has no production caller (supports C146); WRITE_GATE_LEASE/WATERMARK/OBJECTS bits are never set (supports C141); in v2 a tentative RETRY with an admitted prefix does not survive a step boundary (p.retry reset, inside-branch skips re-evaluation)."
+  ]
+}

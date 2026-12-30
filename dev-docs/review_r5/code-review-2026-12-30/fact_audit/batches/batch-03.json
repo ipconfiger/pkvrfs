@@ -1,0 +1,287 @@
+[
+  {
+    "title": "DP-14 prefix-hole semantics missing: rows after busy/tombstoned/failed row still uploaded",
+    "severity": "medium",
+    "category": "implementation-vs-design",
+    "area": "B1b/partial-grant-holes",
+    "claim": "The sync partial-grant path lacks DP-14 hole tracking/batching: a Busy/Tombstoned claim fails without recording a hole and later granted keys, and later windows after a mid-prefix upload failure, still upload and publish contrary to stepped batches stopping at the first hole.",
+    "evidence": "put.rs:1781-1837 pushes every Granted index, sets FAIL_SKIPPED for Busy/Tombstoned/Unknown without hole; put.rs:1188-1245, perform_uploads keeps launching windows; data-plane.md:1529-1551,1550 DP14-E4; read_exec.rs:1082-1140 happy path only.",
+    "source_findings": [
+      "R03-F5"
+    ],
+    "source_claim_ids": [
+      "B1b-C05"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Later parentless chunks still consume S3/HTTP and create unconsumable catalog entries, adding orphan/GC load; no store_truncated cause=hole event; behavioral regression against DP-14 when partial grant is enabled.",
+    "recommended_fix": "Implement a stepped/batched loop or hole flag when building upload_indices/tasks, skip rows after the first hole (including tombstoned/failed uploads), emit store_truncated cause=hole, and add a DP14-E4 test.",
+    "verification": "Test rows 0..48 with row 40 failing or Tombstoned; assert no PUT/publish for rows >40 and refund equals unwritten rows.",
+    "id": "C031"
+  },
+  {
+    "title": "Exact-overdraft job can skip all uploads because write_ready uses strict >",
+    "severity": "medium",
+    "category": "correctness/edge",
+    "area": "B1b/write-budget",
+    "claim": "try_take_write accepts jobs leaving write_tokens exactly -overdraft, while write_ready requires strict > -overdraft; upload_one/upload_segment_group recheck readiness, so an admitted job can skip all PUTs and return FAIL_SKIPPED.",
+    "evidence": "budget.rs:433-447 try_take_write accepts >= -overdraft without take_rows epsilon clamp (budget.rs:363-371); budget.rs:450-458 strict >; put.rs:1431 take, put.rs:815-821,328-330 FAIL_SKIPPED; refill_write same-ms no advance budget.rs:415-421.",
+    "source_findings": [
+      "R03-F6"
+    ],
+    "source_claim_ids": [
+      "B1b-C06"
+    ],
+    "merge_reason": "singleton",
+    "impact": "A job explicitly admitted at the overdraft boundary performs no S3 PUT, returns all rows FAIL_SKIPPED and refunds tokens; timing-dependent with allow_unclaimed/fast claim, silently dropping writes.",
+    "recommended_fix": "Apply the same sub-row epsilon clamp in try_take_write as take_rows, or mark admitted jobs prepaid so upload rechecks cannot fail write_ready.",
+    "verification": "Unit test burst=8, static_rate=1, job_bytes=16, allow_unclaimed_writes=true, no kvcat, 2 rows; assert PUTs attempted and succeed, not FAIL_SKIPPED.",
+    "id": "C032"
+  },
+  {
+    "title": "Prepaid partial-grant tokens leak when inner job exits early on closed/draining",
+    "severity": "low",
+    "category": "resource/lifecycle",
+    "area": "B1b/write-budget",
+    "claim": "In write_partial_grant, take_rows prepays k*row bytes, but run_put_job_inner checks closed/draining and returns before constructing WriteBudgetGuard, leaking prepaid tokens when drain/close races in or panic precedes guard creation.",
+    "evidence": "put.rs:1280-1293 outer check then take_rows; put.rs:1337-1342 truncates and calls inner Some(k*row); put.rs:1387-1420 early closed/draining return before WriteBudgetGuard creation put.rs:1427-1430; Drop refund put.rs:73-87.",
+    "source_findings": [
+      "R03-F7"
+    ],
+    "source_claim_ids": [
+      "B1b-C07"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Routine drain weight-switch racing a partial-grant job permanently loses prepaid tokens, leaving a smaller write budget until refill and violating DP14-E5 zero accounting after drain/close.",
+    "recommended_fix": "Create WriteBudgetGuard or explicit refund around take_rows before calling run_put_job_inner, or move the closed/draining check after guard creation so early exit settles prepaid tokens.",
+    "verification": "Inject drain after take_rows before inner early check; assert available_write returns to pre-job level and write_budget_refunded_bytes equals k*row.",
+    "id": "C033"
+  },
+  {
+    "title": "DP-14 shrinkable deadline double-counts current job's bytes",
+    "severity": "low",
+    "category": "correctness/implementation-vs-design",
+    "area": "B1b/deadline",
+    "claim": "submit_put_items increments inflight_write_bytes by job_bytes before computing the deadline, then computes 3*(inflight_write_bytes+job_bytes)/rate, double-counting current job bytes relative to design ahead+job_bytes.",
+    "evidence": "lib.rs:5565 increments inflight_write_bytes; lib.rs:5572-5583 reads it as ahead and adds job_bytes; data-plane.md:1524 defines D from ahead plus job bytes; a single 128x20MiB job at 125MB/s yields ~120s cap vs ~61-64s.",
+    "source_findings": [
+      "R03-F8"
+    ],
+    "source_claim_ids": [
+      "B1b-C08"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Deadlines are up to ~2x designed for single large jobs, holding inflight/pending slots and pooled connections longer, weakening DP-14 bound and increasing vLLM primary slot memory pressure.",
+    "recommended_fix": "Compute ahead as inflight_write_bytes minus this job's bytes, or compute the deadline before incrementing, then use ahead+job_bytes.",
+    "verification": "Unit test with single known job/rate asserts deadline-now equals clamp(3*job_bytes/rate,20,120), not 6*job_bytes/rate.",
+    "id": "C034"
+  },
+  {
+    "title": "note_put_congestion can increase PUT permit limit from 1 to 2",
+    "severity": "low",
+    "category": "concurrency/flow-control",
+    "area": "B1b/congestion",
+    "claim": "On 503/429, note_put_congestion computes next=max(floor(cur*0.7), min(2,local)); with current permit limit 1 and local>=2 this rises to 2 instead of shrinking.",
+    "evidence": "lib.rs:1448-1465 cur=put_gate.limit().min(local); next=floor(cur*0.7).max(min(2,local)); put_gate.set_limit(next); called put.rs:1022,480 on 503/429.",
+    "source_findings": [
+      "R03-F9"
+    ],
+    "source_claim_ids": [
+      "B1b-C09"
+    ],
+    "merge_reason": "singleton",
+    "impact": "An instance throttled to one PUT permit doubles permits on the 503/429 that should back off, potentially exceeding fleet PUT cap and worsening overload; violates AV-11 shrink behavior.",
+    "recommended_fix": "Cap result at cur, e.g. ((cur*7)/10).max(2.min(local)).min(cur); add unit test limit=1/local=2.",
+    "verification": "Test put_gate limit 1/local=2: note_put_congestion leaves limit 1; limit 4 yields >=2 and <4.",
+    "id": "C035"
+  },
+  {
+    "title": "DP-14 busy/unclaimed/claim_retries/put_rate metrics and store_truncated logs missing",
+    "severity": "medium",
+    "category": "observability/implementation-vs-design",
+    "area": "B1b/metrics",
+    "claim": "EngineMetrics defines write_rows_busy/write_rows_unclaimed with match arms, but no code increments them; claim_retries, put_rate_bytes_per_s and store_truncated logs are absent despite DP-14 requiring them.",
+    "evidence": "metrics.rs:56-57,292-303 fields/arms; put.rs:1802-1815,1608-1614 handle Busy/Tombstoned/Unknown/None without write_rows; put.rs:1738-1768,1553-1568 no unclaimed call; grep finds zero claim_retries/put_rate_bytes_per_s/store_truncated; data-plane.md:1603-1604.",
+    "source_findings": [
+      "R03-F10"
+    ],
+    "source_claim_ids": [
+      "B1b-C10"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Operators cannot observe claim contention/retries or distinguish claim failure from budget truncation; gauges always 0 and DP-14 KPI evidence incomplete.",
+    "recommended_fix": "Increment write_rows busy/unclaimed on those paths, add claim_retries and put_rate_bytes_per_s counters, emit event=store_truncated logs, and add metric assertions in tests.",
+    "verification": "Engine tests returning busy/tombstoned and a claim timeout with allow_unclaimed_writes assert nonzero busy/unclaimed and stats contain claim_retries/put_rate_bytes_per_s.",
+    "id": "C036"
+  },
+  {
+    "title": "Sync claim retry ignores Retry-After and retries non-retryable errors with fixed backoff",
+    "severity": "low",
+    "category": "protocol/implementation-vs-design",
+    "area": "B1b/claim-retry",
+    "claim": "The sync claim retry loop sleeps fixed 200ms and retries any error including 4xx/connect; kvcat_client still returns String errors, so DP-14/CP-07 error classification and 503 Retry-After waits are not implemented.",
+    "evidence": "put.rs:1691-1729 loops [(1000ms,Some(200)),(2000,None)] matching Ok(Err)|Err uniformly; kvcat_client.rs:862-894 returns Result<_,String> discarding status; data-plane.md:1531-1557 KvcatError/Retry-After 200-2000ms; DP14-E2.",
+    "source_findings": [
+      "R03-F11"
+    ],
+    "source_claim_ids": [
+      "B1b-C11"
+    ],
+    "merge_reason": "singleton",
+    "impact": "400/403 misconfiguration wastes a duplicate claim and 200ms per job; 503 overload retries too early instead of honoring Retry-After, adding load; no DP14-E2 test.",
+    "recommended_fix": "Introduce typed KvcatError or surface status/Retry-After; break immediately on connect/4xx; clamp/jitter 503 Retry-After 200-2000ms; add DP14-E2 test.",
+    "verification": "Claim server returns 503 Retry-After:1 then granted: assert ~0.8-1.2s spacing between attempts; 400 returns after one attempt with no retry.",
+    "id": "C037"
+  },
+  {
+    "title": "Partial-grant suffix reports invalid keys as FAIL_SKIPPED instead of FAIL_LOCAL",
+    "severity": "low",
+    "category": "protocol/API",
+    "area": "B1b/partial-grant",
+    "claim": "When write_partial_grant truncates k>0 rows, suffix rows are all emitted as FAIL_SKIPPED even if their offload key is unparseable, unlike k==0 and non-partial budget-denied paths mapping invalid keys to FAIL_LOCAL.",
+    "evidence": "put.rs:1343-1345 extend failures with FAIL_SKIPPED for n-k without key check; compare put.rs:1312-1319 and 1432-1437 map invalid to FAIL_LOCAL; lib.rs:809-811 submit_put_typed contract.",
+    "source_findings": [
+      "R03-F12"
+    ],
+    "source_claim_ids": [
+      "B1b-C12"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Callers/metrics see invalid keys as budget skips not local/protocol errors; suffix FAIL_LOCAL rows never counted in write_rows_error; completion semantics depend on grant size.",
+    "recommended_fix": "Inspect job.keys[k..] and map key_id_string None to FAIL_LOCAL before extending failures, matching k==0/non-partial paths; add invalid-key suffix test.",
+    "verification": "Partial grant k=2 of 4 keys where index 3 is invalid; assert failures include FAIL_LOCAL and write_rows_error incremented.",
+    "id": "C038"
+  },
+  {
+    "title": "DP-14 test coverage is happy-path only, letting defects pass CI green",
+    "severity": "low",
+    "category": "test-quality",
+    "area": "B1b/tests",
+    "claim": "The only DP-14 engine test covers a happy-path 100-row prefix; there are no engine tests for DP14-E1/E2/E4/E5 (retry/Retry-After, hole stop, refund, drain/close accounting) or busy/unclaimed/claim TTL assertions.",
+    "evidence": "read_exec.rs:1082-1140 only checks OK prefix, SKIPPED suffix, bytes=800, PUT count=100; ci/test-manifest/rust-test.txt:287 lists only that test; data-plane.md:1617-1623 DP14-E1..E5; no busy/unclaimed/claim_retries tests.",
+    "source_findings": [
+      "R03-F13"
+    ],
+    "source_claim_ids": [
+      "B1b-C13"
+    ],
+    "merge_reason": "singleton",
+    "impact": "CI cannot detect token leak, advisory+partial discard, hole continuation, deadline preflight, congested permit increase or missing metrics; handoff coverage claim overstated.",
+    "recommended_fix": "Add deterministic tests for DP14-E1 partial grant/refund/suffix cleanup, E2 claim timeout/503 Retry-After, E4 hole stop, E5 drain/close zero accounting, advisory+partial and metric assertions.",
+    "verification": "Run cargo test -p kvs3-engine with added tests; each should fail on current HEAD per corresponding findings.",
+    "id": "C039"
+  },
+  {
+    "title": "Readiness bitmap race in set_block_bit and direct block-bit writers bypass hot bits",
+    "severity": "high",
+    "category": "concurrency/readiness",
+    "area": "B1b/readiness",
+    "claim": "With hot_ready=true, concurrent set_block_bit calls do fetch_or/and on block then separately update HOT_MISS_ONLY, allowing interleaving to leave block!=0 while hot reports readable; direct block/write_block writers bypass hot bits.",
+    "evidence": "lib.rs:1564-1580 separate block and HOT_MISS_ONLY atomics; direct writers lib.rs:2997-3000,3047,3015-3028,3134-3136,3152-3156; data-plane.md:1638-1643 warns of exact interleaving; tests/read_exec.rs:867-946 single-threaded only.",
+    "source_findings": [
+      "R04-F1"
+    ],
+    "source_claim_ids": [
+      "B1b-C14"
+    ],
+    "merge_reason": "singleton",
+    "impact": "is_read_ready/is_write_ready and admission_probe can report ready while a block reason is set (fingerprint/weights mismatch, fenced, descriptor rejection), serving blocked state; cleared refresh can stay MISS-only until timer tick.",
+    "recommended_fix": "Serialize block+hot updates under a small lock (or single authoritative lock as designed), route all writers through set_block_bit, update HOT bits atomically; add DP15-L2 loom including no-lock negative.",
+    "verification": "Loom/TSan test concurrently clearing one block bit and setting another with hot_ready=true asserts !is_read_ready when block!=0; hot_ready test register paths without refresh_hot.",
+    "id": "C040"
+  },
+  {
+    "title": "Poisoned locks never enter FAILED and AV-06 test asserts opposite",
+    "severity": "high",
+    "category": "failure-handling",
+    "area": "B1b/lifecycle",
+    "claim": "All engine lock poison sites call note_poison() then continue with the inner value, but none call EngineInner::fail()/set EXEC_FAILED; the test asserts read_ready remains true after poisoning control.",
+    "evidence": "kvs3-sync/src/lock.rs:14-27 note_poison only increments POISONED_TOTAL, 38-40,80-98; lib.rs:1284-1287,1483-1486,2135-2138 poison sites; fail called only lib.rs:5384,5403 and supervise give_up; tests/read_exec.rs:832-841 asserts read_ready; data-plane.md:1391-1393 requires FAILED.",
+    "source_findings": [
+      "R04-F2"
+    ],
+    "source_claim_ids": [
+      "B1b-C15"
+    ],
+    "merge_reason": "singleton",
+    "impact": "A panic holding a mutex can leave multi-step control/queue/presence/budget state half-updated while the engine keeps serving instead of degrading MISS-only, violating AV-06/KPI-47 and risking corrupt state; test codifies wrong behavior.",
+    "recommended_fix": "On poison recovery mark engine FAILED (EXEC_FAILED, ready=false, engine_failed log, refresh hot) or use a poison type invoking fail; count get_mut/into_inner consistently; update av06 test to assert !read_ready/EXEC_FAILED.",
+    "verification": "Poison control/queue/budget then call read_ready/write_ready/submit_get; assert EXEC_FAILED set, ready=false, no Python exception, MISS/LOCAL completion.",
+    "id": "C041"
+  },
+  {
+    "title": "Default v1 submit paths ignore closed/draining/FAILED; post-close submits hang, FAILED code wrong",
+    "severity": "high",
+    "category": "lifecycle/FFI-contract",
+    "area": "B1b/lifecycle",
+    "claim": "Default v1 enqueue_get/submit_put_items never check closed/draining/EXEC_FAILED, and dispatcher gates reads only on read_breaker_closed: post-panic jobs execute, post-close/drain jobs are stranded without completion, and v2 FAILED maps to FAIL_CANCELLED(4) not FAIL_LOCAL(5).",
+    "evidence": "lib.rs:5483-5520 enqueue_get, 5536-5638 submit_put_items no state check; lib.rs:5147-5196 dispatcher checks closed/draining/breaker; get.rs:315-322,1335-1340,1697-1735 no EXEC; read_exec.rs:689-692 FAIL_CANCELLED; data-plane.md:1384 AV-06; drain wait lib.rs:6650-6670 ignores queues.",
+    "source_findings": [
+      "R04-F3"
+    ],
+    "source_claim_ids": [
+      "B1b-C16"
+    ],
+    "merge_reason": "singleton",
+    "impact": "After FFI panic default v1 reads still write slots/succeed; after close or drain submit returns Ok with no completion, causing vLLM timeout; writes leave pending marks; v1/v2 contract inconsistent.",
+    "recommended_fix": "Add an admission check at the top of enqueue_get/submit_put_items for closed/draining/EXEC, push one contract completion without touching budget/queue; honor EXEC_FAILED/readiness in dispatcher/v1; include queued jobs in drain; map EXEC_FAILED to FAIL_LOCAL.",
+    "verification": "Set EXEC_FAILED via guard panic, submit v1/v2 GET/PUT assert one completion codes 5/7 and no slot writes; close/drain then submit asserts immediate completion; drain(false) with queued v1.",
+    "id": "C042"
+  },
+  {
+    "title": "start/close lifecycle lock held across allow_threads: GIL deadlock and start/close race",
+    "severity": "high",
+    "category": "concurrency/lifecycle",
+    "area": "B1b/lifecycle",
+    "claim": "start/close acquire the lifecycle mutex while holding the GIL then call py.allow_threads, so concurrent start/close deadlocks; start's closed check precedes the lock, allowing start on a closed engine, and duplicate start ignores region conflicts.",
+    "evidence": "lib.rs:5819 closed check; 5833-5837 lifecycle.lock then allow_threads; 5951-5955 runtime store; 6757-6762 close lock then allow_threads; 6763-6765 closed.swap early return; 5838-5840 duplicate start ignores region_addr/rows/len; data-plane.md:1432-1450 AV06-E4.",
+    "source_findings": [
+      "R04-F4"
+    ],
+    "source_claim_ids": [
+      "B1b-C17"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Concurrent start/close or start/start can hard-deadlock; close racing start can be ignored, leaking runtime/threads and returning Ok on a closed engine; different-region duplicate start is accepted with inconsistent layout.",
+    "recommended_fix": "Use a lifecycle state machine under a mutex acquired inside allow_threads, revalidate closed/started, reject region conflicts with ValueError, make close transition once with complete cleanup; add AV06-E4 stress test.",
+    "verification": "Python multi-thread alternating start/close with slow startup asserts no hang and stable thread/fd counts; start twice with different region_len asserts ValueError.",
+    "id": "C043"
+  },
+  {
+    "title": "Engine has no Drop implementation; prefault/RDMA lifetime unbounded on destruction",
+    "severity": "high",
+    "category": "resource/lifecycle",
+    "area": "B1b/lifecycle",
+    "claim": "Engine has no Drop impl; dropping a live Engine without close detaches the prefault std::thread and drops the tokio Runtime without bounded shutdown/RDMA isolation, while prefault holds Arc<SlotRegion> with a raw vLLM pointer.",
+    "evidence": "lib.rs:5364-5370 Engine {inner,runtime,lifecycle} no Drop; prefault_handle lib.rs:1254, spawn 5917-5929; joined only close lib.rs:6842-6853; slots.rs:356-370 spawn_prefault raw pointer; slots.rs:27-47 SlotRegion base *mut u8; data-plane.md:1468 AV06-E6/E7.",
+    "source_findings": [
+      "R04-F5"
+    ],
+    "source_claim_ids": [
+      "B1b-C18"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Direct destruction (GC, shutdown exception, test teardown) leaves the prefault thread using a vLLM buffer after primary release (use-after-free/crash) and drops the runtime without waiting for IO threads touching slots.",
+    "recommended_fix": "Implement Engine Drop: mark closed, stop/join prefault, end active jobs, wait/leak RDMA isolation as required, clear slots, bounded runtime shutdown_timeout; never shutdown_background for live IO; add ASan tests.",
+    "verification": "Under ASan with prefault+RDMA, drop Engine during active reads and release the view; assert bounded return, no sanitizer report, prefault exits.",
+    "id": "C044"
+  },
+  {
+    "title": "start() failure path leaks prefault/executor state and can panic uncaught",
+    "severity": "high",
+    "category": "lifecycle/rollback",
+    "area": "B1b/lifecycle",
+    "claim": "When start's startup_probe='fail' initial_init fails after spawning prefault/executor/dispatcher, error path clears slot_region/rdma/rt_handle and calls shutdown_background() but never stops/joins prefault_handle or resets exec/slots; retry overwrites handle; spawn_prefault uses expect inside unguarded start.",
+    "evidence": "lib.rs:5909-5931 spawns exec/read_exec/prefault/dispatcher; 5932-5947 failure path no prefault stop/join/reset; 5951-5955 runtime stored on success; slots.rs:361-370 spawn_prefault .expect; data-plane.md:1432-1460 AV06-E5.",
+    "source_findings": [
+      "R04-F6"
+    ],
+    "source_claim_ids": [
+      "B1b-C19"
+    ],
+    "merge_reason": "singleton",
+    "impact": "A failed start leaves prefault live on the old raw region; freeing the view or retrying start causes use-after-free and a second prefault thread; abandoned old-runtime lanes/dispatcher can overlap the retry's executor.",
+    "recommended_fix": "Implement start undo: stop/join prefault on any failure (or spawn after init commits), reset exec slots/bits/active and wait for spawned tasks/runtime shutdown, clear fields, guard FFI spawn_prefault failure.",
+    "verification": "Force initial_init failure with prefault=true, release/replace buffer and retry start; assert old prefault joined, only one thread exists, no ASan report.",
+    "id": "C045"
+  }
+]

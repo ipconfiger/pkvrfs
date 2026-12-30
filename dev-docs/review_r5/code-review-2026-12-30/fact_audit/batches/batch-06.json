@@ -1,0 +1,297 @@
+[
+  {
+    "title": "describe_key misclassifies canonical epoch and v1-frozen keys",
+    "severity": "medium",
+    "category": "compatibility/EN-25",
+    "area": "common/key describe_key vs ci/keyspace.toml",
+    "claim": "describe_key never returns epoch for registry pattern _epoch/{bucket}.json and classifies kvcat-meta/{bucket}/v1-frozen/{ns}/state-latest.zst as meta-state-v1 because generic /state-latest.zst branch runs before v1-frozen.",
+    "evidence": "crates/kvs3-common/src/key.rs:167-219: _epoch checks only inside object.starts_with('kvcat-meta/') (211) and legacy ends_with('_epoch.json') (215), so '_epoch/kv-tier1.json' returns None; lines 193-195 match any '.../state-latest.zst' before 208 contains('/v1-frozen/'), and 190 matches '/snap-latest' before v1-frozen; ci/keyspace.toml defines epoch='_epoch/{bucket}.json' and v1-frozen='kvcat-meta/{bucket}/v1-frozen/{ns16}/state-latest.zst'; engine tests/read_exec.rs:1439-1464 omits epoch/v1-frozen.",
+    "source_findings": [
+      "R07-F8"
+    ],
+    "source_claim_ids": [
+      "B2-C33"
+    ],
+    "merge_reason": "singleton",
+    "impact": "EN-25 family classification/diagnostics disagree with registry: epoch objects unclassified and v1-frozen attributed to meta-state-v1, potentially misreporting key-family metrics/IAM audit results; matching test false-green.",
+    "recommended_fix": "Classify '_epoch/{bucket}.json' outside/before kvcat-meta block, restrict epoch-legacy to exact kvcat-meta/_epoch.json key, and test v1-frozen before generic state/snap suffixes (or anchor patterns to ns-level layout); add epoch/epoch-legacy/v1-frozen/meta-probe/wal/snap/state and negative cases to registry test.",
+    "verification": "Call describe_key('_epoch/kv-tier1.json') => None and describe_key('kvcat-meta/kv-x/abc/v1-frozen/ns/state-latest.zst') => Some('meta-state-v1') at HEAD; compare ci/keyspace.toml families.",
+    "id": "C076"
+  },
+  {
+    "title": "deletable_seg_key approves non-canonical segment object keys",
+    "severity": "medium",
+    "category": "security/data-integrity",
+    "area": "common/key deletable_seg_key + parse_segment_object_key",
+    "claim": "deletable_seg_key only checks parse_segment_object_key succeeds and p.ns==ns; parse_segment_object_key accepts uppercase shard hex, short/non-hex inst16/job ids and leading-zero timestamps/counters with no canonical re-encoding equality check, so DeletableKey can be constructed for non-canonical seg keys.",
+    "evidence": "crates/kvs3-common/src/key.rs:406-415 deletable_seg_key checks ns nonempty/not '_' and p.ns==ns only; 488-532 parse_segment_object_key uses is_ascii_hexdigit (uppercase), ts_ms u64 parse, nonempty inst16/job_id, n u32 parse, no re-encode; compare deletable_row_key 365-372 re-encode check; doc says canonical packed segment key; tests/key.rs:254-283 no deletable_seg_key negative cases; CP-01.",
+    "source_findings": [
+      "R07-F9"
+    ],
+    "source_claim_ids": [
+      "B2-C34"
+    ],
+    "merge_reason": "singleton",
+    "impact": "CP-01 DeletableKey assertion intended to guarantee kvcat deletes only canonical namespace keys; malicious/buggy reported seg string like seg/ns/AA/BB/1-!-!-0.seg approved for deletion, allowing non-canonical objects under seg/{ns}/ to be removed and contradicting canonical-key invariant.",
+    "recommended_fix": "Re-encode parsed parts to canonical segment key (lowercase hex, exact inst16/job_id classes/lengths, canonical decimal ts/n) and require equality before constructing DeletableKey like deletable_row_key; add CP-01-T3 property tests for segment/meta/row/probe constructors.",
+    "verification": "Call deletable_seg_key('ns','seg/ns/AA/BB/1-inst-job-0.seg') and ...'seg/ns/aa/bb/1-!-!-0.seg' both currently Ok; assert canonical re-encoding equality rejects them.",
+    "id": "C077"
+  },
+  {
+    "title": "SlotLease safe API with unsafe Sync allows data races and aliased &mut references from safe code",
+    "severity": "high",
+    "category": "unsafe/soundness",
+    "area": "kvs3-sync SlotLease",
+    "claim": "SlotLease wraps cells in UnsafeCell and declares unsafe impl<T: Send> Sync/Send, while write_row/with_row/with_row_mut are safe &self methods dereferencing raw pointers, so safe callers can share Arc<SlotLease<T>> across threads, concurrently mutate same index, or nest callbacks to create conflicting &mut T and &T aliases (UB without unsafe).",
+    "evidence": "crates/kvs3-sync/src/slot_lease.rs:11-15 unsafe impl<T: Send> Sync for SlotLease<T>; 46-67 safe &self write_row/with_row/with_row_mut UnsafeCell derefs; reexported at crates/kvs3-sync/src/lib.rs:20; nested lease.with_row_mut(0,|a| lease.with_row(0,|b|...)) accepted safe Rust; planted_early_release cfg 72-75 is intentional loom defect not this finding.",
+    "source_findings": [
+      "R07-F10"
+    ],
+    "source_claim_ids": [
+      "B2-C35"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Though repository callers are tests, crate publicly exports SlotLease; any safe cross-thread or nested access can trigger data races/UB; unsafe impl must not be violable by safe code.",
+    "recommended_fix": "Gate SlotLease to cfg(test)/private if only a model, or redesign API so ownership encoded (per-row &mut guard/token, &mut self methods, internal Mutex); never expose safe &self mutation/aliasing on Sync UnsafeCell container; add Miri/TSAN tests including concurrent same-row mutation.",
+    "verification": "Safe test spawning two threads calling Arc<SlotLease>::with_row_mut(0,|v|*v+=1) or nested with_row_mut/with_row under Miri/TSAN observes race/alias UB; static inspection slot_lease.rs:14,46-67.",
+    "id": "C078"
+  },
+  {
+    "title": "xxh3 dispatch fails non-x86 build and safe with_kernel(Avx2) executes AVX2 without CPU check",
+    "severity": "medium",
+    "category": "compatibility/safety",
+    "area": "common/xxh3 kernel dispatch",
+    "claim": "Kernel::Avx2 is an unconditional enum variant but its match arms in do_accumulate/do_scramble are cfg-gated to x86/x86_64, so non-x86 targets (aarch64 Portable=NEON in DP-13 design) fail with non-exhaustive match; on x86_64 safe RowXxh3::with_kernel(len,Kernel::Avx2) calls #[target_feature(enable='avx2')] functions without is_x86_feature_detected!, and dp13_u1 unconditionally tests Avx2 causing SIGILL/UB on SSE2-only hosts.",
+    "evidence": "crates/kvs3-common/src/xxh3.rs:53-57 enum Kernel { Avx2, Portable } no cfg; 186-200 Kernel::Avx2 arm cfg-gated only x86/x86_64 leaving non-exhaustive elsewhere (reproduces E0004); 244-262 safe pub with_kernel accepts Avx2 dispatching unsafe target_feature at 188-189/196-197; tests/dp_common.rs:186-193 iterates both kernels for every length incl >240 without skipping; design R5_DEV_PLAN DP-13 SSE2-only bit-identical acceptance; data-plane.md ~1320 aarch64 Portable NEON; is_x86_feature_detected only in select_kernel line 78.",
+    "source_findings": [
+      "R07-F11"
+    ],
+    "source_claim_ids": [
+      "B2-C36"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Crate cannot build for aarch64 despite design's Portable path; safe API allows UB/illegal instruction on SSE2-only x86_64 and dp13 tests crash/fail; DP-13 SSE2 acceptance unmet and tests host-dependent.",
+    "recommended_fix": "Cfg-gate Avx2 variant or add Portable/wildcard arm non-x86; make with_kernel reject/fallback when avx2 unavailable via is_x86_feature_detected! or make forced-kernel construction unsafe; skip/assert portable in dp13 when !avx2; verify aarch64 cargo check and SSE2-forced test.",
+    "verification": "Cfg out x86-only match arm reproduces E0004; run dp13_u1 without AVX2 or with_kernel(1024,Avx2) on non-AVX2 hardware observes SIGILL; grep shows is_x86_feature_detected only in select_kernel.",
+    "id": "C079"
+  },
+  {
+    "title": "Loom build broken (non-const loom AtomicU64 in static) and gate/publish have no loom models",
+    "severity": "high",
+    "category": "test-quality/verification",
+    "area": "kvs3-sync lock.rs + gate/publish loom tests",
+    "claim": "`RUSTFLAGS='--cfg loom' cargo test -p kvs3-sync --release --lib --locked` fails at crates/kvs3-sync/src/lock.rs:10 because under cfg(loom) shim AtomicU64 is loom::sync::atomic::AtomicU64 whose new() is not const for a static; additionally all gate.rs/publish.rs tests are cfg(not(loom)), so loom covers only job_state/slot_lease, not DP-07 PermitGate or DP-15 PublishQueue models. ALSO: Nightly loom covers only JobState/SlotLease; missing PermitGate DP07-L1, PublishQueue DP15-L1, readiness bitmap DP15-L2 and relaxed-settle DP03-L2 models; missing AV-06 tests for concurrent start/close, poison->FAILED, per-FFI panic, Drop/prefault/RDMA; the test close helper swallows BaseException.",
+    "evidence": "crates/kvs3-sync/src/lock.rs:1 imports shim::atomic::{AtomicU64,Ordering}, line 10 `pub static POISONED_TOTAL: AtomicU64 = AtomicU64::new(0);`; shim.rs:8-12 reexports loom atomics under cfg(loom); running nightly loom command produced E0015 'cannot call non-const AtomicU64::new in statics' at lock.rs:10 and unused-import warnings for gate/publish tests; design fleet.md DP-07 PermitGate loom model, data-plane.md DP-15-L1 publish/requeue/interleave loom model, .github/workflows/nightly-robust.yml runs loom command. | kvs3-sync/src/tests/gate.rs:18-86 all not(loom); publish.rs:3-48 non-loom only; nightly-robust.yml:17-25 only kvs3-sync loom/planted_early_release; rust-test.txt:535-543 only non-loom; read_exec.rs:819-842 asserts poison stays ready; 867-946 single-threaded bitmap; tests/engine/test_engine.py:15-19 swallows BaseException; design fleet.md:370 data-plane.md:504,1717-1718.",
+    "source_findings": [
+      "R07-F12",
+      "R04-F13"
+    ],
+    "source_claim_ids": [
+      "B2-C37",
+      "B1b-C26"
+    ],
+    "merge_reason": "Same loom models missing or build broken for gate/publish coverage.",
+    "impact": "Loom verification job red at compile time so model-checked concurrency claims never run; even after build fix gate/publish can regress undetected; false verification for DP-03/DP-07/DP-15/AV-06. | Races and lifecycle leaks above pass CI green: single-thread bitmap tests refresh every toggle, no loom exercises gate/publish/readiness, and close panics/leaks are hidden by BaseException swallowing.",
+    "recommended_fix": "Use std::sync::atomic::AtomicU64 with std Ordering for process-wide diagnostic counter even under loom (or cfg-gate appropriately) so crate compiles under --cfg loom; add #[cfg(loom)] models/tests for PermitGate acquire/guard-drop/cancel/set_limit and PublishQueue push/pop_batch/requeue; run exact nightly command in CI locally. | Add loom models and planted negative variants for PermitGate, PublishQueue, block/hot readiness and settle; add AV06-E1..E7 engine tests; stop swallowing BaseException in test close helpers.",
+    "verification": "Run loom command at HEAD fails E0015 lock.rs:10; after fix grep gate.rs/publish.rs shows zero cfg(loom) tests. | CI loom runs new models/negative variants and fails on planted defects; lifecycle/fault tests fail on current code.",
+    "id": "C080"
+  },
+  {
+    "title": "GC data deletes bypass delete_checked quarantine/audit",
+    "severity": "critical",
+    "category": "security/data-integrity",
+    "area": "kvcat/gc",
+    "claim": "gc_tick issues data-bucket DELETEs through delete_on directly (gc.rs:958), bypassing delete_checked's delete_mode=audit guard and deletes_allowed takeover quarantine (deleter.rs:65-86); other callers use delete_checked. ALSO: The main GC tombstone purge batch calls delete_on directly instead of delete_checked, so deletes_allowed() 20 s takeover quarantine and delete_mode=audit are bypassed for data-bucket deletions. ALSO: Main GC purge calls deleter::delete_on directly instead of delete_checked, bypassing delete_mode=audit and deletes_allowed takeover-quarantine guards.",
+    "evidence": "gc.rs:958 delete_on; deleter.rs:65-85 audit/deletes_allowed only in delete_checked; reconcile.rs:259,410 and snapshot.rs:466 use delete_checked. | gc.rs:953-963 uses delete_on; deleter.rs:73-85 guards only in delete_checked; gc.rs:360 is only delete_checked call. | crates/kvs3-kvcat/src/gc.rs:952-959; crates/kvs3-kvcat/src/deleter.rs:65-85 is only guard site; delete_mode unused elsewhere in non-test kvcat code.",
+    "source_findings": [
+      "R08-F1",
+      "R11-F2",
+      "R20-F3"
+    ],
+    "source_claim_ids": [
+      "B3a-C01",
+      "B3b-C21",
+      "B5c-C03"
+    ],
+    "merge_reason": "Same GC purge calls delete_on directly, bypassing delete_checked audit/quarantine guards.",
+    "impact": "During 20s post-takeover quarantine GC deletes due tombstones; in audit mode GC physically deletes data objects while other paths suppress deletes, inconsistent with design. | During post-takeover quarantine GC can delete objects re-published by the new primary; audit mode still physically deletes. | Audit mode still deletes physical objects; during 20s AV-04 quarantine bulk deletes can remove objects re-published by the other writer (RC-72/RC-75 data-loss class).",
+    "recommended_fix": "Route GC deletes through delete_checked/CP-12 delete_round enforcing deletes_allowed and audit policy across all callers. | Route all GC data-bucket deletes through delete_checked or explicit quarantine/audit guard and add a single guarded entry point. | Route all GC purges through delete_checked or enforce guards inside delete_on; add tests asserting zero S3 deletes in audit/quarantine.",
+    "verification": "MemoryStore test: seed due tombstone, start_takeover_quarantine(now), run gc_tick, assert no delete_objects; repeat for delete_mode=audit. | GC due purges during quarantine or audit mode must issue zero delete_objects calls. | Run gc_tick in audit mode and with quarantine_until_ms future; assert delete_objects not called; grep direct delete_on callers.",
+    "id": "C081"
+  },
+  {
+    "title": "GC delete planning state/gen-blind; republish during DELETE loses object",
+    "severity": "critical",
+    "category": "concurrency/data-integrity",
+    "area": "kvcat/gc",
+    "claim": "gc_tick removes due tombstones and plans deletes, releases lock for async DELETE, and rechecks only ObjState::Tomb afterwards; publish_with_seq accepts a Tomb key and marks Present without claim, so republish can interleave.",
+    "evidence": "gc.rs:677-795,810-875,958,1030-1045; state.rs:2868-2874,930-951; no DEL_INTENT/gen fields state.rs:86-91.",
+    "source_findings": [
+      "R08-F2"
+    ],
+    "source_claim_ids": [
+      "B3a-C02"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Republish during in-flight DELETE leaves directory Present with object removed; post-delete check skips purge, permanently pointing at missing object (CP-12-T1/RC-72).",
+    "recommended_fix": "Implement CP-12 take_due/still_deleting/settle with Deleting state, durable intent, generation recheck, and explicit publish/delete conflict handling.",
+    "verification": "Delay delete_objects; publish same key while tombstone delete in flight; assert object survives and directory never Present after deletion.",
+    "id": "C082"
+  },
+  {
+    "title": "GC tombstone and delta append use separate locks",
+    "severity": "high",
+    "category": "concurrency/delta-consistency",
+    "area": "kvcat/gc",
+    "claim": "Temp-TTL and LRU GC apply tombstones under short write locks, collect removed keys, then reacquire locks to append remove deltas; a publish between scopes appends add then stale remove while state is Present.",
+    "evidence": "gc.rs:498-542,547-590,594-602 append_delta without state check; state.rs:925-927 publish add delta.",
+    "source_findings": [
+      "R08-F3"
+    ],
+    "source_claim_ids": [
+      "B3a-C03"
+    ],
+    "merge_reason": "singleton",
+    "impact": "ChangeLog can show add(N+1) then remove(N+2) while NsState is Present; delta consumers drop healthy keys until snapshot/republish.",
+    "recommended_fix": "Emit tombstone deltas under the same write lock as apply_tombstone, or revalidate key/state before appending; add concurrent-publish test.",
+    "verification": "Barrier test: tombstone in lock scope, publish, then delta append; assert no remove follows add and log matches Present.",
+    "id": "C083"
+  },
+  {
+    "title": "Reconcile blind-deletes HEAD-404 and invalid-metadata objects",
+    "severity": "critical",
+    "category": "data-integrity/reconcile",
+    "area": "kvcat/reconcile",
+    "claim": "reconcile_ns adds HEAD-404 Missing and invalid-metadata keys to invalid_keys and after the listing loop physically deletes them via delete_checked/purge with no generation/claim recheck; HEAD 404 is not ignored as CP-13 requires.",
+    "evidence": "reconcile.rs:193-214,235-237,248-275.",
+    "source_findings": [
+      "R08-F4"
+    ],
+    "source_claim_ids": [
+      "B3a-C04"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Object rewritten between HEAD and batch DELETE is deleted (RC-75); invalid metadata should enter CP-12 Tomb(Orphan), not immediate blind deletion.",
+    "recommended_fix": "Ignore HeadOutcome::Missing; convert invalid metadata to Tomb(Orphan) handled by CP-12; never batch physical deletes from earlier HEAD/list observations.",
+    "verification": "Failpoint HEAD test: overwrite object after HEAD 404/Invalid before delete batch; assert new object survives and no DELETE issued.",
+    "id": "C084"
+  },
+  {
+    "title": "Truncated reconcile misses Tomb restore and clears truncated after one pass",
+    "severity": "high",
+    "category": "reconcile/data-integrity",
+    "area": "kvcat/reconcile",
+    "claim": "reconcile_ns treats Present and Tomb as already_known, never HEADs Tomb keys in truncated namespaces to restore objects rewritten later, never checks Present keys absent from LIST, and clears st.truncated after one unsharded pass.",
+    "evidence": "reconcile.rs:149-155,294-300; no ListEntry.last_modified or present_not_in logic.",
+    "source_findings": [
+      "R08-F5"
+    ],
+    "source_claim_ids": [
+      "B3a-C05"
+    ],
+    "merge_reason": "singleton",
+    "impact": "After WAL truncation lost a rewrite, rewritten Tomb object is ignored and later GC-deleted; missing Present keys undetected; CP-13-T2 cannot pass.",
+    "recommended_fix": "Implement sharded reconcile with completion bitmap, reverse present-not-in-LIST check, HEAD Tomb keys restoring if LastModified newer, clear truncated after all shards.",
+    "verification": "Truncated ns with Tomb+newer S3 object and Present missing from S3; reconcile should flip states and keep truncated until completion.",
+    "id": "C085"
+  },
+  {
+    "title": "Verify corrupt report short-circuits on matching HEAD metadata",
+    "severity": "high",
+    "category": "verification/data-integrity",
+    "area": "kvcat/verify",
+    "claim": "verify_one returns Some(false) for corrupt reports whenever HEAD length and x-amz-meta-kv-xxh3 match, without GETting body; item.reason is unused, verify_kind dead, and 404 reports skip bucket LIST max-keys=1 check.",
+    "evidence": "gc.rs:150-171,130-183; verify.rs:47-53 verify_kind no production caller.",
+    "source_findings": [
+      "R08-F6"
+    ],
+    "source_claim_ids": [
+      "B3a-C06"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Body-corrupted object with matching headers is always rejected, so CS-03-T1 fails; header-only reasons and mac mishandled.",
+    "recommended_fix": "Dispatch by reason: xxh3 always GET/recompute body hash; 404 requires HEAD 404 plus LIST max-keys=1; mac never confirms; use verify_kind in production.",
+    "verification": "Matching metadata but flipped body bytes with reason=xxh3 must tombstone; 404 with LIST error must not tombstone.",
+    "id": "C086"
+  },
+  {
+    "title": "Verify verdicts lack generation/reporter isolation",
+    "severity": "high",
+    "category": "verification/concurrency",
+    "area": "kvcat/verify",
+    "claim": "PendingVerify lacks a generation field; verify_pending_tombstones calls tombstone after async checks without gen/state recheck, and production never calls note_reporter_verdict so reporters map is never isolated.",
+    "evidence": "state.rs:1401-1411; gc.rs:247-255; state.rs:1887-1894,3063-3064; gc.rs:189-296 no note_reporter_verdict.",
+    "source_findings": [
+      "R08-F7"
+    ],
+    "source_claim_ids": [
+      "B3a-C07"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Stale verdict can tombstone a republished Present object (CS-03-T3); bad reporter is never isolated (CS-03-T2).",
+    "recommended_fix": "Carry gen/intended state in PendingVerify; recheck under lock; call note_reporter_verdict for each verdict and recheck reporter_isolated.",
+    "verification": "Race verify with republish; assert object remains. Feed 20 rejected verdicts via production path; assert isolation.",
+    "id": "C087"
+  },
+  {
+    "title": "CP-12 state machine dead; legacy 10-failure poison live",
+    "severity": "critical",
+    "category": "lifecycle/data-integrity",
+    "area": "kvcat/delete",
+    "claim": "DeleteEntry/DeleteOutcome/DeleteMode::On have no non-test callers; live ObjState lacks Deleting/reason/flags, claim_full returns tombstoned for all Tomb except quarantine, and gc_record_delete_failure permanently isolates after 10 failures. ALSO: delete.rs DeleteEntry/DeleteState/backoff is never referenced outside its tests; delete_mode only special-cases 'audit', and claim_full treats any Tomb outside quarantine as tombstoned regardless of delete_mode or revivability.",
+    "evidence": "delete.rs:53-164 unused; state.rs:30,619-644,2815-2819,86-91. | crates/kvs3-kvcat/src/delete.rs:1-240; no non-test delete:: references; crates/kvs3-kvcat/src/deleter.rs:73-75; crates/kvs3-kvcat/src/state.rs:2815-2819.",
+    "source_findings": [
+      "R08-F8",
+      "R20-F4"
+    ],
+    "source_claim_ids": [
+      "B3a-C08",
+      "B5c-C04"
+    ],
+    "merge_reason": "Same CP-12 delete state machine unused and legacy delete behavior remains.",
+    "impact": "No durable DEL_INTENT, Deleting state, generation review, X-7 resurrection/backoff; after 10 failures key is never retried and claim returns tombstoned (RC-30/CP-12-T4). | ADR-15 Present->Tomb->Deleting->PURGE durable intent, generation recheck, LRU/TTL revival and parked accounting are inactive; crashes between S3 delete and catalog update replicate RC-72/RC-30; delete_mode=on silently legacy.",
+    "recommended_fix": "Wire CP-12 state machine (DEL_INTENT/PURGE, Deleting, generation, reason/flags, backoff/quarantine) into live path or mark unimplemented; remove 10-failure poison. | Wire DeleteEntry state machine into GC/claim/publish/persistence, persist DEL_INTENT before delete, implement revival/tombstone rules per delete_mode, add crash-recovery tests.",
+    "verification": "AccessDenied >30min simulated: assert X-7 claim/backoff retries; delete_mode=on persists DEL_INTENT before DELETE and shows Deleting. | Grep DeleteMode/DeleteEntry usage; claim an LRU/TTL Tomb in delete_mode=on and assert 'exists' and DEL_INTENT persisted before S3 delete.",
+    "id": "C088"
+  },
+  {
+    "title": "publish_with_seq lacks SE-02 ownership/content checks",
+    "severity": "critical",
+    "category": "state/data-integrity",
+    "area": "kvcat/state",
+    "claim": "publish_with_seq only rejects keys claimed by another owner; insert_present_impl overwrites existing Present with different content metadata and accepts any Tomb without checking reason/unrecoverable/delete_mode or 20s cleared quarantine. ALSO: publish_with_seq only rejects competing claims; insert_present_impl unconditionally replaces differing Present rows and accepts publishing over any Tomb without a claim; Deleting is not distinguished.",
+    "evidence": "state.rs:2860-2879,871-929,930-951,1344-1347 only segment_v1 reject metric. | state.rs:2846-2898,868-952; design/catalog.md SE-02 section 3 ownership table.",
+    "source_findings": [
+      "R08-F9",
+      "R10-F8"
+    ],
+    "source_claim_ids": [
+      "B3a-C09",
+      "B3b-C08"
+    ],
+    "merge_reason": "Same publish_with_seq lacks ownership/content checks, overwriting Present and accepting Tomb.",
+    "impact": "Token holder can replace published row with mismatched content metadata without claim, causing corrupt/mis-keyed reads; CP-12 needs_claim/deleting/unrecoverable tombstone rules bypassed. | Any data token can overwrite another producer's committed Present object or resurrect missing/corrupt/orphan tombstones without a claim, corrupting cache integrity.",
+    "recommended_fix": "Implement SE-02 ownership: reject content changes with conflict, require claim where specified, reject Deleting, enforce tombstone reason/quarantine, emit per-reason metrics. | Apply the ownership table: reject differing Present, require valid claims for missing/corrupt/orphan Tomb, handle Deleting, emit rejection metrics and table tests.",
+    "verification": "Table tests across absent/Present-same/Present-different/Tomb(reason)/Deleting/claim; assert conflict/no change and needs_claim where required. | SE-02-T3: differing xxh3 publish without claim returns conflict via publish_rejected_total and leaves object unchanged.",
+    "id": "C089"
+  },
+  {
+    "title": "Same-content durable-to-temp publish indexed with old t_store",
+    "severity": "high",
+    "category": "state/lifecycle",
+    "area": "kvcat/state",
+    "claim": "insert_present_impl's same-object branch accepts durable-to-temp conversion, calls temp_index_add with the old durable t_store and leaves t_store unchanged, so GC TTL immediately expires it.",
+    "evidence": "state.rs:871-897; gc.rs:518-525.",
+    "source_findings": [
+      "R08-F10"
+    ],
+    "source_claim_ids": [
+      "B3a-C10"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Durable object receiving same-content temp publish becomes immediately TTL-eligible and is tombstoned/deleted though SE-02 says durable-to-temp is ignored; index/object t_store inconsistent.",
+    "recommended_fix": "Ignore durable-to-temp same-content publishes as designed, or update all fields consistently; test durable-to-temp and temp-to-durable.",
+    "verification": "Durable at t_store=100 then later same-content temp publish; assert GC does not expire; temp-to-durable clears temp_index.",
+    "id": "C090"
+  }
+]

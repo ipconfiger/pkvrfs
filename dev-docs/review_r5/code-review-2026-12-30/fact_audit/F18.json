@@ -1,0 +1,146 @@
+{
+  "batch": "F18",
+  "verdicts": [
+    {
+      "claim_id": "C256",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "All four crate roots carry `#![allow(dead_code)]`. Line counts: engine lib.rs 6928, kvcat state.rs 4083, common s3/http1.rs 2930, kvs3-mocks3 api.rs 2569; all four are in ci/file-size-allowlist.toml (expires 2027-03-31). ci/unused-pub-allowlist.toml has exactly 20 entries. No unwrap_used/expect_used anywhere (workspace.lints sets only unexpected_cfgs). check_file_size.py exits 0. Handoff line 13 lists EN-24 implemented; design EN-24 requires removing the exemptions and an empty size allowlist.",
+      "corrected_claim": "Crate-level dead_code exemptions, four >2500-line files under a temporary allowlist, a 20-entry unused-pub allowlist and no unwrap/expect lint all remain at HEAD while the handoff lists EN-24 as implemented.",
+      "evidence": "crates/kvs3-engine/src/lib.rs:1; crates/kvs3-kvcat/src/lib.rs:1; crates/kvs3-kvcat/src/main.rs:1; crates/kvs3-mocks3/src/main.rs:1; ci/file-size-allowlist.toml:5-22; ci/unused-pub-allowlist.toml; Cargo.toml:19-20; docs/handoff-r5.md:13; design/verification.md:1768-1800",
+      "notes": "grep unwrap_used|expect_used -> none; wc -l; grep -c '^function = ' -> 20; python3 ci/check_file_size.py -> exit 0. Path note: mocks3 files live under crates/kvs3-mocks3/."
+    },
+    {
+      "claim_id": "C257",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "Handoff line 16 claims a 'kvs3-sim dry-run harness', line 13 lists EN-29/EN-33, line 10 EN-20. No kvs3-sim crate: Cargo.toml members are common/engine/kvcat/mocks3/bench/loadgen/sync/nixl-stub; `find -iname '*sim*'` outside target is empty. tests/support/soak holds only __init__.py and stats.py (design requires run.py/plan.toml). tamper_cases.toml and fleet-r5.5.toml are status='not-run' TOML placeholders; tests only assert those statuses. No nightly-chaos workflow. Handoff lines 19-21 do disclose soak/chaos as unrun evidence, but still assert the harness exists.",
+      "corrected_claim": "Handoff claims a kvs3-sim dry-run harness and EN-20/29/33 implemented, but no kvs3-sim crate, soak runner/plan or tamper runner exists; only placeholder stats and status='not-run' TOML fixtures with tests asserting the placeholders.",
+      "evidence": "docs/handoff-r5.md:10,13,16,19-21; Cargo.toml:3-12; tests/support/soak/stats.py; tests/real/conditional/tamper_cases.toml:5; tests/contract/test_en33_conditional.py:16,24,31,37; tests/contract/test_en18_29_handoff.py:88-92",
+      "notes": "find . -iname '*sim*' -not -path './target/*' -> nothing; ls tests/support/soak -> stats.py only; grep kvs3-sim in source -> only a string check in test and a coverage exclusion list."
+    },
+    {
+      "claim_id": "C258",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "Runner.run (runner.py:35-98) iterates scn.steps, records events, calls load_fn if provided (results=[] otherwise), runs undo/cleanup and writes the record; it never references scn.checks. The only reader of `.checks` is test_en18_29_handoff.py:24 (`assert scn.checks`). All three test invocations use dry_run=True. checks.generic_checks exists but is not wired to Runner. grep 'chaos' in .github/workflows returns nothing.",
+      "corrected_claim": "Chaos Runner.run never evaluates scenario.checks; without load_fn it returns results=[] normally, tests only dry-run and assert checks non-empty, and no workflow runs chaos.",
+      "evidence": "tests/support/chaos/runner.py:35-98; tests/support/chaos/scenarios.py:25,35; tests/contract/test_en18_29_handoff.py:16-31; tests/contract/test_en18_chaos.py:79-107; .github/workflows/ (no chaos job)",
+      "notes": "grep -rn '\\.checks' tests/support/chaos tests/contract -> only the test assert; grep -n chaos .github/workflows/*.yml -> empty. pytest unavailable locally; verified by reading code paths."
+    },
+    {
+      "claim_id": "C259",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "deploy/e2e/matrix/cases.json is consumed only by scripts/e2e_matrix.py (generator/--check) and tests/contract/test_en21_matrix.py. tests/e2e/ contains only test_e2e_mock_vllm.py (ROW_BYTES=64); no e2e test reads cases.json. kvs3-mocks3/src has no nixl/rdma handling. kvs3-nixl-stub exists as a workspace member, but the only cross-check is a string search (`fn {sym}(` in stub lib.rs); no test builds the stub and dlopens it via engine rdma.rs. tests/real/nixl_stub/README.md still says the stub 'is not implemented' and cites a nonexistent test_en21_nixl_fixture.py.",
+      "corrected_claim": "EN-21 matrix exists only as generator-validated JSON with no executing runner; mocks3 lacks RDMA/x-rustfs-nixl simulation; the NIXL stub is never linked against the engine's dlopen path in any test, and its README is stale.",
+      "evidence": "tests/contract/test_en21_matrix.py:14-28; scripts/e2e_matrix.py:124-141; tests/e2e/test_e2e_mock_vllm.py (only file); crates/kvs3-mocks3/src/ (grep nixl -> none); tests/contract/test_en18_29_handoff.py:81-85; tests/real/nixl_stub/README.md:3-6; deploy/e2e/matrix/README.md:8-10",
+      "notes": "grep -rn cases.json; grep -rni nixl crates/kvs3-mocks3/src -> none; grep LD_LIBRARY_PATH|libnixl_capi.so in tests/ci/scripts -> README only. Stub's own unit tests run under cargo test, but the engine<->stub FFI path is never executed."
+    },
+    {
+      "claim_id": "C260",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "README lines 13-15 say nightly-contract and main-lane jobs compare exports against the snapshot. The GN-01 job (lines 36-46) only runs pytest; no --export/--compare. The main-lane job (138-140) exports and compares but `|| echo SYMBOL_DIFF > /out/main-diff.txt` swallows failure; main-diff.txt has no consumer and MAIN_STATUS reflects only pytest. export_snapshot() iterates used.toml (20 symbols); the snapshot has 21, the extra being ...offloading.metrics.OffloadingConnectorStats (imported dynamically at python/kvs3/metrics.py:345, so --write-used misses it). The only snapshot test checks 7 named symbols.",
+      "corrected_claim": "Nightly never runs the symbol compare, main-lane swallows compare failure (main-diff.txt unconsumed), and the 21-symbol snapshot cannot be regenerated from the 20-symbol used.toml because OffloadingConnectorStats is imported dynamically and missing from used.toml.",
+      "evidence": "tests/vllm_contract/symbols/README.md:13-15; .github/workflows/nightly-contract.yml:36-46,138-140; ci/vllm_symbols.py:209-221; tests/unit/test_r53_tools.py:276-294; python/kvs3/metrics.py:345-347",
+      "notes": "python3 json count -> 21; used.toml [[symbol]] count -> 20; grep main-diff -> writer only. Nuance: the extra symbol reflects a used.toml gap, not a fabricated entry."
+    },
+    {
+      "claim_id": "C261",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "slo.toml references kvs3_kvcat_lease_state (:75), meter_failures_total (:89), delete_audit_mismatch_total (:96,253), wal_flush_seconds_count (:187), gc_parked_keys (:194). None is exported by kvcat source: lease_state/fencing_mode/write_gate/meter_failures_total appear only in the --describe string list (main.rs:103-110); other pending names appear nowhere outside deploy/monitoring. check_monitoring.py accepts them via pending-metrics.toml entries with no expiry; load_pending only errors when a pending metric becomes exported. `python3 ci/check_monitoring.py` -> ok. EN-23 acceptance requires 6 SLOs computed from existing metrics.",
+      "corrected_claim": "EN-23 gate whitelists ten unexported kvcat metrics with no expiry, so '6 SLOs computable' is unmet, and `kvcat --describe` advertises several metrics (lease_state, fencing_mode, write_gate, meter_failures_total, rules_rev, gc_deletes_total, writer_epoch, instances_active) that nothing exports.",
+      "evidence": "deploy/monitoring/pending-metrics.toml:6-66; ci/check_monitoring.py:60-69,141-147; deploy/monitoring/slo.toml:75,89,96,187,194,253; crates/kvs3-kvcat/src/main.rs:103-110; tests/contract/test_monitoring.py:14-17",
+      "notes": "Per-metric grep over crates/ and python/ (non-test) -> only main.rs describe strings. check_monitoring exits 0."
+    },
+    {
+      "claim_id": "C262",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "test_en18_29_handoff.py:94-95 asserts `'status = \"proven\"' not in claims` and no proof/ga/*/DECISION.md. test_en33_conditional.py:16,24,31 asserts conditional-matrix, fleet-r5.5.toml and tamper_cases.toml all have status=='not-run', and :37 asserts no proof/conditional/*/ROLL.json. test_en31_rollback_drills.py:79 asserts versions.toml first entry status=='not-built'. All pass because the evidence is absent; adding legitimate GA/rollout/proven evidence will fail them.",
+      "corrected_claim": "Contract tests encode absence of proof/rollout/GA evidence as pass conditions, so they will go red when that evidence is legitimately produced and validate nothing about it meanwhile.",
+      "evidence": "tests/contract/test_en18_29_handoff.py:88-95; tests/contract/test_en33_conditional.py:10-37; tests/contract/test_en31_rollback_drills.py:77-80; docs/handoff-r5.md:19-24",
+      "notes": "grep for 'not-run', 'not in claims', 'not list((ROOT / \"proof\"' across tests/contract. Handoff discloses evidence pending, so absence is expected today."
+    },
+    {
+      "claim_id": "C263",
+      "verdict": "PARTIAL",
+      "severity_assessment": "medium",
+      "fact_check": "Defaults confirmed: python read_exec=v1, read_stop=False, admission_bw=v1, endpoint_health=observe, get_retries=0, write_partial_grant=False, hot_ready=False; kvcat lease=off, snapshot_mode=exact, filter_bf16=false, state_format=v1, delete_mode=legacy, instance_tokens=off. deploy/vllm/*.json and deploy/kvcat/kvcat.toml have no features block. However §3.6 schedules these flips for R5.1/R5.2/R5.3 gated on KPI evidence and separate PRs; ci/features.toml declares current='R5.0' and the handoff defers hardware KPIs. One genuine deviation: §3.6/fleet.md introduce `lease` with default `warn`, code has `off`.",
+      "corrected_claim": "Feature registries sit at §3.6 'introduced' (R5.0) values and deploy templates carry no features block, so default deployments run pre-flip paths; most flips are design-gated on pending KPI evidence, but `lease` defaults to `off` instead of the §3.6 introduced `warn`, and AV-03/AV-02 protections are inactive by default.",
+      "evidence": "python/kvs3/features.py:103-123; crates/kvs3-kvcat/src/features.rs:81-87,98-111; ci/features.toml:2; dev-docs/review_r5/R5_DEV_PLAN.md:495-519; design/fleet.md:677; CHANGELOG.md:8-9; schema/config.json:713-717",
+      "notes": "Compared §3.6 table with both registries; all defaults match 'introduced' values except lease. CS-04 R5.2 durability flip IS applied, so release labelling is inconsistent, but §3.6 flips are evidence-gated by design."
+    },
+    {
+      "claim_id": "C264",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "`kvcat rebuild` (main.rs:854-872) only checks the --bucket match, prints {\"ok\":true} and returns 0; no rebuild routine exists (only in-memory rebuild_indexes/rebuild_snapshot). `restore`/`rotate-token` print 'not available in this build' and return 78 (850-853). api.rs router (25-46) has no /v1/admin/ns/{ns}/rollback or /v1/admin/none_hash/reset (designed in fleet.md:1443/1469, tier-policy.md:2092). The CLI parser (44-94) exits 2 on unknown args, yet manifest_restore.sh:36 passes `restore --generation` and export_v1.sh:37 passes `export-v1 --out`. Handoff line 9 claims AV-12 implemented.",
+      "corrected_claim": "`kvcat rebuild` is a no-op that reports ok:true/exit 0; restore/rotate-token return 78; the documented rollback and none_hash reset routes are absent; drill scripts pass CLI args the parser rejects. AV-12 is claimed implemented in the handoff.",
+      "evidence": "crates/kvs3-kvcat/src/main.rs:44-94,850-872; crates/kvs3-kvcat/src/api.rs:25-46; scripts/drills/manifest_restore.sh:36; scripts/drills/export_v1.sh:37; scripts/drills/rebuild.sh:35; design/fleet.md:1414-1469",
+      "notes": "grep 'fn rebuild|rotate_token' in kvcat src -> none; grep rollback|none_hash in api.rs -> none. rebuild.sh drill therefore 'passes' with no effect."
+    },
+    {
+      "claim_id": "C265",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "kernel.rs:1-3 states 'The live directory still uses the legacy String kernel; these types are available for incremental migration.' No non-test file outside kernel.rs references kernel::, KeyId or Slab (persist2/* included). NsState (state.rs:207-280) keeps objs: HashMap<String, Obj>, child_count/claims/gc_retry HashMap<String,_>, and BTreeSet<String>/BTreeSet<(u64,String)> indexes. Handoff line 9 claims CP-09 implemented; CP-09 acceptance (KPI-26: <=200 B/object, 10M objects <=2.5 GB RSS) is unaddressed.",
+      "corrected_claim": "CP-09's compact KeyId/Slab kernel is an unused stub; the live NsState and persist2 paths still use String-keyed maps/sets, so the claimed CP-09 memory target cannot be met at HEAD.",
+      "evidence": "crates/kvs3-kvcat/src/kernel.rs:1-3; crates/kvs3-kvcat/src/state.rs:207-280; crates/kvs3-kvcat/src/lib.rs:17; docs/handoff-r5.md:9; dev-docs/review_r5/R5_DEV_PLAN.md:1062",
+      "notes": "grep -rn 'kernel::|KeyId|Slab' crates/kvs3-kvcat/src excluding kernel.rs and tests -> empty. ls persist2 -> codec/fence/format/io/runtime/wal; none import the kernel."
+    },
+    {
+      "claim_id": "C266",
+      "verdict": "PARTIAL",
+      "severity_assessment": "low",
+      "fact_check": "Confirmed: CompletionData (lib.rs:472-485) and #[pyclass] Completion (5297-5318) have no `merged` field/getter; 'merged' appears nowhere else in engine source. python/kvs3 never reads `.merged`. The mock Completion (tests/mock_vllm .../tiering/base.py:75-104) carries merged and test_r50_dp01.py:15-29 asserts it on the mock only; no test inspects the real _native.Completion. However CS-08 (P5, W17-W18) is not claimed in the handoff, the engine performs no merged jobs at HEAD, and Python's store_parts coalescing reports per-part bytes (full-job service time only).",
+      "corrected_claim": "Real _native.Completion lacks the §3.3 `merged` field and the mock/real contract has drifted (tests only check the mock), but this is unimplemented CS-08 (P5) scope: the engine merges no jobs today and per-part bytes are not amplified.",
+      "evidence": "crates/kvs3-engine/src/lib.rs:472-485,5297-5318; tests/mock_vllm/vllm/v1/kv_offload/tiering/base.py:75-104; tests/unit/test_r50_dp01.py:15-29; python/kvs3/vllm_tier.py:939-955,1198-1210; design/data-plane.md:1978,2374",
+      "notes": "grep merged in crates/kvs3-engine/src and python/kvs3 -> none. Mock docstring claims to mirror _native.Completion, so the false-green contract test is real."
+    },
+    {
+      "claim_id": "C267",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "main.rs:253-276: with lease != off, probe_fencing runs; Ok->fencing_mode=1, Degraded->fencing_mode=2 + eprintln, Unknown->eprintln only; execution then unconditionally builds LeaseClient and loops acquire_once. With lease=off (default) a probe stores fencing_mode (679-698) but nothing reads it: fencing_mode appears only at its stores and definition; readyz/write paths never read it. No process::exit(4) or flock fallback exists (design fleet.md:662 requires it). `ha` is parsed (features.rs:476-477) but never read; config validation does not enforce its prerequisites. AcquireError::Unsupported -> 'staying standby' loops forever (351-353). Probe cleanup delete (lease.rs:530) runs outside timeout_at and bypasses the deleter.",
+      "corrected_claim": "Fencing probe verdicts only set an unread gauge/log; Degraded/Unknown proceed to lease acquisition with no flock-or-exit-4 enforcement, `ha` is never consumed, Unsupported stores loop as Standby forever, and probe cleanup ignores the 2 s budget and deleter.",
+      "evidence": "crates/kvs3-kvcat/src/main.rs:253-276,351-353,679-698; crates/kvs3-kvcat/src/lease.rs:384-540; crates/kvs3-kvcat/src/features.rs:476-477; crates/kvs3-kvcat/src/state.rs:1614; design/fleet.md:662; R5_DEV_PLAN.md:1052,1065",
+      "notes": "grep fencing_mode/ha across kvcat src (non-test); grep exit(4) -> none; readyz grep fencing -> none. Both merged findings (R20-F17, R11-F18) verified."
+    },
+    {
+      "claim_id": "C268",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "RegisterRequest.caps (lib.rs:3085-3090) = snap_fuzzy, timeline, permits, publish_replay; heartbeat chars (4240-4245) add mac_v2 unconditionally. No bf16 or seg2_read/seg2_write cap is ever sent. The engine has no MAC v2 implementation: `mac_v2` occurs only as a config field (config.rs:374) and the heartbeat string. kvcat honours `?filter=bf16` only when filter_bf16=true (api.rs:334-338), but the engine's snapshot GET is plain `/v1/ns/{ns}/snapshot` (kvcat_client.rs:784) and the engine has no bf16 decoder, so the server path is unreachable.",
+      "corrected_claim": "Engine advertises a fixed cap set (plus unconditional, unimplemented mac_v2) and never advertises bf16/seg2_read nor requests ?filter=bf16, leaving kvcat's CP-05 bf16 path dead.",
+      "evidence": "crates/kvs3-engine/src/lib.rs:3085-3090,4240-4245; crates/kvs3-engine/src/config.rs:374; crates/kvs3-engine/src/kvcat_client.rs:784; crates/kvs3-kvcat/src/api.rs:334-338; design/catalog.md:578",
+      "notes": "grep 'bf16|filter=' in engine src -> no request path; grep mac_v2 in engine -> config field + cap string only."
+    },
+    {
+      "claim_id": "C269",
+      "verdict": "PARTIAL",
+      "severity_assessment": "medium",
+      "fact_check": "Confirmed core: drain_jobs (vllm_tier.py:1271-1275) calls _flush_bucket for every pending class (submit_put_typed pushes to queue.puts) then immediately eng.drain(cancel_queued=True). Engine drain (lib.rs:6629-6644) does `let _ = flush_ms;` and synchronously calls fail_queued_puts (3778-3807), which completes everything still in queue.puts with FAIL_CANCELLED; freshly flushed rows are reported as `skipped`. Design §3.3 flush_ms=2000 semantics are unimplemented. Overstated: pending publishes are flushed by publish_loop every 50 ms and by close() (lib.rs:6810); drain does not wait for them, but they are not stranded.",
+      "corrected_claim": "drain_jobs flushes buffered rows into the PUT queue then immediately cancels queued PUTs, and engine drain ignores flush_ms; the publish-queue half of the claim is overstated since publish_loop/close flush pending publishes asynchronously.",
+      "evidence": "python/kvs3/vllm_tier.py:960-984,1271-1275; crates/kvs3-engine/src/lib.rs:6629-6644,3778-3807,4814-4866,6754,6810; design/data-plane.md:1980-1988",
+      "notes": "Reviewer ref 4814-4866 is publish_loop, not fail_queued_puts (actual 3778). CS-08 (P5) not claimed in handoff; cancelled rows are explicitly reported as skipped, so not silent loss."
+    },
+    {
+      "claim_id": "C270",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "main.rs spawns a 500 ms claim_reaper loop (463-481) and a verify loop at cfg.verify_interval_ms.max(50) (482-506), and additionally at 728-736 spawns kvs3_kvcat::runtime::run with Env::production() (deterministic=false -> 500 ms tick), which each tick calls claim_reaper_tick and gc::verify_pending_tombstones again (runtime.rs:27-38). runtime.rs:3 says production tasks are spawned by main and run() is for simulation, contradicting main. verify_pending_tombstones (gc.rs:189-212) takes a batch under lock without an in-flight guard, so two callers can exceed verify_concurrency.",
+      "corrected_claim": "Production runs duplicate 500 ms claim-reaper and tombstone-verify loops (main.rs plus runtime::run), ignoring verify_interval_ms and allowing concurrency above verify_concurrency.",
+      "evidence": "crates/kvs3-kvcat/src/main.rs:463-506,728-736; crates/kvs3-kvcat/src/runtime.rs:3,22-47; crates/kvs3-kvcat/src/env.rs:31-41; crates/kvs3-kvcat/src/gc.rs:189-212",
+      "notes": "grep runtime::run -> only main.rs:734 caller; Env::production sets deterministic:false (env.rs:39)."
+    }
+  ],
+  "notes": [
+    "Verified at HEAD c207e92 (git rev-parse confirmed). pytest is not installed in this environment (no venv found), so no test suites were executed; all verdicts rest on direct source inspection plus cheap scripts (check_file_size.py, check_monitoring.py exit 0; JSON/TOML counts).",
+    "Path corrections: mocks3 files are under crates/kvs3-mocks3/ (C256); reviewer ref lib.rs:4814-4866 is publish_loop, fail_queued_puts is at 3778 (C269).",
+    "Severity adjustments vs reviewer: C256/C257/C258/C259/C265 rated medium (verification/maintainability gaps rather than production defects); C266 downgraded to low/PARTIAL because CS-08 is unclaimed P5 scope; C263 PARTIAL because most flips are design-gated on KPI evidence with only the `lease` default (`off` vs `warn`) a true deviation.",
+    "Recurring pattern: handoff-r5.md lists EN-24, EN-29, EN-33, kvs3-sim, CP-09 and AV-12 as implemented while the corresponding acceptance artifacts are stubs, placeholders or absent (C256, C257, C264, C265)."
+  ]
+}

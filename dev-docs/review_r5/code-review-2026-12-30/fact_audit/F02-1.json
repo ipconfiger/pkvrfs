@@ -1,0 +1,56 @@
+{
+  "batch": "F02-1",
+  "verdicts": [
+    {
+      "claim_id": "C016",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "ReadExec::finish loops every row and calls inner.queue_access_raw per FAIL_OK key; queue_access_raw takes self.control.lock() on each call. No batched report_access/ok_keys exists in the crate. Design data-plane.md:387 specifies inner.report_access(j.ok_keys()) as one lock per job.",
+      "corrected_claim": "finish acquires EngineInner.control once per successful row (N acquisitions for an N-row all-OK job, not N-1) immediately before push_completion; design calls for a single batched lock.",
+      "evidence": "crates/kvs3-engine/src/read_exec.rs:771-786 (finish loop at 780-785); crates/kvs3-engine/src/lib.rs:1866-1887 (queue_access_raw locks control at 1872); dev-docs/review_r5/design/data-plane.md:387",
+      "notes": "Verified via sed -n 771,820p read_exec.rs and grep queue_access_raw; grep 'fn report_access' returns no hits. Uncontended lock is ~20ns so cost is microseconds; impact only under control-lock contention. Impact text's '2047' is off by one."
+    },
+    {
+      "claim_id": "C017",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "heartbeat_ext sets get_permits_cap=Some(inner.cfg.io.max_inflight_reads) (line 4269). ReadWindow is a private Mutex<ReadWindow> field in ReadExec; only tick_window consumes w.w to set gate.set_limit(min(w, lanes, fleet_limit)); no accessor exposes it. fleet.md:253/1624 and data-plane.md:108 define cap=min(local, floor(cwnd)); permits_cap() named there does not exist.",
+      "corrected_claim": "Heartbeat reports get_permits_cap as the fixed local max_inflight_reads; the DP-06 congestion window floor is not reported, so kvcat's need=min(backlog,cap) can over-allocate to a congested instance.",
+      "evidence": "crates/kvs3-engine/src/lib.rs:4257,4268-4269; crates/kvs3-engine/src/read_exec.rs:509,522-551,972-985 (tick_window); dev-docs/review_r5/design/fleet.md:253,1624; data-plane.md:108",
+      "notes": "Verified via sed/grep. Caveat: lib.rs:2147-2150 permit_report doc deliberately avoids advertising gate.limit (fleet grant could be 0 and deadlock); this concerns fleet_limit not cwnd (cwnd floor is >=2), so the recommended min(local, cwnd_floor) fix remains compatible. Efficiency-only impact."
+    },
+    {
+      "claim_id": "C018",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "request_into_parts_rdma (loop 414-445) and request_parts_inner (320-351) retry once when from_pool && retryable_stale_error, which matches any HttpError::Io or ShortBody{got:0}; no check on rdma_requested or write phase. read_head/read_response return ShortBody{got:0} on EOF before any response byte; write errors map to Io. Design data-plane.md:685 and DP-06 #7 (:964) and DP-20 name both as defects.",
+      "corrected_claim": "Both retry paths re-send after the request was fully written: a pooled-connection EOF/reset after an RDMA-headed GET re-sends into the same dst with no quarantine (second success is reported certain), and PUT/POST (cond_put, create_multipart) are re-sent after bytes were written, with no phase tracking.",
+      "evidence": "crates/kvs3-common/src/s3/http1.rs:320-351, 414-445, 564-566 (retryable_stale_error), 609-617 (write_all_timeout), 652-657 (read_head EOF), 1288-1291; 2407-2444 cond_put via send_raw_opts->request_parts_inner; data-plane.md:685,964,2140-2149",
+      "notes": "Verified via sed/grep. Nuance: common idle-close stale case is benign (server never processed request); harm requires server-side break after processing. A successful second RDMA attempt bypasses classify_rdma_outcome quarantine (uncertain=false), defeating DP-20 slot isolation. No test covers RDMA stale retry."
+    },
+    {
+      "claim_id": "C019",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "classify_rdma_outcome Err branch sets uncertain = rdma_attempted && !(VerifyHeader|LengthMismatch); HttpError::Connect -> http_err_to_store falls to StoreError::Http, so pre-send connect refusal/timeout is uncertain. get_into_rdma returns on outcome.uncertain before trying other endpoints. Engine then registers a release token (transfer_timeout_ms 60s + release_margin_ms 5s) and counts rdma_uncertain. Test subcase 3 asserts a token for a refused (never-sent) connection.",
+      "corrected_claim": "With RDMA headers attached, a pre-send connect failure is classified uncertain: no endpoint failover, FAIL_TRANSIENT, release token quarantining the slot ~65s. Connect error text is 'timeout connecting to ..'/'Connection refused', not 'connect failed:'.",
+      "evidence": "crates/kvs3-common/src/s3/http1.rs:225-246 (connect/acquire), 1468-1485 (http_err_to_store fallback), 1487-1516 (classify), 2057-2077 (get_into_rdma); crates/kvs3-engine/src/get.rs:128-137, 743-753, 1646-1650; lib.rs:1798-1811; tests/mod.rs:3125-3142; docs/protocol.md:17; data-plane.md:2149",
+      "notes": "Verified via sed/grep. Downgraded from high: EndpointSet marks the endpoint bad (note_store_err), read-exec row retry and adaptive fallback (5 failures -> HTTP degrade) bound blast radius; outcome is transient failure, not data loss. No code change since review; HEAD c207e92 clean."
+    },
+    {
+      "claim_id": "C020",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "perform_into sets rdma_declined = rdma_requested && rdma_reply_raw.is_some() (869), so a non-200 without x-amz-rdma-reply yields rdma_declined=false; classify_rdma_outcome then marks status>=500 uncertain (1493) and get_into_rdma returns it. Engine only retries plain HTTP when r.rdma_declined (get.rs:597-605). install-deploy.md:364 says '501/decline -> retry plain HTTP'. Existing test always sends the x-amz-rdma-reply header.",
+      "corrected_claim": "A plain 501/S3 error to an RDMA-headed GET lacking x-amz-rdma-reply is classified uncertain (FAIL_TRANSIENT, release token ~65s, rdma_uncertain++) and never retried over plain HTTP, contrary to install-deploy.md:364.",
+      "evidence": "crates/kvs3-common/src/s3/http1.rs:864-875, 1487-1499, 2072-2076; crates/kvs3-engine/src/get.rs:597-605, 128-137; crates/kvs3-engine/src/tests/mod.rs:3020-3062 (header always present); docs/install-deploy.md:364; docs/protocol.md:16",
+      "notes": "Verified via sed/grep. protocol.md:16 wording ('x-amz-rdma-reply: 501 or S3 error') is ambiguous, but install-deploy.md:364 is explicit. Requires a non-conforming intermediary; adaptive fallback (decline_threshold=5) degrades to HTTP after 5 consecutive uncertain outcomes but re-probes every 30s, so failures and 65s slot quarantines persist cyclically."
+    }
+  ],
+  "notes": [
+    "All five claims verified read-only against HEAD c207e926 (working tree clean except untracked dev-docs/review_r5). Reviewer line references were accurate within a few lines; no claim was already fixed.",
+    "Design references checked: data-plane.md:387 (one lock per job), :108 and fleet.md:253/1624 (cap=min(local,cwnd)), :685/:964/DP-20 (no transparent re-send; NotSent=>Done), protocol.md:17 and install-deploy.md:364 (uncertain only after headers sent; 501 retries plain HTTP).",
+    "Severity adjustments vs reviewer: C019 high->medium (endpoint ejection, row retry and adaptive fallback bound the blast radius; transient failure only). C018 kept high because a successful transparent RDMA re-send is reported as certain and bypasses DP-20 slot quarantine, and non-idempotent control ops (cond_put, create_multipart) can execute twice.",
+    "Minor corrections: C016 an all-OK N-row job takes N (not N-1) control-lock acquisitions; C019 the connect error string is 'timeout connecting to ..' or the io::Error text, not 'connect failed: ...'."
+  ]
+}

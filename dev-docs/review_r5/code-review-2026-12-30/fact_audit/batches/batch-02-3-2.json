@@ -1,0 +1,21 @@
+[
+  {
+    "title": "Instance IAM omits s3:AbortMultipartUpload for RDMA PUT abort path",
+    "severity": "medium",
+    "category": "security/compatibility",
+    "area": "B1b/IAM",
+    "claim": "RDMA multipart abort calls DELETE ?uploadId (s3:AbortMultipartUpload), but ci/keyspace.toml and deploy/iam/instance-policy.json grant no abort permission to the instance account.",
+    "evidence": "put.rs:569-580 abort_best_effort -> s3.abort_multipart; callers put.rs:669,699,716,750,779; http1.rs:2388-2399 DELETE uploadId; ci/keyspace.toml:9-14 engine=[Get,Put]; instance-policy.json:25-35 kv/* only; matrix.json:36-41 Abort false; deploy READMEs rely on 1-day lifecycle.",
+    "source_findings": [
+      "R03-F1"
+    ],
+    "source_claim_ids": [
+      "B1b-C01"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Least-privilege RDMA upload declines/uncertain/4xx aborts return 403 and are ignored; incomplete uploads persist until 1-day lifecycle cleanup, defeating the documented abort+fallback safety path and leaking storage.",
+    "recommended_fix": "Grant s3:AbortMultipartUpload on engine/multipart keys in keyspace and regenerate policies/matrix, or disable RDMA multipart without permission; log/count non-2xx aborts.",
+    "verification": "Render instance policy, run an RDMA UploadPart decline/uncertain case against RustFS, assert abort DELETE returns 2xx and no incomplete multipart upload remains.",
+    "id": "C027"
+  }
+]

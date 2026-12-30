@@ -1,0 +1,288 @@
+[
+  {
+    "title": "Doctor 60s budget excludes RealContext collection and timeout_s is unused",
+    "severity": "medium",
+    "category": "performance",
+    "area": "B4c",
+    "claim": "main builds RealContext (sequential HTTP/S3 calls, 5s timeout each) before run() starts the budget; check functions ignore timeout_s, so slow endpoints exceed the 60s EN-13 limit.",
+    "evidence": "scripts/kvs3_doctor.py:427-434,448-529,297-315,327-341,625-629.",
+    "source_findings": [
+      "R15-F9"
+    ],
+    "source_claim_ids": [
+      "B4c-C09"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Violates <=60s doctor requirement; --budget-s misleading; hung endpoint blocks before any output.",
+    "recommended_fix": "Thread deadline/remaining budget into _http and checks; skip probes with no time left; enforce per-check timeouts.",
+    "verification": "Fake endpoints sleeping 5s for 12 calls; doctor --budget-s 10 returns promptly with timeout/SKIP.",
+    "id": "C196"
+  },
+  {
+    "title": "Doctor --role storage implements no storage checks",
+    "severity": "medium",
+    "category": "implementation-gap",
+    "area": "B4c",
+    "claim": "--role storage is used only to skip /dev/shm statvfs for non-edge; no L0 sampling, disk-health, or RustFS env checks (including RUSTFS_LOCKLESS_CACHE_BUCKETS) exist despite runbook and EN-13.",
+    "evidence": "scripts/kvs3_doctor.py:550-553,611; docs/ops-runbook.md:10-22; verification.md:1332.",
+    "source_findings": [
+      "R15-F10"
+    ],
+    "source_claim_ids": [
+      "B4c-C10"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Documented storage-role invocation reports only edge/credential findings and never validates storage; false green.",
+    "recommended_fix": "Implement storage collectors/checks/options or mark role unsupported and remove from runbook; add role contract tests.",
+    "verification": "role=storage fake context with bad RustFS env/disk health; assert findings appear.",
+    "id": "C197"
+  },
+  {
+    "title": "serve.py vLLM config handling fails injection, validation, and flag forwarding",
+    "severity": "high",
+    "category": "lifecycle",
+    "area": "B4c",
+    "claim": "Neither rootfs kvs3-serve nor package serve.py injects engine_id/instance_id into vLLM config. serve.py load_and_lint runs TierConfig.parse on the whole config (rejecting kv_connector), reads KVS3_CONFIG_FILE not KVS3_VLLM_CONFIG, and with_defaults ignores config for --kv-transfer-config/prefix-caching.",
+    "evidence": "rootfs kvs3-serve:84-104,127-154; python/kvs3/tools/serve.py:101-130,143-187; vllm_tier.py:190-197; llama31-70b.json:1-5; Dockerfile:87.",
+    "source_findings": [
+      "R15-F11",
+      "R15-F12"
+    ],
+    "source_claim_ids": [
+      "B4c-C11"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Sweep pattern misses random-UUID shm files after kill -9, risking restart failure; package serve cannot replace rootfs script (fails 78 or launches without tier config).",
+    "recommended_fix": "Parse full vLLM config; validate secondary tier with TierConfig; inject engine_id/instance_id; build --kv-transfer-config and prefix-caching flags; honor KVS3_VLLM_CONFIG/BIN.",
+    "verification": "Test prepare_serve with real template; assert code 0 and argv JSON contains KVS3_ENGINE_ID and secondary_tiers[0].instance_id; assert /dev/shm filename contains eid.",
+    "id": "C198"
+  },
+  {
+    "title": "Rootfs probe/drain keep old semantics and tier_ready is unwritten",
+    "severity": "high",
+    "category": "correctness",
+    "area": "B4c",
+    "claim": "Rootfs probe live returns 0 for any live pid with /health 200 (ignores /health_generate/180s timeout); probe ready returns 0 without deep_ok; probe tier reads unwritten state['tier_ready']; drain only sets draining=true without waiting for counters to zero.",
+    "evidence": "rootfs kvs3:158-215,146; rootfs kvs3-serve:107-116; python/kvs3/tools/serve.py:133-140; test_en28_supervision.py:80-85.",
+    "source_findings": [
+      "R15-F13"
+    ],
+    "source_claim_ids": [
+      "B4c-C12"
+    ],
+    "merge_reason": "singleton",
+    "impact": "60s watchdog misses hung vLLM; readiness true before deep probe; tier always unknown; stop aborts in-flight requests.",
+    "recommended_fix": "Delegate probe/drain to Python modules or port full truth table; populate tier_ready/deep_ok or query metrics; implement drain wait loop.",
+    "verification": "Fake HTTP health 200 plus generate timeout/503/startup timeout/draining state; assert 0/10/unknown and drain waits.",
+    "id": "C199"
+  },
+  {
+    "title": "Rootfs and package state schemas, clocks, and env vars diverge",
+    "severity": "medium",
+    "category": "compatibility",
+    "area": "B4c",
+    "claim": "Rootfs kvs3-serve writes started_at=time.time(), freed_bytes, and no deep_ok/last_probe/tier_ready; package serve/probe expect started_at=time.monotonic(), freed, probe fields, and different env vars (KVS3_SERVE_STATE_DIR vs FILE; package ignores env for state dir).",
+    "evidence": "rootfs kvs3-serve:23-24,107-116; serve.py:133-140; probe.py:135-154; rootfs kvs3:146; delivery.md:1286-1298.",
+    "source_findings": [
+      "R15-F14"
+    ],
+    "source_claim_ids": [
+      "B4c-C13"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Mixed implementations make startup timeout meaningless (wall-clock vs monotonic), drop probe cache fields, and make state overrides ineffective on one side.",
+    "recommended_fix": "Use one Python state writer/schema, same clock basis, all probe fields, and standardized STATE_DIR/FILE env handling; add round-trip tests.",
+    "verification": "Write rootfs-shaped state and call probe_live with is_listening=False after 1800s monotonic; assert 10 after unification.",
+    "id": "C200"
+  },
+  {
+    "title": "probe_live cache is not single-flight and races on timeout state",
+    "severity": "medium",
+    "category": "concurrency",
+    "area": "B4c",
+    "claim": "probe_live reads state/cache outside the lock and writes last_probe_at only after the deep HTTP probe; concurrent callers all launch /health_generate, and success/timeout updates can race on deep_first_timeout_at; /health timeout is not cached.",
+    "evidence": "python/kvs3/tools/probe.py:145-196,199-213; design delivery.md:1294-1298; test_r53_tools.py:124-154 sequential.",
+    "source_findings": [
+      "R15-F16"
+    ],
+    "source_claim_ids": [
+      "B4c-C15"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Multiple simultaneous deep probes after cache expiry; stale timeout/success overwrites cause delayed false death or missed timeout reset.",
+    "recommended_fix": "Under state lock reserve probe ownership/last_probe_at before network call; other callers reuse cached result/unknown; update timeout fields atomically.",
+    "verification": "Three concurrent probe_live calls with sleeping fake http_get; assert one deep probe per 60s; interleave ok/timeout updates.",
+    "id": "C201"
+  },
+  {
+    "title": "serve.py drain CLI requires --port despite no-arg documented callers",
+    "severity": "medium",
+    "category": "API/CLI",
+    "area": "B4c",
+    "claim": "serve.py drain requires --port and never reads state.json, while K8s preStop, vllm-stop.sh, and design invoke `kvs3 drain` with no arguments.",
+    "evidence": "python/kvs3/tools/serve.py:228-236; deploy/vllm/k8s/statefulset.yaml:60-63; deploy/vllm/vllm-stop.sh:9-10; delivery.md:1214-1234,1280.",
+    "source_findings": [
+      "R15-F17"
+    ],
+    "source_claim_ids": [
+      "B4c-C16"
+    ],
+    "merge_reason": "singleton",
+    "impact": "If Python CLI becomes image entrypoint, preStop/drain exits argparse 2 and no drain occurs.",
+    "recommended_fix": "Make --port optional, derive it from state (with --state-dir), fail clearly only if neither exists; add no-arg CLI test.",
+    "verification": "serve.main(['drain']) with state port 8123 and fake http_get reads 8123 and waits; current raises SystemExit 2.",
+    "id": "C202"
+  },
+  {
+    "title": "Hold compatibility mode is unwired and bypasses eid validation",
+    "severity": "medium",
+    "category": "security/lifecycle",
+    "area": "B4c",
+    "claim": "Rootfs kvs3 hold never writes /run/kvs3-serve/hold, yet Dockerfile/entrypoint default to hold; rootfs kvs3-serve rejects missing KVS3_ENGINE_ID instead of hold compat; package hold branch keeps any invalid nonempty eid and still locks/sweeps.",
+    "evidence": "rootfs kvs3:108-143; Dockerfile:98; kvs3-entrypoint:3-4; rootfs kvs3-serve:127-129; serve.py:145,150-157; delivery.md:1302.",
+    "source_findings": [
+      "R15-F18"
+    ],
+    "source_claim_ids": [
+      "B4c-C17"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Default container idles in hold; legacy hold+serve fails 78; invalid eid bypasses validation for lock paths and cleanup is not skipped.",
+    "recommended_fix": "Implement hold marker write/read and compat branch (warn, random valid eid, skip cleanup); always validate eid; default command serve.",
+    "verification": "Test hold creates marker/default serve; test hold marker plus invalid eid replaced/rejected with no sweep.",
+    "id": "C203"
+  },
+  {
+    "title": "describe.py keyspace asset missing from shipped image",
+    "severity": "medium",
+    "category": "compatibility",
+    "area": "B4c",
+    "claim": "describe.py resolves DEFAULT_KEYSPACE via find_repo_root('ci/keyspace.toml'), but the image installs only the wheel and copies no ci/keyspace.toml/schema, so ROOT=/opt/kvs3 and /opt/kvs3/ci/keyspace.toml is absent.",
+    "evidence": "python/kvs3/tools/describe.py:14-15,92-100; python/kvs3/_paths.py:14-31; Dockerfile:44-51; build-artifacts.sh:83-105.",
+    "source_findings": [
+      "R15-F19"
+    ],
+    "source_claim_ids": [
+      "B4c-C18"
+    ],
+    "merge_reason": "singleton",
+    "impact": "python -m kvs3.tools.describe exits 2 in the shipped container despite EN-25/EN-13 referencing it as the self-description source.",
+    "recommended_fix": "Bundle ci/keyspace.toml as package resource or copy it to a fixed image path; resolve package data when repo root unavailable.",
+    "verification": "From a directory without ci/keyspace.toml and wheel installed under /opt/kvs3/site, run the module; assert 0 JSON.",
+    "id": "C204"
+  },
+  {
+    "title": "CLI integration lacks cli.py, doctor.py, console script, and rootfs commands",
+    "severity": "medium",
+    "category": "implementation-gap",
+    "area": "B4c",
+    "claim": "pyproject lacks [project.scripts] kvs3 entrypoint and cli.py/doctor.py modules; rootfs kvs3 command table omits logs/describe/issue_token and doctor falls back to a script, violating EN-13/22/25 CLI integration.",
+    "evidence": "pyproject.toml:5-18; python/kvs3/tools listing; rootfs kvs3:17-32,218-247; verification.md:1294,1340; delivery.md:796,1308; ops-runbook.md:22.",
+    "source_findings": [
+      "R15-F20"
+    ],
+    "source_claim_ids": [
+      "B4c-C19"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Documented kvs3 logs/describe/issue_token unavailable in image (exit 2); wheel-only kvs3 doctor unavailable.",
+    "recommended_fix": "Add cli delayed-dispatch and doctor module, register [project.scripts], update rootfs command table, add contract tests.",
+    "verification": "Wheel-only venv: kvs3 doctor/logs/describe --help return 0; current fails/absent.",
+    "id": "C205"
+  },
+  {
+    "title": "Doctor and supervision tests are false-green for real paths",
+    "severity": "medium",
+    "category": "test-quality",
+    "area": "B4c",
+    "claim": "Test suite is false-green: test_doctor uses synthetic SimpleNamespace contexts and never RealContext/sign/parser/_collect_host/main; test_en28_supervision checks literal strings and injects tier_ready; test_r53_tools uses fake http_get and skips injection/concurrency.",
+    "evidence": "tests/contract/test_doctor.py:18-53,56-77,95-99; test_en28_supervision.py:17-49,71-85; tests/unit/test_r53_tools.py:45-61,64-161,167-183.",
+    "source_findings": [
+      "R15-F21"
+    ],
+    "source_claim_ids": [
+      "B4c-C20"
+    ],
+    "merge_reason": "singleton",
+    "impact": "All doctor false FAIL/SKIP bugs, missing engine_id injection, rootfs probe/drain mismatch, and image asset failures pass CI.",
+    "recommended_fix": "Add RealContext tests with fake S3/kvcat server (signature path, conditional order, readyz, permits, madvise), argv injection assertions, and probe/drain concurrency/CLI tests.",
+    "verification": "Run proposed tests on current code; each fails on specific bugs; pass after fixes.",
+    "id": "C206"
+  },
+  {
+    "title": "describe.py returns 2 for bad keyspace config despite advertising 78",
+    "severity": "low",
+    "category": "CLI exit codes",
+    "area": "B4c",
+    "claim": "describe.main returns 2 on keyspace OSError/ValueError/TOML decode errors despite its EXIT_CODES map advertising bad_config=78 and delivery's config-parse exit table; the test encodes 2.",
+    "evidence": "python/kvs3/tools/describe.py:17-24,91-100; delivery.md:42-50; test_r53_tools.py:182-183.",
+    "source_findings": [
+      "R15-F22"
+    ],
+    "source_claim_ids": [
+      "B4c-C21"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Scripts misclassify bad keyspace config as usage error instead of config error; EXIT_CODES also omits delivery 3/4 codes.",
+    "recommended_fix": "Return EXIT_CODES['bad_config'] (78) for keyspace parse/OSError and align EXIT_CODES with delivery table; update test.",
+    "verification": "Call describe.main with nonexistent/invalid TOML; assert 78 after fix.",
+    "id": "C207"
+  },
+  {
+    "title": "logs.py main return conditional is dead code and always 0",
+    "severity": "low",
+    "category": "CLI exit codes",
+    "area": "B4c",
+    "claim": "logs.main ends with `return 0 if count or (args.req is None and args.event is None) else 0`, identical branches, so no-match invocations always exit 0 and the dead conditional signals an unfinished contract.",
+    "evidence": "python/kvs3/tools/logs.py:47-55; test_r53_tools.py:244-257 covers only a matching filter.",
+    "source_findings": [
+      "R15-F23"
+    ],
+    "source_claim_ids": [
+      "B4c-C22"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Intent to signal no matches (grep-like) is broken and untested.",
+    "recommended_fix": "Define/document exit codes (e.g. 0 match, 1 no match or always 0), implement and test both cases.",
+    "verification": "Call logs.main(['--event','does_not_exist'], stdin=StringIO(...)); assert intended exit code.",
+    "id": "C208"
+  },
+  {
+    "title": "K8s exec probes omit timeoutSeconds for multi-second probes",
+    "severity": "medium",
+    "category": "compatibility/deployment",
+    "area": "B4c",
+    "claim": "StatefulSet probes omit timeoutSeconds (kubelet default 1s), while rootfs probe _health uses 3s urlopen and package probe_ready can take 2s plus a 20s deep probe, so slow responses cause kubelet probe timeouts.",
+    "evidence": "deploy/vllm/k8s/statefulset.yaml:46-59; rootfs kvs3:158-163; python/kvs3/tools/probe.py:229-249.",
+    "source_findings": [
+      "R15-F24"
+    ],
+    "source_claim_ids": [
+      "B4c-C23"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Readiness may never become Ready if first deep probe exceeds 1s; healthy instances can be failed/killed during slow responses.",
+    "recommended_fix": "Set timeoutSeconds above probe worst case (e.g. 25s) or shorten probe budgets; add manifest validation test.",
+    "verification": "Simulate /health sleeping 2s with default kubelet 1s timeout; observe failure; after fix passes.",
+    "id": "C209"
+  },
+  {
+    "title": "serve.prepare_serve ELOOP uncaught and --dry-run mutates state/shm",
+    "severity": "low",
+    "category": "resource/lifecycle",
+    "area": "B4c",
+    "claim": "acquire_engine_lock uses O_NOFOLLOW but prepare_serve catches only BlockingIOError/Busy/PermissionError, so a symlink lock triggers ELOOP traceback/exit 1; --dry-run still acquires the lock, sweeps/deletes stale shm, and writes state before printing argv.",
+    "evidence": "python/kvs3/tools/serve.py:75-83,155-166,241-250; rootfs kvs3-serve:131-138.",
+    "source_findings": [
+      "R15-F25"
+    ],
+    "source_claim_ids": [
+      "B4c-C24"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Symlink in world-writable /dev/shm causes uncaught restart loop (Restart=always exempts only 78); dry-run unexpectedly deletes shm and mutates state.",
+    "recommended_fix": "Catch OSError/ELOOP and return 78/75 with a clear message; make dry-run build argv without sweeping files, writing state, or lock mutation.",
+    "verification": "Symlink /dev/shm/kvs3-e.lock -> /tmp/x and run prepare_serve(eid=e); assert controlled error. Dry-run with stale file keeps it.",
+    "id": "C210"
+  }
+]

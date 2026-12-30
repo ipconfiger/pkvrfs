@@ -1,0 +1,18 @@
+{
+  "batch": "F02-3-2",
+  "verdicts": [
+    {
+      "claim_id": "C027",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "Verified at HEAD c207e92: every cited file/line matches. policy_allows(instance-policy, s3:AbortMultipartUpload, row ARN) returns False; only GetObject/PutObject/ListBucket are granted. The engine passes the same instance-account S3Store to abort and HTTP fallback. mocks3 and LP-08 both expect 403 for engine abort. Only nuance: data-path safety is unaffected; impact is orphan uploads and unlogged 403s, bounded by the 1-day lifecycle rule.",
+      "corrected_claim": "When rdma.mode=rdma, RDMA PUT decline/uncertain/complete-failure paths issue DELETE ?uploadId (s3:AbortMultipartUpload), but the generated instance policy (ci/keyspace.toml engine=[Get,Put] -> deploy/iam/instance-policy.json) omits that action, so under the least-privilege deployment every abort returns 403 and is silently discarded; orphaned uploads persist until the 1-day lifecycle rule. HTTP fallback correctness is unaffected.",
+      "evidence": "put.rs:569-580 abort_best_effort -> s3.abort_multipart (577); call sites 669,699,716,725,750,764,779; same store passed at put.rs:945-947. http1.rs:2388-2399 DELETE ?uploadId. ci/keyspace.toml:13,23 engine=[Get,Put]. deploy/iam/instance-policy.json:25-35 Get/PutObject only. tests/iam/matrix.json:36-41 Abort=false. deploy/rustfs/iam-init.sh:364-371 attaches only this policy. bucket-init.sh:215 1-day rule. mocks3 api.rs:950-961 enforces s3:AbortMultipartUpload.",
+      "notes": "Line refs accurate; 5 of 7 abort call sites listed (also 725, 764). Impact overstated: abort result is discarded by design and the key is only created by CompleteMultipartUpload, so HTTP fallback stays safe; real cost is silent 403s (no log/metric) and orphan parts until lifecycle. RDMA is opt-in (config.rs:253). RustFS 1.1.0 policy crate defines s3:AbortMultipartUpload as a distinct action; exact HTTP authz path not traced. LP-08 asserts 403 but no passing artifact exists in proof/red. Severity: low, not medium."
+    }
+  ],
+  "notes": [
+    "Read-only audit; no files modified. Verified with read/grep/sed, project iam_eval helper, and RustFS 1.1.0 source fetched read-only from GitHub.",
+    "Claim is factually accurate; severity lowered to low because RDMA PUT is opt-in, the abort result is intentionally ignored, the fallback path remains correct, and orphan uploads are bounded by the 1-day AbortIncompleteMultipartUpload lifecycle rule (bucket-init.sh:215)."
+  ]
+}

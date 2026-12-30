@@ -1,0 +1,105 @@
+{
+  "head": "c207e92",
+  "reviewers": [
+    {
+      "id": "R01",
+      "title": "Engine read executor v2 (DP-03/04/05)",
+      "focus": "crates/kvs3-engine/src/read_exec.rs, crates/kvs3-engine/src/tests/read_exec.rs, and interactions with crates/kvs3-engine/src/lib.rs and crates/kvs3-common/src/s3/http1.rs. Review object-level read executor, read job state/completion debt, cancellation/deadline/stop rules, admission probes/tentative probes, rate meter/ticker, retry/resume semantics, slot ownership and per-row outcomes."
+    },
+    {
+      "id": "R02",
+      "title": "Engine legacy GET and S3 HTTP/RDMA read path",
+      "focus": "crates/kvs3-engine/src/get.rs, crates/kvs3-common/src/s3/http1.rs (read paths), crates/kvs3-common/src/s3/mod.rs, related tests. Review legacy GET, direct-to-slot streaming, header/xxh3/length validation, RDMA request/decline/fallback, endpoint retry logic, prefetch, slot clearing on failures/cancellation, and error classification."
+    },
+    {
+      "id": "R03",
+      "title": "Engine PUT and write accounting",
+      "focus": "crates/kvs3-engine/src/put.rs, write-related paths in crates/kvs3-engine/src/lib.rs and breaker.rs, segment/multipart/temp/durable write logic, tests for puts. Review claims/publish ordering, write budget and refunds, partial grants, retry/timeout/deadline, orphan segment cleanup, object key/metadata construction, and error classification."
+    },
+    {
+      "id": "R04",
+      "title": "Engine FFI/lifecycle/concurrency and kvs3-sync",
+      "focus": "crates/kvs3-engine/src/lib.rs, crates/kvs3-sync/src/*.rs, engine lifecycle/start/close/drain/fence/switch paths, lock poison handling, slot guard, background loops, prefault/NUMA, and FFI argument/panic handling. Look for deadlocks, races, leaks, stuck state, and Python-visible contract mismatches."
+    },
+    {
+      "id": "R05",
+      "title": "Engine observability, metrics, presence, logging",
+      "focus": "crates/kvs3-engine/src/metrics.rs, crates/kvs3-engine/src/lib.rs stats/metrics exposure, python/kvs3/metrics.py, presence/cooldown state, structured logging/trace paths, and metric-registry consistency tests. Check metric names/labels/counters vs actual code and dashboards/claims."
+    },
+    {
+      "id": "R06",
+      "title": "Common S3/auth/HTTP transport/endpoint health",
+      "focus": "crates/kvs3-common/src/s3/{sigv4,http1,endpoints,memory}.rs and related tests. Review SigV4 parsing/canonicalization, conditional PUT semantics, response parsing, connection pooling/SO_RCVLOWAT, endpoint health/ejection/recovery, retries/timeouts, RustFS compatibility, and error mapping."
+    },
+    {
+      "id": "R07",
+      "title": "Common key/proto/namespace/snapfmt/obs and sync primitives",
+      "focus": "crates/kvs3-common/src/{key,proto,namespace,fuse16,obs,snapfmt,xxh3,...}.rs and crates/kvs3-sync/src/*.rs plus tests. Review wire/format compatibility, key layout and parsing bounds, hashing/MAC, fuse filters, JobState/PermitGate/PublishQueue invariants, and unsafe/FFI-adjacent code."
+    },
+    {
+      "id": "R08",
+      "title": "kvcat state, claims, publish/delta, GC, replay consistency",
+      "focus": "crates/kvs3-kvcat/src/{state,claims,delete,gc,reconcile,verify,shares,replay}.rs and crates/kvs3-kvcat/src/tests/{state,claims,gc,replay,...}.rs. Review incremental index/counter invariants, WAL replay, tombstone/GC/republish transitions, claim leases/conflicts, delta/long-poll, shared budget permits, and concurrency."
+    },
+    {
+      "id": "R09",
+      "title": "kvcat persistence v1/v2, MANIFEST/WAL/checkpoint, boot/config",
+      "focus": "crates/kvs3-kvcat/src/{snapshot,boot,config}.rs, crates/kvs3-kvcat/src/persist2/*.rs, and tests persist2_*/snapshot/replay. Review v1/v2 persistence formats, compatibility/migration, atomic commits, checkpoint/WAL recovery, corrupted-input handling, boot gating, and checkpoint/export CLI paths."
+    },
+    {
+      "id": "R10",
+      "title": "kvcat HTTP API, auth, TLS, secrets, admin, validation",
+      "focus": "crates/kvs3-kvcat/src/{api,main,secret,tls,config,features}.rs, deploy/kvcat/* and API/auth tests. Review request validation/trust boundary, token auth, admin separation, strict namespace/parse modes, body limits, TLS CA/client config, secret file reload, replay/DoS, and error status semantics."
+    },
+    {
+      "id": "R11",
+      "title": "kvcat fleet: lease/fencing/lifecycle/multi-bucket/quotas",
+      "focus": "crates/kvs3-kvcat/src/{lease,fence,lifecycle,rules,frontier,overload,dwpd}.rs, persist2/fence.rs, and tests. Review leader election, failover/takeover fencing, timeline/seq safety, read/write gates, multi-bucket registration, lifecycle freeze/retire, rules/token bucket/DWPD accounting, and race windows."
+    },
+    {
+      "id": "R12",
+      "title": "Python vLLM tier core flow",
+      "focus": "python/kvs3/{vllm_tier,request_state,policies,packed,hints}.py and tests for them. Review on_new_request/lookup/load/store lifecycle, PrefixChain multi-group handling, policy admission/tentative wait, packed fast paths, feature-gated v1/v2 differences, cancellation/deadline/cleanup, and FFI result mapping."
+    },
+    {
+      "id": "R13",
+      "title": "Python config/features/schema/tooling parity",
+      "focus": "python/kvs3/{config,features,_schema_gen,_paths}.py, python/kvs3/tools/{configure,lint,gen_config,fingerprint}.py, schema/config.json and related tests/scripts. Review schema/default/validation parity, feature interlock/rules, generated artifacts freshness, CLI exit behavior, and config acceptance/rejection edges."
+    },
+    {
+      "id": "R14",
+      "title": "Python gateway/identity/hints/weights/namespace/obs",
+      "focus": "python/kvs3/gateway/*, {identity,hints,weights,namespace,compat,obslog,metrics}.py and tests. Review tenant/HMAC signing/replay protection, gateway rewrite trust modes, key/namespace derivation and fingerprinting, weights verifier state machine/fencing, logging redaction/rate limits, and metrics."
+    },
+    {
+      "id": "R15",
+      "title": "Python tools/CLI/describe/serve/probe/logs/doctor",
+      "focus": "python/kvs3/tools/{serve,probe,describe,logs,issue_token}.py, scripts/kvs3_doctor.py, tests/contract/test_doctor.py and related unit/contract tests. Review serve/drain/probe truth table, stale shm cleanup, keyspace describe, logs filtering, secret handling, CLI exit codes, and Python 3.12/3.14 compatibility."
+    },
+    {
+      "id": "R16",
+      "title": "Deploy/IAM/RustFS/Docker/systemd and least privilege",
+      "focus": "ci/keyspace.toml, deploy/iam/*.json, deploy/rustfs/*, deploy/kvcat/*, deploy/vllm/*, deploy/docker/*, tests/real/least_privilege/*, tests/support/keyspace.py. Review IAM<->actual S3 call coverage, RustFS 1.0.7 vs 1.1.0 behavior dependencies, credential handling, container security/build reproducibility, systemd units, and rollout/rollback scripts."
+    },
+    {
+      "id": "R17",
+      "title": "CI/gate/workflows/artifacts/fuzz/release governance",
+      "focus": ".github/workflows/*, .github/actions/setup/action.yml, .github/actionlint.yaml, ci/*.py, ci/*.toml, ci/build_artifacts.sh, ci/test-manifest/*, fuzz/cargo.toml+fuzz_targets+corpus, proof/red/*. Review gate logic, manifests, caching/artifact verification, version pinning, untrusted input handling, workflow security, and claims-check coverage."
+    },
+    {
+      "id": "R18",
+      "title": "Mocks3/bench/loadgen/test harness fidelity",
+      "focus": "crates/kvs3-mocks3/src/*, crates/kvs3-bench/src/*, crates/kvs3-loadgen/src/*, tests/support/*, tests/engine/fake_kvcat.py, tests/mocks3/*. Review whether doubles faithfully model S3/RustFS/vLLM/tier semantics, fault injection/conditional PUT/persistence, benchmark/loadgen correctness and metric definition, and hidden false-green coverage."
+    },
+    {
+      "id": "R19",
+      "title": "Verification/tests/claims/docs false-green risk",
+      "focus": "tests/** (including vllm_contract/real/least_privilege), proof/**, docs/handoff-r5.md, docs/config-reference.md, dev-docs/review_r5/design/*.md, ci/check_claims.py and related scripts. Review test assertions that can pass without proving behavior, skipped/ignored tests, missing cross-component tests, claims/docs that overstate implementation or evidence, and CI gate loopholes."
+    },
+    {
+      "id": "R20",
+      "title": "Cross-cutting architecture/reliability/efficiency/security",
+      "focus": "Whole implementation (all crates, python/kvs3, deploy). Focus on systemic issues: races/deadlocks, unbounded queues/memory, retry storms, backpressure, resource leaks, failure propagation across tier/engine/kvcat/S3, large-scale/performance cliffs, security boundaries, and major completeness gaps vs R5 design. Overlap with subsystem reviewers is expected; prioritize issues only visible across boundaries."
+    }
+  ]
+}

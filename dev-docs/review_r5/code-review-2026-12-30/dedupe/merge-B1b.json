@@ -1,0 +1,374 @@
+{
+  "batch": "B1b",
+  "total_input_findings": 26,
+  "merged_claims": [
+    {
+      "title": "Instance IAM omits s3:AbortMultipartUpload for RDMA PUT abort path",
+      "severity": "medium",
+      "category": "security/compatibility",
+      "area": "B1b/IAM",
+      "claim": "RDMA multipart abort calls DELETE ?uploadId (s3:AbortMultipartUpload), but ci/keyspace.toml and deploy/iam/instance-policy.json grant no abort permission to the instance account.",
+      "evidence": "put.rs:569-580 abort_best_effort -> s3.abort_multipart; callers put.rs:669,699,716,750,779; http1.rs:2388-2399 DELETE uploadId; ci/keyspace.toml:9-14 engine=[Get,Put]; instance-policy.json:25-35 kv/* only; matrix.json:36-41 Abort false; deploy READMEs rely on 1-day lifecycle.",
+      "source_findings": [
+        "R03-F1"
+      ],
+      "impact": "Least-privilege RDMA upload declines/uncertain/4xx aborts return 403 and are ignored; incomplete uploads persist until 1-day lifecycle cleanup, defeating the documented abort+fallback safety path and leaking storage.",
+      "recommended_fix": "Grant s3:AbortMultipartUpload on engine/multipart keys in keyspace and regenerate policies/matrix, or disable RDMA multipart without permission; log/count non-2xx aborts.",
+      "verification": "Render instance policy, run an RDMA UploadPart decline/uncertain case against RustFS, assert abort DELETE returns 2xx and no incomplete multipart upload remains."
+    },
+    {
+      "title": "Segment v1 PUT/delete permissions absent and 403 hidden as silent fallback",
+      "severity": "medium",
+      "category": "compatibility/deploy",
+      "area": "B1b/IAM-segment",
+      "claim": "Engine writes and best-effort deletes seg/... objects for segment packing, but seg-v1 grants no engine/kvcat permissions; segment 401/403 failures silently fall back to per-key PUTs without record_config_error.",
+      "evidence": "put.rs:366-373,447-452 segment PUT; put.rs:530-536 orphan accounting and best-effort delete; put.rs:459-473 401/403 without record_config_error vs put.rs:1077-1079; ci/keyspace.toml:146-152 seg-v1 engine=[]; instance-policy.json:1-47 no seg Allow/DeleteObject; docs/install-deploy.md:352.",
+      "source_findings": [
+        "R03-F2"
+      ],
+      "impact": "With documented opt-in, segment PUTs 403 and every job silently falls back; attempt/physical bytes double, orphan bytes are charged for a segment never created, and config_error_count stays 0, hiding misconfiguration.",
+      "recommended_fix": "Grant PutObject/DeleteObject on seg/* when segment_v1_unsafe is enabled and regenerate policies/matrix; call record_config_error on segment 4xx/403.",
+      "verification": "Run segment PUT with max_chunks=2 and unsafe flag under rendered policy; assert segment PUT 200, failed-segment delete 2xx, forced 403 increments config_errors and is not counted as orphan bytes."
+    },
+    {
+      "title": "Claim TTL derives from put_timeout_ms, not expandable DP-14 job deadline",
+      "severity": "medium",
+      "category": "data-integrity/concurrency",
+      "area": "B1b/claim-TTL",
+      "claim": "Claim TTL is fixed to max(CLAIM_TTL_S, put_timeout_ms/1000+10), so default 20s timeout yields 60s even when write_partial_grant sets a job deadline up to 120s, violating DP-14 ttl_s=clamp(D+10,60,600).",
+      "evidence": "put.rs:1375 claim_ttl_s; config.rs:13 CLAIM_TTL_S=60; lib.rs:5569-5584 partial-grant deadline clamp 20s-120s; put.rs:1689/1706,1466/1492 send ttl_s; data-plane.md:1563; claims.rs:74,243-251 expiry/re-claim; state.rs:2860-2869 publish conflict skip.",
+      "source_findings": [
+        "R03-F3"
+      ],
+      "impact": "Long partial-grant uploads lose the kvcat claim after 60s; another instance can claim the keys, the first publish is skipped due to conflict_owner, yet engine reports FAIL_OK/bytes_put and local own_write, leaving the S3 object uncatalogued until re-upload/reconcile.",
+      "recommended_fix": "Derive ttl_s from actual job deadline duration D as clamp(D+10,60,600), or pass deadline into run_put_job_inner; test a 120s partial-grant job sends ttl_s=130.",
+      "verification": "Engine test with write_partial_grant=true and ~120s deadline captures /claim ttl_s>=120; or simulate >60s and verify a second owner cannot claim during upload."
+    },
+    {
+      "title": "Advisory claim mode not converted to sync under write_partial_grant; 1s timeout discards prefix",
+      "severity": "medium",
+      "category": "implementation-vs-design",
+      "area": "B1b/claim-advisory",
+      "claim": "With write_partial_grant=true and claim_mode=advisory, run_put_job_inner still takes the advisory branch: one 1s claim attempt, no retry, and with allow_unclaimed_writes=false discards uploaded rows and marks the whole job FAIL_SKIPPED, contrary to DP-14.",
+      "evidence": "put.rs:1465 advisory branch independent of write_partial_grant; put.rs:1478-1501 single claim with claim_wait min(remaining,1000ms), no retry; put.rs:1553-1568 FAIL_SKIPPED/release all; put.rs:1620-1631 orphan cleanup; data-plane.md:1553,1565-1575.",
+      "source_findings": [
+        "R03-F4"
+      ],
+      "impact": "A transient >1s claim RPC or 5xx causes the engine to discard the entire budget-granted prefix after spending upload bandwidth, defeating DP-14's requirement that claim timeout must not drop the job.",
+      "recommended_fix": "Route advisory to the sync claim/retry path when write_partial_grant is enabled (with design warning), or add claim_retry before discarding uploads; add DP14-E2 tests for both modes.",
+      "verification": "Test claim_mode=advisory, write_partial_grant=true, 1.5s claim delay; assert claim retried and rows written/published instead of all FAIL_SKIPPED with orphan bytes."
+    },
+    {
+      "title": "DP-14 prefix-hole semantics missing: rows after busy/tombstoned/failed row still uploaded",
+      "severity": "medium",
+      "category": "implementation-vs-design",
+      "area": "B1b/partial-grant-holes",
+      "claim": "The sync partial-grant path lacks DP-14 hole tracking/batching: a Busy/Tombstoned claim fails without recording a hole and later granted keys, and later windows after a mid-prefix upload failure, still upload and publish contrary to stepped batches stopping at the first hole.",
+      "evidence": "put.rs:1781-1837 pushes every Granted index, sets FAIL_SKIPPED for Busy/Tombstoned/Unknown without hole; put.rs:1188-1245, perform_uploads keeps launching windows; data-plane.md:1529-1551,1550 DP14-E4; read_exec.rs:1082-1140 happy path only.",
+      "source_findings": [
+        "R03-F5"
+      ],
+      "impact": "Later parentless chunks still consume S3/HTTP and create unconsumable catalog entries, adding orphan/GC load; no store_truncated cause=hole event; behavioral regression against DP-14 when partial grant is enabled.",
+      "recommended_fix": "Implement a stepped/batched loop or hole flag when building upload_indices/tasks, skip rows after the first hole (including tombstoned/failed uploads), emit store_truncated cause=hole, and add a DP14-E4 test.",
+      "verification": "Test rows 0..48 with row 40 failing or Tombstoned; assert no PUT/publish for rows >40 and refund equals unwritten rows."
+    },
+    {
+      "title": "Exact-overdraft job can skip all uploads because write_ready uses strict >",
+      "severity": "medium",
+      "category": "correctness/edge",
+      "area": "B1b/write-budget",
+      "claim": "try_take_write accepts jobs leaving write_tokens exactly -overdraft, while write_ready requires strict > -overdraft; upload_one/upload_segment_group recheck readiness, so an admitted job can skip all PUTs and return FAIL_SKIPPED.",
+      "evidence": "budget.rs:433-447 try_take_write accepts >= -overdraft without take_rows epsilon clamp (budget.rs:363-371); budget.rs:450-458 strict >; put.rs:1431 take, put.rs:815-821,328-330 FAIL_SKIPPED; refill_write same-ms no advance budget.rs:415-421.",
+      "source_findings": [
+        "R03-F6"
+      ],
+      "impact": "A job explicitly admitted at the overdraft boundary performs no S3 PUT, returns all rows FAIL_SKIPPED and refunds tokens; timing-dependent with allow_unclaimed/fast claim, silently dropping writes.",
+      "recommended_fix": "Apply the same sub-row epsilon clamp in try_take_write as take_rows, or mark admitted jobs prepaid so upload rechecks cannot fail write_ready.",
+      "verification": "Unit test burst=8, static_rate=1, job_bytes=16, allow_unclaimed_writes=true, no kvcat, 2 rows; assert PUTs attempted and succeed, not FAIL_SKIPPED."
+    },
+    {
+      "title": "Prepaid partial-grant tokens leak when inner job exits early on closed/draining",
+      "severity": "low",
+      "category": "resource/lifecycle",
+      "area": "B1b/write-budget",
+      "claim": "In write_partial_grant, take_rows prepays k*row bytes, but run_put_job_inner checks closed/draining and returns before constructing WriteBudgetGuard, leaking prepaid tokens when drain/close races in or panic precedes guard creation.",
+      "evidence": "put.rs:1280-1293 outer check then take_rows; put.rs:1337-1342 truncates and calls inner Some(k*row); put.rs:1387-1420 early closed/draining return before WriteBudgetGuard creation put.rs:1427-1430; Drop refund put.rs:73-87.",
+      "source_findings": [
+        "R03-F7"
+      ],
+      "impact": "Routine drain weight-switch racing a partial-grant job permanently loses prepaid tokens, leaving a smaller write budget until refill and violating DP14-E5 zero accounting after drain/close.",
+      "recommended_fix": "Create WriteBudgetGuard or explicit refund around take_rows before calling run_put_job_inner, or move the closed/draining check after guard creation so early exit settles prepaid tokens.",
+      "verification": "Inject drain after take_rows before inner early check; assert available_write returns to pre-job level and write_budget_refunded_bytes equals k*row."
+    },
+    {
+      "title": "DP-14 shrinkable deadline double-counts current job's bytes",
+      "severity": "low",
+      "category": "correctness/implementation-vs-design",
+      "area": "B1b/deadline",
+      "claim": "submit_put_items increments inflight_write_bytes by job_bytes before computing the deadline, then computes 3*(inflight_write_bytes+job_bytes)/rate, double-counting current job bytes relative to design ahead+job_bytes.",
+      "evidence": "lib.rs:5565 increments inflight_write_bytes; lib.rs:5572-5583 reads it as ahead and adds job_bytes; data-plane.md:1524 defines D from ahead plus job bytes; a single 128x20MiB job at 125MB/s yields ~120s cap vs ~61-64s.",
+      "source_findings": [
+        "R03-F8"
+      ],
+      "impact": "Deadlines are up to ~2x designed for single large jobs, holding inflight/pending slots and pooled connections longer, weakening DP-14 bound and increasing vLLM primary slot memory pressure.",
+      "recommended_fix": "Compute ahead as inflight_write_bytes minus this job's bytes, or compute the deadline before incrementing, then use ahead+job_bytes.",
+      "verification": "Unit test with single known job/rate asserts deadline-now equals clamp(3*job_bytes/rate,20,120), not 6*job_bytes/rate."
+    },
+    {
+      "title": "note_put_congestion can increase PUT permit limit from 1 to 2",
+      "severity": "low",
+      "category": "concurrency/flow-control",
+      "area": "B1b/congestion",
+      "claim": "On 503/429, note_put_congestion computes next=max(floor(cur*0.7), min(2,local)); with current permit limit 1 and local>=2 this rises to 2 instead of shrinking.",
+      "evidence": "lib.rs:1448-1465 cur=put_gate.limit().min(local); next=floor(cur*0.7).max(min(2,local)); put_gate.set_limit(next); called put.rs:1022,480 on 503/429.",
+      "source_findings": [
+        "R03-F9"
+      ],
+      "impact": "An instance throttled to one PUT permit doubles permits on the 503/429 that should back off, potentially exceeding fleet PUT cap and worsening overload; violates AV-11 shrink behavior.",
+      "recommended_fix": "Cap result at cur, e.g. ((cur*7)/10).max(2.min(local)).min(cur); add unit test limit=1/local=2.",
+      "verification": "Test put_gate limit 1/local=2: note_put_congestion leaves limit 1; limit 4 yields >=2 and <4."
+    },
+    {
+      "title": "DP-14 busy/unclaimed/claim_retries/put_rate metrics and store_truncated logs missing",
+      "severity": "medium",
+      "category": "observability/implementation-vs-design",
+      "area": "B1b/metrics",
+      "claim": "EngineMetrics defines write_rows_busy/write_rows_unclaimed with match arms, but no code increments them; claim_retries, put_rate_bytes_per_s and store_truncated logs are absent despite DP-14 requiring them.",
+      "evidence": "metrics.rs:56-57,292-303 fields/arms; put.rs:1802-1815,1608-1614 handle Busy/Tombstoned/Unknown/None without write_rows; put.rs:1738-1768,1553-1568 no unclaimed call; grep finds zero claim_retries/put_rate_bytes_per_s/store_truncated; data-plane.md:1603-1604.",
+      "source_findings": [
+        "R03-F10"
+      ],
+      "impact": "Operators cannot observe claim contention/retries or distinguish claim failure from budget truncation; gauges always 0 and DP-14 KPI evidence incomplete.",
+      "recommended_fix": "Increment write_rows busy/unclaimed on those paths, add claim_retries and put_rate_bytes_per_s counters, emit event=store_truncated logs, and add metric assertions in tests.",
+      "verification": "Engine tests returning busy/tombstoned and a claim timeout with allow_unclaimed_writes assert nonzero busy/unclaimed and stats contain claim_retries/put_rate_bytes_per_s."
+    },
+    {
+      "title": "Sync claim retry ignores Retry-After and retries non-retryable errors with fixed backoff",
+      "severity": "low",
+      "category": "protocol/implementation-vs-design",
+      "area": "B1b/claim-retry",
+      "claim": "The sync claim retry loop sleeps fixed 200ms and retries any error including 4xx/connect; kvcat_client still returns String errors, so DP-14/CP-07 error classification and 503 Retry-After waits are not implemented.",
+      "evidence": "put.rs:1691-1729 loops [(1000ms,Some(200)),(2000,None)] matching Ok(Err)|Err uniformly; kvcat_client.rs:862-894 returns Result<_,String> discarding status; data-plane.md:1531-1557 KvcatError/Retry-After 200-2000ms; DP14-E2.",
+      "source_findings": [
+        "R03-F11"
+      ],
+      "impact": "400/403 misconfiguration wastes a duplicate claim and 200ms per job; 503 overload retries too early instead of honoring Retry-After, adding load; no DP14-E2 test.",
+      "recommended_fix": "Introduce typed KvcatError or surface status/Retry-After; break immediately on connect/4xx; clamp/jitter 503 Retry-After 200-2000ms; add DP14-E2 test.",
+      "verification": "Claim server returns 503 Retry-After:1 then granted: assert ~0.8-1.2s spacing between attempts; 400 returns after one attempt with no retry."
+    },
+    {
+      "title": "Partial-grant suffix reports invalid keys as FAIL_SKIPPED instead of FAIL_LOCAL",
+      "severity": "low",
+      "category": "protocol/API",
+      "area": "B1b/partial-grant",
+      "claim": "When write_partial_grant truncates k>0 rows, suffix rows are all emitted as FAIL_SKIPPED even if their offload key is unparseable, unlike k==0 and non-partial budget-denied paths mapping invalid keys to FAIL_LOCAL.",
+      "evidence": "put.rs:1343-1345 extend failures with FAIL_SKIPPED for n-k without key check; compare put.rs:1312-1319 and 1432-1437 map invalid to FAIL_LOCAL; lib.rs:809-811 submit_put_typed contract.",
+      "source_findings": [
+        "R03-F12"
+      ],
+      "impact": "Callers/metrics see invalid keys as budget skips not local/protocol errors; suffix FAIL_LOCAL rows never counted in write_rows_error; completion semantics depend on grant size.",
+      "recommended_fix": "Inspect job.keys[k..] and map key_id_string None to FAIL_LOCAL before extending failures, matching k==0/non-partial paths; add invalid-key suffix test.",
+      "verification": "Partial grant k=2 of 4 keys where index 3 is invalid; assert failures include FAIL_LOCAL and write_rows_error incremented."
+    },
+    {
+      "title": "DP-14 test coverage is happy-path only, letting defects pass CI green",
+      "severity": "low",
+      "category": "test-quality",
+      "area": "B1b/tests",
+      "claim": "The only DP-14 engine test covers a happy-path 100-row prefix; there are no engine tests for DP14-E1/E2/E4/E5 (retry/Retry-After, hole stop, refund, drain/close accounting) or busy/unclaimed/claim TTL assertions.",
+      "evidence": "read_exec.rs:1082-1140 only checks OK prefix, SKIPPED suffix, bytes=800, PUT count=100; ci/test-manifest/rust-test.txt:287 lists only that test; data-plane.md:1617-1623 DP14-E1..E5; no busy/unclaimed/claim_retries tests.",
+      "source_findings": [
+        "R03-F13"
+      ],
+      "impact": "CI cannot detect token leak, advisory+partial discard, hole continuation, deadline preflight, congested permit increase or missing metrics; handoff coverage claim overstated.",
+      "recommended_fix": "Add deterministic tests for DP14-E1 partial grant/refund/suffix cleanup, E2 claim timeout/503 Retry-After, E4 hole stop, E5 drain/close zero accounting, advisory+partial and metric assertions.",
+      "verification": "Run cargo test -p kvs3-engine with added tests; each should fail on current HEAD per corresponding findings."
+    },
+    {
+      "title": "Readiness bitmap race in set_block_bit and direct block-bit writers bypass hot bits",
+      "severity": "high",
+      "category": "concurrency/readiness",
+      "area": "B1b/readiness",
+      "claim": "With hot_ready=true, concurrent set_block_bit calls do fetch_or/and on block then separately update HOT_MISS_ONLY, allowing interleaving to leave block!=0 while hot reports readable; direct block/write_block writers bypass hot bits.",
+      "evidence": "lib.rs:1564-1580 separate block and HOT_MISS_ONLY atomics; direct writers lib.rs:2997-3000,3047,3015-3028,3134-3136,3152-3156; data-plane.md:1638-1643 warns of exact interleaving; tests/read_exec.rs:867-946 single-threaded only.",
+      "source_findings": [
+        "R04-F1"
+      ],
+      "impact": "is_read_ready/is_write_ready and admission_probe can report ready while a block reason is set (fingerprint/weights mismatch, fenced, descriptor rejection), serving blocked state; cleared refresh can stay MISS-only until timer tick.",
+      "recommended_fix": "Serialize block+hot updates under a small lock (or single authoritative lock as designed), route all writers through set_block_bit, update HOT bits atomically; add DP15-L2 loom including no-lock negative.",
+      "verification": "Loom/TSan test concurrently clearing one block bit and setting another with hot_ready=true asserts !is_read_ready when block!=0; hot_ready test register paths without refresh_hot."
+    },
+    {
+      "title": "Poisoned locks never enter FAILED and AV-06 test asserts opposite",
+      "severity": "high",
+      "category": "failure-handling",
+      "area": "B1b/lifecycle",
+      "claim": "All engine lock poison sites call note_poison() then continue with the inner value, but none call EngineInner::fail()/set EXEC_FAILED; the test asserts read_ready remains true after poisoning control.",
+      "evidence": "kvs3-sync/src/lock.rs:14-27 note_poison only increments POISONED_TOTAL, 38-40,80-98; lib.rs:1284-1287,1483-1486,2135-2138 poison sites; fail called only lib.rs:5384,5403 and supervise give_up; tests/read_exec.rs:832-841 asserts read_ready; data-plane.md:1391-1393 requires FAILED.",
+      "source_findings": [
+        "R04-F2"
+      ],
+      "impact": "A panic holding a mutex can leave multi-step control/queue/presence/budget state half-updated while the engine keeps serving instead of degrading MISS-only, violating AV-06/KPI-47 and risking corrupt state; test codifies wrong behavior.",
+      "recommended_fix": "On poison recovery mark engine FAILED (EXEC_FAILED, ready=false, engine_failed log, refresh hot) or use a poison type invoking fail; count get_mut/into_inner consistently; update av06 test to assert !read_ready/EXEC_FAILED.",
+      "verification": "Poison control/queue/budget then call read_ready/write_ready/submit_get; assert EXEC_FAILED set, ready=false, no Python exception, MISS/LOCAL completion."
+    },
+    {
+      "title": "Default v1 submit paths ignore closed/draining/FAILED; post-close submits hang, FAILED code wrong",
+      "severity": "high",
+      "category": "lifecycle/FFI-contract",
+      "area": "B1b/lifecycle",
+      "claim": "Default v1 enqueue_get/submit_put_items never check closed/draining/EXEC_FAILED, and dispatcher gates reads only on read_breaker_closed: post-panic jobs execute, post-close/drain jobs are stranded without completion, and v2 FAILED maps to FAIL_CANCELLED(4) not FAIL_LOCAL(5).",
+      "evidence": "lib.rs:5483-5520 enqueue_get, 5536-5638 submit_put_items no state check; lib.rs:5147-5196 dispatcher checks closed/draining/breaker; get.rs:315-322,1335-1340,1697-1735 no EXEC; read_exec.rs:689-692 FAIL_CANCELLED; data-plane.md:1384 AV-06; drain wait lib.rs:6650-6670 ignores queues.",
+      "source_findings": [
+        "R04-F3"
+      ],
+      "impact": "After FFI panic default v1 reads still write slots/succeed; after close or drain submit returns Ok with no completion, causing vLLM timeout; writes leave pending marks; v1/v2 contract inconsistent.",
+      "recommended_fix": "Add an admission check at the top of enqueue_get/submit_put_items for closed/draining/EXEC, push one contract completion without touching budget/queue; honor EXEC_FAILED/readiness in dispatcher/v1; include queued jobs in drain; map EXEC_FAILED to FAIL_LOCAL.",
+      "verification": "Set EXEC_FAILED via guard panic, submit v1/v2 GET/PUT assert one completion codes 5/7 and no slot writes; close/drain then submit asserts immediate completion; drain(false) with queued v1."
+    },
+    {
+      "title": "start/close lifecycle lock held across allow_threads: GIL deadlock and start/close race",
+      "severity": "high",
+      "category": "concurrency/lifecycle",
+      "area": "B1b/lifecycle",
+      "claim": "start/close acquire the lifecycle mutex while holding the GIL then call py.allow_threads, so concurrent start/close deadlocks; start's closed check precedes the lock, allowing start on a closed engine, and duplicate start ignores region conflicts.",
+      "evidence": "lib.rs:5819 closed check; 5833-5837 lifecycle.lock then allow_threads; 5951-5955 runtime store; 6757-6762 close lock then allow_threads; 6763-6765 closed.swap early return; 5838-5840 duplicate start ignores region_addr/rows/len; data-plane.md:1432-1450 AV06-E4.",
+      "source_findings": [
+        "R04-F4"
+      ],
+      "impact": "Concurrent start/close or start/start can hard-deadlock; close racing start can be ignored, leaking runtime/threads and returning Ok on a closed engine; different-region duplicate start is accepted with inconsistent layout.",
+      "recommended_fix": "Use a lifecycle state machine under a mutex acquired inside allow_threads, revalidate closed/started, reject region conflicts with ValueError, make close transition once with complete cleanup; add AV06-E4 stress test.",
+      "verification": "Python multi-thread alternating start/close with slow startup asserts no hang and stable thread/fd counts; start twice with different region_len asserts ValueError."
+    },
+    {
+      "title": "Engine has no Drop implementation; prefault/RDMA lifetime unbounded on destruction",
+      "severity": "high",
+      "category": "resource/lifecycle",
+      "area": "B1b/lifecycle",
+      "claim": "Engine has no Drop impl; dropping a live Engine without close detaches the prefault std::thread and drops the tokio Runtime without bounded shutdown/RDMA isolation, while prefault holds Arc<SlotRegion> with a raw vLLM pointer.",
+      "evidence": "lib.rs:5364-5370 Engine {inner,runtime,lifecycle} no Drop; prefault_handle lib.rs:1254, spawn 5917-5929; joined only close lib.rs:6842-6853; slots.rs:356-370 spawn_prefault raw pointer; slots.rs:27-47 SlotRegion base *mut u8; data-plane.md:1468 AV06-E6/E7.",
+      "source_findings": [
+        "R04-F5"
+      ],
+      "impact": "Direct destruction (GC, shutdown exception, test teardown) leaves the prefault thread using a vLLM buffer after primary release (use-after-free/crash) and drops the runtime without waiting for IO threads touching slots.",
+      "recommended_fix": "Implement Engine Drop: mark closed, stop/join prefault, end active jobs, wait/leak RDMA isolation as required, clear slots, bounded runtime shutdown_timeout; never shutdown_background for live IO; add ASan tests.",
+      "verification": "Under ASan with prefault+RDMA, drop Engine during active reads and release the view; assert bounded return, no sanitizer report, prefault exits."
+    },
+    {
+      "title": "start() failure path leaks prefault/executor state and can panic uncaught",
+      "severity": "high",
+      "category": "lifecycle/rollback",
+      "area": "B1b/lifecycle",
+      "claim": "When start's startup_probe='fail' initial_init fails after spawning prefault/executor/dispatcher, error path clears slot_region/rdma/rt_handle and calls shutdown_background() but never stops/joins prefault_handle or resets exec/slots; retry overwrites handle; spawn_prefault uses expect inside unguarded start.",
+      "evidence": "lib.rs:5909-5931 spawns exec/read_exec/prefault/dispatcher; 5932-5947 failure path no prefault stop/join/reset; 5951-5955 runtime stored on success; slots.rs:361-370 spawn_prefault .expect; data-plane.md:1432-1460 AV06-E5.",
+      "source_findings": [
+        "R04-F6"
+      ],
+      "impact": "A failed start leaves prefault live on the old raw region; freeing the view or retrying start causes use-after-free and a second prefault thread; abandoned old-runtime lanes/dispatcher can overlap the retry's executor.",
+      "recommended_fix": "Implement start undo: stop/join prefault on any failure (or spawn after init commits), reset exec slots/bits/active and wait for spawned tasks/runtime shutdown, clear fields, guard FFI spawn_prefault failure.",
+      "verification": "Force initial_init failure with prefault=true, release/replace buffer and retry start; assert old prefault joined, only one thread exists, no ASan report."
+    },
+    {
+      "title": "Engine FAILED state incomplete: ready stays 1, hot bits unrefreshed, live jobs not wound up",
+      "severity": "medium",
+      "category": "failure-handling",
+      "area": "B1b/lifecycle",
+      "claim": "EngineInner::fail() only logs, counts a panic under 'ffi', sets EXEC_FAILED and increments config_error; it does not set ready=false, refresh the hot bitmap, or end/halt live read jobs, so stats ready stays 1 after FAILED/close.",
+      "evidence": "lib.rs:1268-1273 fail body; lib.rs:2645-2652 stats ready; refresh_hot only at lib.rs:3334,4942,6674,6702,6727,6864 none in fail/close; end_all only drain/close lib.rs:6643,6773; data-plane.md:1393 requires ready metric 0/halt jobs.",
+      "source_findings": [
+        "R04-F7"
+      ],
+      "impact": "Metrics report ready=1 after a panic or close; hot_ready probes stay true up to ~1s; in-flight v2 jobs continue until their hard deadline (up to 50s).",
+      "recommended_fix": "In fail(): store ready=false, set EXEC_FAILED, call exec.end_all per policy and refresh_hot(); close also sets ready=false and refreshes so loops observe FAILED/closed.",
+      "verification": "Trigger guard panic and close with hot_ready true/false; immediately assert read_ready/write_ready false, stats ready==0, active v2 jobs finish promptly."
+    },
+    {
+      "title": "In-flight publish/release batches lost on cancellation; close only flushes one batch",
+      "severity": "high",
+      "category": "data-integrity/lifecycle",
+      "area": "B1b/lifecycle",
+      "claim": "flush_pending_publishes removes batches with take_all/load before awaiting publish_ack and lacks a Drop guard to requeue on cancellation; close wraps one bounded flush then shuts the runtime, losing up to 32/500 uploaded objects and release keys.",
+      "evidence": "lib.rs:4667-4690 take_all/load(keep) before RPC; 4698-4710 await publish_ack; 4711-4746 requeue only on returned failure; 4754-4777 releases removed before RPC; 6805-6826 single flush then logs leftovers; 6872-6874 shutdown_timeout; data-plane.md:1461 close flush loop until empty/5s.",
+      "source_findings": [
+        "R04-F8"
+      ],
+      "impact": "Uploaded objects acknowledged locally can remain unpublished when close cancels the RPC or the task drops during runtime shutdown, causing invisible cold misses; orphan-byte metrics are not updated for lost batches.",
+      "recommended_fix": "Wrap taken batches/release keys in a guard requeueing on Drop unless committed; loop flush_pending_publishes in close until empty or 5s; test cancellation after take_all and close with >batch pending.",
+      "verification": "Enqueue >32 publishes to a slow endpoint, call close, assert all acked or explicitly accounted; cancel after take_all verifies batch requeued."
+    },
+    {
+      "title": "Segment GET failure/corrupt paths leave partial or unverified bytes in vLLM slots",
+      "severity": "medium",
+      "category": "data-integrity/slots",
+      "area": "B1b/segment-get",
+      "claim": "fetch_segment_span streams into raw slot slices via get_range_into and on timeout/error/non-200 or per-row length/xxh3/mac failure returns failure without zeroing target slots; SlotClearOnFailure was added only to fetch_one and fetch_row.",
+      "evidence": "get.rs:1012-1021 slot_mut targets; 1164-1168 get_range_into; 1184-1191 deadline return; 1194-1249 per-row verification continues without clearing; 1261-1290 non-OK/timeout/404; SlotClearOnFailure get.rs:892-903 only used 579 and read_exec.rs:1394.",
+      "source_findings": [
+        "R04-F9"
+      ],
+      "impact": "A failed/corrupt GET can leave attacker-controlled/partial bytes in the vLLM primary slot even when the row is not reported OK, violating the zeroed-on-failure invariant and risking stale data on reuse/inspection.",
+      "recommended_fix": "Clear every target row's slot unless verified OK, using per-row clear guards or zeroing all targets on every failure/timeout/cancellation; add partial-body/timeout and xxh3/mac mismatch tests.",
+      "verification": "With segment_max_chunks>=2 inject a timeout after partial range body and a bad xxh3 row; assert failures returned and all target slot buffers are zero."
+    },
+    {
+      "title": "Critical background loops and executor tasks unsupervised; supervise mk() panic escapes",
+      "severity": "medium",
+      "category": "concurrency/supervision",
+      "area": "B1b/supervision",
+      "claim": "Only seven spawn_loops loops use supervise; dispatcher_loop, background_init, switch retry task, and read_exec lanes/ticker are raw spawned, and supervise::supervised evaluates mk() outside catch_unwind, so panics silently kill critical state instead of restart/FAILED.",
+      "evidence": "lib.rs:3526-3634 supervised loops; 5931 dispatcher, 5949 background_init raw; 3469 switch retry sets switch_in_flight true at 3466 clears 3522/3485; read_exec.rs:1642-1660 raw lanes/ticker; supervise.rs:138-142 mk outside catch_unwind; fail logs ffi at lib.rs:1268-1272; data-plane.md:1393-1410 AV-06.",
+      "source_findings": [
+        "R04-F10"
+      ],
+      "impact": "A panicking dispatcher kills scheduling; a lane panic reduces concurrency; a ticker panic removes deadlines; a switch panic leaves switch_in_flight true and permanently fenced; mk/raw panics uncounted by component.",
+      "recommended_fix": "Supervise dispatcher_loop, background_init, switch task, lanes, ticker with catch_unwind and give_up policies; evaluate mk inside catch_unwind; pass component names; add AV06-E3 fault tests.",
+      "verification": "Inject a panic once in delta/dispatcher/ticker/switch and assert restart/progress; three times in 5min in a loop assert Engine FAILED with named panics_total component."
+    },
+    {
+      "title": "FFI panic boundary incomplete; CompletionDebt can double-complete on post-accept panic",
+      "severity": "medium",
+      "category": "FFI/panic-safety",
+      "area": "B1b/ffi",
+      "claim": "Several pymethods lack guard/catch_unwind (start, stats, verify_nonehash, packed presence/absorb, prefetch, log_event, new); start has a panicking expect; poll loses drained completions on panic; submit paths pay CompletionDebt only after enqueue so post-accept panic can double-complete.",
+      "evidence": "lib.rs:5705-5960 unguarded start (spawn_prefault expect slots.rs:370); 6039-6211 packed; 6385-6429 prefetch; 6522-6530 poll drain; 6544-6593 verify_nonehash; 6742-6748 stats; debt.pay 5472-5480,5626-5638; data-plane.md:1376-1386 AV-06.",
+      "source_findings": [
+        "R04-F11"
+      ],
+      "impact": "A Rust panic in an unwrapped pymethod becomes PyO3 PanicException(BaseException) uncatchable by vLLM except Exception, violating EngineCore survival; poll loses completions; duplicate completions break accounting.",
+      "recommended_fix": "Wrap every pymethod in guard/guard_checked, restore poll drained items on unwind, make CompletionDebt owned by an insert guard at the exact accept point; add AV06-E1/E2 fault tests.",
+      "verification": "Inject panics in each pymethod and submit acceptance points; assert no PyO3 PanicException, FAILED/MISS, exactly one completion per job."
+    },
+    {
+      "title": "CS-05/DP-16 FFI missing and new JSON weights_version_file format incompatible",
+      "severity": "high",
+      "category": "API/design-gap",
+      "area": "B1b/ffi",
+      "claim": "CS-05/DP-16 FFI (fence_drain/fp_request/submit_weights_fp, run/stats entries; removing fence/fence_for_epoch) is absent, so Python disables the new state machine; read_weights_version treats the version file as text while the tool writes JSON, preventing confirmation.",
+      "evidence": "lib.rs:2935-2958 raw trimmed weights_version_path, 2961-2983 literal equality; 6687-6730 fence/fence_for_epoch retained; no CS-05 methods; python/kvs3/weights.py:99 _new_ffi=hasattr(fp_request) false; vllm_tier.py:1292-1296 fence fallback; tools/weights_version.py:91,152 JSON; tier-policy.md:84-92,2064-2081,2110.",
+      "source_findings": [
+        "R04-F12"
+      ],
+      "impact": "RC-65 fenced-weights defects remain: the new state machine is dead code and old fence is used; a JSON version file never matches server version/epoch, leaving the engine permanently fenced; DP-16 hot-path absent.",
+      "recommended_fix": "Implement CS-05 engine state/FFI (fence_drain, fp_request, submit_weights_fp, fence_tick, JSON version parsing, remove old fence methods) and DP-16 entries, or document/align a legacy path; add real-engine tests.",
+      "verification": "Run WeightsVerifier on real Engine with tool JSON file and epoch bump; assert _new_ffi true, fence_drain increments drain_no, fp_request pairs, switch only after matching version/model_fp."
+    },
+    {
+      "title": "Required loom models and AV-06 lifecycle/fault tests missing; close helper hides failures",
+      "severity": "medium",
+      "category": "test-quality/false-green",
+      "area": "B1b/tests",
+      "claim": "Nightly loom covers only JobState/SlotLease; missing PermitGate DP07-L1, PublishQueue DP15-L1, readiness bitmap DP15-L2 and relaxed-settle DP03-L2 models; missing AV-06 tests for concurrent start/close, poison->FAILED, per-FFI panic, Drop/prefault/RDMA; the test close helper swallows BaseException.",
+      "evidence": "kvs3-sync/src/tests/gate.rs:18-86 all not(loom); publish.rs:3-48 non-loom only; nightly-robust.yml:17-25 only kvs3-sync loom/planted_early_release; rust-test.txt:535-543 only non-loom; read_exec.rs:819-842 asserts poison stays ready; 867-946 single-threaded bitmap; tests/engine/test_engine.py:15-19 swallows BaseException; design fleet.md:370 data-plane.md:504,1717-1718.",
+      "source_findings": [
+        "R04-F13"
+      ],
+      "impact": "Races and lifecycle leaks above pass CI green: single-thread bitmap tests refresh every toggle, no loom exercises gate/publish/readiness, and close panics/leaks are hidden by BaseException swallowing.",
+      "recommended_fix": "Add loom models and planted negative variants for PermitGate, PublishQueue, block/hot readiness and settle; add AV06-E1..E7 engine tests; stop swallowing BaseException in test close helpers.",
+      "verification": "CI loom runs new models/negative variants and fails on planted defects; lifecycle/fault tests fail on current code."
+    }
+  ],
+  "notes": [
+    "Scanned 26 findings (13 R03, 13 R04); no cross-reviewer identical root causes, so each distinct defect remains a separate claim with every input ID preserved once.",
+    "R03 findings center on PUT accounting/IAM/DP-14; R04 findings center on engine lifecycle/FFI/readiness/slots/tests."
+  ]
+}

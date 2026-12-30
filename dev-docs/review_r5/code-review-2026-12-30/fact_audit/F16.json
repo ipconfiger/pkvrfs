@@ -1,0 +1,146 @@
+{
+  "batch": "F16",
+  "verdicts": [
+    {
+      "claim_id": "C226",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "fetch_artifacts.sh --baseline (L51-58) downloads ARTIFACTS.toml only if the release lists it; hash check (L78-93) runs only if the file exists and only fails when a sha256 key was found. BUILD_ID stays empty and is taken from MANIFEST.json (L103-110), so L115-121 compares MANIFEST with itself, never with the requested commit.",
+      "corrected_claim": "Baseline fetch never binds the tarball to the requested commit (or to ARTIFACTS.toml build_id); ARTIFACTS.toml and its tarball_sha256 are optional.",
+      "evidence": "ci/fetch_artifacts.sh:50-58,78-93,103-110,115-121,165-166; baseline.yml:71-81 (publisher does check MANIFEST build_id==REF and always uploads ARTIFACTS.toml)",
+      "notes": "Mocked gh: tar with MANIFEST build_id=deadbeef…, no ARTIFACTS.toml, --baseline 0123456789ab → exit 0, KVS3_BUILD_ID=deadbeef…. Severity reduced: no workflow calls --baseline (only manual), publisher verifies build_id."
+    },
+    {
+      "claim_id": "C227",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "Only ci.yml calls gate.py (--check-config/--self-test/--needs-env). nightly-contract.yml and nightly-rustfs.yml run pytest and upload JUnit but never gate.py --suite. ci/test-manifest holds only e2e-smoke/py-integration/py-unit/rust-test; check_suite requires <suite>.txt.",
+      "corrected_claim": "Nightly suites are not gated by manifest equality: no workflow invokes gate.py --suite and no gn* manifests exist.",
+      "evidence": ".github/workflows/nightly-contract.yml:36-52; nightly-rustfs.yml:35-63; ci/gate.py:292-300 (check_suite), 730-735; ls ci/test-manifest (4 PR manifests); design verification.md:103",
+      "notes": "python3 ci/gate.py --suite gn01 --results <empty> → 'suite gn01: 缺清单 gn01.txt' exit 1; grep gate.py .github → only ci.yml:104,106,415. Nightly jobs still fail on pytest failures; only skip/xfail/dropped-test drift is ungated."
+    },
+    {
+      "claim_id": "C228",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "git ls-files has no CODEOWNERS or ci/ruleset-main.json. Live branch protection on main exists (classic, not rulesets): required check 'gate', PR required, enforce_admins, no force-push/delete, but required_approving_review_count=0 and require_code_owner_reviews=false. Repo rulesets: [].",
+      "corrected_claim": "CODEOWNERS and ci/ruleset-main.json are absent; main has PR+gate branch protection but no code-owner review, so a PR can modify ci/gate.py and manifests and still pass gate.",
+      "evidence": "git ls-files | grep -i 'codeowners\\|ruleset' → empty; gh api .../branches/main/protection (reviews count 0); design verification.md:326,360,384; verification.md:373 defers approvals until two write accounts",
+      "notes": "gh api repos/{owner}/{repo}/rulesets → []. Design :373 itself sets approval count 0 / no code-owner review for single-maintainer state, so 'high' overstated; files still missing vs design :384."
+    },
+    {
+      "claim_id": "C229",
+      "verdict": "PARTIAL",
+      "severity_assessment": "low",
+      "fact_check": "EXEMPT_PATHS skips all of docs/config-reference.md (L25-27,232-233), so :148 ('实测…15–24 GB/s') and :394 are unscanned. But the design itself mandates path exemption of the config table (verification.md:1005). proof/claims.toml does have a target claim 'h2d-large-block' (≥15 GB/s) referenced from model-adaptation.md:146, not from config-reference.md:148; no-claim reason needs ≥2 chars (L254); duplicate-id check exists in validate_claims (L141) but no test asserts it.",
+      "corrected_claim": "Config-reference.md is exempt by design, leaving its 实测 line :148 unregistered; the h2d claim is a target registered elsewhere. no-claim reasons are only length-checked and the duplicate-id path is untested.",
+      "evidence": "ci/check_claims.py:25-27,141-143,232-233,253-256; docs/config-reference.md:148,394; proof/claims.toml:87-95; docs/model-adaptation.md:146; tests/contract/test_claims.py:152-156; design verification.md:978,1005",
+      "notes": "python3 ci/check_claims.py → ok. Handoff-r5.md:3 passes even without its marker (no number/claim-word hit: 'checked' is not in CLAIM_WORD_RE). Not a checker bug per design :1005."
+    },
+    {
+      "claim_id": "C230",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "Workflows only run perf_guard.py --test and nightly_perf.py --check/--run; nothing calls --changed-files/--statuses, nightly_freshness.py or hot_icount.py (only unit tests import them). gate.py has no perf/patch-id logic. crates/kvs3-bench/src/bin has benchpeer/hoststat/nullrecv, no hot.rs. nightly_perf.py --run prints 'not implemented' and returns 78.",
+      "corrected_claim": "EN-10 perf-path PR gate, nightly freshness and GP-09 hot-icount are unwired; GN-03/04/05 jobs are declared scaffolding (gated by KVS3_METAL_PERF_ENABLED, exit 78).",
+      "evidence": ".github/workflows/ci.yml:84-85; nightly-perf.yml:41-42,44-75; ci/nightly_perf.py:78-87; ls crates/kvs3-bench/src/bin; grep gate.py for perf → none; design verification.md:1052-1063,1071",
+      "notes": "python3 ci/nightly_perf.py --run GN-03 → exit 78. Fails loudly (no false green); gap is unimplemented design items."
+    },
+    {
+      "claim_id": "C231",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "main-lane job (L117-183) only checks out and runs docker with -v $PWD:/workspace; no fetch_artifacts.sh step, no KVS3_BIN_DIR/KVS3_ARTIFACTS_DIR, no dist/wheel, and pip install of the wheel is masked with '|| true' (L142). tests/vllm_contract requires kvs3 (conftest imports kvs3.vllm_tier) and kvcat/mocks3 binaries.",
+      "corrected_claim": "Advisory main-lane never fetches artifacts and masks wheel-install failure, so it runs without the built extension/binaries.",
+      "evidence": ".github/workflows/nightly-contract.yml:117-143 (L142 '|| true'); contract job L24-46 for comparison; tests/vllm_contract/conftest.py:65-75; tests/support/harness.py:21-23",
+      "notes": "Job is continue-on-error advisory lane; it will report drift or use whatever kvs3 the image contains. Not a required-gate false green, hence low."
+    },
+    {
+      "claim_id": "C232",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "red.py archive takes --build-id as given (L113; help says 'must be HEAD' but no check), always writes valid=true (L132), records pass=true or pass=null without complaint, returns 0 (L159). gate.py load_red only filters state=='red' and matches by test name; no archive existence or assert consistency check.",
+      "corrected_claim": "Red archive records accept any build_id/pass state and gate trusts index.toml entries without validating archives.",
+      "evidence": "ci/red.py:97,108-115,132,147,159; ci/gate.py:112-124 (load_red),129-137 (_is_registered_red),242,273-274; design verification.md:89",
+      "notes": "Ran: red.py archive --rc RC-03 --build-id deadbeef… → exit 0, valid True; --actual notanumber → exit 0, pass None (outputs written to /tmp)."
+    },
+    {
+      "claim_id": "C233",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "gate.py --check-config mapping (15 keys) omits KVS3_NIGHTLY_VERSION/nightly and KVS3_CARGO_FUZZ_VERSION/cargo_fuzz. dependency-gate.yml hardcodes cargo-deny 0.19.4 and pip-audit 2.9.0 and audits only requirements-contract/bench. ci.yml pip-installs ruff/mypy/pytest/pytest-cov/numpy by version without hashes. pytest is 9.1.1 in requirements-contract.txt vs 9.2.0 in versions.env.",
+      "corrected_claim": "Parity check skips two version keys; pip-audit covers only two requirement files; CI tools installed without hashes; contract-image pytest pin differs from versions.env.",
+      "evidence": "ci/gate.py:405-420; ci/versions.env:12,15-16; ci/tool-versions.toml:13,16-17; .github/workflows/dependency-gate.yml:43,58,62-65; ci.yml:42,225,233; ci/requirements-contract.txt:3",
+      "notes": "All versions currently consistent between versions.env and tool-versions.toml; the pytest difference is in the vLLM image env. Hygiene-level impact."
+    },
+    {
+      "claim_id": "C234",
+      "verdict": "PARTIAL",
+      "severity_assessment": "low",
+      "fact_check": "cargo metadata --locked --manifest-path fuzz/Cargo.toml exits 101 (lock needs update). Lock's root-dependency lists are stale: kvs3-common lacks futures; kvs3-kvcat lacks crc32fast, hmac, sha2. However futures, crc32fast, hmac, sha2, http-body-util and tower all exist as packages in the lock (transitively); http-body-util/tower are not root deps of either crate. fuzz builds in ci.yml and nightly-robust.yml use cargo fuzz run without --locked.",
+      "corrected_claim": "fuzz/Cargo.lock is stale (metadata --locked exit 101; root-dep lists miss futures for kvs3-common and crc32fast/hmac/sha2 for kvs3-kvcat) and CI/nightly fuzz builds run unlocked.",
+      "evidence": "fuzz/Cargo.lock:487-536; fuzz/Cargo.toml:10-15; .github/workflows/ci.yml:396-397; nightly-robust.yml:94-95; crates/kvs3-common/Cargo.toml, crates/kvs3-kvcat/Cargo.toml",
+      "notes": "cargo metadata --locked --offline → exit 101. Compared manifest deps to lock dep lists with a script. Fuzz smoke only, hence low."
+    },
+    {
+      "claim_id": "C235",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "perf_guard.py --test prints check(...)[0] and returns 0 unconditionally (L119-121); the sample call yields False, so CI 'validation' passes regardless. nightly-robust planted-defect step only tests rc != 0 (compile errors also pass); normal loom step has no test-count assertion, unlike miri/asan steps that grep 'test result: ok. [1-9]'.",
+      "corrected_claim": "perf_guard --test, the loom planted-defect check and the normal loom run are vacuous/false-green self-tests.",
+      "evidence": "ci/perf_guard.py:119-121; ci.yml:84; .github/workflows/nightly-robust.yml:17-25 vs :42,:64; tests/contract/test_claims.py:208 (check() itself is unit-tested)",
+      "notes": "check() logic is covered by test_en10_6_7_perf_guard in py-unit, so only the CLI self-test and loom assertions are vacuous."
+    },
+    {
+      "claim_id": "C236",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "check_prebuilt.py reads MANIFEST only for build_id and version; never uses a files map. With empty SHA256SUMS, entries={} so the 'not listed' check (L59-61) is skipped and no hash is verified. Missing manifest version is accepted (L33 allows None). Required binaries/wheel must still exist.",
+      "corrected_claim": "Empty SHA256SUMS disables integrity verification entirely; MANIFEST files map is ignored and missing version accepted.",
+      "evidence": "ci/check_prebuilt.py:30-34,35-51,52-61; deploy/docker/build-image.sh:149; .github/workflows/release.yml:134",
+      "notes": "Ran on a dir with empty SHA256SUMS, MANIFEST {build_id,files:{bin/kvcat:deadbeef}} and no version → exit 0. With a garbage hash line → sha256 mismatch + not-listed errors, exit 1."
+    },
+    {
+      "claim_id": "C237",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "add_request_id middleware inserts a unique id into request extensions and sets x-amz-request-id header (api.rs:51-58); the RequestId extension is never read elsewhere. error_xml always emits <RequestId>mocks3</RequestId> (rustfs_rules.rs:57), and SAMPLE_404_BODY/SAMPLE_BAD_NAME_BODY hardcode the same. Fixture recorder normalizes RequestId, so no test compares header vs body.",
+      "corrected_claim": "All mocks3 error bodies hardcode RequestId 'mocks3', inconsistent with the unique x-amz-request-id header, contrary to delivery.md:792.",
+      "evidence": "crates/kvs3-mocks3/src/api.rs:42-62; crates/kvs3-mocks3/src/rustfs_rules.rs:50-58,144-145; tests/mocks3/record_fixtures.py:26; design delivery.md:667,792",
+      "notes": "grep RequestId in crates → only api.rs:53,62 and rustfs_rules.rs:57,144,145. Fidelity gap; no client logic depends on body id."
+    },
+    {
+      "claim_id": "C238",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "delete_bucket_objects_inner checks can(account,'s3:ListBucket',bucket) and returns 403 before bucket_missing and before per-key s3:DeleteObject. Design action map lists DeleteObjects → per-key s3:DeleteObject only. Both fixture policies (instance, kvcat) grant s3:ListBucket, so the suite cannot detect the extra gate.",
+      "corrected_claim": "mocks3 DeleteObjects adds an undocumented bucket-level s3:ListBucket requirement ahead of per-key s3:DeleteObject.",
+      "evidence": "crates/kvs3-mocks3/src/api.rs:1050-1052 (ListBucket gate), 1088-1094 (per-key); design verification.md:1209; deploy/iam/instance-policy.json, kvcat-policy.json",
+      "notes": "tests/mocks3/test_semantics.py test_delete_01..08 use INSTANCE/KVCAT creds, both with ListBucket. RustFS/S3 behavior for DeleteObject-only creds not executed here."
+    },
+    {
+      "claim_id": "C239",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "stats.begin/match_rule/apply_action_delay exist only for GET, HEAD, PUT, LIST and DeleteObjects. delete_object_or_abort (single DELETE/abort) and multipart_post have none; delete_bucket_objects matches the DELETE rule only against parsed.objects.first().",
+      "corrected_claim": "Single-object DELETE and multipart POST bypass stats and fault rules; DeleteObjects faults apply only to the first key.",
+      "evidence": "crates/kvs3-mocks3/src/api.rs:800-828 (multipart_post), 930-984 (delete_object_or_abort), 1065-1074 (first_key); stats/match_rule sites: 460,494,583,612,648,680,1008,1070,1113,1153",
+      "notes": "grep match_rule/stats.begin in api.rs. Feature gap in a test double; affected fault tests would fail loudly rather than pass falsely."
+    },
+    {
+      "claim_id": "C240",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "with_strict rebuilds the bucket set from snapshot.objects only (store.rs:223-232); persist::save_snapshot writes .meta.json seq and per-object files, nothing about buckets; create_bucket (api.rs:1242-1245) calls create_bucket without save(). Signed PUT bucket and remove_bucket do call save(), but save() cannot persist empty buckets anyway.",
+      "corrected_claim": "Bucket set is never persisted; empty buckets vanish after restart with --data-dir under strict_buckets, regardless of save().",
+      "evidence": "crates/kvs3-mocks3/src/store.rs:205-233,257-261; crates/kvs3-mocks3/src/persist.rs:38-83; crates/kvs3-mocks3/src/api.rs:1242-1245,1204-1205",
+      "notes": "Read-only inspection. Mocks3 fidelity gap affecting restart tests (would fail loudly with NoSuchBucket), hence low."
+    }
+  ],
+  "notes": [
+    "Verified at HEAD c207e92; working tree left clean (git status shows only the untracked review directory).",
+    "Live GitHub state checked read-only: branch protection on main requires PR + 'gate' status with enforce_admins, reviews count 0; repo rulesets list is empty.",
+    "Dynamic checks run: mocked-gh fetch_artifacts --baseline (accepted wrong build_id), gate.py --suite gn01 (missing manifest), nightly_perf.py --run GN-03 (78), red.py archive (exit 0 for bad inputs, outputs to /tmp), check_prebuilt on crafted dir (exit 0), cargo metadata --locked on fuzz/Cargo.toml (101), check_claims.py (ok).",
+    "Severity lowered relative to reviewer for C226/C227/C228 (manual-only path, design-sanctioned deferral), C231 (advisory lane), C233-C240 (hygiene or test-double fidelity gaps that fail loudly)."
+  ]
+}

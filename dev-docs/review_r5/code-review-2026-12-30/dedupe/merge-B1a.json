@@ -1,0 +1,403 @@
+{
+  "batch": "B1a",
+  "total_input_findings": 28,
+  "merged_claims": [
+    {
+      "title": "Single 503 sets 1 s congestion flag and may_retry denies retry of that 503",
+      "severity": "high",
+      "category": "protocol/retry correctness (DP-05/DP-06)",
+      "area": "v2 read executor / endpoint overload gate",
+      "claim": "A 503/429 emits EpEvent::Congested; the ReadExec hook records congested_ms, overloaded(now) stays true for 1000 ms, and may_retry then denies retry of that same 503 even when get_retries>0. With default endpoint_health=observe, one injected 503 causes FAIL_TRANSIENT and halts the job, defeating DP-05 retry criteria.",
+      "evidence": "endpoints.rs:675-691 emits Congested on 503/429; read_exec.rs:571-577,921-925,961-965; row_get.rs:671; config.rs:408-414 default observe.",
+      "source_findings": [
+        "R01-F1"
+      ],
+      "impact": "Default observe/on plus one 503 fails the row and halts the job, so DP-05 503 injection and retry acceptance cannot pass; existing resume test uses endpoint_health=off and hides it.",
+      "recommended_fix": "Decouple per-response 503/429 congested signals from the overload gate, or require the documented burst/ratio without counting the initiating 503; add observe-mode single-503 retry test.",
+      "verification": "Test endpoint_health=observe, get_retries=1, server returns 503 then 200: current code yields FAIL_TRANSIENT via retry_denied; expected one retry and FAIL_OK."
+    },
+    {
+      "title": "One congestion event repeatedly shrinks ReadWindow up to five times over 1 s",
+      "severity": "medium",
+      "category": "congestion window (DP-06)",
+      "area": "v2 read executor window tick",
+      "claim": "tick_window calls ReadWindow::congested whenever the ticker passes congested or overloaded(now) is true. overloaded(now) remains true for 1000 ms after one Congested event, while window debounce is only 200 ms, so a single event multiplies the window by 0.7 up to five times.",
+      "evidence": "read_exec.rs:972-985,920-925,539-544; ticker at 1520-1527; endpoints.rs:688-691 emits one Congested per 503.",
+      "source_findings": [
+        "R01-F2"
+      ],
+      "impact": "One 503 can collapse the GET permit limit from 32 to about 5 within 1 s, throttling throughput and returning permits unnecessarily; recovery takes longer, breaking DP-06/KPI-44 expectations.",
+      "recommended_fix": "Pass only a fresh per-tick congestion event into tick_window or guard each event so it causes at most one 0.7 cut; do not reuse the 1 s overload window for repeated cuts.",
+      "verification": "Unit test ReadWindow/ticker with one Congested event across 1 s of ticks: current code cuts about five times; expected one 0.7 cut."
+    },
+    {
+      "title": "v2 ReadExec uses private TcpProber endpoint set disconnected from S3Store auth probe and pool clearing",
+      "severity": "high",
+      "category": "endpoint health/lifecycle (DP-06)",
+      "area": "v2 endpoint set / recovery and HTTP pool",
+      "claim": "ReadExec constructs its own EndpointSet with TcpProber and hook that only updates ep_down/congested. TcpProber sends unauthenticated GET / while recovery requires 200, and it never uses S3Store's signed S3Prober or clears HttpClient pool on Ejected, so ejected endpoints cannot recover and stale connections persist.",
+      "evidence": "read_exec.rs:564-580; endpoints.rs:201-204,726-730,783-819; http1.rs:1675-1699,1737-1818; lib.rs:2780-2788; S3Store::endpoint_set has no callers.",
+      "source_findings": [
+        "R01-F3"
+      ],
+      "impact": "Authenticated RustFS endpoints return 403/404 to unsigned GET / and never recover within 5 s, and stale pooled connections to ejected endpoints remain cached up to max_conn_age.",
+      "recommended_fix": "Share the S3Store EndpointSet/S3Prober with ReadExec and clear the HttpClient pool for endpoints ejected on the data-path set; test signed recovery.",
+      "verification": "Mock server returns 403 to unsigned GET / and 200 to signed probe: eject then wait; current never recovers. Assert pool removal on Ejected."
+    },
+    {
+      "title": "No per-endpoint first-byte signal or header watchdog; blackhole GETs never eject endpoint in v2",
+      "severity": "high",
+      "category": "endpoint ejection/cancellation (DP-04/DP-06)",
+      "area": "v2 header wait / no-first-byte accounting",
+      "claim": "Ticker never calls endpoints.on_no_first_byte on NoFirstByte, stopped, or deadline job ends, and ReadJob lacks per-endpoint first-send tracking. get_row's header wait is a single timeout with no Watch on_tick calls, making Watch::Header unreachable, so blackholed header waits produce no endpoint-health signal before job abort.",
+      "evidence": "read_exec.rs:317-338,1545-1637,1584-1592; endpoints.rs:644-669; row_get.rs:518-532,761-770,313-316.",
+      "source_findings": [
+        "R01-F4"
+      ],
+      "impact": "Default get_timeout_ms=5000 aborts and drops get_row before its on_no_first_byte line; endpoints never accumulate no-first-byte counters or eject from v2 GETs, failing DP-06 KPI-43.",
+      "recommended_fix": "Add header/connect Watch ticks and per-job endpoint plus first-send tracking; call on_no_first_byte once per endpoint on NoFirstByte/Stopped/Deadline end paths.",
+      "verification": "Listener accepts and sleeps with endpoint_health=on, get_timeout_ms=5000: after NoFirstByte job end assert nofb counters and ejection; current leaves Healthy."
+    },
+    {
+      "title": "Rate meter is fed row-completion bytes instead of received bytes, distorting B and gap",
+      "severity": "high",
+      "category": "rate meter/stop rule (DP-04)",
+      "area": "v2 rate meter / ticker accounting",
+      "claim": "RateMeter consumes deltas of ReadExec.rx_total, which increments only by full row_bytes on successful completion, while per-chunk bytes only update per-job rx in RowSink::on_bytes. Large rows create sparse multi-megabyte deltas, overestimating B and making gap reflect completion ticks rather than byte arrivals.",
+      "evidence": "read_exec.rs:1140-1152,1207-1219,1455-1460,206-231; data-plane.md DP-04 section 2 line 570.",
+      "source_findings": [
+        "R01-F5"
+      ],
+      "impact": "On slow links or large rows, B and gap used by decide, feasibility, and Abort/Halt are wrong, so KPI-08 stop behavior and row-fit admission fail; unit test only exercises RateMeter directly.",
+      "recommended_fix": "Feed RateMeter from an atomic or per-chunk counter updated by on_bytes, tracking last actual byte receipt for gap; keep row completion counters separate.",
+      "verification": "Throttled server at 0.3 GB/s with 20 MiB rows: compare ticker B to actual bytes/s; current B is about 3x. Assert slow-link stop timing."
+    },
+    {
+      "title": "Retry budget charges resumed bytes as duplicates and omits row<bad and time checks",
+      "severity": "medium",
+      "category": "retry/resume semantics (DP-05)",
+      "area": "v2 retry accounting",
+      "claim": "get_object sets dup=sink.filled() for Reset/Stalled retries even though the next request is a Range resume with zero duplicate bytes, inflating retry_bytes. may_retry also lacks the row<bad and remaining-time>=bytes/B conditions from DP-05 section 5.",
+      "evidence": "read_exec.rs:1295-1306,944-970; data-plane.md DP-05 section 5 lines 754-756.",
+      "source_findings": [
+        "R01-F6"
+      ],
+      "impact": "Large resumed rows exhaust the 2% job-byte budget and get retry_denied despite zero duplication; rows after the first bad row or with too little remaining time still retry, wasting capacity.",
+      "recommended_fix": "Charge duplicates only when bytes are really re-downloaded (non-resume), charge zero for 206 resumes, and pass row index plus remaining deadline/B to may_retry.",
+      "verification": "Receive 19 MiB then reset, next response 206: assert retry_bytes==0 (currently 19 MiB); assert row after bad and near-deadline denied."
+    },
+    {
+      "title": "submit accepts jobs while EXEC_BREAKER/EXEC_EP_DOWN are set; AllDown not set under core lock",
+      "severity": "high",
+      "category": "lifecycle/concurrency (DP-03/DP-06)",
+      "area": "v2 submit and AllDown lifecycle",
+      "claim": "submit refuses only when CLOSED, DRAIN, or FAILED bits are set, omitting EXEC_BREAKER and EXEC_EP_DOWN. Ticker ends jobs only on live-snapshot bit transitions, while AllDown stores only an atomic hook flag. Jobs submitted while breaker open or all endpoints down are accepted, never dispatched, and never ended by transition handling.",
+      "evidence": "read_exec.rs:687-707,1479-1497,571-573,736; data-plane.md:363 and 917.",
+      "source_findings": [
+        "R01-F7"
+      ],
+      "impact": "Such jobs hold SlotGuard bits and active count, receive no GET, and end by Infeasible or deadline with timeout outcomes instead of immediate cancellation/unhealthy, blocking vLLM slots.",
+      "recommended_fix": "Refuse submit for any exec bit, and have AllDown/Usable events set/clear EXEC_EP_DOWN under the core lock while atomically snapshotting and ending live jobs.",
+      "verification": "Simulate breaker open or AllDown then submit: current accepts and holds slots until deadline; expected immediate FAIL_CANCELLED with no slot held."
+    },
+    {
+      "title": "first_get_ms misused as no-GET-sent proxy; pre-GET Abort classified Stopped and no submit-time feasibility check",
+      "severity": "medium",
+      "category": "stop rule/feasibility (DP-04)",
+      "area": "v2 feasibility and stop classification",
+      "claim": "Ticker treats first_get_ms==0 as no GET issued, but first_get is set before endpoint pick/get_row and after key/presence/lock prep, so it can be set without a request and still be zero after issue. Undispatched jobs aborted by decide end as Stopped, and feasibility runs only in ticker, not at submit as DP-04 requires.",
+      "evidence": "read_exec.rs:1134-1137,1171-1184,1583-1608,1610-1634; data-plane.md:623,625.",
+      "source_findings": [
+        "R01-F8"
+      ],
+      "impact": "Queued undispatched jobs can report stopped instead of infeasible; a just-issued row can be halted as infeasible below min_rows, and no-GET jobs can map Deadline to transfer_timeout instead of queue_expired.",
+      "recommended_fix": "Record first_get at actual socket write and use JobState next/inflight for issue state; classify pre-first-GET Abort as Infeasible; check feasibility at submit too.",
+      "verification": "Submit infeasible job with lanes busy: assert End=Infeasible and no GET (currently Stopped). Add slow-prepare race test below min_rows."
+    },
+    {
+      "title": "Remaining-byte accounting counts cancelled unissued rows of halted jobs, inflating ahead and demand",
+      "severity": "medium",
+      "category": "scheduling/admission accounting (DP-04/DP-08)",
+      "area": "v2 remaining bytes / heartbeat demand",
+      "claim": "Remaining bytes are computed as len-done in prio, ticker ahead, bytes_ahead, and demand. After halt, unissued rows keep FAIL_CANCELLED and never settle, so done never counts them; halted or ended jobs keep reporting nearly full remaining bytes while in-flight rows drain, though DP-04 counts only in-flight bytes for stopped jobs.",
+      "evidence": "read_exec.rs:882-883,897-898,1579,1591,1606,1632,1637,1038-1041; job_state.rs:61-74 settle behavior; data-plane.md:595.",
+      "source_findings": [
+        "R01-F9"
+      ],
+      "impact": "Heartbeat demand and admission bytes_ahead report megabytes that will never be fetched, distorting kvcat permit/backlog allocation and inflating ahead for lower-priority jobs, potentially causing spurious Halt/Abort.",
+      "recommended_fix": "Use (stop-done)*row or in-flight bytes for remaining scheduling/ahead/demand; ended or hard-aborted jobs contribute zero and halted jobs only in-flight bytes.",
+      "verification": "Fail row 0 of 2048-row job with one row in flight: assert demand and bytes_ahead exclude post-stop rows and another job's decide is unaffected."
+    },
+    {
+      "title": "DP-07 50 ms fallback permanently pins fleet_limit to 2 during catalog outage",
+      "severity": "medium",
+      "category": "permit/heartbeat interaction (DP-07)",
+      "area": "engine heartbeat permits / ReadExec fallback",
+      "claim": "read_pending_since_ms is cleared only on heartbeat Ok; Err neither updates last_permit_ms nor clears pending. The ticker 50 ms fallback condition stays true forever after a failure, and for readers<=28 sets fleet_limit=min(2,lanes).max(1) every 20 ms, overwriting the intended 5 s degraded clamp.",
+      "evidence": "lib.rs:4336-4337,4484-4511,5473-5478; read_exec.rs:1503-1519.",
+      "source_findings": [
+        "R01-F10"
+      ],
+      "impact": "During a >5 s kvcat outage on small fleets, the degraded limit clamp(56/readers,2,max_inflight_reads) is replaced by 2 permits every tick, throttling reads for the whole outage.",
+      "recommended_fix": "On heartbeat Err clear or advance pending and last_permit_ms, or gate the 50 ms fallback on no-reply/unreachable state so the degraded clamp persists; add Err-path test.",
+      "verification": "Simulate kvcat Err with readers=1 and max_inflight_reads=32; after 5 s assert fleet limit is 32; current is 2."
+    },
+    {
+      "title": "DP-08 BwEstimator samples always rejected on HEAD kvcat because offer=None never falls back to grant",
+      "severity": "medium",
+      "category": "bandwidth estimator/admission (DP-08)",
+      "area": "v2 finish sample construction / BwEstimator",
+      "claim": "finish passes Sample offer from b.offer, which stays 0 on HEAD/legacy kvcat replies lacking read_offer_bytes_per_s. BwEstimator::observe rejects offer below 0.9*link, though design requires using grant>=0.9*link when HEAD kvcat supplies no offer, so no sample is ever valid and cap never adapts.",
+      "evidence": "read_exec.rs:794-817; budget.rs:285-298,42-50; kvcat_client.rs:107-110; tests/read_exec.rs:1003-1036; data-plane.md:1059-1070.",
+      "source_findings": [
+        "R01-F11"
+      ],
+      "impact": "With admission_bw=v2 and HEAD/legacy kvcat, BwEstimator.cap remains at link and cannot recover after slow links, overestimating bandwidth and failing DP-08 KPI-07/90 s recovery.",
+      "recommended_fix": "Use fresh b.offer when present, otherwise fall back to b.grant for sample validity, reject stale offers, and test HEAD kvcat with grant>=0.9*link.",
+      "verification": "With offer=None and grant>=0.9*link, 8+ valid rows: current ignores sample; expected cap changes."
+    },
+    {
+      "title": "DP-08 Sample.blocked hardcoded 0 and rate timed from row issue, admitting throttled samples",
+      "severity": "medium",
+      "category": "bandwidth estimator (DP-08)",
+      "area": "v2 finish sample rate/blocked calculation",
+      "claim": "finish sets blocked=0.0 and secs from first row issue, computing rate as j.rx/secs where rx includes failed/reset attempt bytes. Design defines blocked as fraction of job time limited below max_inflight_reads and rate from first body byte to end, rejecting blocked>=0.05; throttled jobs therefore lower the cap.",
+      "evidence": "read_exec.rs:794-817; budget.rs:42-50,1-15; data-plane.md:1055-1068.",
+      "source_findings": [
+        "R01-F12"
+      ],
+      "impact": "Jobs throttled by shrunk congestion window or fleet permits report low rate with blocked=0 and lower BwEstimator.cap to 1.15x throttle rate, causing overly conservative admission for 40-90 s.",
+      "recommended_fix": "Track per-job blocked-time ratio and first-byte time; compute rate from bytes between first body byte and finish; reject samples when blocked>=0.05.",
+      "verification": "max_inflight_reads=4 with kvcat permit=2, 8+ rows: assert cap does not drop; current drops it. Also test 100 ms first-byte delay."
+    },
+    {
+      "title": "row_get/http1 stale pooled-connection defects: no liveness peek, resume retry blocked, dead ident check",
+      "severity": "medium",
+      "category": "HTTP pool/resume protocol (DP-05)",
+      "area": "common http1 pool and row_get resume",
+      "claim": "pop_pooled omits the MSG_PEEK/FIONREAD liveness probe. get_row allows transparent fresh-connection retry only when sink.filled==0, so a resumed GET on a stale pooled connection fails and consumes retry budget. On 200-ignore-Range, sink.reset clears ident before comparing it, making Changed detection unreachable.",
+      "evidence": "http1.rs:167-186; row_get.rs:509-527,728-742,494-505; data-plane.md:719-730,763-767.",
+      "source_findings": [
+        "R01-F13"
+      ],
+      "impact": "Stale pooled connections are used without liveness filtering; with get_retries=0 a resumed row fails on a healthy endpoint, and changed ETags on 200 responses are silently accepted instead of returning Changed.",
+      "recommended_fix": "Probe pooled streams with nonblocking MSG_PEEK/FIONREAD; allow one fresh retry when no response bytes arrived regardless of filled; compare ident before resetting sink in 200 branch.",
+      "verification": "Stale pool plus resume with get_retries=0 must transparently reconnect and hit 206; 200 with changed ETag after filled>0 must return Changed (DP05-U2)."
+    },
+    {
+      "title": "Lane drops PermitGate guard before RowLease settles, reversing documented order",
+      "severity": "low",
+      "category": "concurrency/lifecycle (DP-03)",
+      "area": "v2 lane permit/lease ordering",
+      "claim": "The lane explicitly drops the PermitGate guard before the RowLease, which is declared after permit and destroyed at loop end. RowLease::drop stores row code, sets bad/halt, settles JobState, and calls finish, so the permit is released before settlement, violating DP-03's settle-first then release-permit ordering.",
+      "evidence": "read_exec.rs:1413-1429; data-plane.md:414.",
+      "source_findings": [
+        "R01-F14"
+      ],
+      "impact": "Another lane can acquire the freed permit and issue a row before the failed row's halt/settle is visible, temporarily exceeding gate concurrency and issuing after a failure. No memory-safety issue because slots stay held.",
+      "recommended_fix": "Ensure RowLease drops before GateGuard, for example by scoping the lease before permit or explicitly dropping lease first; remove the premature drop(permit).",
+      "verification": "Instrumented multi-thread test with lanes=1/2: pause between lease.out and drop; assert next_row cannot observe un-halted job or exceed limit."
+    },
+    {
+      "title": "read_exec engine tests are false-green and far below DP-04/DP-05 matrix",
+      "severity": "medium",
+      "category": "test quality/evidence gap",
+      "area": "engine test suite / handoff claims",
+      "claim": "dp05_resume_after_reset never resumes: the first request returns HTTP 500 with an empty body, so filled stays 0 and no Range/If-Match/206 path runs. dp04_decide_table ends with unasserted decide call. Many DP03/04/05 matrix tests are absent, while docs/handoff-r5.md claims local gates cover all code-level P1-P3 items.",
+      "evidence": "tests/read_exec.rs:399-410,610-629,139-155; docs/handoff-r5.md:1-30.",
+      "source_findings": [
+        "R01-F15"
+      ],
+      "impact": "High-severity defects in 503 overload, rate metering, resume budget/ident, and no-first-byte accounting pass CI because tests disable endpoint_health, use tiny rows/empty errors, or omit assertions; handoff overstates coverage.",
+      "recommended_fix": "Add partial-body truncation handler asserting Range/If-Match and retry_bytes; add DP04 model/stop/feasibility/first-byte, DP05 budget/overload/503, and DP03 cancel/drain tests; assert decide.",
+      "verification": "Run proposed tests against current code: expect failures for observe-mode 503, slow-link meter, resume retry_bytes, and truncated resume."
+    },
+    {
+      "title": "finish acquires control lock per successful key instead of one batch",
+      "severity": "low",
+      "category": "performance/locking (DP-03)",
+      "area": "v2 completion access reporting",
+      "claim": "finish loops over FAIL_OK rows and calls queue_access_raw per key, acquiring EngineInner.control for each key. DP-03 specifies one batch report_access(j.ok_keys()) lock for the whole job, so large jobs contend heavily with heartbeat/control before completion publication.",
+      "evidence": "read_exec.rs:779-786; lib.rs:1866-1890; data-plane.md:387.",
+      "source_findings": [
+        "R01-F16"
+      ],
+      "impact": "A 2048-row job performs about 2047 control-lock acquisitions immediately before push_completion, contending with control operations and delaying completion publication, inflating tail latency.",
+      "recommended_fix": "Collect successful PresKeys in a reusable vector and enqueue them under one control lock, respecting REPORT_ACCESS_CAP with one dropped count update.",
+      "verification": "Instrument control-lock acquisitions in a 2048-row test: current is O(rows); expected one plus completion push."
+    },
+    {
+      "title": "Heartbeat get_permits_cap reports local max_inflight_reads, ignoring congestion window",
+      "severity": "low",
+      "category": "fleet permit interaction (DP-07/DP-06)",
+      "area": "engine heartbeat extension",
+      "claim": "heartbeat_ext reports get_permits_cap as local max_inflight_reads, but fleet design requires min(local cap, DP-06 congestion window w) so kvcat knows the maximum the instance can currently use. ReadWindow is internal to ReadExec and not exposed to the heartbeat.",
+      "evidence": "lib.rs:4257-4271; fleet.md:253,1624; read_exec.rs:522-551.",
+      "source_findings": [
+        "R01-F17"
+      ],
+      "impact": "When ReadWindow shrinks after 503/429 overload, kvcat still allocates full local permits that the engine gate will not use, reducing permits for other readers and delaying permit rebalancing.",
+      "recommended_fix": "Expose the current ReadWindow floor and report get_permits_cap=min(local_get,cwnd_floor), keeping get_permits_held as in_use; do not report fleet-grant-limited gate.limit.",
+      "verification": "Shrink window to 5 with max_inflight_reads=32: assert heartbeat ext get_permits_cap==5; current is 32."
+    },
+    {
+      "title": "Stale pooled-connection retry reissues RDMA GET into same slot while prior native transfer may be pending",
+      "severity": "high",
+      "category": "concurrency/data-integrity",
+      "area": "common http1 RDMA request retry",
+      "claim": "request_into_parts_rdma transparently retries the request on a pooled connection after any HttpError::Io or ShortBody{got:0}, even when RDMA headers were attached and the first request may have triggered a native write into dst. A second RDMA GET can target the same slot concurrently.",
+      "evidence": "http1.rs:414-445,417-428,564-566; data-plane.md:685 explicitly names this defect.",
+      "source_findings": [
+        "R02-F1"
+      ],
+      "impact": "A reset or EOF after sending an RDMA request causes a second request to the same dst while the first may still write, risking concurrent native writes, slot corruption, and hiding uncertainty from deferred release.",
+      "recommended_fix": "Never transparently retry rdma_requested after the request may have been sent; return uncertain or retry only pre-send failures. Restrict plain stale retry to before any response bytes.",
+      "verification": "Pooled server reads RDMA GET, writes into advertised slot, closes without reply: assert one request only or uncertain with release token; current sends a second GET."
+    },
+    {
+      "title": "RDMA pre-send connect failures marked uncertain, blocking endpoint failover and quarantining slots",
+      "severity": "high",
+      "category": "error-classification/availability",
+      "area": "common http1 RDMA outcome classification / engine failover",
+      "claim": "classify_rdma_outcome marks every error with RDMA headers attached uncertain, including TCP connect refusal or timeout before request headers were sent. get_into_rdma returns immediately without trying other endpoints, and the engine adds an RDMA release token, quarantining the slot for T+margin.",
+      "evidence": "http1.rs:1502-1515,2057-2076,235-246; get.rs:698-712,743-753,1646-1650,1768-1772; protocol.md:17; tests/mod.rs:3125-3142 locks in opposite.",
+      "source_findings": [
+        "R02-F2"
+      ],
+      "impact": "A dead first endpoint blocks failover to a healthy second endpoint and fails the key; a never-sent request quarantines slots and keys for transfer_timeout plus margin (about 65 s) and inflates rdma_uncertain.",
+      "recommended_fix": "Track whether the request was actually sent or classify connect failures as certain; pre-send failures must fail over without a release token, reserving uncertain for post-send failures.",
+      "verification": "Two endpoints where first refuses and second serves: expect success on second with release_token==0; single unreachable endpoint should yield uncertain==0 and no token."
+    },
+    {
+      "title": "Plain S3 501 or error decline without x-amz-rdma-reply is uncertain with no plain-HTTP retry",
+      "severity": "medium",
+      "category": "protocol/RDMA-fallback",
+      "area": "common http1 RDMA decline and engine fallback",
+      "claim": "rdma_declined is set only when a non-200 response includes an x-amz-rdma-reply header. An HTTP 501 or S3 error decline to an RDMA-headed GET without that header becomes uncertain (status>=500) and is not retried once over plain HTTP, contrary to protocol and deploy docs.",
+      "evidence": "http1.rs:864-875,1492-1499,2072-2076; get.rs:597-605; protocol.md:16; install-deploy.md:364.",
+      "source_findings": [
+        "R02-F3"
+      ],
+      "impact": "Servers or proxies rejecting unknown RDMA headers with generic 501 fail transient, issue a release token, and count an uncertain RDMA outcome despite no transfer occurring, without documented fallback.",
+      "recommended_fix": "Treat explicit decline responses such as 501/NotImplemented/S3 decline codes as rdma_declined and retry once plain HTTP without uncertainty; map status/code explicitly.",
+      "verification": "RDMA GET receives 501 S3 XML then valid plain GET: expect two requests, FAIL_OK, no release token; current sends one and fails uncertain."
+    },
+    {
+      "title": "read_response applies max_body to error responses, hiding probe 404 body as TooLarge/NoReply",
+      "severity": "high",
+      "category": "endpoint-recovery/compatibility",
+      "area": "common http1 read_response / probe_endpoint",
+      "claim": "read_response rejects any Content-Length above max_body before checking status. probe_endpoint passes max_body=64 for recovery GET and expects Ok(404) to trigger PUT-then-GET, but a normal S3/mocks3 404 XML body over 64 bytes becomes TooLarge mapped to NoReply, so the PUT probe is never sent.",
+      "evidence": "http1.rs:1348-1353,1770-1778,1780-1812; mocks3 rustfs_rules.rs:144 SAMPLE_404_BODY; endpoints.rs:480-499,726-732.",
+      "source_findings": [
+        "R02-F4"
+      ],
+      "impact": "Recovery probes for a missing probe object fail as no reply, leaving endpoints ejected or flapping; small max_body callers lose real status and error code on 4xx/5xx XML responses.",
+      "recommended_fix": "Do not apply TooLarge to non-2xx responses: read bounded error bodies and return status, or give probe_endpoint larger max_body while keeping success-body limit.",
+      "verification": "GET 404 with SAMPLE_404_BODY then 200 16-byte after PUT; probe_endpoint(authority,true) should return Ok(200) with PUT observed; current returns NoReply."
+    },
+    {
+      "title": "Recovery GET probe accepts HTTP 200 with any body length despite requiring 16 bytes",
+      "severity": "medium",
+      "category": "endpoint-recovery",
+      "area": "common http1 probe_endpoint / endpoints recovery",
+      "claim": "Both probe_endpoint recovery-GET 200 return paths accept status 200 even when body length is not 16, and recovery_code_ok treats any 200 as recovered. A proxy error page or endpoint returning empty 200s is therefore marked healthy despite the documented 16-byte probe body requirement.",
+      "evidence": "http1.rs:1803-1806,1813-1816,1737-1738; endpoints.rs:480-495,726-732 recovery_code_ok.",
+      "source_findings": [
+        "R02-F5"
+      ],
+      "impact": "An endpoint that does not actually serve the probe object can be re-enabled, only to fail real reads; explicit 16-byte verification is ineffective and endpoints may flap.",
+      "recommended_fix": "Return NoReply or a distinct failure for status 200 with body length!=16 in both branches, or make recovery_code_ok distinguish probe success from status; only verified 200 means alive.",
+      "verification": "Probe GET 404, PUT 200, GET 200 with empty body: assert probe_endpoint Err and endpoint remains Ejected; current returns Ok(200)."
+    },
+    {
+      "title": "Segment GET path never clears destination slots on validation failure, timeout, cancellation, or deadline",
+      "severity": "medium",
+      "category": "data-integrity/slot-lifecycle",
+      "area": "engine legacy segment read slots",
+      "claim": "fetch_segment_span passes slot_mut slices directly into RangeRowTarget and perform_range writes them before per-row xxh3/MAC/length verification. Failure, cancellation, or deadline paths leave those bytes in the slot; only legacy fetch_one_inner and v2 fetch_row use SlotClearOnFailure.",
+      "evidence": "get.rs:1011-1018,1175-1259,1261-1310,579-583,892-903; read_exec.rs:1394; no SlotClearOnFailure in segment code.",
+      "source_findings": [
+        "R02-F6"
+      ],
+      "impact": "Segment reads violate the failed-GET slot-zeroing invariant: partially written, corrupt, or even validated-but-cancelled rows remain in vLLM primary slots while completion reports failure/cancellation.",
+      "recommended_fix": "Guard every segment target with SlotClearOnFailure or explicit zeroing on all non-OK outcomes including drop/cancellation, keeping only FAIL_OK rows intact.",
+      "verification": "Sentinel-filled slots with segment responses that mismatch xxh3 or time out: assert failed rows are zero; current leaves response bytes."
+    },
+    {
+      "title": "Legacy error classification contradicts R5: MAC mismatch reported corrupt and non-5xx errors feed breaker",
+      "severity": "medium",
+      "category": "error-classification",
+      "area": "engine legacy GET classification and breaker",
+      "claim": "Legacy fetch_one_inner maps VerifyHeader(mac) to FAIL_CORRUPT and reports absent key as corrupt, while R5 and v2 map MAC failures to LOCAL with per-key cooldown and no corrupt report. Legacy also records breaker errors for connect, timeout, 403/404, protocol, length, and all non-200 statuses, not only final 5xx/408/429.",
+      "evidence": "get.rs:714-753,756-843; read_exec.rs:1342-1359; R5_DEV_PLAN.md:427-436; data-plane.md:956-958.",
+      "source_findings": [
+        "R02-F7"
+      ],
+      "impact": "MAC rotation or mismatch can report healthy objects as corrupt and trigger verify/tombstone workflows; local transport or config failures can supply enough breaker errors to open the read breaker for 30 s, causing global read outage.",
+      "recommended_fix": "Share v2 row outcome classification: MAC failures return FAIL_LOCAL with key cooldown and no corrupt report; record breaker errors only for final 5xx/408/429 per DP-06.",
+      "verification": "Bad MAC yields FAIL_LOCAL and empty corrupt report; 20+ connect or 403/404 failures leave read breaker Closed. Current fails both."
+    },
+    {
+      "title": "Legacy/range endpoint failover timeout preempted by outer deadline; 5xx statuses never fail over",
+      "severity": "medium",
+      "category": "endpoint-retry",
+      "area": "engine legacy GET and segment endpoint failover",
+      "claim": "S3Store read_timeout equals get_timeout_ms with total_timeout=None, while fetch_one sets an outer fetch_deadline of min(job deadline, now+get_timeout_ms) wrapping get_into_rdma. The inner timeout starts after connect/write, so the outer timeout fires first, dropping get_into_rdma before endpoint failover. Segment uses the same outer timeout; Ok responses including 5xx/408/429 return without failover.",
+      "evidence": "lib.rs:2752-2758; get.rs:584-596,90-101,1164-1167; http1.rs:2057-2080,2146-2176; data-plane.md:964-965.",
+      "source_findings": [
+        "R02-F8"
+      ],
+      "impact": "A first endpoint that accepts TCP then blackholes always fails the job at the object timeout without contacting a healthy endpoint; 5xx/408/429 responses also never try another endpoint or get_retries, truncating jobs.",
+      "recommended_fix": "Keep per-attempt/read timeout strictly below remaining object deadline or enforce deadline inside get_into_rdma/get_range_into so timeout returns and fails over; treat 408/429/5xx as endpoint-retryable.",
+      "verification": "Endpoint 1 accepts and never replies, endpoint 2 valid: assert endpoint 2 receives request before get_timeout_ms and GET succeeds; current sends one request and times out."
+    },
+    {
+      "title": "401/403 credential refresh rebuilds S3Store/HttpClient/EndpointSet per key without single-flight",
+      "severity": "medium",
+      "category": "resource/lifecycle",
+      "area": "engine credential refresh / S3Store lifecycle",
+      "claim": "refresh_s3_credentials calls build_s3, creating a new S3Store, HttpClient pool, and EndpointSet with prober, and replaces ctrl.s3 for every concurrent 401/403 with no single-flight or 5 s throttle. Old recovery tasks are not shut down, and the temp-bucket retry uses the stale pre-refresh s3 Arc.",
+      "evidence": "get.rs:616-633,643-693; lib.rs:2764-2806; endpoints.rs:456-499; data-plane.md:963.",
+      "source_findings": [
+        "R02-F9"
+      ],
+      "impact": "On auth outages, concurrent keys reload credentials, replace pools, lose ejection state, and spawn duplicate or leaked recovery tasks; temp-bucket retry with old credentials adds a failed round trip and second refresh.",
+      "recommended_fix": "Keep S3Store/EndpointSet/pool long-lived and swap only an Arc<CredState> with single-flight and >=5 s throttle; pass refreshed store to temp retry; shutdown retired endpoint sets.",
+      "verification": "Fire 32 concurrent 401/403 GETs: assert one credential reload, reused pool, and old recovery task exits; current shows N new stores. Temp retry uses old store."
+    },
+    {
+      "title": "Segment read fails open on empty row.mac with mac_key configured and trusts unvalidated seg placement",
+      "severity": "high",
+      "category": "security/header-validation",
+      "area": "engine segment read authentication/placement",
+      "claim": "fetch_segment_span skips MAC verification whenever row.mac is empty or mac_key is None, even if mac_key is configured; legacy validate_kv_headers is fail-closed. Segment row seg, offset, xxh3, and mac come from kvcat segmap without verifying seg belongs to the current namespace.",
+      "evidence": "get.rs:1210-1218,1134-1141,1203-1209,1284-1290; http1.rs:768-779; R5_ISSUES.md:871-876 RC-94.",
+      "source_findings": [
+        "R02-F10"
+      ],
+      "impact": "A data-token holder can publish a segment row with empty MAC pointing at arbitrary bytes plus self-consistent xxh3; reader returns FAIL_OK and loads attacker-chosen bytes into a vLLM slot, bypassing MAC auth. Cross-namespace seg accepted.",
+      "recommended_fix": "Fail closed when mac_key is configured and row.mac is empty with local cooldown/count and no corrupt report; verify MAC over canonical fields and validate seg namespace prefix and offset bounds.",
+      "verification": "Segment test with configured mac_key and segmap mac=\"\": assert row not FAIL_OK and slot invalid; current returns FAIL_OK. Also test seg outside seg/{ns}/."
+    },
+    {
+      "title": "Prefetch Ready hit copies full row under global prefetch mutex; dead prefetch path remains",
+      "severity": "low",
+      "category": "performance/lock-hold",
+      "area": "engine legacy prefetch path",
+      "claim": "The match scrutinee holds the global prefetch MutexGuard through the Ready arm's dst.copy_from_slice of a full row, blocking all GETs that consult prefetch. submit_prefetch and cache also remain despite DP-17 removal and Python rejecting nonzero prefetch_window, leaving a latent budget-bypassing path.",
+      "evidence": "get.rs:439-456; lib.rs:5644-5701,6383-6425; python/kvs3/config.py:522-526; tier-policy.md:1703-1706; R5_ISSUES.md:277-281 RC-21.",
+      "source_findings": [
+        "R02-F11"
+      ],
+      "impact": "A prefetch hit can block every engine GET on the prefetch mutex during a full-row copy, serializing throughput; dead FFI prefetch path can still be invoked directly.",
+      "recommended_fix": "Drop the MutexGuard before copying by extracting the Arc<Vec<u8>>, or delete the scratch prefetch path and FFI submit_prefetch per DP-17.",
+      "verification": "Inspect temporary lifetime or add explicit drop before copy; add timing/concurrency test asserting lock release before memcpy."
+    }
+  ],
+  "notes": [
+    "Verified union of source_findings equals {R01-F1..R01-F17, R02-F1..R02-F11}; all 28 IDs appear exactly once.",
+    "No cross-reviewer findings were merged: near-related pairs R01-F3/R02-F9 (endpoint-set sharing vs credential-refresh churn) and R01-F13/R02-F1 (thin stale-pool liveness/resume retry vs unsafe RDMA retry) have distinct root causes and fixes.",
+    "Severities, categories, and areas are based solely on the two raw reviewer files; no repository files were modified."
+  ]
+}

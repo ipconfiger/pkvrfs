@@ -1,0 +1,146 @@
+{
+  "batch": "F13",
+  "verdicts": [
+    {
+      "claim_id": "C181",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "server.py builds a plain case-sensitive dict from request.headers (line 131) and pick_upstream reads only exact 'X-Session-Id' or 'x-session-id' (line 90). plugin.rewrite uses classify._session_header (lower-case compare) so class=session. HTTP header names are case-insensitive, so mixed-case clients get session class but prompt-hash routing.",
+      "corrected_claim": "Gateway pick_upstream does a case-sensitive lookup for only two exact spellings of the session header; 'X-Session-ID' clients lose session affinity while still being classified as session.",
+      "evidence": "examples/gateway/server.py:90,131,135; python/kvs3/gateway/classify.py:51-57; python/kvs3/gateway/plugin.py:75-76; tests/unit/test_gateway_tools.py:53,90 ('X-Session-ID').",
+      "notes": "Ran pick_upstream with 16 upstreams/8 prompts: 'X-Session-ID' -> 8 distinct upstreams (identical to no header); 'X-Session-Id' -> single upstream. No test imports examples/gateway/server.py."
+    },
+    {
+      "claim_id": "C182",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "GET branch (lines 119-126) builds target and calls state['session'].get(target) with no headers argument; sanitize_headers/upstream_key are only applied in the POST branch (line 133). So --upstream-key is never attached for GET /v1/models (or any whitelisted GET).",
+      "corrected_claim": "Gateway GET /v1/models forwards to upstream without any headers, including the configured --upstream-key Bearer token; only POST requests get sanitized headers with upstream Authorization.",
+      "evidence": "examples/gateway/server.py:119-126 (GET, no headers), :64-68 (sanitize_headers), :133 (POST applies it).",
+      "notes": "Code read; grep confirms single .get(target) call site at line 123 with no headers kwarg."
+    },
+    {
+      "claim_id": "C183",
+      "verdict": "PARTIAL",
+      "severity_assessment": "medium",
+      "fact_check": "Mostly true: obslog test fakes kvs3._native (test_r53_tools.py:204-209,236,264) and the real module exposes no module-level log_event (only Engine.log_event method, lib.rs:6152); no test references fp_request/submit_weights_fp and FakeEngine lacks them; no test imports examples/gateway/server.py; metrics test uses {k:1.0} (test_metrics_defs.py:163); HintKeys polling thread start() and key-file permissions untested. But hint expiry IS tested (test_r51_tier.py:423 asserts 'expired').",
+      "corrected_claim": "Tests bypass real boundaries: obslog test fakes a non-existent module-level _native.log_event; fenced-weights FFI (fp_request/submit_weights_fp) and examples/gateway/server.py have zero tests; metrics tests use synthetic values; HintKeys polling thread and key-file permissions untested. Hint expiry and rid-binding are covered.",
+      "evidence": "tests/unit/test_r53_tools.py:204-209; tests/support/fake_engine.py:20 (no fp_request); python/kvs3/weights.py:296-425 untested; tests/unit/test_r51_tier.py:423 (expiry tested), :462-463 (_poll_once only); tests/unit/test_metrics_defs.py:163; crates/kvs3-engine/src/lib.rs:5705-5706,6150-6161 (Engine method only).",
+      "notes": "grep -rn 'fp_request|submit_weights_fp' tests/ -> none; grep 'examples/gateway' tests/ ci/ -> none; dir(kvs3._native) = [Completion, Engine, engine_metric_descs, validate_config]."
+    },
+    {
+      "claim_id": "C184",
+      "verdict": "PARTIAL",
+      "severity_assessment": "low",
+      "fact_check": "filter_kv('weights_verdict', {...}) does drop content and dir (verified by running: only verdict/expected/actual/latency_ms survive). But weights._publish never passes kv through filter_kv: it formats all six fields into the text message and logs via logger.error/warning/info without record.kv, so emitted lines carry content and dir in msg. Design field list is tier-policy.md:710 (not delivery.md EN-22), and EN-22 design says directory paths belong in msg.",
+      "corrected_claim": "obslog._EVENT_KV['weights_verdict'] omits content/dir (inconsistent with tier-policy.md:710), but weights._publish writes all fields into the text msg, so no data is lost in emitted logs today; the whitelist gap is latent, not an active data loss.",
+      "evidence": "python/kvs3/obslog.py:45,54-64,78-101; python/kvs3/weights.py:237-258 (_publish uses logger.*('%s ...') with no kv); dev-docs/review_r5/design/tier-policy.md:710; delivery.md:697-702 (dir paths go to msg).",
+      "notes": "Ran filter_kv('weights_verdict', {...,'content':'c','dir':'/m'}) -> {'verdict','expected','actual','latency_ms'}; ObsLogHandler.emit on a _publish-style record outputs full msg with content/dir, kv absent."
+    },
+    {
+      "claim_id": "C185",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "docs/config-reference.md:446 says kvs3.tenant is written to a metadata/tenant dimension and :455 names the signature field gateway_sig; docs/migration-r3.md:63 repeats gateway_sig. Code signs with 'sig' (hints.py:17,62); tenant is parsed into ReqState (request_state.py:365,396) and never written to any metadata or metric (no metadata writes in python/kvs3). Design tier-policy.md:1800 already flags both as doc defects.",
+      "corrected_claim": "Docs reference a nonexistent gateway_sig field and claim tenant is written to metadata; code uses 'sig' and tenant is only parsed into request state.",
+      "evidence": "docs/config-reference.md:446,455; docs/migration-r3.md:63; python/kvs3/hints.py:16-17,54-63; python/kvs3/request_state.py:365,396; dev-docs/review_r5/design/tier-policy.md:1800.",
+      "notes": "grep -rn gateway_sig python/ crates/ -> no code hits; grep '.tenant' python/kvs3 -> only warmup.py builder; no 'metadata[' writes in python/kvs3/*.py."
+    },
+    {
+      "claim_id": "C186",
+      "verdict": "PARTIAL",
+      "severity_assessment": "low",
+      "fact_check": "True that kvcat 409 bodies are {\"status\":\"mismatch\",\"fields\":[...]} and parse_registration_error substring-matches text; verified ns_id and ns_limit fields return 'conflict'. But 'bucket' and descriptor field names like row_bytes DO match by substring (claim 'matching none' overstated); Rust maps ns_id -> 'ns_id' not 'descriptor' (lib.rs:2987); and parse_registration_error has no production callers — register_rejected labels come from Rust, so no mislabeled metrics at HEAD.",
+      "corrected_claim": "identity.parse_registration_error (test-only, no production callers) does not parse kvcat's JSON 409 body; ns_id/ns_limit and non-whitelisted descriptor fields fall to 'conflict' instead of 'ns_id'/'descriptor', while bucket/row_bytes match by substring. Rust register_field_reason maps ns_id to 'ns_id'.",
+      "evidence": "python/kvs3/identity.py:91-105; tests/unit/test_r52_tier.py:141-144 (only callers); crates/kvs3-kvcat/src/api.rs:705-707; crates/kvs3-common/src/proto.rs:229-241; crates/kvs3-engine/src/lib.rs:2985-2992,3046-3051.",
+      "notes": "Ran parse_registration_error(409, fields=[ns_id|ns_limit]) -> 'conflict'; [bucket] -> 'bucket'; [row_bytes] -> 'row_bytes'. grep shows no production use of parse_registration_error."
+    },
+    {
+      "claim_id": "C187",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "_read_acks skips only names starting with '.', so '<file>.ack/_begin.json' (written by begin at lines 103-105) is parsed as a dict and returned with inst16='_begin.json'. show() prints it as an ack. begin ignores it because its nonce differs from the fresh nonce; commit skips it because '_begin.json' is not in recorded instances.",
+      "corrected_claim": "weights_version show lists _begin.json as a bogus instance ack; begin/commit are unaffected only because nonce/instance keys differ.",
+      "evidence": "python/kvs3/tools/weights_version.py:47-65 (filter line 55), :103-105, :99-101, :134-136, :163.",
+      "notes": "Ran begin (timeout) then wrote _begin.json as begin does; _read_acks returned [{'inst16': '_begin.json', 'nonce': ..., 'instances': {}}, ...]."
+    },
+    {
+      "claim_id": "C188",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "IAM probe PUTs kv/_kvs3_probe/<sha256(ak)[:16]> unconditionally (line 505) and the conditional probe then PUTs the same key with If-None-Match:* (511-515). With conditional-write support the first response is 412, so check_conditional_write (258) FAILs; without support, second=200 also FAILs. Key persists across runs.",
+      "corrected_claim": "Doctor's If-None-Match:* probe reuses the key just created by the IAM probe, so conditional_write deterministically FAILs against a healthy S3.",
+      "evidence": "scripts/kvs3_doctor.py:500-507 (IAM PUT 505), :511-518 (conditional PUT same key), :254-262 (expects first=200).",
+      "notes": "Ran RealContext against a fake S3: PUT /kv/_kvs3_probe/7a96... -> 200, then PUT same key INM:* -> 412 (first=412) -> FAIL. Doctor is not a CI/deploy gate, so medium."
+    },
+    {
+      "claim_id": "C189",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "_s3 signs canonical path f'/{bucket}/{key}' (line 440) even when key is empty, yielding '/bucket/', while the request URL uses '/bucket' (442-443). This affects HEAD bucket (467, clock skew) and ListObjectsV2 (503, iam.list). The project's own Rust client signs bucket-only requests as '/bucket' (http1.rs:1990).",
+      "corrected_claim": "Doctor signs bucket-only requests with canonical path '/bucket/' but sends '/bucket', so SigV4 verification fails for HEAD bucket and ListObjectsV2; object-key requests are unaffected.",
+      "evidence": "scripts/kvs3_doctor.py:383,440,442-443,467,503; crates/kvs3-common/src/s3/http1.rs:1990 (reference client signs '/{bucket}').",
+      "notes": "Fake S3 with server-side SigV4 recompute: HEAD /kv-tier1 and GET /kv-tier1 sig_ok=False; all key-bearing requests sig_ok=True. Real RustFS not available locally; 403 follows from SigV4 canonical-request mismatch."
+    },
+    {
+      "claim_id": "C190",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "RealContext probes /v1/healthz (lines 476, 525) and sets ready = (status == 200), claim_p99_ms=None and fencing_mode='ok' unconditionally (526). kvcat healthz always returns {\"status\":\"ok\"} 200 (api.rs:256-258); readiness is /v1/readyz which returns 503 when not ready (260-268). check_kvcat (239-251) therefore cannot detect unready/degraded kvcat or slow claims.",
+      "corrected_claim": "Doctor treats kvcat /v1/healthz (always 200) as readiness and hardcodes claim_p99_ms=None and fencing_mode='ok', so check_kvcat never fails on p99 or warns on degraded fencing.",
+      "evidence": "scripts/kvs3_doctor.py:474-482,522-529,239-251; crates/kvs3-kvcat/src/api.rs:27-29,256-268.",
+      "notes": "Code read; api.rs healthz handler is a constant Json{\"status\":\"ok\"}; readyz delegates to boot.ready_status."
+    },
+    {
+      "claim_id": "C191",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "_parse_permits scans /metrics for lines starting with get_permits_total/put_permits_total (540-545). Those names exist only as config FeatureSpecs (features.rs:65,73); kvcat's prometheus_metrics (state.rs:2045-2141) and metrics.rs export no permit lines, so found stays False and permits is None -> check_permits SKIP. --kvcat-url is single-valued (609), so multi-instance sums are impossible.",
+      "corrected_claim": "Doctor's permits check parses metric names kvcat never exports and accepts only one kvcat URL, so it always SKIPs.",
+      "evidence": "scripts/kvs3_doctor.py:531-548,217-226,609; crates/kvs3-kvcat/src/features.rs:64-79; crates/kvs3-kvcat/src/state.rs:2045-2141; crates/kvs3-kvcat/src/metrics.rs (no 'permits').",
+      "notes": "grep 'permits' in kvcat metrics.rs -> none; in state.rs prometheus_metrics range -> none."
+    },
+    {
+      "claim_id": "C192",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "RealContext sets remote_build=None (413), numa=None (591), rdma=None (424), read_latency_p99_ms=None (420), read_throughput=None (421) and never reassigns them (grep confirms). main maps --cpu-bytes-to-use default 0 to None (627), so check_shm returns OK whenever /dev/shm is readable (187-195). build/numa/rdma_timeout/read_latency/read_throughput always SKIP in real mode.",
+      "corrected_claim": "In real mode the doctor never populates remote_build, numa, rdma, read latency or throughput, so five checks always SKIP; shm defaults to OK because cpu_bytes_to_use defaults to None.",
+      "evidence": "scripts/kvs3_doctor.py:413,420-424,591,627; checks at :79-87,149-155,187-195,229-236,265-287.",
+      "notes": "grep for '<attr> =' assignments shows only the None initialisations. Ran check_shm(shm_bytes=1024, cpu_bytes_to_use=None) -> OK. Doctor is manual (not a gate); rated high because most verification never runs."
+    },
+    {
+      "claim_id": "C193",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "check_cfg keys solely off cfg_error (72-76), which stays None when --config is omitted, reporting OK 'parsed'. RealContext only json.loads the config (460) with no TierConfig.parse/schema validation; a schema-invalid file yields cfg OK (verified). When credentials are missing/empty, _collect returns at 463-464 before _collect_host (521) and the kvcat probe, hiding nic/sysctl/shm/cpu/kernel/kvcat.",
+      "corrected_claim": "Doctor's cfg check reports OK when --config is absent or merely valid JSON, and missing credentials skip all host and kvcat collection.",
+      "evidence": "scripts/kvs3_doctor.py:72-76,411,457-464,521-529.",
+      "notes": "Ran RealContext with config='{\"namespace\":\"not-an-object\",\"bogus\":1}' -> cfg OK; without --config -> OK; with missing creds file -> no nic/sysctl/cpu attributes and kvcat None."
+    },
+    {
+      "claim_id": "C194",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "Kernel check madvises a ctypes heap buffer (create_string_buffer(4096), line 569) whose address is not page-aligned; madvise requires page alignment and returns EINVAL. On this host (kernel 7.3) the doctor's own _collect_host yields madv_populate_write=False -> check_kernel FAIL; an aligned mmap with advice 22 or 23 returns 0. Advice 22 is MADV_POPULATE_READ; WRITE is 23.",
+      "corrected_claim": "Doctor kernel probe calls madvise with MADV_POPULATE_READ (22) on an unaligned heap pointer, producing EINVAL and a false kernel FAIL on kernels >= 5.14; it should use a page-aligned mapping and advice 23.",
+      "evidence": "scripts/kvs3_doctor.py:565-572,198-205; /usr/include/bits/mman-linux.h:108,110 (READ=22, WRITE=23) — the claim's mman-common.h:75-76 ref is off on this system.",
+      "notes": "Ran the exact ctypes call: ptr ...7d0 unaligned, rc=-1 errno=22 for advice 22 and 23; aligned mmap: rc=0 for both. Ran RealContext._collect_host -> madv_populate_write=False, check_kernel FAIL."
+    },
+    {
+      "claim_id": "C195",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "_sysctl_template reads <ROOT>/deploy/rustfs/sysctl.conf and returns {} on OSError (158-163). The image copies scripts/kvs3_doctor.py to /opt/kvs3/scripts (Dockerfile:51) so ROOT=/opt/kvs3, and no Dockerfile line copies deploy/rustfs/sysctl.conf. With an empty template, check_sysctl (166-184) finds no low values and returns OK regardless of rmem_max/tcp_rmem (verified).",
+      "corrected_claim": "Inside the container the sysctl template is absent, so check_sysctl always reports OK; it only works in a repo checkout.",
+      "evidence": "scripts/kvs3_doctor.py:32,158-184; deploy/docker/Dockerfile:44-51 (no sysctl.conf copy); deploy/docker/rootfs/usr/local/bin/kvs3:238-247.",
+      "notes": "grep -rn sysctl deploy/docker/ -> no hits. Patched _sysctl_template -> {} and ran check_sysctl with rmem_max=4096 -> OK. Doctor is a manual tool; medium."
+    }
+  ],
+  "notes": [
+    "HEAD verified at c207e92; read-only inspection plus small ad-hoc scripts under /tmp/opencode (fake SigV4 S3 server, filter_kv/pick_upstream/parse_registration_error calls, madvise probe). No repo files modified.",
+    "Key empirical checks: C181 mixed-case header routed 8 prompts to 8 distinct upstreams (same as no header); C184 filter_kv drops content/dir but weights._publish carries them in text msg; C186 ns_id -> 'conflict' but function has no production callers; C188 fake S3 showed PUT 200 then INM:* 412 on same key; C189 fake SigV4 verifier rejected bucket-only HEAD/GET, accepted object requests; C194 unaligned madvise -> EINVAL on kernel 7.3.",
+    "Cross-cutting finding: kvs3._native exposes no module-level log_event (only Engine.log_event method, lib.rs:6150-6161), so obslog's native bridge always falls back; relevant to C183/C184.",
+    "tests/contract/test_doctor.py uses synthetic contexts only; no test exercises RealContext, so C188-C195 are uncaught."
+  ]
+}

@@ -1,0 +1,146 @@
+{
+  "batch": "F09",
+  "verdicts": [
+    {
+      "claim_id": "C121",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "All core facts verified at HEAD c207e92. No `duplicate_instance` string exists anywhere in kvcat; only the engine maps that reason (engine lib.rs:2989). Design AV-09 (fleet.md:1246-1258) requires Admit{New,Same,Replaced,Duplicate} with 409 in a 5 s window.",
+      "corrected_claim": "kvcat has no AV-09 admit logic: heartbeat_ext revokes old-boot claims and overwrites boot_id on any boot change with no 5 s duplicate 409 window; register_with blindly overwrites boot_id/caps; authority() hard-codes row_bytes:0 and state_format:\"v1\" even though features.state_format (v1/shadow/v2) is configurable.",
+      "evidence": "crates/kvs3-kvcat/src/state.rs:3138-3148 (authority), 3277-3314 (register_with), 3513-3517 & 3601-3602 (revoke on boot change), 3533-3544 (duplicate_boot = same boot on OTHER instance id, not same-id duplicate); api.rs:685-711,713-750 (no 409 path); design/fleet.md:1246-1258.",
+      "notes": "grep -rn duplicate_instance crates/ → only engine lib.rs:2989. Note: `duplicate_boot` in heartbeat_ext is a different concept (boot_id reused across distinct instance ids) and disables read/write rather than 409."
+    },
+    {
+      "claim_id": "C122",
+      "verdict": "PARTIAL",
+      "severity_assessment": "medium",
+      "fact_check": "Owner/instance charset/length, len/xxh3/enum fields, release/segmap/report list caps are indeed unvalidated; ClaimExt/HeartbeatExt use unwrap_or_default. However namespace validation does exist as opt-in `strict_ns` (404 unknown_ns) but only on snapshot/delta (default off); TTL is server-clamped, not unchecked; claim/publish have caps.",
+      "corrected_claim": "Validation is partial: no owner/instance charset or length checks, no len/xxh3 validation (Class/Durability silently default), no caps on release/segmap/report lists, and ClaimExt/HeartbeatExt decode failures silently fall back to defaults. Namespace checks exist only via opt-in strict_ns on snapshot/delta; claim TTL is clamped (claims.rs:229).",
+      "evidence": "api.rs:295-299,318,414 (check_strict_ns only snapshot/delta), 504-516 (strict_parse opt-in), 534-537 (65,536 key cap), 616-622 (4,096 obj cap), 564-582 release/646-662 segmap/664-682 report (no caps), 535 & 731 unwrap_or_default; state.rs:846-852 Durability::parse; claims.rs:229 clamp.",
+      "notes": "Severity lowered: typed decode errors return 400 and some caps exist. Core gap (owner/identity, report/release list caps, silent ext fallback) remains real."
+    },
+    {
+      "claim_id": "C123",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "Every protected POST handler declares a `Json<...>`/`Json<Value>` extractor, so axum buffers and parses the body before the handler body runs check_auth/admit_lane. Router layers are only DefaultBodyLimit(8 MiB), role_mw, metrics_mw; no auth middleware; no spawn_blocking anywhere in api.rs/main.rs.",
+      "corrected_claim": "Auth and lane admission run inside handlers after axum's Json extractor has fully read and parsed up to 8 MiB of JSON; role_mw (role-based) is the only pre-body gate. No spawn_blocking for large bodies.",
+      "evidence": "api.rs:27-50 (router layers), 518-524 claim, 600-606 publish, 646-652 segmap, 666-672 report, 685-691 register, 713-719 heartbeat, 800-805 admin_put_rules; grep spawn_blocking crates/kvs3-kvcat/src → none.",
+      "notes": "Structural: axum extractors run before handler body. Mitigating: 8 MiB limit; default deploy listens on 127.0.0.1. Severity medium is fair for multi-host deployments."
+    },
+    {
+      "claim_id": "C124",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "Verified: SecretFile has no non-test callers; load_token_files runs once in main before serving; engine loads catalog_token once when constructing KvcatClient; rotate-token/restore print 'not available in this build' (exit 78); issue-token is not a recognized subcommand; rebuild prints ok:true without doing work.",
+      "corrected_claim": "AV-12 is unimplemented: tokens/fleet keys load once at startup (kvcat config.rs:428-445; engine lib.rs:3246), SecretFile/reload_if_changed are dead code with no 0600/charset checks, no 401 reload+retry, no secret_generation/restore_seconds metrics or secret_reloaded events, rotate-token/restore return 78, issue-token unrecognized, rebuild is a stub, no rollback route.",
+      "evidence": "crates/kvs3-kvcat/src/main.rs:35-42 (subcommand match), 850-853 (not available), 854-872 (rebuild stub); config.rs:428-445; secret.rs:6-12,50-74 (no callers outside tests/secret.rs); engine lib.rs:2886-2904, 3246; api.rs:27-45 (no rollback route); grep secret_generation → none.",
+      "notes": "Additionally: TLS is not actually terminated (main.rs:700-724 only watches files; main.rs:753,801 use plain axum::serve), so SE-03 transport is also unmet."
+    },
+    {
+      "claim_id": "C125",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "validate() requires data/admin tokens unless insecure but never requires fleet_key_file when instance_tokens != off; read_token_file enforces 0600/regular file/≤2 lines but no hex charset or ≥64 length; cross-role check compares only current data vs current admin tokens.",
+      "corrected_claim": "As stated. In require mode without a fleet key, check_auth rejects shared bearers and has no key to verify instance tokens, so all data requests 401 after a passing --check-config.",
+      "evidence": "config.rs:448-477 (validate: no fleet_key check, current-only comparison), 599-626 (read_token_file: 0600 + line count only); api.rs:189-234 (check_auth require path uses fleet_key/fleet_key_prev); main.rs:147-155 (load_token_files → validate → 'config ok').",
+      "notes": "Verified by reading; no test in tests/config.rs covers instance_tokens/fleet_key (grep found none)."
+    },
+    {
+      "claim_id": "C126",
+      "verdict": "PARTIAL",
+      "severity_assessment": "low",
+      "fact_check": "Derives are as claimed: Config derives Serialize with plaintext token Strings; manual Debug redacts auth_token/admin_token/secret_key but prints access_key; SecretFile derives Debug; Credentials derives Debug; no kvs3-common/src/secret.rs exists. However no production call site serializes a populated Config or Debug-prints Credentials/SecretFile was found.",
+      "corrected_claim": "SE-03 redaction is unimplemented (no Secret newtype; Credentials and SecretFile derive Debug; Config is Serialize with plaintext tokens; Config Debug exposes access_key). Exposure is latent: the only Config serialization is Config::default() in --describe.",
+      "evidence": "crates/kvs3-kvcat/src/config.rs:141 (derive Serialize), 166-171 (token fields), 255-277 (Debug); secret.rs:5-11; crates/kvs3-common/src/s3/sigv4.rs:8-12; main.rs:98-100 (only to_value(&cfg) on default); ls crates/kvs3-common/src → no secret.rs.",
+      "notes": "Downgraded to low: defense-in-depth gap versus design SE-03 §5 (fleet.md:1585-1595), not an active leak path. grep for {:?} of Credentials/SecretFile in production code found none."
+    },
+    {
+      "claim_id": "C127",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "set_flags mutates only the in-memory Instance (read_enabled/write_enabled) and admin.rs maps None to 'unknown instance' → 404. admin_instances JSON lacks build_id, token, peer, seq_lag, claims, last_error vs design AV-10 field list (fleet.md AV-10 §3).",
+      "corrected_claim": "As stated. Flags are not persisted as RuleSet flag:{id} rules, unknown ids 404 instead of 200 prestaged, and GET /v1/admin/instances omits six documented fields.",
+      "evidence": "crates/kvs3-kvcat/src/admin.rs:5-13; state.rs:3664-3674 (set_flags); api.rs:760-786 (admin_instances json), 887-916 (set_flags handler → 404 not_found).",
+      "notes": "Verified by reading; design ref fleet.md AV-10 lines on 'flag:{id}' and '未知实例不再 404'."
+    },
+    {
+      "claim_id": "C128",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "On store error `persisted=false` and rules are still swapped via replace_rules with HTTP 200. expect_rev non-u64 → 0. No force parameter is read anywhere; comment admits 'force guard is advisory'. Nuance: malformed expect_rev only bypasses rev check when cur.rev==0; otherwise 409.",
+      "corrected_claim": "PUT /v1/admin/rules returns 200 and applies rules in memory even when persistence fails (persisted:false); malformed/absent expect_rev defaults to 0 (only harmful when current rev is 0); no force=true guard for broad rules.",
+      "evidence": "api.rs:812 (expect_rev unwrap_or(0)), 834-875 (store; Err(_) => persisted=false), 876-885 (matched count, advisory only), 887-889 (replace_rules); state.rs:1831-1833 (replace_rules is memory-only); rules.rs:129-135 (validate has no force check).",
+      "notes": "Overstated impact: 'typo expect_rev resets rev' requires cur.rev==0."
+    },
+    {
+      "claim_id": "C129",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "report handler takes the write lane (admit_lane \"write\") but calls boot.check_read, which permits Gate::ReadOnly. state.report mutates t_access/hits, tomb at_ms/due indexes, verify queue and instance applied_seq (frontier-only fast path is non-mutating for ns state).",
+      "corrected_claim": "As stated; note the applied_seq change is on the Instance record, not namespace seq.",
+      "evidence": "api.rs:664-682 (admit_lane write at 675, check_read at 679); boot.rs:114-129 (check_read allows ReadOnly); state.rs:2987-3060 (report mutations).",
+      "notes": "Low severity: ReadOnly namespaces accepting access reports is a consistency smell, not data loss."
+    },
+    {
+      "claim_id": "C130",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "role_mw is layered on the router (only metrics_mw is outside it) and returns 421 with lease_state.addr()/holder() for Standby, 503 for Loading/Draining/lease_expired, before any handler's check_auth. healthz/readyz/metrics are exempt.",
+      "corrected_claim": "As stated.",
+      "evidence": "api.rs:48-50 (layer order), 70-107 role_mw, 89-97 (leader/holder JSON).",
+      "notes": "Information disclosure only (role + leader address/holder string); low."
+    },
+    {
+      "claim_id": "C131",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "No test references admin_router, admin_listen, instance_tokens/x-kvs3-instance, fleet_key, strict_parse, or control_tls parsing; strict_ns is tested only via GET snapshot. tls test uses fake 'abc' PEMs and validate_pair only checks substrings. Config in tests is built via Default without validate().",
+      "corrected_claim": "As stated. Additionally, tests cannot detect that TLS is never actually terminated: main.rs serves with plain axum::serve on both listeners.",
+      "evidence": "tests/api.rs:10-26 (app() builder), 587-606 (GET strict_ns only); tests/tls.rs:9-23 + tls.rs:30-40 (substring check); tests/secret.rs:4-27; tests/features.rs:3-21; tests/config.rs (2 tests, no instance_tokens); main.rs:753,801 (axum::serve).",
+      "notes": "grep -rn 'admin_router|admin_listen|instance_token|x-kvs3-instance|fleet_key|strict_parse|control_tls|tls_cert' crates/kvs3-kvcat/src/tests/ → only strict_ns hits."
+    },
+    {
+      "claim_id": "C132",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "become_active sets Role::Active inside acquire_once (lease.rs:756) before main spawns takeover_reauthoritative. role_mw then admits writes; publish is not gated by takeover quarantine (only tombstone claims/deletes are). takeover_reauthoritative reloads each ns and does map.insert, wholesale replacing NsState, discarding writes accepted in between.",
+      "corrected_claim": "As stated. Window is bounded by reload time per namespace, so 'critical' is defensible but I rate it high: acknowledged publishes/claims in the window are lost and reads regress to stale state.",
+      "evidence": "lease.rs:748-760; main.rs:289-307 (spawn after acquire); api.rs:80-87 (role_mw admits on Active); snapshot.rs:1432-1457 (map.insert at 1450, persist at 1454); state.rs:1811-1825 & 2803 (quarantine only affects Tomb/deletes).",
+      "notes": "No follow-read/AV-07 exists (grep follow/catch_up in main.rs/lease.rs → none), so standby state is boot-stale."
+    },
+    {
+      "claim_id": "C133",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "device_for_volume returns \"major:minor\"; block_stat_path then stats /dev/<name> or the literal string, neither of which exists for e.g. \"253:0\" (ls /dev | grep -c ':' → 0 here), so every mount-derived source errors → judge Failed after 30 s → WRITE_GATE_METER_WRITE blocks claims/heartbeat write grants. Template sets smart_log with no [features] smart_devices.",
+      "corrected_claim": "As stated. Fix path is straightforward: read /sys/dev/block/{major}:{minor}/stat directly for \"M:m\" strings.",
+      "evidence": "dwpd.rs:281-291 (block_stat_path), 302-313 (device_for_volume → \"major:minor\"), 331-355 (read_write_meter fallback to volumes), 254-266 (judge 30 s); state.rs:3409-3434 (set WRITE_GATE_METER_WRITE on Failed), 3641, api.rs:548-550; deploy/kvcat/kvcat.toml:21-25; kvcat.service:27 PrivateDevices=yes.",
+      "notes": "No unit test covers device_for_volume/read_sysfs_write_bytes (grep in tests/dwpd.rs → none)."
+    },
+    {
+      "claim_id": "C134",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "Life/can_freeze/frozen_expired/shard_prefix have only test callers; persist2 format life/frozen_at_ms fields are never read/written outside format.rs. reclaim_namespaces deletes only v1 snap_key/state_key then removes the ns from the map (no freeze, no 7-day retention, no v2 MANIFEST/WAL cleanup). restore_ns only clears failure flags/gate. ns_frozen/ns_purged/ns_restored events are never emitted.",
+      "corrected_claim": "As stated; 'immediately' means after ns_reclaim_idle_s (default 3600 s) idle with no freeze stage, not instant.",
+      "evidence": "lifecycle.rs:1-65; gc.rs:302-391 (reclaim: snap_key/state_key only, map.remove at 373-380), called at gc.rs:1084; api.rs:936-968 (restore_ns); persist2/format.rs:159-160,185-186; grep 'lifecycle::|Life::|can_freeze' → only tests/lifecycle.rs.",
+      "notes": "Severity medium rather than high: reclaimed namespaces are empty (no objects/claims), so no object data is lost; impact is CP-13 non-conformance and orphaned v2 keys that resurrect on restart."
+    },
+    {
+      "claim_id": "C135",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "reconcile_pages_per_s is parsed (features.rs:430-431) and defaulted but never read outside features.rs. reconcile_ns lists the whole kv/{ns}/ prefix (1000/page, loop) with no shard selection; reconcile_all iterates all namespaces sequentially. shard_prefix is only referenced by tests.",
+      "corrected_claim": "As stated.",
+      "evidence": "features.rs:154,281,315,430-431; reconcile.rs:84-127 (prefix kv/{ns}/ full LIST), 492-537 (reconcile_all); lifecycle.rs:59-61; grep reconcile_pages_per_s crates/ → features.rs only.",
+      "notes": "Verified by grep; pacing setting is a no-op."
+    }
+  ],
+  "notes": [
+    "Verified against HEAD c207e92 (git rev-parse); working tree clean except untracked dev-docs/review_r5. Design references are at dev-docs/review_r5/design/fleet.md (not design/fleet.md).",
+    "Line numbers in the reviewed claims were spot-checked and are accurate at HEAD.",
+    "Extra finding beyond claims: TLS is never terminated (main.rs:753,801 plain axum::serve; tls.rs module comment admits 'serving gate requires TLS runtime') and data-port /v1/admin/* is not 404'd when admin_listen is set — strengthens C124/C131.",
+    "Severity deviations from reviewer: C122 high→medium (partial controls exist), C126 medium→low (latent, no live leak path), C132 critical→high (bounded window), C134 high→medium (empty namespaces only)."
+  ]
+}

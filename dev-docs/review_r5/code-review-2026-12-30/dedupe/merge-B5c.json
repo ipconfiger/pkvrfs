@@ -1,0 +1,318 @@
+{
+  "batch": "B5c",
+  "total_input_findings": 22,
+  "merged_claims": [
+    {
+      "title": "R5 P1-P3 default feature flips absent; default deployment runs pre-R5 paths",
+      "severity": "high",
+      "category": "completeness/defaults",
+      "area": "features/config/deploy",
+      "claim": "Python and kvcat feature registries still default to pre-R5 values (read_exec=v1, read_stop=false, admission_bw=v1, endpoint_health=observe, get_retries=0, write_partial_grant=false, hot_ready=false; snapshot_mode=exact, filter_bf16=false, state_format=v1, delete_mode=legacy, lease=off, instance_tokens=off), and deploy/vllm/*.json lack a features block, so §3.6 default flips are inactive.",
+      "evidence": "python/kvs3/features.py:103-123; crates/kvs3-kvcat/src/features.rs:81-244; crates/kvs3-engine/src/config.rs:404-428; deploy/vllm/*.json has no features key.",
+      "source_findings": [
+        "R20-F1"
+      ],
+      "impact": "Default deployments use v1 GET/admission/retry/endpoint/partial-write, legacy kvcat state/delete/lease and no instance-token auth; P1-P3 exit criteria and KPIs unmet despite handoff claiming implementation.",
+      "recommended_fix": "Apply §3.6 default flips on both sides with rollback-safe feature containers; update deploy templates; add contract test asserting default resolved Feat/kvcat features match §3.6.",
+      "verification": "Load default deploy template into EngineConfig and kvcat Config; assert resolved defaults; grep deploy templates for features."
+    },
+    {
+      "title": "instance_tokens=require still accepts shared token; token identity unbound to request",
+      "severity": "high",
+      "category": "security/authentication",
+      "area": "kvcat auth",
+      "claim": "check_auth returns Ok for any matching shared auth_token even when instance_tokens=require (unconditional shared_ok return), and a verified X-KVS3-Instance header identity is never compared to the request owner/path/body instance, so one valid token can act as any instance.",
+      "evidence": "crates/kvs3-kvcat/src/api.rs:190-244 (shared_ok lines 236-238); handlers api.rs:551-559,635,713-742.",
+      "source_findings": [
+        "R20-F2"
+      ],
+      "impact": "require mode does not enforce instance tokens while auth_token is set; a compromised engine token can claim/publish/heartbeat/release under another instance id, undermining fleet identity/fencing.",
+      "recommended_fix": "Reject shared tokens in require mode; derive expected instance id from request fields/path and compare to authenticated header identity; add negative auth tests.",
+      "verification": "With require + auth_token, shared token returns 401; token for instance A on owner/path B returns 401/403."
+    },
+    {
+      "title": "GC bulk purge bypasses delete_checked, ignoring audit mode and quarantine",
+      "severity": "high",
+      "category": "data-integrity/security",
+      "area": "kvcat GC/delete",
+      "claim": "Main GC purge calls deleter::delete_on directly instead of delete_checked, bypassing delete_mode=audit and deletes_allowed takeover-quarantine guards.",
+      "evidence": "crates/kvs3-kvcat/src/gc.rs:952-959; crates/kvs3-kvcat/src/deleter.rs:65-85 is only guard site; delete_mode unused elsewhere in non-test kvcat code.",
+      "source_findings": [
+        "R20-F3"
+      ],
+      "impact": "Audit mode still deletes physical objects; during 20s AV-04 quarantine bulk deletes can remove objects re-published by the other writer (RC-72/RC-75 data-loss class).",
+      "recommended_fix": "Route all GC purges through delete_checked or enforce guards inside delete_on; add tests asserting zero S3 deletes in audit/quarantine.",
+      "verification": "Run gc_tick in audit mode and with quarantine_until_ms future; assert delete_objects not called; grep direct delete_on callers."
+    },
+    {
+      "title": "CP-12 delete state machine dead code; delete_mode=on same as legacy",
+      "severity": "high",
+      "category": "completeness/data-integrity",
+      "area": "kvcat delete/state",
+      "claim": "delete.rs DeleteEntry/DeleteState/backoff is never referenced outside its tests; delete_mode only special-cases 'audit', and claim_full treats any Tomb outside quarantine as tombstoned regardless of delete_mode or revivability.",
+      "evidence": "crates/kvs3-kvcat/src/delete.rs:1-240; no non-test delete:: references; crates/kvs3-kvcat/src/deleter.rs:73-75; crates/kvs3-kvcat/src/state.rs:2815-2819.",
+      "source_findings": [
+        "R20-F4"
+      ],
+      "impact": "ADR-15 Present->Tomb->Deleting->PURGE durable intent, generation recheck, LRU/TTL revival and parked accounting are inactive; crashes between S3 delete and catalog update replicate RC-72/RC-30; delete_mode=on silently legacy.",
+      "recommended_fix": "Wire DeleteEntry state machine into GC/claim/publish/persistence, persist DEL_INTENT before delete, implement revival/tombstone rules per delete_mode, add crash-recovery tests.",
+      "verification": "Grep DeleteMode/DeleteEntry usage; claim an LRU/TTL Tomb in delete_mode=on and assert 'exists' and DEL_INTENT persisted before S3 delete."
+    },
+    {
+      "title": "v2 persistence full-rewrites 256-shard checkpoint each cycle without WAL",
+      "severity": "high",
+      "category": "performance/data-integrity",
+      "area": "kvcat persist2/snapshot",
+      "claim": "persist_incremental_all calls persist_v2_ns every 30s; persist_v2_ns serializes the whole namespace into 256 shards, checkpoint_shard commits MANIFEST per nonempty shard, production never calls append_wal/flush_journal, and row_bytes is hardcoded 128.",
+      "evidence": "crates/kvs3-kvcat/src/snapshot.rs:658-706,777-796; crates/kvs3-kvcat/src/main.rs:561-602; crates/kvs3-kvcat/src/persist2/runtime.rs:226-280; append_wal/flush_journal tests only.",
+      "source_findings": [
+        "R20-F5"
+      ],
+      "impact": "At state_format=shadow/v2 a 10M-object namespace rewrites ~1.28GB and ~512 metadata PUTs per 30s instead of 4096s shard rotation; crash mid-cycle leaves mixed base_seq with no WAL replay; manifest row_bytes wrong.",
+      "recommended_fix": "Implement incremental v2 WAL append plus rotating checkpoint shards within ckpt_round_s, remove full re-checkpoint from incremental path, store actual row_bytes; add crash/restart and write-amplification tests.",
+      "verification": "Persist a 100k-object namespace in shadow mode one incremental cycle; count checkpoint objects/MANIFEST PUTs; grep production append_wal/flush_journal callers."
+    },
+    {
+      "title": "recover_v2 silently skips missing shards; manifest.prev fallback dead code",
+      "severity": "high",
+      "category": "data-integrity",
+      "area": "kvcat persist2 recovery",
+      "claim": "On missing shard (404) recover_v2 tries manifest.prev copies, but manifest.prev is never populated anywhere; the recovered result is ignored (`let _ = recovered;`), so boot succeeds with a partial namespace.",
+      "evidence": "crates/kvs3-kvcat/src/persist2/runtime.rs:567-599 (fallback 576-598); manifest.prev only read at runtime.rs:579, never assigned.",
+      "source_findings": [
+        "R20-F6"
+      ],
+      "impact": "A lost/truncated shard (1/256 of keys) is silently omitted and reported absent; boot cannot detect missing shards, violating self-loadable state; documented previous-generation fallback never runs.",
+      "recommended_fix": "Fail closed or restore from recorded previous generation; populate/rotate manifest.prev on manifest commits; add test deleting/corrupting one shard.",
+      "verification": "Create v2 state, delete one ckpt object, run recover_v2 and assert error or complete recovery, not partial BTreeMap."
+    },
+    {
+      "title": "v2 MANIFEST CAS conflict drops pending shard update",
+      "severity": "medium",
+      "category": "concurrency/data-integrity",
+      "area": "kvcat persist2 manifest",
+      "claim": "On MANIFEST CAS conflict, commit_manifest replaces self.manifest with the server copy and calls commit_manifest_with, which ignores its _body argument and re-clones self.manifest, discarding the shard entry set by checkpoint_shard before the conflict.",
+      "evidence": "crates/kvs3-kvcat/src/persist2/runtime.rs:349-398 (self.manifest=cur line 370; helper ignores _body 392-398); shard update runtime.rs:272-278.",
+      "source_findings": [
+        "R20-F7"
+      ],
+      "impact": "Under concurrent writers or stale ETag, the newly written shard object is not referenced by MANIFEST; subsequent recovery misses its records and the checkpoint key is orphaned.",
+      "recommended_fix": "Retry CAS using caller's intended manifest state/body (merge cur generation/etag without dropping pending shard/metadata fields); add conflict-injection test.",
+      "verification": "Inject one CondPut::Conflict with changed server generation; assert committed MANIFEST contains the new shard entry."
+    },
+    {
+      "title": "Admin API mounted on public data listener; default admin_listen not started",
+      "severity": "high",
+      "category": "security/deployment",
+      "area": "kvcat routing/config",
+      "claim": "Main router always mounts /v1/admin/* routes, while the separate admin listener spawns only if admin_listen_set is true; admin_listen defaults to 127.0.0.1:7071 with set=false and deploy/kvcat/kvcat.toml omits it, contradicting fleet.md:1578-1583 404 safety net.",
+      "evidence": "crates/kvs3-kvcat/src/api.rs:25-68 (admin routes 40-46); crates/kvs3-kvcat/src/main.rs:740-744; crates/kvs3-kvcat/src/features.rs:326-331,451-453; deploy/kvcat/kvcat.toml no features.",
+      "source_findings": [
+        "R20-F8"
+      ],
+      "impact": "Non-loopback-bound kvcat exposes admin endpoints (epoch bump, flags, rules, retire) on the data plane port, and the intended localhost-only admin socket is not started by default.",
+      "recommended_fix": "Remove /v1/admin/* from data router (404); always start admin listener from admin_listen when distinct; update default/template; add route-matrix test.",
+      "verification": "Default config: GET /v1/admin/instances on listen returns 404; on admin_listen returns 200/401 as appropriate."
+    },
+    {
+      "title": "kvcat rebuild false success; restore/rotate-token and rollback/none_hash routes missing",
+      "severity": "high",
+      "category": "operational-completeness/false-success",
+      "area": "kvcat CLI/API/drills",
+      "claim": "`kvcat rebuild` validates only --bucket and prints {\"ok\":true} returning 0 without rebuilding; restore/rotate-token return 78 not-available; api.rs lacks /v1/admin/ns/{ns}/rollback and /v1/admin/none_hash/reset; drill scripts pass unsupported args (restore --generation, export-v1 --out).",
+      "evidence": "crates/kvs3-kvcat/src/main.rs:850-871; crates/kvs3-kvcat/src/api.rs:26-46; scripts/drills/manifest_restore.sh:41; scripts/drills/export_v1.sh:44; design fleet.md:1414-1476.",
+      "source_findings": [
+        "R20-F9"
+      ],
+      "impact": "KPI-28/GR-04 disaster recovery and AV-12 substitutes report success or are unavailable; drills can falsely pass while nothing was rebuilt; documented rollback/none_hash reset APIs return 404.",
+      "recommended_fix": "Implement documented commands/routes or return nonzero not-implemented (never ok:true); align drill scripts; add CLI/HTTP integration tests asserting effects.",
+      "verification": "Run `kvcat rebuild --bucket X` on bucket with kv objects and assert no change; request rollback route; run drill scripts without --dry-run."
+    },
+    {
+      "title": "AV-12 secret rotation/hot-reload missing on kvcat and engine",
+      "severity": "high",
+      "category": "security/lifecycle",
+      "area": "kvcat/engine secrets",
+      "claim": "kvcat loads auth/admin/fleet token files only at startup; kvcat::secret::SecretFile and reload_if_changed are unused; engine loads catalog_token_file only at init; no secret_generation/restore_seconds metrics or secret_reloaded events exist; rotate-token/issue-token subcommands are absent.",
+      "evidence": "crates/kvs3-kvcat/src/config.rs:428-445; crates/kvs3-kvcat/src/secret.rs:6-54 (no non-test callers); crates/kvs3-kvcat/src/main.rs:701-726 TLS only; crates/kvs3-engine/src/lib.rs:2886-2904,3246.",
+      "source_findings": [
+        "R20-F10"
+      ],
+      "impact": "Rotating fleet/token keys requires fleet-wide restart and engine 401 does not reload catalog token; rotated files stay stale until restart, recreating RC-86 gap AV-12 targets.",
+      "recommended_fix": "Wire SecretFile watchers into kvcat config/auth and engine catalog token (mtime/inode/length poll, retain last good); implement 401 single reload+retry; export secret_generation; add rotate-token/issue-token.",
+      "verification": "Rewrite token file while kvcat/engine run; verify new token accepted within 2s without restart; check secret_generation metric/event."
+    },
+    {
+      "title": "Many parsed kvcat features never consumed; AV-08 multi-bucket scheduling missing",
+      "severity": "high",
+      "category": "completeness/configuration",
+      "area": "kvcat features",
+      "claim": "max_objects, delta_log_max_changes, ckpt_round_s, reconcile_pages_per_s, ha, read_focus and rule_bucket appear only in features.rs parsing/defaults with no non-test readers; buckets() is only an allowlist and hier_share has no production caller.",
+      "evidence": "crates/kvs3-kvcat/src/features.rs:121-156,218-244; crates/kvs3-kvcat/src/state.rs:1906; crates/kvs3-kvcat/src/shares.rs:159-209; crates/kvs3-kvcat/src/config.rs:367-380.",
+      "source_findings": [
+        "R20-F11"
+      ],
+      "impact": "Configuring CS-04 capacity, CP-04 delta bound, CP-10 pacing, CP-13 reconcile pace, AV-07 HA, DP-18 read_focus, AV-10 rule_bucket and AV-08 multi-bucket allocation has no effect or warning; design guarantees unmet.",
+      "recommended_fix": "Implement each behavior or reject/flag unsupported with warning/metric; wire buckets()/hier_share into per-bucket allocation and accounting; add behavior tests, not parser-only.",
+      "verification": "Set each feature to non-default and assert observable behavior (max_objects stops eviction/writes; delta_log_max_changes trims log; buckets allocates shares)."
+    },
+    {
+      "title": "CP-09 compact kernel not integrated; live directory uses legacy String kernel",
+      "severity": "high",
+      "category": "scale/memory",
+      "area": "kvcat state/kernel",
+      "claim": "kernel.rs documents the live directory still uses the legacy String kernel with KeyId/Slab/time-wheel types unused in production; NsState keeps HashMap<String, Obj>, String-keyed BTreeSets and string key tables.",
+      "evidence": "crates/kvs3-kvcat/src/kernel.rs:1-4; no non-test kernel::/Kernel refs; crates/kvs3-kvcat/src/state.rs:207-277.",
+      "source_findings": [
+        "R20-F12"
+      ],
+      "impact": "RC-33/KPI-26 (<=200 B/object, 10M objects <=2.5GB RSS) cannot be met; state remains multi-GB with high String churn/persistence size, blocking P2 exit criteria.",
+      "recommended_fix": "Migrate NsState/persistence to compact KeyId/Slab kernel (serialization v2) or explicitly mark CP-09 target unimplemented; add RSS/object memory test.",
+      "verification": "Run 1M/10M object memory benchmark; inspect NsState layout/serialized size; check whether KeyId/Slab is used by state.rs."
+    },
+    {
+      "title": "Engine metric FFI contract diverges: 2-tuple descs, missing stats_frame/drain_samples",
+      "severity": "high",
+      "category": "protocol/observability/false-green",
+      "area": "engine FFI/Python metrics",
+      "claim": "Rust engine_metric_descs returns 9 (name,kind) 2-tuples while Python Emitter/_engine_metric_defs unpack 4-tuples; Rust Engine lacks stats_frame and drain_samples, so vllm_tier._get_stats never constructs Emitter in native deployments; tests use a fake Engine masking it.",
+      "evidence": "crates/kvs3-engine/src/lib.rs:6889-6904; python/kvs3/metrics.py:219-230,490-514; python/kvs3/vllm_tier.py:1378-1385; tests/unit/test_r51_tier.py:250-266.",
+      "source_findings": [
+        "R20-F13"
+      ],
+      "impact": "New engine metrics/histograms and per-step samples are not exported to vLLM in production (Emitter permanently disabled); EN-14/DP-16 observability is false-green.",
+      "recommended_fix": "Implement stats_frame()/drain_samples() on Engine and return 4-tuples (name, kind, labels, help); add contract test against real _native, not a fake engine.",
+      "verification": "In installed-wheel test call _native.engine_metric_descs(), construct Emitter with Engine; assert nonempty descs, stats_frame/drain_samples exist, samples decode."
+    },
+    {
+      "title": "Real _native.Completion lacks merged field required by §3.3/CS-08",
+      "severity": "medium",
+      "category": "protocol/API",
+      "area": "engine FFI/Python tier",
+      "claim": "CompletionData/Completion in Rust has no merged field or getter and Python never reads c.merged; §3.3 requires merged: bool default false and 0 bytes reported for merged segment writes, while tests only construct mock Completion with merged=True.",
+      "evidence": "crates/kvs3-engine/src/lib.rs:472-485,5297-5318; python/kvs3/vllm_tier.py:939-985,1170-1197; tests/mock_vllm/vllm/v1/kv_offload/tiering/base.py:83,104.",
+      "source_findings": [
+        "R20-F14"
+      ],
+      "impact": "Segment/merged store completions report nonzero transfer bytes/time to vLLM backpressure (double counting); FFI contract test is false-green, never inspecting real native Completion.",
+      "recommended_fix": "Add merged to CompletionData/Completion with PyO3 getter, set for merged/segment jobs, use in _record_store_result to report 0 bytes, test real _native object.",
+      "verification": "Instantiate real _native.Completion and assert hasattr(c,'merged'); submit coalesced store and assert JobResult transfer bytes/backpressure behavior."
+    },
+    {
+      "title": "Engine::log_event drops Python kv fields; logger can panic on UTF-8 truncation",
+      "severity": "medium",
+      "category": "observability/robustness",
+      "area": "engine FFI/logging",
+      "claim": "PyO3 Engine::log_event ignores its kv argument and calls logging::log_event with an empty kv slice, dropping EN-22 structured fields; obs::log_event truncates at byte 3072 with String::truncate, panicking if that byte is not a UTF-8 char boundary.",
+      "evidence": "crates/kvs3-engine/src/lib.rs:6152-6162; crates/kvs3-engine/src/logging.rs:16-25; crates/kvs3-common/src/obs.rs:138-143.",
+      "source_findings": [
+        "R20-F15"
+      ],
+      "impact": "admission_deny/tentative_timeout/weights_verdict lose all structured kv fields over the native log bridge; >3KiB JSON lines with multibyte values can panic the logging/background call path.",
+      "recommended_fix": "Convert Python dict to bounded (&str,&str) pairs (whitelist/truncate) before obs::log_event; truncate on a char boundary via is_char_boundary.",
+      "verification": "Call _native.log_event with kv dict and capture stderr to assert fields appear; property-test obs::log_event with multibyte strings >3KiB."
+    },
+    {
+      "title": "BwEstimator accepts invalid samples: blocked=0, elapsed includes waits, 40s growth",
+      "severity": "medium",
+      "category": "admission/performance",
+      "area": "engine read_exec/budget",
+      "claim": "ReadExec::finish always builds Sample with blocked: 0.0 and computes rate as rx/elapsed from first-row dispatch time, so permit/retry/abort waits lower the rate; budget.rs gates validity on blocked<0.05 but never sees nonzero; cap() grows exploration only after 40s, not 30s.",
+      "evidence": "crates/kvs3-engine/src/read_exec.rs:794-817,755-764; crates/kvs3-engine/src/budget.rs:42-50,59-75.",
+      "source_findings": [
+        "R20-F16"
+      ],
+      "impact": "Congestion-stalled jobs produce low-rate 'valid' samples that shrink cap_est for 40-50s and suppress cold admission; partial/aborted jobs with >=8 ok rows count, contradicting ADR-04 validity rules.",
+      "recommended_fix": "Measure blocked/queue time and bytes over service-active time; exclude jobs blocked >=5% or aborted before completion; raise at valid_ms+30_000; add tests for blocked samples and growth.",
+      "verification": "Test BwEstimator ignores blocked>=0.05 samples; verify cap changes after 30s; integration test draining permits does not lower cap."
+    },
+    {
+      "title": "Fencing degraded mode only metric/log; HA/v2 not blocked when conditional writes fail",
+      "severity": "high",
+      "category": "compatibility/data-integrity",
+      "area": "kvcat fencing/boot",
+      "claim": "When probe_fencing returns Degraded/Unknown, main only stores fencing_mode and logs; no gate restricts to single instance + flock or forbids ha/state_format=v2, and `ha` is never read, so ADR-12 degradation contract is not enforced on RustFS 1.0.7.",
+      "evidence": "crates/kvs3-kvcat/src/main.rs:253-276,679-698; fencing_mode only metric reads; crates/kvs3-kvcat/src/features.rs:218-224; crates/kvs3-kvcat/src/config.rs validate.",
+      "source_findings": [
+        "R20-F17"
+      ],
+      "impact": "On RustFS 1.0.7 two kvcat writers and/or v2 state can run without fencing even after self-check reports degraded, risking silent catalog overwrite/split-brain; 1.0.7 compatibility promise unmet.",
+      "recommended_fix": "After fencing probe enforce degraded mode: require acquired flock for single-instance serving, refuse state_format=v2/HA/lease standby, validate configuration; add degraded-store test.",
+      "verification": "Inject Unsupported/501 conditional-write store with state_format=v2 and ha=true; assert startup/readyz refuses; check two-instance behavior on degraded mock."
+    },
+    {
+      "title": "RegisterResponse authority hardcodes row_bytes=0, state_format=v1; no duplicate_instance 409",
+      "severity": "medium",
+      "category": "protocol/lifecycle",
+      "area": "kvcat register/authority",
+      "claim": "KvcatState::authority always returns row_bytes:0 and state_format:\"v1\" regardless of config; register_with simply overwrites boot_id/caps without 409 duplicate_instance or revoking old-boot claims when the prior boot recently heartbeated.",
+      "evidence": "crates/kvs3-kvcat/src/state.rs:3138-3148,3277-3314,3513-3515; design §3.4/ADR-20.",
+      "source_findings": [
+        "R20-F18"
+      ],
+      "impact": "Engines cannot learn actual authority row_bytes/state_format (validation gaps); two live processes sharing an instance id alternate boot_id and revoke claims instead of one being rejected, causing churn and duplicate writes.",
+      "recommended_fix": "Populate Authority from cfg/ns metadata; implement duplicate_instance 409 against live heartbeat window and atomically revoke old-boot claims; add tests.",
+      "verification": "Register two boot_ids for same instance within 5s expect 409; inspect authority after state_format=v2/row_bytes; assert old claims revoked only on accepted registration."
+    },
+    {
+      "title": "Capability advertisement omits bf16/seg2_read and advertises unimplemented mac_v2",
+      "severity": "medium",
+      "category": "protocol/completeness",
+      "area": "engine registration/capabilities",
+      "claim": "Register sends snap_fuzzy/timeline/permits/publish_replay and heartbeat adds mac_v2; bf16 and seg2_read are never advertised even if configured, mac_v2 is advertised despite no engine MAC v2 implementation, and the engine never requests ?filter=bf16, leaving CP-05 server-side bf16 dead code.",
+      "evidence": "crates/kvs3-engine/src/lib.rs:3085-3090,4240-4247; python/kvs3/features.py:118-123; design §3.4/§3.6.",
+      "source_findings": [
+        "R20-F19"
+      ],
+      "impact": "Capability negotiation wrong both ways: kvcat cannot gate seg2/bf16 on real capability, peers may assume nonexistent MAC v2 support; enabling filter_bf16 has no usable client path.",
+      "recommended_fix": "Derive caps from resolved features and actual implementation; advertise only implemented capabilities; implement bf16 snapshot client decode/request if CP-05 claimed; add contract test.",
+      "verification": "Inspect RegisterRequest/HeartbeatRequest caps per feature; request snapshot?filter=bf16 and verify engine decodes it."
+    },
+    {
+      "title": "drain_jobs flushes stores then cancels queued PUTs; drain ignores flush_ms/publish queue",
+      "severity": "medium",
+      "category": "data-loss/lifecycle",
+      "area": "Python tier/engine drain",
+      "claim": "Python drain_jobs flushes all _pending_stores via _flush_bucket (submitting PUTs) then calls eng.drain(cancel_queued=True); engine drain immediately fail_queued_puts with FAIL_CANCELLED before waiting, ignores flush_ms and never flushes pending_publishes.",
+      "evidence": "python/kvs3/vllm_tier.py:1271-1275; crates/kvs3-engine/src/lib.rs:6629-6644,4814-4866; design RC-74/§3.3.",
+      "source_findings": [
+        "R20-F20"
+      ],
+      "impact": "Rows in the Python segment/merge buffer at reset_prefix_cache/weight-switch can be cancelled before upload, and publishes completed just before drain may stay unpublished, recreating RC-74 partial write loss.",
+      "recommended_fix": "Don't cancel freshly flushed writes: flush publishes then drain with cancel_queued, or make drain wait for pending_publishes and honor flush_ms; test buffered rows survive drain.",
+      "verification": "Submit single-chunk stores, call drain_jobs immediately, poll completions asserting upload/publish occurred; verify flush_ms waits for pending publishes."
+    },
+    {
+      "title": "Duplicate claim reaper/verify loops in production",
+      "severity": "low",
+      "category": "lifecycle/performance",
+      "area": "kvcat background loops",
+      "claim": "main.rs spawns 500ms claim_reaper and verify_interval_ms loops while also spawning kvs3_kvcat::runtime::run, which every 500ms calls claim_reaper_tick and verify_pending_tombstones again; verify_interval_ms is ignored by the runtime loop.",
+      "evidence": "crates/kvs3-kvcat/src/main.rs:463-507,728-735; crates/kvs3-kvcat/src/runtime.rs:22-47.",
+      "source_findings": [
+        "R20-F21"
+      ],
+      "impact": "Claim revocation and tombstone HEAD verification run at double cadence with possible concurrency above verify_concurrency, wasting S3 HEAD traffic and duplicating loop age metrics.",
+      "recommended_fix": "Pick one owner: keep main loops and restrict runtime::run to simulation Env, or remove duplicate main loops; respect verify_interval_ms.",
+      "verification": "Instrument claim_reaper/verify counters per second under production config; compare to configured intervals; count duplicate calls."
+    },
+    {
+      "title": "Credentials derives Debug exposing secret_access_key/session_token (SE-03 not implemented)",
+      "severity": "low",
+      "category": "security/credentials",
+      "area": "common sigv4/config",
+      "claim": "kvs3_common::s3::sigv4::Credentials derives Debug and prints secret_access_key/session_token in cleartext; SE-03's Secret newtype/redaction across Credentials/kvcat/engine tokens was not implemented (only Kvcat Config has manual Debug redaction).",
+      "evidence": "crates/kvs3-common/src/s3/sigv4.rs:8-12; crates/kvs3-kvcat/src/config.rs:255-277; no crates/kvs3-common/src/secret.rs; design fleet.md:1585-1595.",
+      "source_findings": [
+        "R20-F22"
+      ],
+      "impact": "Debug formatting/logging/panic capture of Credentials can leak the S3 secret or session token; SE-03 credential boundary and SE03-U1 assertions unmet.",
+      "recommended_fix": "Introduce redacted Secret wrapper (no Display/Serialize, Debug=***, constant-time compare) for Credentials and token/key fields; add test Debug output contains no secret.",
+      "verification": "Format {:?} of Credentials with known secret and assert absent; grep no raw String secret fields in Credentials."
+    }
+  ],
+  "notes": [
+    "Single input file reviewer-20.json contained 22 findings (R20-F1..R20-F22); all retained exactly once, no duplicates or omissions.",
+    "No cross-reviewer duplicates available in this batch; all 22 are distinct root causes and kept separate. HTTP status code literal \"200/401\" was preserved in verification text (not an error)."
+  ]
+}

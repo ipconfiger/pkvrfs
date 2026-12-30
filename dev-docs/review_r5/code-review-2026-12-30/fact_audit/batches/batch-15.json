@@ -1,0 +1,296 @@
+[
+  {
+    "title": "Shipped token/credential ownership (root:root 0600) incompatible with non-root runtime users",
+    "severity": "high",
+    "category": "credential-handling/deploy",
+    "area": "B5a (Deploy/CI)",
+    "claim": "Shipped kvcat service/template and Docker/install docs instruct creating auth tokens and creds as root:root 0600, but kvcat.service runs as User=kvs3-kvcat and the image runs as UID 2000:0, so the service/image cannot read tokens or write generated config. ALSO: kvcat.toml instructs 0600 root:root token files while kvcat.service runs as User=kvs3-kvcat and read_token_file requires mode 0600; following the deploy comment makes mandatory token files unreadable at startup.",
+    "evidence": "deploy/kvcat/kvcat.service:8-9 User=kvs3-kvcat; deploy/kvcat/kvcat.toml:7-14 root:root 0600 openssl commands; docs/install-deploy.md:161-166,320-321; deploy/docker/Dockerfile:96 USER 2000:0; deploy/docker/README.md:50-58,171-176. | deploy/kvcat/kvcat.toml:7-14; deploy/kvcat/kvcat.service:7-11; config.rs:429-446,599-609; EnvironmentFile mandatory while comment suggests optional.",
+    "source_findings": [
+      "R16-F1",
+      "R16-F4",
+      "R10-F19"
+    ],
+    "source_claim_ids": [
+      "B5a-C01",
+      "B3b-C19"
+    ],
+    "merge_reason": "Same root:root 0600 token ownership unreadable by non-root runtime users.",
+    "impact": "Following shipped instructions gives EACCES reading token/cred files and writing /etc/kvs3/vllm-config.json; kvcat exits 2 and restarts forever, and configure generate/vLLM startup fail. | Default install fails startup with Permission denied and Restart=always loops; credential-less configs still require env file.",
+    "recommended_fix": "Create token/cred files owned by runtime user (kvs3-kvcat or 2000:0) mode 0600, kvcat.toml 0640 root:kvs3-kvcat, fix README/install-deploy ownership, and add non-root read smoke tests. | Chown token files to kvs3-kvcat or accept group mode consistently, mark EnvironmentFile optional or required in docs, add install smoke test.",
+    "verification": "Run kvcat --check-config as kvs3-kvcat with root-owned 0600 token, or docker run --user 2000:0 cat creds; expect Permission denied. | Run unit user against generated 0600 root:root file fails; chown kvs3-kvcat succeeds.",
+    "id": "C211"
+  },
+  {
+    "title": "vLLM watchdog and stop scripts invoke host kvs3 against container-private state; drain/port args broken",
+    "severity": "high",
+    "category": "systemd/lifecycle",
+    "area": "B5a (Deploy/CI)",
+    "claim": "kvs3-vllm-live@.service and vllm-stop.sh run host /usr/local/bin/kvs3 against container-private state under --tmpfs /run/kvs3-serve; the host CLI/state are absent and Python kvs3 drain also requires --port, which vllm-stop.sh omits. ALSO: The service mounts /run/kvs3-serve as container tmpfs, but host systemd liveness timer and vllm-stop.sh run host /usr/local/bin/kvs3 probe/drain, so they cannot see container state.json (and host kvs3 may be absent).",
+    "evidence": "deploy/vllm/kvs3-vllm-live@.service:7 host probe then docker kill; kvs3-vllm@.service:15 --tmpfs /run/kvs3-serve; vllm-stop.sh:9-10 timeout 60 kvs3 drain; deploy/docker/Dockerfile:44 image-only CLI; rootfs kvs3:171-198; python/kvs3/tools/serve.py:228-236 requires --port. | deploy/vllm/kvs3-vllm@.service:15; kvs3-vllm-live@.service:7; vllm-stop.sh:9-10; k8s/statefulset.yaml:56-63.",
+    "source_findings": [
+      "R16-F2",
+      "R15-F15"
+    ],
+    "source_claim_ids": [
+      "B5a-C02",
+      "B4c-C14"
+    ],
+    "merge_reason": "Same host probe/stop scripts access container-private state instead of container state.",
+    "impact": "Wedged vLLM instances are never killed/restarted, and stop never drains requests or clears readiness before docker stop/SIGTERM. | Watchdog never gets 10 for hung instance and never kills; stop drain silently no-ops; tests only check literal strings.",
+    "recommended_fix": "Run probe and drain inside the container via docker exec (or share state dir), make vllm-stop.sh handle missing container, align drain argparse, and test with fake docker. | Run probes/drain inside container via docker exec, or bind-mount shared state; add state-visibility test.",
+    "verification": "Run vllm-stop.sh with stub docker and no host kvs3; observe no drain; run drain without --port; exits 2. | Check host /run/kvs3-serve/state.json absent with running container; after fix docker exec sees state and returns 10 for hung fixture.",
+    "id": "C212"
+  },
+  {
+    "title": "iam-init --rotate leaves old access-key users active",
+    "severity": "high",
+    "category": "iam/credential-rotation",
+    "area": "B5a (Deploy/CI)",
+    "claim": "iam-init.sh --rotate generates new INSTANCE_AK/KVCAT_AK keys, writes new creds, and creates/policies only new users; it never disables or deletes the previous access-key users.",
+    "evidence": "deploy/rustfs/iam-init.sh:49 rotation usage; :279-284 reads old creds only when ROTATE=0; :286-296 new keys and overwrite creds; :364-371 add-user/set-user-or-group-policy for new keys only; no delete-user/disabled call.",
+    "source_findings": [
+      "R16-F5"
+    ],
+    "source_claim_ids": [
+      "B5a-C04"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Retired or compromised access keys remain enabled with full least-privilege platform access after rotation.",
+    "recommended_fix": "Rotate secret on same accessKey or disable/delete old users after new account/policy succeeds; test old key 403, new key 200 on RustFS 1.1.0.",
+    "verification": "Run iam-init.sh --rotate against RustFS fixture and request with old keys; current script still authorizes.",
+    "id": "C213"
+  },
+  {
+    "title": "Engine probes unauthorized legacy snapshot key; LP tap/LP-07 masks the 403",
+    "severity": "medium",
+    "category": "iam-call-coverage/test-quality",
+    "area": "B5a (Deploy/CI)",
+    "claim": "Engine fetch_snapshot includes fallback key kvcat-meta/{ns}/snap-latest denied by instance policy, while s3_tap treats any meta-snap-v1 403 as allowed and LP-07 requires that legacy key, masking a permanent unauthorized call.",
+    "evidence": "crates/kvs3-engine/src/lib.rs:2836-2839 legacy fallback; deploy/iam/instance-policy.json:5-12 new key only; tests/support/iam_eval.py policy_allows False; tests/real/least_privilege/s3_tap.py:697-705 allowed 403; test_least_privilege.py:730-743 requires both; keyspace.py:135-138.",
+    "source_findings": [
+      "R16-F6"
+    ],
+    "source_claim_ids": [
+      "B5a-C05"
+    ],
+    "merge_reason": "singleton",
+    "impact": "S3 fallback always makes a denied legacy-key request; the harness cannot distinguish policy-denied 403 from allowed-missing-snapshot 403, hiding grant regressions.",
+    "recommended_fix": "Remove legacy fallback (or explicitly authorize/migrate), classify 403 via actual policy/iam_eval, restrict allowed-403 to new key, and have LP-07 assert legacy key denied.",
+    "verification": "Assert policy_allows(...legacy key) is False and no allowed_403 matches legacy pattern; current LP-07 requires it.",
+    "id": "C214"
+  },
+  {
+    "title": "iam-init writes new credentials before admin API calls succeed, with no rollback",
+    "severity": "medium",
+    "category": "rollout/rollback",
+    "area": "B5a (Deploy/CI)",
+    "claim": "iam-init.sh writes new /etc/kvs3/creds.json and kvcat.env before RustFS admin user/policy calls succeed, with no backup or rollback on failure.",
+    "evidence": "deploy/rustfs/iam-init.sh:286-296 write creds before :298-371 admin requests; :331-339 exits 78/nonzero on errors; no restore or backup of prior files.",
+    "source_findings": [
+      "R16-F7"
+    ],
+    "source_claim_ids": [
+      "B5a-C06"
+    ],
+    "merge_reason": "singleton",
+    "impact": "A failed or partial admin call leaves services using keys unknown to RustFS while old keys remain active, requiring manual recovery.",
+    "recommended_fix": "Stage credentials to temp files, complete and verify admin calls, then atomically move with backups and restore on failure.",
+    "verification": "Stub admin endpoint to return 404 after creds exist; current script overwrites /etc/kvs3/creds.json despite failure.",
+    "id": "C215"
+  },
+  {
+    "title": "keyspace registry and Python key mirror diverge; LP-10 under-tests cells and seg2 since is wrong",
+    "severity": "medium",
+    "category": "iam-registry/test-quality",
+    "area": "B5a (Deploy/CI)",
+    "claim": "tests/support/keyspace.py hardcodes a different since table and extra NO_CURRENT_CALLER exemptions than authoritative ci/keyspace.toml; LP-10 uses the Python mirror, exempting allowed cells and marking seg2/v1 since R5.1 instead of R5.5.",
+    "evidence": "ci/keyspace.toml:83-135,144,153; tests/support/keyspace.py:92-115,120-129; test_lp:866-869; test_keyspace.py:52-63; delivery.md:380,401; R5_DEV_PLAN.md:340-341.",
+    "source_findings": [
+      "R16-F8"
+    ],
+    "source_claim_ids": [
+      "B5a-C07"
+    ],
+    "merge_reason": "singleton",
+    "impact": "LP-10 misses regressions for lease/rules/meta-probe/v1-frozen/meta-v2 cells; extra exemptions hide allowed cells; future releases may grant segments earlier than R5.5.",
+    "recommended_fix": "Load ci/keyspace.toml in keyspace.py, align since values/exemptions with design, and add contract test comparing toml/Python/policies per release.",
+    "verification": "Compare families_for_release('R5.0') in Python vs gen_iam output; multiple policy families are currently absent from expected cells.",
+    "id": "C216"
+  },
+  {
+    "title": "Dockerfile defaults to hold and lacks HEALTHCHECK despite EN-28 serve/probe design",
+    "severity": "low",
+    "category": "container/design-gap",
+    "area": "B5a (Deploy/CI)",
+    "claim": "Dockerfile still defaults CMD to hold, entrypoint defaults to hold with no args, and image has no HEALTHCHECK despite EN-28 design requiring serve default plus probe-live HEALTHCHECK.",
+    "evidence": "deploy/docker/Dockerfile:96-98 CMD [\"hold\"], no HEALTHCHECK; deploy/docker/rootfs/usr/local/bin/kvs3-entrypoint:3-4; design delivery.md:1291,1296,1302,1310.",
+    "source_findings": [
+      "R16-F10"
+    ],
+    "source_claim_ids": [
+      "B5a-C09"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Bare docker run starts an idle hold container instead of serving, and orchestrators get no liveness healthcheck.",
+    "recommended_fix": "Set CMD to serve, add HEALTHCHECK using probe-live wrapper, keep hold explicit, and update docs/contract tests.",
+    "verification": "Inspect built image Config.Cmd/Healthcheck; currently Cmd=hold and Healthcheck=null.",
+    "id": "C217"
+  },
+  {
+    "title": "migrate-owner.sh masks RustFS restart failure and aborts with service stopped",
+    "severity": "low",
+    "category": "ops-script/rollback",
+    "area": "B5a (Deploy/CI)",
+    "claim": "migrate-owner.sh runs `systemctl start rustfs.service || true` and always echoes done/exit 0, masking restart failure; exceeding MAX_SECONDS exits 1 with rustfs still stopped.",
+    "evidence": "deploy/rustfs/migrate-owner.sh:25-27 stop, :46-50 budget abort before start, :62 start || true, :64 unconditional done; deploy/README.md:55.",
+    "source_findings": [
+      "R16-F11"
+    ],
+    "source_claim_ids": [
+      "B5a-C10"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Operator sees success while RustFS is down, or aborted migration leaves storage offline after chowning.",
+    "recommended_fix": "Make start failure fatal with status/journal hint; start rustfs or clearly report manual restart on budget abort; test with failing systemctl stub.",
+    "verification": "Use fake systemctl failing start with DRY_RUN=0 on temp disk list; script currently echoes done and exits 0.",
+    "id": "C218"
+  },
+  {
+    "title": "Release attestation omits SBOM/image-digest evidence and verify-release checks are shallow",
+    "severity": "medium",
+    "category": "release-verification/test-quality",
+    "area": "B5a (Deploy/CI)",
+    "claim": "attest generates SBOMs only for kvs3-kvcat and kvs3-mocks3 (no wheel), signs only SHA256SUMS (not image digest), MANIFEST lacks image digest/epoch; verify-release.sh checks only build_id presence/existence, not subject digests, and EN30-4 mocks cosign.",
+    "evidence": ".github/workflows/release.yml:156-182; :117-135 no digest; deploy/docker/scripts/build-artifacts.sh:127-133; deploy/verify-release.sh:42-50; tests/contract/test_en30_release.py:157-174; design delivery.md:487,1404,1408-1410.",
+    "source_findings": [
+      "R16-F12",
+      "R17-F5"
+    ],
+    "source_claim_ids": [
+      "B5a-C11"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Incomplete release evidence passes verification; KPI-67/EN-30 acceptance cannot be satisfied and broken cosign identity handling is untested.",
+    "recommended_fix": "Generate wheel SBOM, capture and sign image digest, add digest/epoch to MANIFEST, validate all SBOM/provenance subject digests in verify-release, and test cosign args/identity.",
+    "verification": "Alter subject hash or remove wheel SBOM keeping build_id; current verify succeeds; audit manifest keys against delivery.md:1409.",
+    "id": "C219"
+  },
+  {
+    "title": "Build/nightly tooling unpinned: maturin lacks hash lock, actions float, nightly-rustfs lacks permissions/locked builds",
+    "severity": "medium",
+    "category": "build-reproducibility/workflow-security",
+    "area": "B5a (Deploy/CI)",
+    "claim": "Artifact build scripts install maturin by version only without hash constraints, and nightly-rustfs uses floating action tags, unpinned maturin/pytest, cargo build without --locked, default checkout credentials, and no permissions block. ALSO: nightly-rustfs.yml uses tag-pinned actions, rust-toolchain@stable, unpinned maturin/pytest, and builds cargo/maturin without --locked on a self-hosted runner.",
+    "evidence": "deploy/docker/scripts/build-artifacts.sh:70-73; ci/build_artifacts.sh:90-92; .github/workflows/nightly-rustfs.yml:1-34 (:15 @v4, :16 @stable, :24 maturin>=1,<2, :25-26 no --locked, no permissions); design delivery.md:1375; verification.md:148. | .github/workflows/nightly-rustfs.yml:12,15-17,24-26,54; compare ci.yml:31,104; ci/tool-versions.toml pins maturin=1.17.1 pytest=9.2.0 rust=1.98.0; verification.md:148.",
+    "source_findings": [
+      "R16-F13",
+      "R17-F13",
+      "R19-F10"
+    ],
+    "source_claim_ids": [
+      "B5a-C12",
+      "B5b-C27"
+    ],
+    "merge_reason": "Same unpinned actions/tool versions and unlocked nightly builds.",
+    "impact": "Builder and nightly tooling can change without repo change, undermining byte-for-byte reproducibility and supply-chain/least-privilege workflow guarantees. | Supply-chain compromise of a tag reaches runner credentials; GN-02 may test wheels with a different toolchain than CI, harming reproducibility.",
+    "recommended_fix": "Add hash-locked maturin requirements with --require-hashes, pin actions by SHA, set permissions, use persist-credentials:false and --locked builds. | Pin actions to SHAs, source pinned tool versions/rust-toolchain, install pinned maturin/pytest, add --locked.",
+    "verification": "Inspect pip/action/cargo commands; no hash or commit pinning, and grep shows nightly-rustfs missing permissions. | Read nightly-rustfs.yml:15-26; grep uses in workflows for unpinned actions finds nightly-rustfs.",
+    "id": "C220"
+  },
+  {
+    "title": "bucket-init silently skips durability/etag configuration on non-JSON HTTP 200",
+    "severity": "low",
+    "category": "rustfs-compat/false-green",
+    "area": "B5a (Deploy/CI)",
+    "claim": "bucket-init.sh treats HTTP 200 non-JSON durability response as unsupported RustFS, warns, skips durability/etag config for all buckets, and exits 0 despite 1.1.0 requiring admin steps succeed.",
+    "evidence": "deploy/rustfs/bucket-init.sh:165-173 json_valid_file fallback, :207-212 skip configure; deploy/README.md:40; docs/migration-r3.md:51-55.",
+    "source_findings": [
+      "R16-F14"
+    ],
+    "source_claim_ids": [
+      "B5a-C13"
+    ],
+    "merge_reason": "singleton",
+    "impact": "A proxy/HTML response or broken admin route silently leaves buckets on default durability/etag while the script reports success.",
+    "recommended_fix": "Only skip on explicit 404/405/501 or 1.0.x detection; fail on 200 non-JSON unless compat env set; add curl-stub test.",
+    "verification": "Stub curl returning 200 text/html for durability route; bucket-init exits 0 with WARN and no admin PUT/GET.",
+    "id": "C221"
+  },
+  {
+    "title": "Release publish job has no checkout step and calls missing deploy/verify-release.sh",
+    "severity": "high",
+    "category": "release-correctness",
+    "area": "B5a (Deploy/CI)",
+    "claim": "release.yml publish job has no actions/checkout but runs deploy/verify-release.sh release; the downloaded release-signed artifact contains only release/ tree and not the script.",
+    "evidence": ".github/workflows/release.yml:189-204 (download-artifact :196, script :204, no checkout); :183-187 uploads only release; deploy/docker/scripts/build-artifacts.sh:107-108.",
+    "source_findings": [
+      "R17-F1"
+    ],
+    "source_claim_ids": [
+      "B5a-C14"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Publish always fails before upload with No such file or directory; no tag release can ever be published.",
+    "recommended_fix": "Add pinned actions/checkout with persist-credentials:false in publish (or ship script in signed artifact) before verify.",
+    "verification": "Inspect publish steps or simulate ls deploy/verify-release.sh after download-artifact; script absent.",
+    "id": "C222"
+  },
+  {
+    "title": "cosign is never installed in release attest/publish jobs",
+    "severity": "high",
+    "category": "release-correctness",
+    "area": "B5a (Deploy/CI)",
+    "claim": "attest and publish steps abort if `command -v cosign` fails, but no workflow installs cosign and the ubuntu-24.04 runner image does not include it.",
+    "evidence": ".github/workflows/release.yml:177-182,200-204; deploy/verify-release.sh:12-16; no cosign install step found; runner-image tools omit cosign.",
+    "source_findings": [
+      "R17-F2"
+    ],
+    "source_claim_ids": [
+      "B5a-C15"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Release signing and verification fail on standard hosted runners, blocking every release.",
+    "recommended_fix": "Install pinned hash-verified cosign or pinned sigstore/cosign-installer in attest and publish; document tool setup.",
+    "verification": "Check command -v cosign on ubuntu-24.04 image or dry-run release workflow; attest fails at signing.",
+    "id": "C223"
+  },
+  {
+    "title": "Release artifacts uploaded via upload-artifact lose executable bits",
+    "severity": "high",
+    "category": "artifact-integrity",
+    "area": "B5a (Deploy/CI)",
+    "claim": "release.yml uploads out-a/out-b trees with upload-artifact default archive mode, which strips executable bits (0644), but downstream build-image.sh and verify-release.sh require and execute bin/kvcat and bin/mocks3.",
+    "evidence": ".github/workflows/release.yml:67-71,86-90 uploads; :125-135,:152-155 downloads; deploy/docker/build-image.sh:157-158 -x checks, :229-234 execute; deploy/verify-release.sh:53 ./bin/kvcat; upload-artifact Permission Loss docs.",
+    "source_findings": [
+      "R17-F3"
+    ],
+    "source_claim_ids": [
+      "B5a-C16"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Image job fails executable checks after download, and release verification cannot execute kvcat even if the image built.",
+    "recommended_fix": "Upload tar with archive:false/bundle preserving modes and extract, or chmod +x expected binaries after download; add roundtrip CI check.",
+    "verification": "Upload/download two 0755 files and inspect modes; run build-image.sh --prebuilt on downloaded tree; expect -x failure.",
+    "id": "C224"
+  },
+  {
+    "title": "Publish glob skips nested release assets and publishes without draft/readback verification",
+    "severity": "high",
+    "category": "release-governance",
+    "area": "B5a (Deploy/CI)",
+    "claim": "publish runs `gh release create \"$TAG\" release/*`, expanding to top-level directories bin/wheel/config/sbom rather than nested files; readback skips non-regular entries; release is created immediately instead of draft-then-verify.",
+    "evidence": ".github/workflows/release.yml:205-216 (:211 glob, :213-214 [ -f ] || continue); release/sbom/*.json :159-164; design delivery.md:1406.",
+    "source_findings": [
+      "R17-F4"
+    ],
+    "source_claim_ids": [
+      "B5a-C17"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Release fails on directory arguments or publishes incomplete assets without all-asset hash readback, potentially leaving failed public releases.",
+    "recommended_fix": "Enumerate regular files recursively or upload explicitly; create draft, upload, read back/compare every hash, then publish; align notes.",
+    "verification": "Dry-run publish on temp release tree; nested files absent from asset list and readback incomplete.",
+    "id": "C225"
+  }
+]

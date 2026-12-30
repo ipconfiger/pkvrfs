@@ -1,0 +1,18 @@
+{
+  "batch": "F02-3-5",
+  "verdicts": [
+    {
+      "claim_id": "C030",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "Verified at HEAD c207e92. run_put_job routes partial-grant jobs into run_put_job_inner with prepaid_budget, but the advisory branch is gated solely on claim_mode==\"advisory\" (put.rs:1465); no advisory-to-sync conversion or warn-once exists anywhere in the engine. The advisory claim is a single tokio::spawn with timeout min(remaining,1000ms) (put.rs:1479-1501) calling kvcat_client.rs:862 claim_with_trace, which issues one HTTP request with no internal retry. On None with allow_unclaimed_writes=false (default, config.rs:172) all rows become FAIL_SKIPPED/ok=false (put.rs:1542-1567) and cleanup_discarded_uploads deletes them counting put_orphan_bytes (put.rs:1620-1630). The sync path alone has DP-14 retry (put.rs:1692). data-plane.md:1553 requires advisory to run as sync under this path; DP14-E2 (data-plane.md:1615) has no test in either mode; the only partial-grant test (read_exec.rs:1082) uses sync.",
+      "corrected_claim": "With write_partial_grant=true and claim_mode=advisory, run_put_job_inner takes the advisory branch (put.rs:1465) regardless of prepaid budget: one claim attempt capped at 1s with no retry (put.rs:1479-1501); with allow_unclaimed_writes=false (default) every row is marked FAIL_SKIPPED and uploaded objects are deleted as orphans (put.rs:1542-1567, 1620-1630). DP-14 (data-plane.md:1553) says advisory must execute as sync with a one-time warning under this path; this is unimplemented and untested.",
+      "evidence": "crates/kvs3-engine/src/put.rs:1465 (advisory gate), :1479-1501 (single 1s claim), :1542-1567 (FAIL_SKIPPED/release all), :1620-1630 (cleanup_discarded_uploads), :1692 (sync-only retry); crates/kvs3-engine/src/kvcat_client.rs:862-897 (claim_with_trace, one request); crates/kvs3-engine/src/config.rs:96-98,172 (defaults sync/false); dev-docs/review_r5/design/data-plane.md:1553,1565-1575,1615 (DP-14, DP14-E2); crates/kvs3-engine/src/tests/read_exec.rs:1082 (partial-grant test uses sync).",
+      "notes": "Reviewer line numbers are accurate except orphan cleanup is at 1620-1630 (cited 1620-1631). Existing test mod.rs:3761 advisory_claim_failure_aborts_uploads_and_releases codifies the no-retry abort for advisory without partial grant; adding retry would not break it (server returns 500 on every attempt). Latent under defaults (claim_mode=sync, write_partial_grant=false; features.toml flip=R5.2), so medium severity is appropriate: real job loss on a transient >1s claim or 5xx, but only when an operator enables advisory mode together with the feature."
+    }
+  ],
+  "notes": [
+    "Attempted refutation via: searching for any advisory-to-sync conversion or warn-once (none in crates/kvs3-engine/src), checking kvcat_client.claim_with_trace for internal retry (none; single raw_bytes_timeout_extra request), checking config validation for forbidding advisory+write_partial_grant (none), and searching tests for DP14-E2 or advisory+partial-grant coverage (none found).",
+    "All five evidence anchors hold; minor line drift only on the orphan-cleanup range (actual 1620-1630)."
+  ]
+}

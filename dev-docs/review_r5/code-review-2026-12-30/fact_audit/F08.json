@@ -1,0 +1,146 @@
+{
+  "batch": "F08",
+  "verdicts": [
+    {
+      "claim_id": "C106",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "export-v1 branch (main.rs:910-999) has no LEASE check, no HEAD/size cap (put max_body 1<<30 at :967), no readback, no MANIFEST role=shadow write, ignores dry_run, and PUTs state-latest unconditionally. Bucket confirmation is skipped when --force is set (and also when no --bucket/--confirm-bucket is given at all). --target has no parse arm -> 'unknown argument' exit 2.",
+      "corrected_claim": "As stated; additionally confirmation is optional even without --force when no bucket arg is supplied.",
+      "evidence": "crates/kvs3-kvcat/src/main.rs:44-92 (arg parser, no --target), :910-916 (force/bucket check), :967 (1<<30), :972-999 (unconditional put); persist2/runtime.rs:841-895 export_v1_json (no size check).",
+      "notes": "Ran target/debug/kvcat --target x -> 'unknown argument: --target' exit 2. Spec catalog.md:1314 requires LEASE/confirm-bucket/--target/64MiB/role=shadow."
+    },
+    {
+      "claim_id": "C107",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "verify-shadow: `--all` yields namespaces=vec![] so the loop body never runs and the fn returns 0. With --ns it only calls recover_v2 and prints seq/ok/damaged_wal; damaged WAL still exits 0; v1 is never loaded; no digest comparison; exit 70 is only reachable in export-v1.",
+      "corrected_claim": "As stated.",
+      "evidence": "main.rs:872-908 (873-875 `if all { vec![] }`, 898-906 prints damaged_wal, returns 0); persist2/runtime.rs:814 diff_shards and :290 snapshot_digests have callers only in src/tests/persist2_runtime.rs.",
+      "notes": "grep -rn diff_shards/snapshot_digests: only test callers."
+    },
+    {
+      "claim_id": "C108",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "In v2 mode load_ns_boot_once maps every recover_v2 Err except 'no v2 MANIFEST' to BootLoadErr::Failed (transient GET/LIST errors are stringified via `?`). On Ok it returns loaded_to_ns_state immediately with truncated=None, skipping seq rotation/reset_log/snapshot clearing done on the v1 path (~1972-1979). boot.rs treats Failed as Gate::Failed with a 60s retry loop. finish_loaded does not rotate seq either.",
+      "corrected_claim": "As stated; one evidence ref is invalid (io.rs has 342 lines; the GET-error->Damaged mapping is io.rs:318-326).",
+      "evidence": "snapshot.rs:1868-1891 (v2 branch), :1972-1979 (v1 rotation), persist2/runtime.rs:556 (`?` on load_manifest), format.rs:287-297, boot.rs:262-305, boot.rs:167-176 finish_loaded.",
+      "notes": "Also: WAL GET errors inside recover_v2 become WalEnd::Damaged (io.rs:318-326), not Err."
+    },
+    {
+      "claim_id": "C109",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "No code reads Manifest.role/life/truncated for gating (only persist_v2_ns sets role). persist_v2_ns sets role=shadow/primary from state_format whenever it differs, with no digest compare. No v1-frozen freeze or promote symbols exist. Under v1/shadow config a primary MANIFEST is ignored (v1 path loads); under v1 a v2-only ns falls to NsState::default() and returns Ok.",
+      "corrected_claim": "As stated.",
+      "evidence": "snapshot.rs:1868-1893, :683-691 (want_role), :1929-1932 (NsState::default()), persist2/runtime.rs:1015-1035 loaded_to_ns_state; grep for 'v1-frozen|promote|ownership' returns nothing outside tests.",
+      "notes": "Spec catalog.md:1306 (role=primary under v1/shadow -> Failed) and :173 (v1-frozen) are unimplemented."
+    },
+    {
+      "claim_id": "C110",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "list_persisted_namespaces_checked lists kvcat-meta/{bucket}/ then scans legacy kvcat-meta/ only inside `if out.is_empty()` (:1339), so legacy namespaces vanish once any new-layout ns exists. Legacy scan has no HEAD ownership probe. foreign_partition_buckets (main.rs:394) only warns about other-bucket partitions and ignores 2-part legacy keys.",
+      "corrected_claim": "As stated.",
+      "evidence": "snapshot.rs:1339-1370; snapshot.rs:1386-1430 foreign_partition_buckets (3-part keys only); main.rs:394-411 warning only.",
+      "notes": "Spec catalog.md:1313 requires up to 8 HEAD probes per legacy ns and a legacy_ns_unowned report; absent."
+    },
+    {
+      "claim_id": "C111",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "commit_manifest and commit_manifest_with call io.write_manifest_copy on every successful commit; no pruning/deletion of manifest/ keys exists. write_manifest_copy swallows put errors (Err(_) => {}, always Ok). load_latest_manifest_copy lists one page of 1000 with no continuation token, sorts ascending and reverses, so with >1000 zero-padded hex keys it returns ~generation 1000. Manifest.prev is never populated.",
+      "corrected_claim": "As stated; note each persist_v2_ns cycle commits per non-empty shard (up to 256 copies per cycle), accelerating growth.",
+      "evidence": "persist2/runtime.rs:345,436 (copy per commit), :494-535 (single page Some(1000), None; sort_unstable + rev); io.rs:235-245; format.rs:250-256 manifest_copy_key ({:016x}).",
+      "notes": "grep '\\.prev\\b' in persist2: only read at runtime.rs:579, never written."
+    },
+    {
+      "claim_id": "C112",
+      "verdict": "PARTIAL",
+      "severity_assessment": "low",
+      "fact_check": "Core defect holds: encode_fence_record sets len=32+holder (holder at offset 36) so WalRecord::decode rejects its output ('payload truncated'); real fence_ns records carry payload len=16+holder, which decode_fence_record rejects with BadLength when holder<16 and otherwise truncates. But it drops the LAST 16 holder bytes (keeps the first len-16), not the first 16. The golden test only round-trips the encoder with its own decoder.",
+      "corrected_claim": "FENCE codec disagrees with WAL layout: encode_fence_record output fails WalRecord::decode; decode_fence_record returns BadLength for real fence_ns records with holder<16 bytes and otherwise returns only the first holder_len-16 bytes (drops trailing 16).",
+      "evidence": "persist2/fence.rs:27-43 (encode), :45-72 (decode, holder=&bytes[36..4+len]), :116-119 (fence_ns payload epoch+nonce+holder); wal.rs:75-116; tests/persist2_fence.rs:12-21.",
+      "notes": "Standalone rustc replica of both codecs: decode(encode)=Err('WAL record payload truncated'); holder 'stor01/kvcat-a' -> BadLength; 17-byte holder -> '0'. decode_fence_record/fence_ns have no production callers (tests only), hence low severity."
+    },
+    {
+      "claim_id": "C113",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "open() sets prev_crc=0 regardless of existing segments; next_wal=max_existing+1 ignores a higher manifest.wal_floor; list_max_wal_id returns None on LIST error/non-200 (so falls back to wal_floor or 1). read_wal flags any segment with id>floor whose header prev_crc != chained crc as Damaged. recover_v2 on Damaged returns next_wal=last_good+1, prev_crc=0.",
+      "corrected_claim": "As stated; impact is currently latent because no production code appends v2 WAL segments (append_wal/flush_journal/fence_ns are test-only; persist_v2_ns only checkpoints shards).",
+      "evidence": "persist2/runtime.rs:80-82,122-137 (prev_crc:0 at :136), :460-474 (.ok()?, None), :620-623; io.rs:272-280, :286-294.",
+      "notes": "grep append_wal|flush_journal|fence_ns callers: only persist2 internal + tests."
+    },
+    {
+      "claim_id": "C114",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "Config::validate has no temp_grace_s or max_objects check; max_objects parses with min 0. Docs config-reference.md:356-357 list temp_ttl_s=300/temp_grace_s=5 while code defaults are 3600/60; the validation paragraph (:400) mentions no grace bound or max_objects. CHANGELOG says CS-04 landed in R5.2, whose plan requires rejecting temp_grace_s<60 and max_objects>=10,000.",
+      "corrected_claim": "As stated.",
+      "evidence": "config.rs:448-596 validate (no temp_grace_s/max_objects), :23-28 defaults; features.rs:121-126, :421-422; tests/config.rs:146-152 (temp_grace_s=0 accepted); docs/config-reference.md:356-357,400; tier-policy.md:1470; R5_DEV_PLAN.md:540.",
+      "notes": "target/debug/kvcat --check-config with temp_grace_s=0 and max_objects=1 prints 'config ok' exit 0."
+    },
+    {
+      "claim_id": "C115",
+      "verdict": "PARTIAL",
+      "severity_assessment": "low",
+      "fact_check": "load_all_persisted_checked returns early on state-latest+legacy 404 (clear_ns_failed; continue) and never calls recover_v2, so v2-only namespaces are skipped. replay_wal_for_ns/load_wal_at turn WAL LIST/GET failures into a no-WAL outcome, but not silently: each failure is logged via eprintln and the behavior is documented as intentional v1 fallback. The test passes via the v1 path because persist_all_locked always writes state-latest.",
+      "corrected_claim": "Non-boot loader skips v2-only namespaces; v1 WAL LIST/GET failures are logged and deliberately treated as 'no WAL' (data loss is silent in the API result). Test v2_live_persist_and_load_paths exercises the v1 path since persist_all also writes state-latest.",
+      "evidence": "snapshot.rs:1514-1517 (404 -> continue), :1099-1127 (list errors -> wal_present:false with eprintln), :1024-1050 load_wal_at; snapshot.rs:735 persist_state_inner in persist_all_locked; tests/persist2_runtime.rs:113-162.",
+      "notes": "load_all_persisted(_checked) has no production callers (tests only) -> low severity."
+    },
+    {
+      "claim_id": "C116",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "persist_state_inner is documented 'caller must hold persist_lock' (:578) and takeover_reauthoritative calls it directly (:1454) without taking state.persist_lock. main.rs spawns takeover_reauthoritative on client.took_over while the persistence loop concurrently runs persist_all/persist_incremental_all (which take the lock).",
+      "corrected_claim": "As stated.",
+      "evidence": "snapshot.rs:578-581, :1432-1458; main.rs:295-307 (spawn), :561-604 (persist loop).",
+      "notes": "Only persist_all/persist_incremental_all acquire persist_lock; takeover path does not."
+    },
+    {
+      "claim_id": "C117",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "features::parse looks up each [features] key in SPECS and warns+continues when absent. SPECS has no admin_listen/tls_cert/tls_key rows, so the parse arms at :451-460 are dead; admin_listen_set stays false and tls paths stay empty. validate() then always rejects control_tls=on.",
+      "corrected_claim": "As stated.",
+      "evidence": "features.rs:42-231 SPECS (no entries), :368-374 (unknown-key skip), :451-460 (dead arms), :326-331 defaults; config.rs:478-493; main.rs:741-767.",
+      "notes": "target/debug/kvcat --check-config with the three keys: 3 'config_unknown_feature' warnings, exit 0; --strict exit 78; control_tls=on plus existing PEM files -> 'requires tls_cert and tls_key' exit 78."
+    },
+    {
+      "claim_id": "C118",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "main.rs binds a plain tokio TcpListener (:368) and serves via axum::serve (:801, admin :753). kvcat Cargo.toml has no rustls/axum-server dependency (rustls exists only in the workspace for other crates). tls.rs is a file-watcher: validate_pair only checks substrings 'BEGIN CERTIFICATE'/'PRIVATE KEY'; cert_not_after_s is never assigned; no TLS metrics.",
+      "corrected_claim": "As stated; this is unimplemented SE-03 work rather than a regression.",
+      "evidence": "main.rs:700-727 (watcher only), :368, :801; crates/kvs3-kvcat/Cargo.toml:15-33; tls.rs:1-3 (module doc), :32-44, :47-62, :12.",
+      "notes": "grep rustls|TlsListener|axum-server in crates/kvs3-kvcat: none. Also unreachable today since tls_cert is never parsed (C117)."
+    },
+    {
+      "claim_id": "C119",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "router() mounts /v1/admin/* (:40-46) alongside data routes. admin_router (:54-68) has no role_mw/metrics_mw/DefaultBodyLimit layers and is only bound when admin_listen_set && addr differs (:741-744); admin_listen_set is always false at HEAD, and bind failure is only an eprintln (:765). deploy/kvcat/kvcat.toml has no [features] section; fleet.md:1581-1583 specifies admin_listen=127.0.0.1:7071 and 404 on data-port admin routes.",
+      "corrected_claim": "As stated. Note data-port admin routes still require the admin bearer token (check_admin_auth), so exposure is to holders of the admin token, not unauthenticated clients.",
+      "evidence": "api.rs:25-51 (router), :54-68 (admin_router); main.rs:741-767; deploy/kvcat/kvcat.toml (no features); ci/keyspace.toml:155-159; design/fleet.md:1578-1583.",
+      "notes": "Verified by code reading; no server started."
+    },
+    {
+      "claim_id": "C120",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "check_auth returns Result<(), Response> (no Principal). It verifies the HMAC over the X-KVS3-Instance header but never returns the identity; handlers (delta, claim, release, publish, register, heartbeat, report) use request owner/instance/path id without comparing. In require mode a matching shared token still ends with `if shared_ok { return Ok(()) }` (:236-238). No identity_mismatch/403 exists.",
+      "corrected_claim": "As stated.",
+      "evidence": "api.rs:190-243 (check_auth; :210 and :236-238 shared_ok returns; :215 header read), handlers :398-470, :518-582, :600-644, :685-749; grep 'x-kvs3-instance|identity_mismatch|Principal' only hits :215.",
+      "notes": "Design fleet.md:1272-1277 requires rejecting shared tokens in Require and 403 identity_mismatch; unimplemented."
+    }
+  ],
+  "notes": [
+    "Verification used code reading at HEAD c207e92 plus the pre-existing target/debug/kvcat (built 2026-12-29 14:40, after the last commits touching main.rs/features.rs/config.rs/api.rs/tls.rs at 12:36) for --check-config and --target checks; config files were written under /tmp/opencode/f08 only, no repo files modified.",
+    "C112 truncation direction was verified with a standalone rustc replica of the verbatim codec functions (/tmp/opencode/f08/fence_replica.rs).",
+    "Latency note: C113 (v2 WAL append) and C112 (fence decoder) have no production callers yet; C115's loader is test-only; severity lowered accordingly.",
+    "Evidence ref corrections: C108 cites io.rs:396-410 but the file has 342 lines (GET error -> Damaged is io.rs:318-326); C111's format.rs:258-264 is actually format.rs:250-256 (manifest_copy_key)."
+  ]
+}

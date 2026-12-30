@@ -1,0 +1,148 @@
+{
+  "batch": "F05",
+  "verdicts": [
+    {
+      "claim_id": "C061",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "Production emits requests_total only at request_state.py:368 with {op:parse,result:invalid}; no op=get/result=ok series exists. get_retries_total is fed from engine stats_map with a `reason` label. The alert compares the two vectors with default one-to-one matching (no sum/ignoring), so label sets (reason vs op,result) never match: empty result, never fires. check_monitoring only verifies that referenced names exist (MetricDef names + engine descs); no promtool test covers Kvs3ReadRetries.",
+      "corrected_claim": "requests_total is only emitted for parse-invalid requests; Kvs3ReadRetries compares get_retries_total{reason} with requests_total{op,result} without label matching, so it can never fire, and check_monitoring cannot detect never-emitted series.",
+      "evidence": "deploy/monitoring/slo.toml:180; deploy/monitoring/alerts.yml:266; python/kvs3/request_state.py:368; python/kvs3/metrics.py:35,60; ci/check_monitoring.py:19-29 (_tier_metrics); crates/kvs3-engine/src/lib.rs:2589-2597",
+      "notes": "grep requests_total repo-wide: only parse/invalid emission in production code (tests manually inc other labels). promtool not installed; verified by PromQL semantics (binary ops match on all labels)."
+    },
+    {
+      "claim_id": "C062",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "test_all_engine_stats_keys_are_registered feeds {k:1.0} and only asserts stats.calls truthy (unregistered names do raise via assert in _fill_real_stats, but labels/deltas/duplicates are unchecked). test_ct12 asserts names appear in render_prometheus, which always prints '# TYPE' and '0' lines. expected_metrics.toml is absent. Additionally engine_metric_descs() returns 2-tuples while Python unpacks 4, so _engine_metric_defs()==[] and Emitter init raises; the delta Emitter is dead and the cumulative fallback path (full counters re-added each emit; register_rejected double-counted via two prefixes) is always used.",
+      "corrected_claim": "Metric consistency tests only check that stats_map keys do not raise and that names appear in a renderer that prints every definition; deltas/labels/duplicates/emission are untested, expected_metrics.toml is missing, and the native descriptor mismatch (2-tuple vs 4-tuple) and cumulative overcounting go undetected.",
+      "evidence": "tests/unit/test_metrics_defs.py:128-164; tests/contract/test_contract_mock.py:242-252; tests/unit/test_r51_tier.py:231; python/kvs3/metrics.py:216-233,278-333,424-437,485-500; crates/kvs3-engine/src/lib.rs:2641-2643,6892-6903; dev-docs/review_r5/design/tier-policy.md:1331-1370",
+      "notes": "PYTHONPATH=python python3.12: _native.engine_metric_descs()[0] is a 2-tuple; metrics._engine_metric_defs() == []; Engine has no stats_frame (module built 2026-12-29, source matches HEAD)."
+    },
+    {
+      "claim_id": "C063",
+      "verdict": "PARTIAL",
+      "severity_assessment": "low",
+      "fact_check": "secret_reload_failed_total is absent from _METRIC_DEFS and is emitted with a per-path `file` label at identity.py:189/293. However Metrics.inc() does not validate names, so no KeyError occurs inside the try/except; with a production Metrics object the KeyError surfaces later in _fill_real_stats (defs[name]) at scrape time, breaking all stats emission. Only tests construct TokenFile/SecretFile and pass no metrics, so this is latent. Paths come from config, so cardinality is small, not unbounded. secret_generation{file} is unimplemented anywhere.",
+      "corrected_claim": "identity.py emits unregistered secret_reload_failed_total{file}; the inc succeeds silently and the failure surfaces as a KeyError at the next scrape in _fill_real_stats. Latent (loaders used only in tests without metrics); label cardinality is bounded by configured files; AV-12 secret_generation{file} gauge is unimplemented.",
+      "evidence": "python/kvs3/identity.py:177-193,274-296; python/kvs3/metrics.py:34-166 (no secret_* defs),278-285,329-330; python/kvs3/vllm_tier.py:450-457,1395-1406",
+      "notes": "grep secret_reload_failed_total|secret_generation across repo: only identity.py. tests/unit/test_r52_tier.py:179 constructs TokenFile without metrics. The two merged sub-claims contradict each other on mechanism; the _fill_real_stats version is the accurate one."
+    },
+    {
+      "claim_id": "C064",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "Three private clocks exist: endpoints.rs now_ms (OnceLock at 745), http1.rs now_ms_common (1586), row_get.rs now_ms (811). http1/row_get pass their clock values into on_status/on_idle/on_connect_fail/on_success, while run_idle_probe.silent() and eject/recovery use endpoints.rs's clock. That clock is first initialised inside eject/recovery/silent(), long after the first HTTP call, so silent() = now - max(last_rx,start) saturates to 0; a NoReply probe sleeps dead_after then marks Healthy instead of ejecting, and Congested is never detected on this path.",
+      "corrected_claim": "EndpointSet mixes three OnceLock clocks; endpoints.rs's clock starts late so silent() under-reports to 0, defeating dead_after ejection and Congested detection from idle probes.",
+      "evidence": "crates/kvs3-common/src/s3/endpoints.rs:418,468,504,546-584,586-622 (silent at 594-597),741-747; http1.rs:1584-1588,1910,1925,2045,2063-2065,2165-2200; row_get.rs:294-327,489-530,675,774,798-813",
+      "notes": "Verified by code reading; no test covers run_idle_probe (crates/kvs3-common/src/tests/dp_common.rs covers on_status/connect paths only). eject/recovery timing is self-consistent; only silence computation is broken. now_ms() call sites in endpoints.rs are exactly 418/468/504/596."
+    },
+    {
+      "claim_id": "C065",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "run_idle_probe awaits the probe then wraps the whole result match in `if self.mode == Mode::On`; in Observe nothing is evaluated, so eject() (whose Observe branch increments would_eject) is never reached from probe results and Congested is not counted. on_idle increments probe_total and only transitions Healthy->Suspect under On. Design DP-06 #8 requires observe mode to compute state and metrics as usual and record would_eject.",
+      "corrected_claim": "In Observe mode run_idle_probe never evaluates probe outcomes, so silent/idle-probe would_eject and Congested are never recorded.",
+      "evidence": "crates/kvs3-common/src/s3/endpoints.rs:392-403,546-584 (567-571),586-622; dev-docs/review_r5/design/data-plane.md:966",
+      "notes": "would_eject remains reachable in Observe via on_status/on_connect_fail/on_no_first_byte (dp_common.rs dp06_observe test), just not via idle probes."
+    },
+    {
+      "claim_id": "C066",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "on_status stores last_rx_ms and resets server_errs on non-500/502/504 but never touches connect_fails; only on_rx (535) and reset_counts via on_success reset it. send_raw_opts (HEAD/LIST/PUT/POST) reports every response via on_status only, so connect timeouts separated by successful responses accumulate to connect_fail_limit and eject. Design data-plane.md:824 defines connect_fails as consecutive failures.",
+      "corrected_claim": "on_status does not reset connect_fails, so non-consecutive connect failures on paths that only report via on_status (send_raw_opts) still eject.",
+      "evidence": "crates/kvs3-common/src/s3/endpoints.rs:673-692,533-543,700-711,628-640; crates/kvs3-common/src/s3/http1.rs:1904-1938 (1924-1925),2060-2065,2178-2179",
+      "notes": "Traced: on_rx(1000); 2x on_connect_fail(1500,false); on_status(200,1600); on_connect_fail(2100,false) -> connect_fails=3 -> eject. Connect timeouts only count after >=dead_after silence, which narrows the trigger."
+    },
+    {
+      "claim_id": "C067",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "ObjectStore::put_conditional still exists with a default that drops if_match and performs an unconditional put (docs above it contradict this). S3Store::put_conditional honours if_match when Some but has no if_absent/CallOpts; MemoryStore::put_conditional is get_sync then put (non-atomic). kvcat state.rs falls back on StoreError::Unsupported from put_if_absent to put_conditional(if_match=None), i.e. an unconditional PUT. Design fleet.md AV-02 requires deleting put_conditional.",
+      "corrected_claim": "put_conditional remains with a silent-degradation default and kvcat's Unsupported fallback turns put_if_absent into an unconditional PUT; MemoryStore's version is a non-atomic check-then-write.",
+      "evidence": "crates/kvs3-common/src/s3/mod.rs:262-269,295-303; http1.rs:2592-2620; memory.rs:333-353; crates/kvs3-kvcat/src/state.rs:3830-3862; crates/kvs3-kvcat/src/lease.rs:291-302; crates/kvs3-common/src/tests/s3_memory.rs:97-115",
+      "notes": "Latent for known stores (S3/Memory/Leased implement put_if_absent and never return Unsupported); only a new ObjectStore impl would trigger the fallback."
+    },
+    {
+      "claim_id": "C068",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "CallOpts.sign_window is declared and defaulted to None but nothing reads it; sigv4.rs has no query-string presigner/verifier (verify_request requires an Authorization header; no X-Amz-Expires/X-Amz-Signature anywhere). ObjectStore::delete_objects takes no CallOpts and S3Store uses header-signed call_bucket_fast POST ?delete. AV-04 writer_epoch/quarantine exist, but the 10 s presigned-delete expiry (fleet.md (7)) is unimplemented.",
+      "corrected_claim": "AV-04 presigned-delete expiry is unimplemented: sign_window unused, no presign_query, delete_objects has no CallOpts and is header-signed.",
+      "evidence": "crates/kvs3-common/src/s3/mod.rs:19-28,307-311; http1.rs:2659-2693; sigv4.rs:613-680; dev-docs/review_r5/design/fleet.md:811,839",
+      "notes": "grep sign_window|presign|X-Amz-Expires across crates: only the field definition and `sign_window: None` initialisers. Severity lowered to medium: 20 s takeover quarantine already mitigates the common case; the residual is a >20 s pause between lease check and DELETE."
+    },
+    {
+      "claim_id": "C069",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "send_raw_opts returns Ok(resp) for any status and fails over only on transport errors; get_into_rdma returns when result.is_ok() (any status unless RDMA-uncertain); get.rs maps 5xx/408/429 to FAIL_TRANSIENT with no failover or get_retries. Ranged get_range_into does fail over on non-200/206 (HttpError::HttpStatus at http1.rs:1163-1165). Engine sets read_timeout=get_timeout_ms, total_timeout=None; fetch_one wraps get_into_rdma in timeout_at(now+get_timeout_ms) started before connect/write, so an accept-then-blackhole endpoint hits the outer deadline first and the job fails without trying other endpoints.",
+      "corrected_claim": "HEAD/LIST/PUT and legacy get_into never fail over on HTTP error statuses; the outer fetch deadline (get_timeout_ms) preempts inner read timeouts so blackholed endpoints are never skipped on get_into (segment path passes the same timeout as inner and outer).",
+      "evidence": "crates/kvs3-common/src/s3/http1.rs:1904-1938,2057-2083,1487-1516,1163-1165,2146-2200; crates/kvs3-engine/src/lib.rs:2752-2758; get.rs:90-101,584-596,815-827,1164-1167; data-plane.md:964",
+      "notes": "Reviewer's ref '1228-1240 perform_range' is actually 1163-1165; substance holds. get.rs contains no note_retry/may_retry calls."
+    },
+    {
+      "claim_id": "C070",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "kvcat main.rs builds S3Store::with_http_config with a single endpoint and never calls install_endpoint_health or set_probe_target; no EndpointSet reference exists in kvcat; features.rs SPECS has no endpoint_health entry. The engine does install it (lib.rs:2780). Design data-plane.md DP-06 #9 and R5_DEV_PLAN.md:504 list endpoint_health for kvcat.",
+      "corrected_claim": "kvcat never installs EndpointSet (no install_endpoint_health call, no endpoint_health feature), so DP-06 #9 is unimplemented for kvcat.",
+      "evidence": "crates/kvs3-kvcat/src/main.rs:199-207; crates/kvs3-kvcat/src/features.rs:47-260 (no endpoint entry); crates/kvs3-engine/src/lib.rs:2775-2780",
+      "notes": "grep install_endpoint_health|EndpointSet in crates/kvs3-kvcat: none. Severity low: kvcat uses one endpoint, so the benefit is fail-fast rather than failover."
+    },
+    {
+      "claim_id": "C071",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "SocketHint::set_rcv_lowat returns () and ignores the setsockopt result; recv_body resets with s.set_rcv_lowat(1) and callers pass literal 1 to return_pooled_lowat (675, 798), which only checks its argument. No lowat_leak or rx_wakeups metric exists although data-plane.md:1250 requires them.",
+      "corrected_claim": "SO_RCVLOWAT reset result is untracked, pooling is gated on a hardcoded 1, and lowat_leak/rx_wakeups metrics are absent.",
+      "evidence": "crates/kvs3-common/src/s3/row_get.rs:217-238,339-352,392,675,798; http1.rs:189-216; dev-docs/review_r5/design/data-plane.md:1250",
+      "notes": "grep lowat_leak|rx_wakeups in crates/python/deploy: none. Linux setsockopt(SO_RCVLOWAT) normally succeeds, so trigger probability is low."
+    },
+    {
+      "claim_id": "C072",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "memory_conditional_writes_are_atomic builds 64 futures over put_if_match and polls them with one join_all on a single #[tokio::test] task for one round; put_if_match runs synchronously (put_sync_if, no await), so exactly-one-winner holds trivially. No put_if_absent contention, no multi-thread runtime, no 64x1000 rounds, no negative control. s3_memory.rs still tests legacy put_conditional.",
+      "corrected_claim": "The MemoryStore conditional-write test is a single-round join_all on one task and cannot detect a non-atomic check-then-write, contrary to AV02-U1.",
+      "evidence": "crates/kvs3-kvcat/src/tests/lease.rs:4-48; crates/kvs3-common/src/s3/memory.rs:355-368; crates/kvs3-common/src/tests/s3_memory.rs:97-115; dev-docs/review_r5/design/fleet.md:572",
+      "notes": "AV02-U1 requires 64 tasks x 1,000 rounds for both methods plus a red negative control on old put_conditional."
+    },
+    {
+      "claim_id": "C073",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "encode_snapshot_bf16 writes flags 0b11, timeline and trailing crc32; kvs3_common snapfmt::decode_snapshot_bytes rejects any flag besides bit0 ('snapshot unknown flags') and supports only kind fuse16. Engine kvcat_client fetches /snapshot without ?filter and decodes with the common decoder; engine caps omit bf16. kvcat serves ?filter=bf16 only when filter_bf16 is on (default false) and rebuilds the filter synchronously per request without the snapshot cache. kvcat tests/bf16.rs has no encode/decode tests.",
+      "corrected_claim": "kvcat's bf16 snapshot encoding cannot be decoded by the shared decoder, and when filter_bf16 is enabled it is built synchronously on the request path; latent at HEAD because the feature defaults to off.",
+      "evidence": "crates/kvs3-kvcat/src/bf16.rs:225-253; crates/kvs3-common/src/snapfmt.rs:154-190 (183-185),43-55; crates/kvs3-kvcat/src/api.rs:334-343; state.rs:2456-2472; features.rs:97,309; crates/kvs3-engine/src/lib.rs:4239-4248; kvcat_client.rs:779-790; crates/kvs3-kvcat/src/tests/bf16.rs:1-37",
+      "notes": "Severity lowered from high to medium: filter_bf16 defaults to false (features.rs:309); becomes release-blocking at the documented R5.2 flip."
+    },
+    {
+      "claim_id": "C074",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "parse_key_id uses hex::decode (accepts uppercase) and u32 parse (accepts leading zeros and '+') with any non-empty hash length; validate_key_id re-encodes but key_id does not enforce 32 bytes, so 'ab-g1' passes. validate_key_strict returns Ok unconditionally when strict_parse=false (default) and, when true, only calls parse_key_id, so 'AA-g1'/'ab-g01' are accepted. claim/publish handlers and publish_with_seq validate nothing else (len/class/durability/seg). No strict_would_reject_total metric. A canonical KeyId exists in kvcat kernel.rs but is unused here; NsId does not exist and kvs3-common has neither.",
+      "corrected_claim": "Key validation is permissive: parse_key_id/validate_key_id accept uppercase, non-canonical group and short hashes; validate_key_strict is a no-op by default and non-canonical in strict mode; no strict_would_reject_total; publish/claim skip len/enum validation. (KeyId exists in kvcat kernel.rs, unused; none in kvs3-common.)",
+      "evidence": "crates/kvs3-common/src/key.rs:63-68,127-143,544-553; crates/kvs3-kvcat/src/api.rs:504-515,542-545,623-629; state.rs:2846-2880; crates/kvs3-kvcat/src/kernel.rs:6-30; features.rs:194,319",
+      "notes": "grep 'struct KeyId|struct NsId|strict_would_reject': only kernel.rs KeyId. Title's 'no KeyId/NsId types' is slightly overstated (kvcat has KeyId, unused; NsId absent). Severity medium: requires an authenticated data-token client."
+    },
+    {
+      "claim_id": "C075",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "Common proto types lack the listed fields: TentativeKey{key,ttl_ms}, Delta without timeline, PublishResponse{published,skipped}, HeartbeatRequest/Response without caps/boot_id/hb_seq/timeline/permits/durable_seq/offer, RetireResponse{tombstoned}, ClaimRequest without boot_id/est_ms. kvcat DeltaWire carries timeline and TentativeSeg{key,ttl_ms,owner16,eta_ms,rows,last16,last_eta_ms}; the engine sends its instance id, maps only (key,ttl_ms) into presence (expiry=now+ttl) and returns exp-now as ETA, so rows/eta are dropped.",
+      "corrected_claim": "proto.rs lags the kvcat wire: segmented tentative rows/ETA, timeline, seq and extension fields are silently dropped by the engine's serde structs.",
+      "evidence": "crates/kvs3-common/src/proto.rs:94-113,121-127,154-158,243-279,294-297; crates/kvs3-kvcat/src/claims.rs:140-151,500-540; state.rs:1534-1546,2666-2720; crates/kvs3-engine/src/lib.rs:3977-3980,4041-4044; presence.rs:503-518,576-584",
+      "notes": "serde ignores unknown fields (no deny_unknown_fields), so extra kvcat fields are discarded without error on the engine side."
+    }
+  ],
+  "notes": [
+    "Verified at HEAD c207e926 (git rev-parse); working tree clean except untracked review archive.",
+    "C062 extra finding: engine_metric_descs() (crates/kvs3-engine/src/lib.rs:6892) returns (name,kind) 2-tuples while python/kvs3/metrics.py:222 and :495 unpack 4 values; confirmed at runtime that _engine_metric_defs()==[] and Engine lacks stats_frame, so the delta Emitter is dead and the cumulative fallback path is always used.",
+    "C064 and C069 interact: blackhole ejection via idle probe is broken (mixed clocks) and the outer fetch deadline preempts failover, so a blackholed endpoint fails jobs.",
+    "Several reviewer line refs were slightly off but substance held: C069 (HttpStatus check at http1.rs:1163-1165, not 1228-1240), C063 mechanism (no KeyError inside try/except; failure occurs at scrape in _fill_real_stats).",
+    "Code-mode shell parser intermittently rejected some commands with a spurious 'Angle-bracket type assertions' SyntaxError; retried with tools.read or simplified commands, no impact on verification.",
+    "No files were modified; only read-only greps, sed/read and one Python import check were run; the full test suite was not run."
+  ]
+}

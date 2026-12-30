@@ -1,0 +1,32 @@
+{
+  "ok": true,
+  "errors": [],
+  "metrics": {
+    "raw_reviewers": 20,
+    "raw_findings": 336,
+    "stage1_claims": 321,
+    "deduped_claims": 270,
+    "verdicts": 270,
+    "verdict_counts": {
+      "CONFIRMED": 235,
+      "PARTIAL": 34,
+      "REJECTED": 1
+    },
+    "severity_original": {
+      "high": 102,
+      "medium": 126,
+      "low": 36,
+      "critical": 6
+    },
+    "severity_after_audit": {
+      "high": 44,
+      "medium": 145,
+      "low": 81
+    }
+  },
+  "files": {
+    "raw_reviewers": 20,
+    "fact_audit_verdict_files": 24,
+    "dedupe_files": 15
+  }
+}

@@ -1,0 +1,147 @@
+{
+  "batch": "F03",
+  "verdicts": [
+    {
+      "claim_id": "C031",
+      "verdict": "PARTIAL",
+      "severity_assessment": "medium",
+      "fact_check": "Sync path (put.rs:1802-1815) maps Busy/Tombstoned/Unknown to FAIL_SKIPPED and keeps pushing later Granted indices; perform_uploads (put.rs:1207-1245) launches every window regardless of earlier failures; no hole flag or store_truncated event exists. However DP-14 (data-plane.md:1543) explicitly says busy is NOT a hole (code 7, refund); only tombstoned and final upload failure are holes.",
+      "corrected_claim": "With write_partial_grant=true, the sync path lacks DP-14 hole semantics: rows after a Tombstoned claim or a failed upload still upload and publish (design requires stopping at the first tombstoned/failed row, finishing already-started uploads). Busy correctly does not stop later rows. No store_truncated cause=hole event is emitted.",
+      "evidence": "put.rs:1802-1815 (Busy|Tombstoned|Unknown => FAIL_SKIPPED, continue), :1834 upload_indices.push; perform_uploads put.rs:1207-1245 window refill; data-plane.md:1541-1543 (busy 不算洞; tombstoned/失败算洞), DP14-E4 at :1616 (claim cites 1529-1551/1550, wrong lines).",
+      "notes": "grep store_truncated: only python/kvs3/obslog.py:19,51 schema. Feature write_partial_grant default false (config.rs:425)."
+    },
+    {
+      "claim_id": "C032",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "try_take_write accepts when write_tokens-b >= -overdraft (budget.rs:440) leaving tokens == -overdraft; write_ready requires strict > (budget.rs:456) and write_ok_at also strict > (:468), so hot_ready path waits >=1ms too. upload_one/upload_segment_group recheck is_write_ready and return FAIL_SKIPPED; budget guard then refunds. Existing unit test already shows an admitted job at the boundary leaves write_ready false.",
+      "corrected_claim": "A job admitted exactly at the overdraft boundary (float equality) performs no PUTs and returns FAIL_SKIPPED if the per-upload recheck runs within the same millisecond (no kvcat / fast claim); any elapsed ms refills tokens and hides it.",
+      "evidence": "budget.rs:433-447 try_take_write (>=), :450-458 write_ready (>), :463-476 write_ok_at; put.rs:1431 take, :815-821 and :328-330 FAIL_SKIPPED; tests/budget.rs:102-105 `try_take_write(1000)` ok then `!write_ready(0)`.",
+      "notes": "Verified by reading; premise proven by existing test write_bucket_limits_and_allows_job_overdraft. Reachable only with write_partial_grant=false (default) and exact boundary; severity low."
+    },
+    {
+      "claim_id": "C033",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "run_put_job checks closed/draining/is_write_ready, then take_rows prepays k*row tokens (put.rs:1293) and calls run_put_job_inner with Some(k*row). The inner early-return for closed/draining (put.rs:1388-1424) runs before WriteBudgetGuard::new (put.rs:1429-1431); only the WriteBytesGuard drops, so the prepaid tokens are never refunded. Nothing resets write_tokens on drain/close.",
+      "corrected_claim": "If drain/close flips between the outer readiness check and the inner early check, k*row prepaid tokens taken by take_rows are never refunded (recovered only by time-based refill); no EXEC/accounting path returns them.",
+      "evidence": "put.rs:1279-1293 outer check + take_rows; :1337-1343 truncation and Some(k*row); :1388-1424 early FAIL_CANCELLED return; :1427-1431 guard creation; WriteBudgetGuard Drop put.rs:73-87.",
+      "notes": "Code inspection; window is microseconds. Impact is temporary (refill restores) but accounting gap is real."
+    },
+    {
+      "claim_id": "C034",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "submit_put_items adds job_bytes to inflight_write_bytes (lib.rs:5565) and then reads inflight_write_bytes as `ahead` and adds job_bytes again (lib.rs:5574-5583), so a lone job gets 3*(2*job)/rate: 128x20MiB at 125MB/s -> ~129s clamped to 120s instead of ~64s. Rate is the grant/write_rate floor 50MB/s (no PutMeter), as the claim implies.",
+      "corrected_claim": "DP-14 deadline double-counts the submitting job's bytes (ahead already includes this job), yielding up to 2x the designed D for single large jobs.",
+      "evidence": "lib.rs:5565 inflight_write_bytes.saturating_add(job_bytes); lib.rs:5572-5583 `(b.inflight_write_bytes, rate)` and `3.0*(ahead+job_bytes)/rate` clamp(20,120); design data-plane.md:1524-1532.",
+      "notes": "Only active when feat.write_partial_grant=true (default false). Arithmetic verified."
+    },
+    {
+      "claim_id": "C035",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "note_put_congestion computes cur=put_gate.limit().min(local) and next=floor(cur*0.7).max(min(2,local)); with cur=1 and local>=2 next=2 and set_limit(2) raises the cap on a 503/429. The gate limit can legitimately be 1 because heartbeat sets it to server put_permits.min(local) (lib.rs:4332).",
+      "corrected_claim": "On 503/429 with a server-granted PUT permit of 1, note_put_congestion raises the permit limit to 2 instead of shrinking (floor of 2 is not clamped to cur).",
+      "evidence": "lib.rs:1448-1465 (cur at :1458, next :1459, set_limit :1464); put_gate.set_limit(p.min(local_put)) lib.rs:4331-4335; callers put.rs:480, :1022.",
+      "notes": "Pure arithmetic verification: floor(1*0.7)=0 -> max(2)=2."
+    },
+    {
+      "claim_id": "C036",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "EngineMetrics defines write_rows_busy/unclaimed with match arms, but every call site passes only \"budget\" or \"exists\"; Busy/Tombstoned/Unknown and claim-failed paths never label rows busy/unclaimed. grep finds no claim_retries or put_rate_bytes_per_s anywhere, and store_truncated appears only in python/kvs3/obslog.py's event schema, never emitted.",
+      "corrected_claim": "write_rows_total{busy,unclaimed} are never incremented, claim_retries/put_rate_bytes_per_s counters do not exist, and no store_truncated event is emitted, contrary to DP-14 metrics/log spec.",
+      "evidence": "metrics.rs:56-57 fields, :297-298 arms; write_rows call sites: lib.rs:643 (note_put result labels), :5561; put.rs:1320,1347,1439 (budget), :1524,1606,1799,1830 (exists); put.rs:1802-1815 and :1733-1766 no busy/unclaimed label; obslog.py:19,51.",
+      "notes": "grep -rn 'claim_retries\\|put_rate_bytes_per_s\\|store_truncated' crates python deploy ci -> only obslog.py schema + metrics.rs fields + a test asserting busy==0."
+    },
+    {
+      "claim_id": "C037",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "Sync claim loop iterates [(1000ms,Some(200ms)),(2000ms,None)] and handles Ok(Err(_))|Err(_) identically: sleep fixed 200ms and retry, so 4xx/connect errors are retried and 503 Retry-After is ignored. kvcat_client::claim_with_trace returns Result<_, String> (status folded into a string), so classification is impossible.",
+      "corrected_claim": "Sync claim retry uses a fixed 200ms backoff for every error type (including 4xx/connect) and ignores Retry-After; KvcatError from DP-14 is not implemented.",
+      "evidence": "put.rs:1692-1730 loop (:1721 Ok(Err(_))|Err(_) arm); kvcat_client.rs:862-894 -> Result<Vec<ClaimStatus>,String>, `claim status {status}` string; design data-plane.md:1531-1557 claim_retry, DP14-E2 :1614.",
+      "notes": "Code inspection."
+    },
+    {
+      "claim_id": "C038",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "In the k>0 partial-grant path the suffix is extended with FAIL_SKIPPED unconditionally (put.rs:1344-1345) with no key validity check, whereas the k==0 path (put.rs:1313-1318) and the non-partial budget-denied/early paths (put.rs:1432-1436, :1397-1401) map unparseable keys to FAIL_LOCAL.",
+      "corrected_claim": "Partial-grant suffix rows (k..n) are always reported FAIL_SKIPPED even when their offload key is invalid; other budget-denied paths report FAIL_LOCAL for such keys.",
+      "evidence": "put.rs:1343-1346 repeat_n(FAIL_SKIPPED, n-k); put.rs:1312-1319 key_id_string None => FAIL_LOCAL; put.rs:1431-1437; lib.rs:809-811 typed_put_meta_item contract.",
+      "notes": "Code inspection; requires write_partial_grant=true plus a job mixing valid and invalid keys."
+    },
+    {
+      "claim_id": "C039",
+      "verdict": "PARTIAL",
+      "severity_assessment": "low",
+      "fact_check": "Only one engine test enables write_partial_grant (read_exec.rs:1112): 128 rows, 100 written as a prefix, rest SKIPPED. That is the DP14-E1 scenario despite being named dp14_u2. No tests cover E2 (claim retry/Retry-After), E4 (hole stop), E5 (drain/close accounting) or sync-path busy. However busy/tombstoned/unclaimed behaviour is tested in advisory mode (mod.rs:990, 3877, 7090, 7171, 3970).",
+      "corrected_claim": "DP-14 coverage under write_partial_grant is happy-path only (E1 scenario, misnamed dp14_u2); E2/E4/E5 and sync-path busy/hole/refund are untested. Busy/unclaimed mapping is tested only for the advisory claim mode.",
+      "evidence": "tests/read_exec.rs:1082-1136 dp14_u2_partial_grant_writes_longest_prefix; ci/test-manifest/rust-test.txt:287; advisory tests tests/mod.rs:3871-3880, :7082-7100, :3966-3970.",
+      "notes": "grep write_partial_grant in tests -> single hit; grep '\"busy\"' in tests -> advisory-mode tests only."
+    },
+    {
+      "claim_id": "C040",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "set_block_bit updates block via fetch_or/and and then separately updates HOT_MISS_ONLY based on its own stale view (lib.rs:1564-1579); a clear of the last bit interleaved with a set of another bit can leave block!=0 with MISS_ONLY cleared, and is_read_ready (hot path) then reports ready. Direct writers (register/409/temp-bucket paths) touch block/write_block without updating hot; only the 1s timer_loop refresh_hot repairs them. Only relevant when hot_ready=true (default false).",
+      "corrected_claim": "With hot_ready=true, set_block_bit's two-step atomic update can leave block!=0 while hot lacks MISS_ONLY, and direct block/write_block writers bypass hot bits; design requires a single small lock.",
+      "evidence": "lib.rs:1564-1579 set_block_bit; is_read_ready hot path :2161-2166; direct writers lib.rs:2997-3000, :3047, :3015-3028, :3134-3136, :3153-3156; timer_loop refresh_hot :4942; design data-plane.md:1638-1643; test tests/read_exec.rs:867-946 single-threaded with refresh_hot each step.",
+      "notes": "Code inspection; race is the exact interleaving the design warns about. Severity limited by feature flag default off."
+    },
+    {
+      "claim_id": "C041",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "note_poison only increments POISONED_TOTAL (lock.rs:14-16) and every engine poison site continues with into_inner(); EngineInner::fail() is called only from the FFI guard (lib.rs:5384, 5403) and supervise give_up (lib.rs:3545). The AV-06 test asserts read_ready() stays true after poisoning the control lock (read_exec.rs:833-841), contrary to the design requiring FAILED.",
+      "corrected_claim": "Lock poisoning never enters EXEC_FAILED; the engine keeps serving with possibly half-updated state, and the AV-06 test codifies the wrong behaviour.",
+      "evidence": "kvs3-sync/src/lock.rs:14-27 note_poison/lock_or_recover; lib.rs:1268-1272 fail(); callers lib.rs:5384,5403,3545; POISONED_TOTAL only read in stats lib.rs:2579; tests/read_exec.rs:832-841 assert!(engine2.read_ready()); design data-plane.md:1391-1393.",
+      "notes": "grep POISONED_TOTAL/fail callers. Severity: FFI-thread panics still reach FAILED via guard; only background-task panics leave poison without FAILED."
+    },
+    {
+      "claim_id": "C042",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "enqueue_get (v1 queue) and submit_put_items never check closed/draining/EXEC_FAILED; CompletionDebt is paid on enqueue, so a job never dispatched yields no completion. Dispatcher gates reads only on read_breaker_closed, so queued v1 reads still execute after EXEC_FAILED (get.rs checks closed/draining/breaker only). Reproduced: after close(), v1 GET/PUT and v2 PUT return Ok with no completion after 1s; v2 GET completes with code 4 (design says 5).",
+      "corrected_claim": "Default v1 submits after close are stranded with no completion; after EXEC_FAILED queued v1 reads still execute; v2 maps CLOSED/DRAIN/FAILED to FAIL_CANCELLED(4) rather than the designed FAIL_LOCAL(5).",
+      "evidence": "lib.rs:5429-5520 enqueue_get, :5526-5637 submit_put_items (no state check); CompletionDebt Drop lib.rs:597-620; dispatcher_loop lib.rs:5147-5196 + select_next_job :5092-5120; read_exec.rs:689-692 FAIL_CANCELLED; get.rs:315-322.",
+      "notes": "Ran Python against dist/r5 wheel (commit 7888cbd; submit/dispatch code unchanged at HEAD): post-close submit -> poll() == [] for v1 GET/PUT and v2 PUT; v2 GET -> failures [4]."
+    },
+    {
+      "claim_id": "C043",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "start() and close() acquire the lifecycle Mutex while holding the GIL and keep it across py.allow_threads; the thread finishing allow_threads must re-acquire the GIL while the other thread holds the GIL and blocks on the mutex. Reproduced: concurrent start/close on one Engine deadlocks (both threads stuck >8s), while 50 sequential start/close cycles finish in 0.01s. Duplicate start with a different region/rows returns Ok.",
+      "corrected_claim": "Holding the lifecycle mutex across py.allow_threads in start/close deadlocks against any concurrent start/close call holding the GIL; the closed check precedes the lock, and duplicate start ignores region/rows mismatches.",
+      "evidence": "lib.rs:5819-5821 closed check, :5833-5837 lifecycle.lock, :5838 allow_threads, :5839-5841 duplicate-start Ok, :5951-5955; close :6757-6765 lock then allow_threads, closed.swap :6766; drop(lifecycle) :6777/:5857.",
+      "notes": "Python repro via dist/r5 wheel (built at 7888cbd; start/close unchanged at HEAD per git diff): threads blocked in eng.start()/eng.close(), faulthandler timeout at 8s; sequential 50 cycles OK; eng.start(buf2, 8) after start(buf,16) returned without error."
+    },
+    {
+      "claim_id": "C044",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "Engine has no Drop impl (only CompletionDebt/RowLease do). Dropping a started Engine without close() drops the tokio runtime (IO threads vanish) but leaves the kvs3-prefault std::thread running with its Arc<SlotRegion> raw pointer: observed still alive 2.5s after drop; prefault_stop is only set in close(). Design mandates a bounded Drop for Engine.",
+      "corrected_claim": "Engine lacks the designed Drop: direct destruction leaves the prefault thread alive on the vLLM buffer and tears down the runtime without the specified bounded shutdown/RDMA isolation handling.",
+      "evidence": "lib.rs:5363-5370 struct Engine (no impl Drop anywhere in lib.rs/slots.rs/read_exec.rs); prefault_handle lib.rs:1254, spawn :5912-5929; stop/join only in close lib.rs:6840-6851; slots.rs:27-47 SlotRegion base *mut u8, :356-371 spawn_prefault; design data-plane.md:1468.",
+      "notes": "Python repro (wheel from 7888cbd, unchanged code): after `del eng`, drop took 3ms, kvs3-io threads 0, kvs3-prefault threads still 1 after 2.5s. prefault feature default false; python shutdown() calls close(), hence medium."
+    },
+    {
+      "claim_id": "C045",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "With startup_probe='fail', start spawns executor/prefault/dispatcher before initial_init; on failure it clears rt_handle/slot_region/rdma and shutdown_background() but never sets prefault_stop or joins prefault_handle. Reproduced: each failed start (prefault=true) leaves another live kvs3-prefault thread (1, 2, 3 after three attempts) until close(). spawn_prefault uses .expect and start() is not wrapped in guard().",
+      "corrected_claim": "A failed start() leaks the prefault thread (and leaves exec/executor state) and a retry spawns another; only close() stops them.",
+      "evidence": "lib.rs:5912-5929 spawn executor/prefault/dispatcher; :5931-5946 failure path (no prefault_stop/join); :5926 prefault_handle overwritten on retry; slots.rs:361-370 `.expect(\"spawn prefault thread\")`; design data-plane.md:1434-1436 (undo) / AV06-E5 :1502.",
+      "notes": "Python repro with dist/r5 wheel (start unchanged at HEAD): startup_probe='fail', features.prefault=true; three failed starts -> prefault thread count 1,2,3; close() -> 0. Lane-overlap part of the claim is speculative (shutdown_background drops tasks)."
+    }
+  ],
+  "notes": [
+    "HEAD c207e92 verified via git rev-parse; read-only inspection, no repo files modified.",
+    "Python behavior probes used the prebuilt wheel dist/r5/kvs3-0.1.0 (built at commit 7888cbd); git diff 7888cbd..HEAD for crates/kvs3-engine/src/lib.rs touches only EngineInner (~2143), spawn_loops and heartbeat_loop, so start/close/submit/dispatcher code probed is identical at HEAD. Wheel unpacked under /tmp/opencode/kvs3_wheel_f03.",
+    "Reproduced dynamically: C043 start/close GIL deadlock (threads stuck in eng.start()/eng.close()); C042 post-close submits stranded (v1 GET/PUT and v2 PUT no completion, v2 GET code 4); C044 prefault thread outlives Engine drop; C045 prefault thread leak per failed start.",
+    "Not run: Rust unit tests for C032/C033 (would require rebuilding kvs3-engine); premise of C032 is proven by existing test tests/budget.rs:102-105.",
+    "Design-doc line refs in several claims are slightly off (DP14-E4 is data-plane.md:1616 not 1550; AV06-E4..E7 are at :1501-1504; Drop for Engine spec at :1468); code refs were re-verified at HEAD."
+  ]
+}

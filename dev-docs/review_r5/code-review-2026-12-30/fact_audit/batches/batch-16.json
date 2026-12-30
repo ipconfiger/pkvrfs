@@ -1,0 +1,291 @@
+[
+  {
+    "title": "fetch_artifacts --baseline does not bind artifact to requested commit and fails open on hash file",
+    "severity": "high",
+    "category": "artifact-integrity",
+    "area": "B5a (Deploy/CI)",
+    "claim": "fetch_artifacts.sh --baseline leaves BUILD_ID empty and sets it from MANIFEST after extraction, so expected_build never matches requested baseline commit; ARTIFACTS.toml is optional and its hash checked only when wanted keys exist.",
+    "evidence": "ci/fetch_artifacts.sh:51-58 optional ARTIFACTS.toml; :78-93 conditional hash check; :103-121 sets BUILD_ID from MANIFEST when empty; :165-166 logs baseline build_id.",
+    "source_findings": [
+      "R17-F6"
+    ],
+    "source_claim_ids": [
+      "B5a-C18"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Baseline artifacts from wrong/stale commits or with missing/tampered ARTIFACTS.toml are accepted; ABBA/red comparisons can run against wrong baseline.",
+    "recommended_fix": "Require ARTIFACTS.toml and matching tarball_sha256; require MANIFEST build_id match requested baseline commit before use; fail closed if absent.",
+    "verification": "Create baseline asset with mismatched MANIFEST build_id or missing ARTIFACTS.toml and run fetch_artifacts.sh --baseline; current code accepts.",
+    "id": "C226"
+  },
+  {
+    "title": "Nightly contract/RustFS suites lack gate.py manifests and invocation",
+    "severity": "high",
+    "category": "gate-coverage",
+    "area": "B5a (Deploy/CI)",
+    "claim": "nightly-contract.yml and nightly-rustfs.yml never run ci/gate.py --suite despite design requiring same gate verdict; ci/test-manifest has no gn01-gn05 manifests, so check_suite would fail. ALSO: No nightly workflow invokes gate.py --suite and only four PR manifests exist, so skipped, xfailed or disappeared nightly tests are never gated by manifest equality.",
+    "evidence": ".github/workflows/nightly-contract.yml:36-56; nightly-rustfs.yml:35-63; ci/gate.py:292-300 manifest requirement; ci/test-manifest only e2e-smoke/py-integration/py-unit/rust-test; design verification.md:101-104. | verification.md:97; ci/gate.py:292-324 check_suite; grep gate.py --suite in workflows empty; .github/workflows/nightly-contract.yml:46; ci/test-manifest only e2e-smoke/py-*/rust-test.",
+    "source_findings": [
+      "R17-F7",
+      "R19-F7"
+    ],
+    "source_claim_ids": [
+      "B5a-C19",
+      "B5b-C24"
+    ],
+    "merge_reason": "Same nightly suites bypass gate.py and lack suite manifests.",
+    "impact": "Nightly suites can drop/skip tests or carry unregistered xfails without gate manifest enforcement; GN-01/GN-02 lack promised same-verdict semantics. | Nightly green is weaker than design: strict-xfail hides failures, skipped or removed tests pass pytest exit 0, and RC-03 xfail is indistinguishable from missing.",
+    "recommended_fix": "Add gn01/gn02 (and gn03-05 when implemented) manifests, always upload JUnit, invoke gate.py --suite, use gate result in report, validate manifests in check_config. | Add ci/test-manifest/<suite>.txt per nightly suite and run gate.py --suite after pytest; upload JUnit XML.",
+    "verification": "Run `python3 ci/gate.py --suite gn01 --results <empty-dir>`; missing manifest error; grep workflows for gate.py --suite finds none. | grep for gate.py --suite in workflows is empty; ls ci/test-manifest shows no nightly manifests.",
+    "id": "C227"
+  },
+  {
+    "title": "EN-01 gate protection files CODEOWNERS and ci/ruleset-main.json absent",
+    "severity": "high",
+    "category": "workflow-security",
+    "area": "B5a (Deploy/CI)",
+    "claim": "Repository tracks no CODEOWNERS and no ci/ruleset-main.json, although EN-01 requires protecting ci/, .github/, and proof/red/ plus a checked-in code-owner ruleset; PR-checked-out gate.py/manifests can be edited by any PR.",
+    "evidence": "design verification.md:326,360,384; git ls-files finds no CODEOWNERS/ruleset-main.json; .github has no CODEOWNERS; ci/gate.py no check.",
+    "source_findings": [
+      "R17-F8"
+    ],
+    "source_claim_ids": [
+      "B5a-C20"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Unless external branch rules exist, contributor PRs can alter gate code/manifests/skip-allowlist/red index and obtain a green gate, bypassing EN-01.",
+    "recommended_fix": "Add CODEOWNERS for ci/, .github/, proof/red/ and checked-in ci/ruleset-main.json (or enforce equivalent rulesets); add existence lint check.",
+    "verification": "Run git ls-files grep codeowners|ruleset-main (empty) and inspect gh rulesets for equivalent protection.",
+    "id": "C228"
+  },
+  {
+    "title": "check_claims whole-file exemption hides design-cited performance claims in docs/config-reference.md",
+    "severity": "medium",
+    "category": "claims-coverage",
+    "area": "B5a (Deploy/CI)",
+    "claim": "check_claims.py exempts entire docs/config-reference.md path, skipping cited performance claims at :148 and :394 that design EN-10 flags as unregistered. ALSO: check_claims.py exempts all of docs/config-reference.md and accepts any >=2-char no-claim reason, letting measured statements and the blanket handoff completion statement pass.",
+    "evidence": "ci/check_claims.py:24-27 EXEMPT_PATHS, :232-233 skip; docs/config-reference.md:148,394; design verification.md:978; proof/claims.toml lacks entries. | ci/check_claims.py:24-27,65-67,232-233,250-255; docs/config-reference.md:148; docs/handoff-r5.md:3,13; tests/contract/test_claims.py:152-156 lacks duplicate-id check; verification.md:996-998.",
+    "source_findings": [
+      "R17-F9",
+      "R19-F12"
+    ],
+    "source_claim_ids": [
+      "B5a-C21",
+      "B5b-C29"
+    ],
+    "merge_reason": "Same check_claims path/no-claim exemptions hide unregistered claims.",
+    "impact": "check_claims reports ok while user-facing performance numbers remain unregistered and untraceable, defeating KPI-63/GP-11 for that page. | KPI-63 no-unregistered-numbers bypassed by an exempt path and boilerplate markers; an overclaiming handoff passes GP-11.",
+    "recommended_fix": "Narrow exemption to generated blocks, register claims/markers or remove numbers, and verify check_claims detects the cited lines. | Narrow exemption to generated rows, restrict no-claim reasons, deny on completion claims, add duplicate-id test.",
+    "verification": "Inspect check_claims.py exemption and run check_claims.py; docs/config-reference.md:148,394 are skipped and unregistered. | Run check_claims.py passes with config-reference.md:148; inspect handoff line 3.",
+    "id": "C229"
+  },
+  {
+    "title": "EN-10 perf gate, nightly freshness and GP-09 hot-icount are not wired; hot.rs absent",
+    "severity": "medium",
+    "category": "gate-coverage",
+    "area": "B5a (Deploy/CI)",
+    "claim": "No workflow invokes perf_guard.py --changed-files/--statuses, nightly_freshness.py, or hot_icount.py; gate.py has no perf/patch-id logic; crates/kvs3-bench/src/bin/hot.rs is absent and nightly_perf.py --run returns 78.",
+    "evidence": "grep .github only --test at ci.yml:84/nightly-perf.yml:41; ci/nightly_freshness.py and hot_icount.py no callers; ci/gate.py no perf logic; crates/kvs3-bench/src/bin lacks hot.rs; ci/nightly_perf.py:70-78; design verification.md:1052,1058-1063,1071.",
+    "source_findings": [
+      "R17-F11"
+    ],
+    "source_claim_ids": [
+      "B5a-C23"
+    ],
+    "merge_reason": "singleton",
+    "impact": "EN-10 performance-path PR gate, nightly freshness, and GP-09 hot icount are unenforced; nightly perf cannot run.",
+    "recommended_fix": "Wire perf_guard changed-files/statuses and nightly freshness into CI, implement hot.rs and nightly_perf run, and add gate perf enforcement.",
+    "verification": "Grep workflows for scripts (only --test), list bench bin (no hot.rs), and nightly_perf.py --run returns 78.",
+    "id": "C230"
+  },
+  {
+    "title": "Nightly-contract main-lane never fetches artifacts and ignores wheel install failure",
+    "severity": "medium",
+    "category": "gate-coverage",
+    "area": "B5a (Deploy/CI)",
+    "claim": "nightly-contract.yml main-lane job has no fetch_artifacts step, mounts repo only, ignores pip install failure with `|| true`, sets no KVS3_BIN_DIR/KVS3_ARTIFACTS_DIR, while tests/vllm_contract need built extension/binaries.",
+    "evidence": ".github/workflows/nightly-contract.yml:117-143 (pip install ... || true :142, no fetch/env); compare contract job :24-46; tests/vllm_contract/conftest.py:65-75.",
+    "source_findings": [
+      "R17-F12"
+    ],
+    "source_claim_ids": [
+      "B5a-C24"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Main-lane tests run without required wheel/binaries/dist and may silently use wrong environment or fail; vLLM 0.35.0 contract unvalidated.",
+    "recommended_fix": "Fetch artifacts and set KVS3_BIN_DIR/KVS3_ARTIFACTS_DIR in main-lane, remove `|| true`, and assert wheel install succeeds.",
+    "verification": "Inspect nightly-contract main-lane steps; no fetch/env and pip failure masked.",
+    "id": "C231"
+  },
+  {
+    "title": "Red-proof registry trusted without archive/build-id/assertion validation",
+    "severity": "medium",
+    "category": "test-quality/gate-integrity",
+    "area": "B5a (Deploy/CI)",
+    "claim": "ci/red.py archive never verifies build_id equals HEAD, always writes valid=true, accepts passed=true/nonnumeric actuals and exits 0; gate.py trusts any red entry without checking archive existence/assertion consistency.",
+    "evidence": "ci/red.py:97,113-115,121-159; ci/gate.py:112-138,242,273-274; proof/red/index.toml no archive validation; design verification.md:89,594.",
+    "source_findings": [
+      "R17-F14"
+    ],
+    "source_claim_ids": [
+      "B5a-C25"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Red-proof xfail authorizations can be invalid or unverified, allowing tests to remain permanently excused from the gate.",
+    "recommended_fix": "Enforce build_id=HEAD and failed assertion in red.py, fail on invalid inputs, validate archive existence/contents in gate.py, and add tests.",
+    "verification": "Run red.py archive with non-HEAD build-id or passed=true; current code records valid and exit 0.",
+    "id": "C232"
+  },
+  {
+    "title": "Version/dependency pinning parity and pip-audit coverage gaps",
+    "severity": "medium",
+    "category": "build-reproducibility",
+    "area": "B5a (Deploy/CI)",
+    "claim": "gate.py --check-config parity omits KVS3_NIGHTLY_VERSION and KVS3_CARGO_FUZZ_VERSION; dependency-gate hardcodes tool versions and pip-audit audits only contract/bench requirements, while ci.yml installs versions.env tools without hashes; pytest versions disagree.",
+    "evidence": "ci/gate.py:405-421 mapping; ci/versions.env:15-16; ci/tool-versions.toml:16-17; .github/workflows/dependency-gate.yml:43,58,62-65; ci.yml:42,225,233; ci/requirements-contract.txt pins pytest 9.1.1 vs versions.env 9.2.0.",
+    "source_findings": [
+      "R17-F15"
+    ],
+    "source_claim_ids": [
+      "B5a-C26"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Version drift and unaudited/hashless CI tools go undetected, weakening pinning parity and dependency-gate coverage.",
+    "recommended_fix": "Include all versions in parity check, reference tool-versions from dependency-gate, audit all installed requirement sets, and align pytest versions.",
+    "verification": "Compare gate.py mapping to versions files; inspect dependency-gate pip-audit scope and pytest pins; mismatches present.",
+    "id": "C233"
+  },
+  {
+    "title": "fuzz/Cargo.lock is stale; fuzz builds and --locked metadata checks fail or run unlocked",
+    "severity": "medium",
+    "category": "build-reproducibility",
+    "area": "B5a (Deploy/CI)",
+    "claim": "fuzz/Cargo.lock is stale: cargo metadata --locked --manifest-path fuzz/Cargo.toml exits 101, and lock lists omit current kvs3-common/kvs3-kvcat root dependencies; fuzz CI/nightly commands run without --locked.",
+    "evidence": "cargo metadata --locked fuzz/Cargo.toml exit 101; fuzz/Cargo.lock:487-536 missing futures/crc32fast/hmac/http-body-util/sha2/tower; fuzz/Cargo.toml:10-15; ci.yml:396-397 and nightly-robust.yml:94-95 no --locked.",
+    "source_findings": [
+      "R17-F16"
+    ],
+    "source_claim_ids": [
+      "B5a-C27"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Locked fuzz builds fail or use an uncommitted/outdated lockfile, making fuzz builds non-reproducible.",
+    "recommended_fix": "Regenerate and commit fuzz/Cargo.lock, add --locked to fuzz builds in CI/nightly, and verify metadata --locked.",
+    "verification": "Run cargo metadata --locked --manifest-path fuzz/Cargo.toml; currently exits 101.",
+    "id": "C234"
+  },
+  {
+    "title": "Self-test checks are vacuous/false-green (perf_guard --test, loom planted defect)",
+    "severity": "low",
+    "category": "test-quality/false-green",
+    "area": "B5a (Deploy/CI)",
+    "claim": "perf_guard.py --test prints check result but unconditionally returns 0, so its CI validation cannot fail; nightly-robust planted-defect accepts any nonzero cargo test exit and normal loom has no test-count assertion.",
+    "evidence": "ci/perf_guard.py:119-121; ci.yml:84; .github/workflows/nightly-robust.yml:17-25 (only rc nonzero), compare :42/:64 test result grep; design verification.md:965-966.",
+    "source_findings": [
+      "R17-F17"
+    ],
+    "source_claim_ids": [
+      "B5a-C28"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Self-tests are vacuous/false-green; perf_guard regressions, compile errors, or zero-test runs pass as successful validation.",
+    "recommended_fix": "Return nonzero when perf_guard checks fail; assert expected planted-defect output/test count and nonzero actual test count in loom/miri style.",
+    "verification": "Run perf_guard.py --test with failing check; exits 0; inspect planted-defect check only tests rc.",
+    "id": "C235"
+  },
+  {
+    "title": "check_prebuilt does not validate MANIFEST files map and accepts empty SHA256SUMS",
+    "severity": "low",
+    "category": "release-verification",
+    "area": "B5a (Deploy/CI)",
+    "claim": "check_prebuilt.py verifies SHA256SUMS and manifest build_id/version but never checks MANIFEST files map; empty SHA256SUMS skips required-file membership and missing version is allowed.",
+    "evidence": "ci/check_prebuilt.py:27-34 manifest fields; :35-51 hashes only SHA256SUMS entries; :59-61 `if entries and rel not in entries`; deploy/docker/build-image.sh:149; design delivery.md EN-30 §7.",
+    "source_findings": [
+      "R17-F18"
+    ],
+    "source_claim_ids": [
+      "B5a-C29"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Prebuilt image builds can accept bundles with missing required files or empty SHA256SUMS and missing manifest version, contrary to EN-30 rejection requirements.",
+    "recommended_fix": "Validate MANIFEST files map and require non-empty SHA256SUMS covering all required files and an explicit version; add negative tests.",
+    "verification": "Run check_prebuilt.py on prebuilt dir with empty SHA256SUMS or missing manifest version; current code passes.",
+    "id": "C236"
+  },
+  {
+    "title": "mocks3 error body RequestId hardcoded to mocks3, disagrees with x-amz-request-id header",
+    "severity": "medium",
+    "category": "protocol/fidelity",
+    "area": "kvs3-mocks3",
+    "claim": "Every mocks3 error XML hardcodes <RequestId>mocks3</RequestId> while middleware emits a unique x-amz-request-id, violating delivery header/body consistency.",
+    "evidence": "crates/kvs3-mocks3/src/api.rs:42-59 unique header; rustfs_rules.rs:50-58 hardcoded RequestId; api.rs:230-233 error_xml omits id; delivery.md:667,792.",
+    "source_findings": [
+      "R18-F1"
+    ],
+    "source_claim_ids": [
+      "B5b-C01"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Error bodies cannot be correlated to response headers; any test asserting equality fails, and fixtures encode the wrong id.",
+    "recommended_fix": "Pass request id into error_xml (or rewrite placeholder) and assert header/body equality in tests.",
+    "verification": "Request a missing key; compare x-amz-request-id header with body RequestId in tests/mocks3.",
+    "id": "C237"
+  },
+  {
+    "title": "DeleteObjects requires s3:ListBucket before per-key s3:DeleteObject",
+    "severity": "medium",
+    "category": "protocol/API",
+    "area": "kvs3-mocks3",
+    "claim": "mocks3 rejects DeleteObjects with 403 unless account has s3:ListBucket, before per-key s3:DeleteObject checks, contrary to EN-12 action map and verify->authz->object order.",
+    "evidence": "crates/kvs3-mocks3/src/api.rs:1050-1052 bucket ListBucket gate; per-key DeleteObject at api.rs:1088-1094; verification.md:1209.",
+    "source_findings": [
+      "R18-F2"
+    ],
+    "source_claim_ids": [
+      "B5b-C02"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Least-privilege DeleteObject-only credentials fail on mocks3 but succeed on RustFS/S3; fixtures grant ListBucket so suite cannot catch it.",
+    "recommended_fix": "Remove bucket-level ListBucket gate; rely on bucket existence and per-key s3:DeleteObject; add semantic case.",
+    "verification": "POST ?delete= with only s3:DeleteObject policy on mocks3 and RustFS; expect 200 with Deleted.",
+    "id": "C238"
+  },
+  {
+    "title": "mocks3 fault injection and stats bypassed on DELETE, multipart POST, non-first DeleteObjects keys",
+    "severity": "medium",
+    "category": "fault-injection/fidelity",
+    "area": "kvs3-mocks3",
+    "claim": "Single-object DELETE and multipart POST skip stats guard and fault matching, and DeleteObjects evaluates DELETE rules only against the first key, so faults for other keys never fire.",
+    "evidence": "crates/kvs3-mocks3/src/api.rs:930-984 delete_object_or_abort; api.rs:800-928 multipart_post; api.rs:1065-1074 first_key-only matching.",
+    "source_findings": [
+      "R18-F3"
+    ],
+    "source_claim_ids": [
+      "B5b-C03"
+    ],
+    "merge_reason": "singleton",
+    "impact": "DELETE/multipart fault tests cannot inject failures; faults for later batch keys are silently ignored; _mock/stats omits DELETE/POST activity.",
+    "recommended_fix": "Add stats guard and match_rule/delay/status handling to both paths; evaluate DeleteObjects faults per key and test.",
+    "verification": "Set DELETE fault and issue single DELETE; send batch whose second key matches rule; assert status, delay, stats.",
+    "id": "C239"
+  },
+  {
+    "title": "mocks3 does not persist bucket metadata across --data-dir restart",
+    "severity": "medium",
+    "category": "persistence/data-integrity",
+    "area": "kvs3-mocks3",
+    "claim": "Persistence stores only objects; buckets are rebuilt from objects on load, so empty/strict buckets disappear after restart, and admin create-bucket skips save().",
+    "evidence": "crates/kvs3-mocks3/src/store.rs:223-236,362-369; api.rs:1242-1245; persist.rs:52-83 saves only object files.",
+    "source_findings": [
+      "R18-F4"
+    ],
+    "source_claim_ids": [
+      "B5b-C04"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Strict-buckets restart before any write returns NoSuchBucket for existing buckets; lifecycle tests false-fail or hide missing persistence.",
+    "recommended_fix": "Persist an atomic bucket manifest, load in with_strict, and save on create/delete/admin create under persistence lock.",
+    "verification": "Create bucket via admin/signed PUT with strict_buckets and data_dir, restart, assert HEAD/LIST succeed and unknown bucket 404.",
+    "id": "C240"
+  }
+]

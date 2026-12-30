@@ -1,0 +1,289 @@
+[
+  {
+    "title": "check_features.py not wired into CI and test never checks real docs",
+    "severity": "medium",
+    "category": "test-quality/false-green",
+    "area": "ci/check_features.py",
+    "claim": "ci/check_features.py is not invoked by any CI workflow, and test_r50_features checks docs only against a synthetic docs.md built from markdown(), never real config-reference.md, so feature-table drift passes CI.",
+    "evidence": "ci.yml:95-102 omits check_features; test_r50_features.py:242-277 builds tmp_path/docs.md and tampers only that; ci/check_features.py has no workflow reference.",
+    "source_findings": [
+      "R13-F7"
+    ],
+    "source_claim_ids": [
+      "B4a-C21"
+    ],
+    "merge_reason": "singleton",
+    "impact": "EN-04 GP-04 consistency gate is dead in CI; REGISTRY/docs drift goes undetected.",
+    "recommended_fix": "Add check_features.py to lint workflow and add test calling check_docs on real docs/config-reference.md; keep tamper tests.",
+    "verification": "grep check_features .github/workflows empty; tamper feature table in registry without docs update, pytest test_r50_features still passes.",
+    "id": "C166"
+  },
+  {
+    "title": "docs/config-reference.md tables contradict implementation",
+    "severity": "medium",
+    "category": "docs/config-parity",
+    "area": "docs/config-reference.md",
+    "claim": "config-reference still documents prefetch_window as supported (>=0), durability_by_class default temp, and prefix_closed active, while Python rejects nonzero prefetch_window, defaults all-durable, and treats prefix_closed as no effect. ALSO: docs/config-reference.md documents prefetch_window as valid and says prefetch_requests/hits/drops are exported as Python gauges, and docs/architecture.md repeats the export claim, while TierConfig rejects nonzero prefetch_window and _METRIC_DEFS no longer defines those metrics.",
+    "evidence": "config-reference.md:150,152,162,170,173,389 and example 329-333; config.py:522-527 rejects prefetch_window!=0; schema:644-650 prefix_closed consumer none; schema:711-717 and config.py:55 all durable; config.py:593 only stores prefix_closed. | docs/config-reference.md:150-152, docs/architecture.md:73-75; python/kvs3/config.py:522-527 raises ConfigError for prefetch_window!=0; python/kvs3/metrics.py lacks prefetch metrics (tests/unit/test_metrics_defs.py:31-36 asserts absent) and metrics.py:325-327 skips keys; crates/kvs3-engine/src/lib.rs:2394-2404 still emits raw stats_map keys.",
+    "source_findings": [
+      "R13-F8",
+      "R05-F15"
+    ],
+    "source_claim_ids": [
+      "B4a-C22",
+      "B2-C14"
+    ],
+    "merge_reason": "Same stale config docs claim prefetch_window supported and metrics exported.",
+    "impact": "Operators setting prefetch_window hit startup failure, expect wrong durability/TTL defaults, and rely on nonexistent prefix_closed behavior. | Operators following config-reference configure unsupported feature and expect nonexistent Prometheus series; documentation/contract mismatch with completed DP-17/R5.1 removal.",
+    "recommended_fix": "Update read_policy/write_policy tables and example to schema (prefetch_window must be 0, durability all-durable, prefix_closed deprecated), generate sections from schema. | Update config-reference/architecture to mark prefetch removed and list no prefetch metrics (or remove stale stats_map keys), and ensure EN-25 docs match metric/feature registry.",
+    "verification": "Compare docs lines 150,162,170,329-333 with schema/config.json and config.py; regenerate docs and diff. | Compare docs tables/claims against _METRIC_DEFS and TierConfig.parse tests; add docs parity check.",
+    "id": "C167"
+  },
+  {
+    "title": "kvs3-lint credential scan misses access_key/secret_key names",
+    "severity": "medium",
+    "category": "security/config-validation",
+    "area": "python/kvs3/tools/lint.py",
+    "claim": "_CRED_KEYS omits access_key and secret_key though docs promise kvs3-lint scans access_key/secret_key/access_key_id/aws_* and rejects credentials in config JSON.",
+    "evidence": "lint.py:12 _CRED_KEYS has access_key_id, secret_access_key, session_token, aws_*; config-reference.md:435 and install-deploy.md:146 promise scanning/plaintext AK/SK rejection.",
+    "source_findings": [
+      "R13-F9"
+    ],
+    "source_claim_ids": [
+      "B4a-C23"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Plaintext credentials under access_key/secret_key/aws_secret_key remain undetected in configs/reports.",
+    "recommended_fix": "Add access_key, secret_key, aws_secret_key and variants to _CRED_KEYS or match normalized names; add nested-key test.",
+    "verification": "_find_credential_keys on {'a':{'access_key':...,'secret_key':...}} flags both.",
+    "id": "C168"
+  },
+  {
+    "title": "configure fingerprint OSError escapes as traceback/exit 1 instead of exit 2",
+    "severity": "medium",
+    "category": "cli-exit-behavior",
+    "area": "python/kvs3/tools/configure.py",
+    "claim": "build_plan_core and cmd_check catch only FingerprintError around compute_fingerprint; fingerprint helpers raise OSError (PermissionError, missing/disappearing file), so configure.main exits 1 with traceback instead of documented input/IO exit 2.",
+    "evidence": "configure.py:983-993,1281-1290 catch only FingerprintError; fingerprint.py:156-158,190-191 os.path.getsize/os.open; configure.py:1448-1459 catches only ConfigureError; docs/model-adaptation.md:54 and config-reference.md:508 promise exit 2.",
+    "source_findings": [
+      "R13-F10"
+    ],
+    "source_claim_ids": [
+      "B4a-C24"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Automation misclassifies IO errors as validation/config errors and gets uncaught tracebacks.",
+    "recommended_fix": "Catch (FingerprintError, OSError) at both sites and wrap as ConfigureError or wrap in fingerprint helpers; add unreadable-shard test.",
+    "verification": "chmod 000 model.safetensors then configure plan raises PermissionError instead of printing configure error and returning 2.",
+    "id": "C169"
+  },
+  {
+    "title": "configure check ignores stored features.fp_extras; --full-hash is no-op",
+    "severity": "medium",
+    "category": "cli/config-roundtrip",
+    "area": "python/kvs3/tools/configure.py",
+    "claim": "generate writes non-default fp_extras and computes model_fp from CLI extras, but cmd_check always recomputes expected_fp from CLI defaults, so generated config fails check unless flags repeated; --full-hash is parsed then deleted by compute_fingerprint.",
+    "evidence": "configure.py:1371-1376 argparse defaults, 1023-1028 writes features.fp_extras, 1284-1288 check recomputes from ns, 983-993 generate; fingerprint.py:324-333 del full_hash; model-adaptation.md check example omits --hf-overrides.",
+    "source_findings": [
+      "R13-F11"
+    ],
+    "source_claim_ids": [
+      "B4a-C25"
+    ],
+    "merge_reason": "singleton",
+    "impact": "generate->check workflow unreliable for custom --hf-overrides; --full-hash silently produces no full hashes.",
+    "recommended_fix": "In check read config features.fp_extras or diff/error explicitly; implement full_hash reporting or remove flag; add generate->check roundtrip test.",
+    "verification": "Generate with hf_overrides {x:1}, run check without flags -> E_MODEL_FP_MISMATCH; --full-hash output lacks full_hash.",
+    "id": "C170"
+  },
+  {
+    "title": "configure generate output-path checks omit --kvcat-out collisions",
+    "severity": "low",
+    "category": "cli/io",
+    "area": "python/kvs3/tools/configure.py",
+    "claim": "_check_output_paths validates only --out vs --report; --kvcat-out is unchecked against --out, --report, and '-', and written without --force/existing checks, so it can overwrite config or concatenate JSON+TOML on stdout.",
+    "evidence": "configure.py:1171-1175 checks only out/report; :1196,1220-1234 writes out then kvcat_out then report; argparse :1428-1433.",
+    "source_findings": [
+      "R13-F12"
+    ],
+    "source_claim_ids": [
+      "B4a-C26"
+    ],
+    "merge_reason": "singleton",
+    "impact": "--out==--kvcat-out overwrites JSON with TOML while exit 0; both '-' concatenates output; report/<kvcat-out> collisions silently overwrite.",
+    "recommended_fix": "Validate kvcat-out against out/report including '-' and apply force/existing policy; add collision CLI tests.",
+    "verification": "generate --out /tmp/x --kvcat-out /tmp/x leaves TOML and exit 0; --out - --kvcat-out - prints JSON then TOML.",
+    "id": "C171"
+  },
+  {
+    "title": "Regex validation accepts trailing newline in bucket/model_fp/catalog_url",
+    "severity": "low",
+    "category": "config-acceptance-edge",
+    "area": "python/kvs3/config.py",
+    "claim": "Patterns use ^...$ with re.match, so Python $ matches before a final newline; schema validator and TierConfig.parse accept bucket, model_fp, and catalog_url with trailing newline, and engine has no equivalent regex re-check.",
+    "evidence": "config.py:16-20 patterns use $, re.match at 411,419,440; _schema_gen.py:121-133 re.match; config.rs:548-568 has no bucket/model_fp regex validation.",
+    "source_findings": [
+      "R13-F13"
+    ],
+    "source_claim_ids": [
+      "B4a-C27"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Malformed values pass validation into namespace identity/S3 paths/HTTP URLs, creating inconsistent acceptance and potential request-line/log injection.",
+    "recommended_fix": "Use re.fullmatch/\\Z and reject control chars in schema generator and config.py; add newline/control tests for bucket/model_fp/catalog_url/temp_bucket.",
+    "verification": "bucket='kv-tier1\\n', model_fp='a1b2...18\\n', catalog_url='http://127.0.0.1:7070\\n' both validate and parse successfully.",
+    "id": "C172"
+  },
+  {
+    "title": "Gateway accepts captured signed client hints without rid/replay check and re-signs",
+    "severity": "high",
+    "category": "security/protocol",
+    "area": "B4b Python gateway/weights/obs",
+    "claim": "plugin._accept_client_hints verifies client kvs3 via hints.verify_hint(raw,hmac_key,now=now) without req_id/replay, then rewrite re-signs a fresh v2 hint with new rid/nonce/ts. A captured signed hint for the tenant can be replayed on new requests within 60s, bypassing rid binding and ReplayTable.",
+    "evidence": "python/kvs3/gateway/plugin.py:34-50,63-64,78-103; hints.py:191-199; tests/unit/test_packed_hints_security.py:220-228.",
+    "source_findings": [
+      "R14-F5"
+    ],
+    "source_claim_ids": [
+      "B4b-C05"
+    ],
+    "merge_reason": "singleton",
+    "impact": "SE-05 goal that a captured hint cannot be reused is violated: attacker can force class/persist/max_offload_tokens on new requests for 60s.",
+    "recommended_fix": "Do not honor client kvs3 unless explicitly trusted; verify incoming rid against request, run gateway ReplayTable by nonce, reject rather than re-sign captured hints; add replay-through-rewrite test.",
+    "verification": "Replay a gateway-signed hint through plugin.rewrite with a new prompt; current code accepts and emits new rid; expected rejection.",
+    "id": "C173"
+  },
+  {
+    "title": "Gateway tenant loader accepts empty API keys and missing secrets",
+    "severity": "high",
+    "category": "security/auth",
+    "area": "B4b Python gateway/weights/obs",
+    "claim": "load_tenants derives sha256 of item.get('api_key','') without rejecting empty values and does not validate salt_key/hmac_key/name uniqueness. authenticate accepts 'Authorization: Bearer ' because token.strip() is empty and matches sha256(''); missing salt_key yields b'' and shared predictable cache_salt.",
+    "evidence": "examples/gateway/server.py:32-53; no server tests found (test_gateway_tools covers only helpers).",
+    "source_findings": [
+      "R14-F6"
+    ],
+    "source_claim_ids": [
+      "B4b-C06"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Empty/omitted api_key allows unauthenticated tenant access via empty Bearer, duplicate keys collide, and omitted salt breaks cache isolation; example is the SE-05 gateway.",
+    "recommended_fix": "Reject empty/non-string api_key, salt_key, hmac_key and duplicate names/keys at load; require non-empty salts; constant-time compare; test empty Bearer and missing keys.",
+    "verification": "Tenant TOML omitting api_key/salt_key: authenticate('Bearer ',tenants) returns tenant; after fix load_tenants raises config error.",
+    "id": "C174"
+  },
+  {
+    "title": "Weights ack boot always empty because KVS3_BOOT_ID is never set or passed",
+    "severity": "high",
+    "category": "data-integrity/weights",
+    "area": "B4b Python gateway/weights/obs",
+    "claim": "WeightsVerifier._write_ack writes boot from os.environ.get('KVS3_BOOT_ID',''), but no code/deploy sets it. vllm_tier computes self._boot_id=identity.boot_id() but constructs WeightsVerifier without it. weights_version.commit compares begin/commit acks' boot to detect restarts; both empty means the check never triggers.",
+    "evidence": "python/kvs3/weights.py:313-329; vllm_tier.py:198,302-312; tools/weights_version.py:96-105,132-141; grep finds no KVS3_BOOT_ID setter.",
+    "source_findings": [
+      "R14-F7"
+    ],
+    "source_claim_ids": [
+      "B4b-C07"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Commit silently proceeds if an instance restarted mid two-phase update, risking ready publication while an instance has mismatched weights/namespace.",
+    "recommended_fix": "Pass boot id into WeightsVerifier and write it in ack payloads; fail closed if boot missing; test differing boots between begin and commit.",
+    "verification": "Inspect ack JSON: currently boot empty; after fix matches identity.boot_id() and commit returns 1 when boot changes.",
+    "id": "C175"
+  },
+  {
+    "title": "WeightsVerifier._run_new wedges pending pairs after transient failures",
+    "severity": "medium",
+    "category": "weights/lifecycle",
+    "area": "B4b Python gateway/weights/obs",
+    "claim": "If _start_proc finds no model dir or Popen raises OSError, _proc stays None while _pending_pair is already set; _finish_proc returns immediately and fp_request repeats the same pair with the equality guard skipping restart. Same wedge occurs on nonzero fingerprint exit or invalid JSON.",
+    "evidence": "python/kvs3/weights.py:333-350,366-389,399-428.",
+    "source_findings": [
+      "R14-F8"
+    ],
+    "source_claim_ids": [
+      "B4b-C08"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Transient failure (unready mount, subprocess OOM/nonzero, bad JSON) leaves fenced verifier blocked/miss-only indefinitely until an unrelated version/drain change alters the pair.",
+    "recommended_fix": "Track compute failure state; clear/retry _pending_pair with backoff when start or finish fails; do not suppress restart solely on pair equality; test recovery.",
+    "verification": "Fake fp_request constant pair with _resolve_dir=None: _pending_pair stays set and no second start; restoring dir still never recomputes.",
+    "id": "C176"
+  },
+  {
+    "title": "WeightsVerifier._run_new leaks subprocesses and submits stale fp under new signature",
+    "severity": "medium",
+    "category": "weights/concurrency",
+    "area": "B4b Python gateway/weights/obs",
+    "claim": "_start_proc overwrites self._proc without terminating the old subprocess, and loading (pair None) does not terminate a running one, contrary to design. _finish_proc computes signature after the old process exits and submits/caches old fp under the new signature; _run_new also reuses a signature cached up to 1s before fp_request.",
+    "evidence": "python/kvs3/weights.py:366-389,399-408,351-358,394-398,419-423; design tier-policy.md:2069,2078.",
+    "source_findings": [
+      "R14-F9"
+    ],
+    "source_claim_ids": [
+      "B4b-C09"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Processes leak (possible CPU/IO storm); stale fp may be submitted/cached for a newer file_no/signature, risking wrong weights/namespace identity.",
+    "recommended_fix": "Terminate existing _proc before starting and on loading; bind each proc to launch signature and discard mismatched results; recompute signature after new pair; add lifecycle tests.",
+    "verification": "Slow fake subprocess with pair A then B: assert old process terminated and _last_fp not reused across signature change.",
+    "id": "C177"
+  },
+  {
+    "title": "Weights fingerprint subprocess PYTHONPATH off by one directory",
+    "severity": "medium",
+    "category": "weights/deployment",
+    "area": "B4b Python gateway/weights/obs",
+    "claim": "Both weights._compute and _start_proc compute pkg_root with three dirname() calls from python/kvs3/weights.py, yielding repo root, then check os.path.isdir(pkg_root/'kvs3'), false in this layout; PYTHONPATH should point at /repo/python. Subprocess python -m kvs3.tools.fingerprint fails unless kvs3 is installed or PYTHONPATH exported.",
+    "evidence": "python/kvs3/weights.py:191-199,374-382; three dirname gives /home/alex/Projects/KVS3 lacking kvs3/.",
+    "source_findings": [
+      "R14-F11"
+    ],
+    "source_claim_ids": [
+      "B4b-C11"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Source-tree runs without installed kvs3 make weights verification always unverifiable; strict/fenced mode blocks instance permanently. Installed deployments mask the bug.",
+    "recommended_fix": "Use parent of the kvs3 package directory for PYTHONPATH (two dirname calls) via shared helper; add subprocess test with PYTHONPATH unset in source tree.",
+    "verification": "Check os.path.isdir(dirname(dirname(dirname(weights.py)))/'kvs3') is False while two dirname is True; run fingerprint with PYTHONPATH unset fails.",
+    "id": "C178"
+  },
+  {
+    "title": "Non-UTF-8 secret/key files raise uncaught UnicodeDecodeError",
+    "severity": "medium",
+    "category": "security/lifecycle",
+    "area": "B4b Python gateway/weights/obs",
+    "claim": "SecretFile._read, TokenFile.reload and HintKeys._poll_once read utf-8 but catch only OSError; a binary/partially written/non-UTF-8 key file raises UnicodeDecodeError. In constructors this propagates and crashes startup; in background threads it kills the reload thread leaving old keys with no polling or metric.",
+    "evidence": "python/kvs3/identity.py:156-160,280-289; python/kvs3/hints.py:224-246; background threads identity.py:129,238; hints.py:225.",
+    "source_findings": [
+      "R14-F12"
+    ],
+    "source_claim_ids": [
+      "B4b-C12"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Malformed/partially rotated key file can crash vLLM tier at startup or silently stop rotation, violating AV-12 retain-old-and-alert behavior.",
+    "recommended_fix": "Catch (OSError, UnicodeError) or decode bytes explicitly; treat decode errors as invalid content by keeping last good keys, recording failure metric/log, and keeping thread alive; test invalid UTF-8.",
+    "verification": "Write b'\\xff\\xfe' 0600 file and construct loaders: current UnicodeDecodeError escapes; after fix keys preserved, failure counted, thread alive.",
+    "id": "C179"
+  },
+  {
+    "title": "HintKeys secret handling diverges and skips file-permission validation",
+    "severity": "medium",
+    "category": "security/key-management",
+    "area": "B4b Python gateway/weights/obs",
+    "claim": "HintKeys strips env KVS3_GATEWAY_HMAC_KEY while gateway._resolve_hmac_key and request_state._load_hmac_key use raw env bytes, so whitespace keys sign/verify with different bytes causing bad_sig. HintKeys._poll_once also lacks regular-file/0600/owner checks and silently truncates >2 lines (lines[:2]), unlike SecretFile and AV-12.",
+    "evidence": "python/kvs3/hints.py:217-220,231-253; gateway/plugin.py:25-31; request_state.py:34-37; identity.py:152-155.",
+    "source_findings": [
+      "R14-F13"
+    ],
+    "source_claim_ids": [
+      "B4b-C13"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Trailing-newline env secrets cause 100% hint rejection; rotations to world-readable/symlink files accepted; >2-line files silently misread instead of rejected.",
+    "recommended_fix": "Normalize secrets consistently (strip once or reject whitespace) so sign/verify bytes match; enforce S_ISREG/0600/owner and reject >2 lines in HintKeys; add tests.",
+    "verification": "Sign with plugin env key containing 'secret\\n' and verify via HintKeys.current(): signatures differ; chmod 0644 key loads anyway currently.",
+    "id": "C180"
+  }
+]

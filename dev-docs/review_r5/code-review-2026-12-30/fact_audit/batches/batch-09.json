@@ -1,0 +1,299 @@
+[
+  {
+    "title": "AV-09 duplicate-instance rejection and 5 s replacement rules unimplemented",
+    "severity": "high",
+    "category": "lifecycle/AV-09",
+    "area": "kvcat API/fleet",
+    "claim": "Heartbeat revokes claims and overwrites boot_id on any boot change without a 5 s duplicate_instance 409 window; register/register_with accepts duplicate instances and no duplicate_instance path exists. ALSO: KvcatState::authority always returns row_bytes:0 and state_format:\"v1\" regardless of config; register_with simply overwrites boot_id/caps without 409 duplicate_instance or revoking old-boot claims when the prior boot recently heartbeated.",
+    "evidence": "state.rs:3503-3518,3533-3544,3277-3315; duplicate_instance absent from kvcat; design/fleet.md AV-09 section 2. | crates/kvs3-kvcat/src/state.rs:3138-3148,3277-3314,3513-3515; design §3.4/ADR-20.",
+    "source_findings": [
+      "R10-F5",
+      "R20-F18"
+    ],
+    "source_claim_ids": [
+      "B3b-C05",
+      "B5c-C18"
+    ],
+    "merge_reason": "Same missing duplicate-instance 409 rule; register overwrites boot without replacement window.",
+    "impact": "Restart overlaps or revived partitions alternately overwrite boot_id and revoke each other's claims instead of retrying on 409; stable identity breaks. | Engines cannot learn actual authority row_bytes/state_format (validation gaps); two live processes sharing an instance id alternate boot_id and revoke claims instead of one being rejected, causing churn and duplicate writes.",
+    "recommended_fix": "Implement admit/duplicate 409 logic using last_heartbeat_ms and 5 s window in register/heartbeat; revoke only on Replaced. | Populate Authority from cfg/ns metadata; implement duplicate_instance 409 against live heartbeat window and atomically revoke old-boot claims; add tests.",
+    "verification": "Same id new boot within 1 s returns 409 with old claims intact; after 6 s it is Replaced. | Register two boot_ids for same instance within 5s expect 409; inspect authority after state_format=v2/row_bytes; assert old claims revoked only on accepted registration.",
+    "id": "C121"
+  },
+  {
+    "title": "Request validation omits namespace, identity, field, and list limits",
+    "severity": "high",
+    "category": "validation/SE-02",
+    "area": "kvcat API/fleet",
+    "claim": "Handlers do not validate path namespace, owner/instance charset/length, len/xxh3/enum fields, TTL, or release/segmap/report list caps; ClaimExt/HeartbeatExt decode failures silently fall back to defaults.",
+    "evidence": "api.rs:497-502,518-562,564-582,600-644,646-682,713-749; state.rs:846-852 enum fallback; design SE-02 table.",
+    "source_findings": [
+      "R10-F7"
+    ],
+    "source_claim_ids": [
+      "B3b-C07"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Callers can create arbitrary namespaces and oversized/unvalidated payloads; invalid enums, seg fields, extensions are silently coerced or ignored.",
+    "recommended_fix": "Add typed TryFrom views validating ns, owner/instance, enums, len/xxh3, TTL and list caps; return 400 on decode errors before locks.",
+    "verification": "Malformed ns, long owner, huge ttl, wrong boot_id type, 70k release keys, oversized report must 400.",
+    "id": "C122"
+  },
+  {
+    "title": "Auth and overload gating occur after JSON body extraction",
+    "severity": "medium",
+    "category": "security/DoS/API boundary",
+    "area": "kvcat API/fleet",
+    "claim": "Handlers extract typed/Value Json before check_auth and admit_lane; only DefaultBodyLimit 8 MiB runs earlier, with no auth/lane middleware before extraction and no spawn_blocking for large bodies.",
+    "evidence": "api.rs:25-50,518-524,600-606,646-652,666-672,685-691,713-719,800-805; design middleware order and 256 KiB spawn_blocking rule.",
+    "source_findings": [
+      "R10-F10"
+    ],
+    "source_claim_ids": [
+      "B3b-C10"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Unauthenticated clients force up to 8 MiB JSON parsing on tokio workers before 401 or overload lanes, enabling cheap CPU/memory DoS.",
+    "recommended_fix": "Authenticate and gate lanes in middleware/extractor before body parsing, lower pre-auth body limit, and parse large bodies in spawn_blocking.",
+    "verification": "Unauthenticated malformed large body must return 401 without body-size-dependent work.",
+    "id": "C123"
+  },
+  {
+    "title": "AV-12 secret hot reload and rotation/restore commands are dead or absent",
+    "severity": "high",
+    "category": "secret rotation/AV-12",
+    "area": "kvcat API/fleet",
+    "claim": "SecretFile is unused by the server, tokens load once at startup, rotate-token/restore return not available, issue-token is unrecognized, rebuild is a stub, and rollback route and secret_generation metric are absent. ALSO: kvcat loads auth/admin/fleet token files only at startup; kvcat::secret::SecretFile and reload_if_changed are unused; engine loads catalog_token_file only at init; no secret_generation/restore_seconds metrics or secret_reloaded events exist; rotate-token/issue-token subcommands are absent.",
+    "evidence": "secret.rs:5-84; config.rs:429-446; main.rs:35-42,850-870; api.rs:25-68; no secret_generation; SecretFile skips 0600/charset checks. | crates/kvs3-kvcat/src/config.rs:428-445; crates/kvs3-kvcat/src/secret.rs:6-54 (no non-test callers); crates/kvs3-kvcat/src/main.rs:701-726 TLS only; crates/kvs3-engine/src/lib.rs:2886-2904,3246.",
+    "source_findings": [
+      "R10-F11",
+      "R20-F10"
+    ],
+    "source_claim_ids": [
+      "B3b-C11",
+      "B5c-C10"
+    ],
+    "merge_reason": "Same AV-12 hot reload and secret rotation commands/routes absent.",
+    "impact": "Operators cannot rotate keys without restart, issue instance tokens, restore, rebuild, or roll back namespaces; AV-12 acceptance fails. | Rotating fleet/token keys requires fleet-wide restart and engine 401 does not reload catalog token; rotated files stay stale until restart, recreating RC-86 gap AV-12 targets.",
+    "recommended_fix": "Wire a periodically reloaded SecretFile holder with 0600 and key-length validation, implement AV-12 subcommands/rollback route and secret_generation metrics. | Wire SecretFile watchers into kvcat config/auth and engine catalog token (mtime/inode/length poll, retain last good); implement 401 single reload+retry; export secret_generation; add rotate-token/issue-token.",
+    "verification": "rotate-token begin and issue-token succeed; runtime token file change takes effect without restart or 401. | Rewrite token file while kvcat/engine run; verify new token accepted within 2s without restart; check secret_generation metric/event.",
+    "id": "C124"
+  },
+  {
+    "title": "Config accepts instance_tokens=require without fleet key and weak non-hex keys",
+    "severity": "medium",
+    "category": "config/auth",
+    "area": "kvcat API/fleet",
+    "claim": "validate() never requires fleet_key_file when instance_tokens is accept/require and read_token_file does not enforce >=64 hex per line; validation also checks only current data vs current admin tokens, allowing prev-token cross-role acceptance.",
+    "evidence": "config.rs:448-477,599-626; api.rs:210-234; --check-config accepts require without fleet_key_file and 5-byte key.",
+    "source_findings": [
+      "R10-F12"
+    ],
+    "source_claim_ids": [
+      "B3b-C12"
+    ],
+    "merge_reason": "singleton",
+    "impact": "require-mode config passes validation then 401s all data requests; short/non-hex HMAC keys accepted; rotating one role can expose data token on admin endpoints.",
+    "recommended_fix": "Require valid fleet_key_file >=64-hex lines for instance_tokens != off, enforce key charset, and validate current/previous token pair disjointness.",
+    "verification": "check-config must reject require without fleet file and short key; cross-role prev token rejected.",
+    "id": "C125"
+  },
+  {
+    "title": "Secret redaction incomplete: Config serializable and Debug leaks tokens",
+    "severity": "medium",
+    "category": "security/SE-03",
+    "area": "kvcat API/fleet",
+    "claim": "Config derives Serialize with plaintext token/key Strings and its Debug prints access_key; SecretFile derives Debug exposing current/previous token strings, contrary to SE-03 Secret redaction. ALSO: kvs3_common::s3::sigv4::Credentials derives Debug and prints secret_access_key/session_token in cleartext; SE-03's Secret newtype/redaction across Credentials/kvcat/engine tokens was not implemented (only Kvcat Config has manual Debug redaction).",
+    "evidence": "config.rs:141-142,166-182,255-275; secret.rs:5-6; design/fleet.md SE-03 section 5. | crates/kvs3-common/src/s3/sigv4.rs:8-12; crates/kvs3-kvcat/src/config.rs:255-277; no crates/kvs3-common/src/secret.rs; design fleet.md:1585-1595.",
+    "source_findings": [
+      "R10-F13",
+      "R20-F22"
+    ],
+    "source_claim_ids": [
+      "B3b-C13",
+      "B5c-C22"
+    ],
+    "merge_reason": "Same SE-03 incomplete secret redaction leaks credentials via Debug/Serialize.",
+    "impact": "Diagnostic serialization, Debug, or panic formatting can leak bearer tokens and S3 credentials; SE03-U1 secret scan fails. | Debug formatting/logging/panic capture of Credentials can leak the S3 secret or session token; SE-03 credential boundary and SE03-U1 assertions unmet.",
+    "recommended_fix": "Use Secret(Box<str>) with redacted Debug/expose(), remove Serialize from Config, replace secret fields, add scan tests. | Introduce redacted Secret wrapper (no Display/Serialize, Debug=***, constant-time compare) for Credentials and token/key fields; add test Debug output contains no secret.",
+    "verification": "Assert Debug and serde_json of Config/SecretFile never contain access_key, auth_token, or token values. | Format {:?} of Credentials with known secret and assert absent; grep no raw String secret fields in Credentials.",
+    "id": "C126"
+  },
+  {
+    "title": "Instance flags endpoint in-memory only and 404 for unknown; admin_instances omits fields",
+    "severity": "medium",
+    "category": "admin API/AV-10",
+    "area": "kvcat API/fleet",
+    "claim": "POST /v1/admin/instances/{id}/flags mutates only in-memory Instance and returns 404 for unknown ids instead of persisting a flag:{id} rule and 200 prestaged; GET /v1/admin/instances omits build_id, token, peer, seq_lag, claims, last_error.",
+    "evidence": "admin.rs:5-13; state.rs:3664-3674; api.rs:760-786,897-916; design/fleet.md AV-10.",
+    "source_findings": [
+      "R10-F14",
+      "R11-F16"
+    ],
+    "source_claim_ids": [
+      "B3b-C14"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Flags are lost on restart/failover and cannot be pre-provisioned; documented admin instance diagnostics are missing.",
+    "recommended_fix": "Convert flags into persisted RuleSet flag:{id} rules, return 200 prestaged for unknown ids, include documented instance fields, and test restart/failover.",
+    "verification": "Unknown-id flags returns 200 and survives reload; admin_instances includes required fields.",
+    "id": "C127"
+  },
+  {
+    "title": "PUT admin/rules applies in memory and returns 200 when persistence fails; no force guard",
+    "severity": "medium",
+    "category": "admin API/AV-10",
+    "area": "kvcat API/fleet",
+    "claim": "RuleSet::store errors or absent store set persisted=false but rules are still swapped in memory with HTTP 200; malformed expect_rev defaults to 0 and no force=true guard rejects rules matching over half active instances.",
+    "evidence": "api.rs:812,834-875,876-894; design/fleet.md AV-10 persist-before-apply and force risk note.",
+    "source_findings": [
+      "R10-F15",
+      "R11-F15"
+    ],
+    "source_claim_ids": [
+      "B3b-C15"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Persistence failure appears successful but rules vanish on restart/failover, violating RPO 0; typo expect_rev resets rev and broad rules can isolate most of the fleet unchecked.",
+    "recommended_fix": "Persist first, return 503/409 without changing rules on failure, treat non-u64 expect_rev/force as 400, enforce force=true when matched > active/2.",
+    "verification": "Inject store error: expect 503 and unchanged eval/rev; broad rule without force rejected.",
+    "id": "C128"
+  },
+  {
+    "title": "Report uses boot.check_read despite mutating state",
+    "severity": "low",
+    "category": "API gate status",
+    "area": "kvcat API/fleet",
+    "claim": "POST /v1/ns/{ns}/report takes the write lane but checks boot.check_read, so it is accepted under Gate::ReadOnly/truncated while state.report mutates tombstones, verification queue, access and applied_seq.",
+    "evidence": "api.rs:666-682 (admit_lane write at 675, check_read at 679); boot.rs:114-129; state.rs:2987-3050.",
+    "source_findings": [
+      "R10-F16"
+    ],
+    "source_claim_ids": [
+      "B3b-C16"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Recovery/frozen ReadOnly namespaces still accept mutating reports that enqueue deletions or alter applied_seq/access state.",
+    "recommended_fix": "Use check_write for report or explicitly restrict a documented frontier-only fast path; test against Gate::ReadOnly/Failed.",
+    "verification": "With Gate::ReadOnly, corrupt-key report expected 503/read_only, currently 200.",
+    "id": "C129"
+  },
+  {
+    "title": "role_mw predates authentication and leaks leader/holder on 407/421",
+    "severity": "low",
+    "category": "security/error boundary",
+    "area": "kvcat API/fleet",
+    "claim": "role_mw is outermost for protected routes and returns 421 with lease_state.addr() and holder() for Standby (and 503 for other states) before check_auth, exposing role and leader identity to unauthenticated clients.",
+    "evidence": "api.rs:48-50,70-107 (leader/holder JSON at 89-97); design/fleet.md SE-03 trust boundary.",
+    "source_findings": [
+      "R10-F17"
+    ],
+    "source_claim_ids": [
+      "B3b-C17"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Unauthenticated data-port clients can distinguish standby/loading/draining and harvest leader address/holder strings.",
+    "recommended_fix": "Authenticate before returning role/leader details or redact leader/holder for unauthenticated probes.",
+    "verification": "Standby snapshot without Authorization must return 401 or redacted body, not leader/holder.",
+    "id": "C130"
+  },
+  {
+    "title": "kvcat API/feature/TLS tests are false-green for SE-02/SE-03/AV-09/AV-12 gaps",
+    "severity": "medium",
+    "category": "test quality",
+    "area": "kvcat API/fleet",
+    "claim": "Tests never parse admin_listen/tls keys, call admin_router, exercise instance-token binding, test strict_parse or POST strict_ns, use fake PEMs for TLS validation, and mostly construct Config without validate/auth.",
+    "evidence": "tests/api.rs:10-26,587-606; tests/features.rs:3-21; tests/tls.rs:9-23; tests/secret.rs:4-27; tests/config.rs:4-207.",
+    "source_findings": [
+      "R10-F18"
+    ],
+    "source_claim_ids": [
+      "B3b-C18"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Ignored SE-03 keys, plaintext transport, missing identity binding, strict parsing, ns caps, and weak fleet keys pass CI unnoticed.",
+    "recommended_fix": "Add contract and negative tests for SE-03 parsing/TLS, admin separation/404, AV-09 binding/409, SE-02 validation/ownership/ns, report gate, fleet keys.",
+    "verification": "New acceptance tests must fail on current HEAD as cited.",
+    "id": "C131"
+  },
+  {
+    "title": "Takeover serves Active before authoritative reload, losing acknowledged writes",
+    "severity": "critical",
+    "category": "concurrency/lifecycle",
+    "area": "kvcat fleet",
+    "claim": "Lease takeover sets Role::Active before main spawns asynchronous takeover_reauthoritative; role_mw admits claim/publish/register/report to stale state while snapshot reload later replaces the namespace map and discards concurrent writes.",
+    "evidence": "lease.rs:748-756; main.rs:289-307; api.rs:80-87; snapshot.rs:1432-1457 (map.insert at 1450, persist at 1454).",
+    "source_findings": [
+      "R11-F1"
+    ],
+    "source_claim_ids": [
+      "B3b-C20"
+    ],
+    "merge_reason": "singleton",
+    "impact": "A standby accepts publishes as Active against stale boot-loaded state; when reload installs NsState, acknowledged publishes disappear and reads regress.",
+    "recommended_fix": "Gate all ns ReadOnly/Loading until takeover_reauthoritative completes; set Active only after reload+fence+persist, and fail closed on reload errors.",
+    "verification": "Delay reload in fake-store test: claim/publish after takeover must be rejected/busy and no publish lost.",
+    "id": "C132"
+  },
+  {
+    "title": "Mount-derived write-meter device \"major:minor\" cannot be parsed, closing write gate",
+    "severity": "high",
+    "category": "quotas/metering",
+    "area": "kvcat fleet",
+    "claim": "device_for_volume returns \"major:minor\", but block_stat_path expects a /dev node path and stats /dev/{name}, so every mount-derived meter source fails; with supplied template write_meter_source uses volumes and no smart_devices. ALSO: deploy/kvcat/kvcat.toml enables smart_log write meter but no [features] smart_devices; dwpd device_for_volume returns major:minor strings that block_stat_path cannot stat, so every meter read errors and the write gate blocks claims.",
+    "evidence": "dwpd.rs:281-312,331-355; state.rs:3409-3434 sets WRITE_GATE_METER_WRITE on Failed; deploy/kvcat/kvcat.toml:21-25. | deploy/kvcat/kvcat.toml:21-25; dwpd.rs:302-312 major:minor, :281-291 block_stat_path stats /dev/<name>/literal dev; :331-350 errors; state.rs:3409-3434,3641 sets WRITE_GATE_METER_WRITE; api.rs:548-550 returns busy; kvcat.service:27 PrivateDevices=yes.",
+    "source_findings": [
+      "R11-F3",
+      "R16-F3"
+    ],
+    "source_claim_ids": [
+      "B3b-C22",
+      "B5a-C03"
+    ],
+    "merge_reason": "Same mount-derived major:minor write-meter path unparseable, making meter fail and gate writes.",
+    "impact": "Standard deployment meter_tick reaches Failed after 30 s and WRITE_GATE_METER_WRITE blocks all writes (claims busy, write_enabled=false). | Shipped deployment marks meter Failed; after ~30s all put claims and heartbeat write grants are rejected while reads continue (/v1/readyz degraded).",
+    "recommended_fix": "Accept major:minor by parsing and reading /sys/dev/block/{major}:{minor}/stat, or return a resolvable device path; add mount-derived unit test. | Configure explicit smart_devices and allow devices in unit (or sysfs lookup), make block_stat_path accept major:minor, and add template config/meter tests.",
+    "verification": "read_sysfs_write_bytes(\"253:0\") returns Ok or test template never sets meter-write gate. | Confirm metadata('/dev/259:0') and read_sysfs_write_bytes fail; run template kvcat and observe claims busy after 30s.",
+    "id": "C133"
+  },
+  {
+    "title": "CP-13 lifecycle state is helper-only; idle namespaces deleted immediately",
+    "severity": "high",
+    "category": "lifecycle/implementation-vs-design",
+    "area": "kvcat fleet",
+    "claim": "lifecycle.rs Life/can_freeze/frozen_expired helpers have no production users; gc::reclaim_namespaces deletes meta keys and removes namespaces directly, restore_ns only clears failure flags, and persisted life/frozen fields are unused. ALSO: lifecycle.rs has only unit-test callers; gc_tick reclaim_namespaces removes empty idle namespaces immediately after deleting only v1 snap-latest/state-latest, with no freeze, 7-day retention, purging state, or v2 MANIFEST/checkpoint/WAL cleanup.",
+    "evidence": "lifecycle.rs:1-64; gc.rs:302-391,342-360,373-380; api.rs:936-968; persist2/format.rs:159-160; design CP-13 §5. | gc.rs:302-380; lifecycle.rs:1-65 no production callers.",
+    "source_findings": [
+      "R11-F4",
+      "R08-F20"
+    ],
+    "source_claim_ids": [
+      "B3b-C23",
+      "B3a-C20"
+    ],
+    "merge_reason": "Same CP-13 lifecycle helpers unused and GC reclaim deletes idle namespaces directly.",
+    "impact": "Idle namespaces are permanently purged instead of frozen/restorable for 7 days; WAL/v2 metadata keys are left orphaned and data_routes_registered has no effect. | No freeze/restore window or Purging/Frozen states; v2 reclaim removes in-memory ns but leaves MANIFEST/shards/WAL so restart reloads it.",
+    "recommended_fix": "Persist CP-13 active/frozen/purging/orphan state, freeze under write lock, purge all meta keys under persistence lock, wire restore and data routes. | Wire lifecycle into boot/reconcile/GC: freeze empty idle ns, purge all metadata families under persist lock with Frozen fallback, retain 7 days, handle v2 prefix.",
+    "verification": "Contract tests CP-13-T3/T4 for freeze, restore at day 6, purge day 8, delete-failure return to Frozen. | Freeze/restore before/after 7 days; delete AccessDenied -> Frozen; v2 reclaim then restart ns does not reappear.",
+    "id": "C134"
+  },
+  {
+    "title": "CP-13 sharded rate-limited reconcile and reconcile_pages_per_s unimplemented",
+    "severity": "medium",
+    "category": "performance/implementation-vs-design",
+    "area": "kvcat fleet",
+    "claim": "reconcile_pages_per_s is parsed but never used; reconcile_ns LISTs the whole kv/{ns}/ prefix sequentially with no 16/256-shard selection or global page token bucket.",
+    "evidence": "features.rs:153-160; reconcile.rs:84-127,492-537; lifecycle.rs:59 shard_prefix unused; no rate use.",
+    "source_findings": [
+      "R11-F5"
+    ],
+    "source_claim_ids": [
+      "B3b-C24"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Configured pacing is ignored, full-prefix hourly scans block foreground latency, and CP-13 KPI-27/GN-04 cannot be met.",
+    "recommended_fix": "Implement shard selection and global paced loop consuming reconcile_pages_per_s and shard cursors, or remove setting and mark CP-13 incomplete.",
+    "verification": "Recording-store test asserts shard prefixes and page timing within configured rate.",
+    "id": "C135"
+  }
+]

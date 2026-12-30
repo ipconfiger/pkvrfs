@@ -1,0 +1,21 @@
+[
+  {
+    "title": "Segment read fails open on empty row.mac with mac_key configured and trusts unvalidated seg placement",
+    "severity": "high",
+    "category": "security/header-validation",
+    "area": "engine segment read authentication/placement",
+    "claim": "fetch_segment_span skips MAC verification whenever row.mac is empty or mac_key is None, even if mac_key is configured; legacy validate_kv_headers is fail-closed. Segment row seg, offset, xxh3, and mac come from kvcat segmap without verifying seg belongs to the current namespace.",
+    "evidence": "get.rs:1210-1218,1134-1141,1203-1209,1284-1290; http1.rs:768-779; R5_ISSUES.md:871-876 RC-94.",
+    "source_findings": [
+      "R02-F10"
+    ],
+    "source_claim_ids": [
+      "B1a-C27"
+    ],
+    "merge_reason": "singleton",
+    "impact": "A data-token holder can publish a segment row with empty MAC pointing at arbitrary bytes plus self-consistent xxh3; reader returns FAIL_OK and loads attacker-chosen bytes into a vLLM slot, bypassing MAC auth. Cross-namespace seg accepted.",
+    "recommended_fix": "Fail closed when mac_key is configured and row.mac is empty with local cooldown/count and no corrupt report; verify MAC over canonical fields and validate seg namespace prefix and offset bounds.",
+    "verification": "Segment test with configured mac_key and segmap mac=\"\": assert row not FAIL_OK and slot invalid; current returns FAIL_OK. Also test seg outside seg/{ns}/.",
+    "id": "C026"
+  }
+]

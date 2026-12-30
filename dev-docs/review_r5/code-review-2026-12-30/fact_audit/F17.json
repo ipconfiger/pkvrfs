@@ -1,0 +1,147 @@
+{
+  "batch": "F17",
+  "verdicts": [
+    {
+      "claim_id": "C241",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "store.rs:257-260 save() takes no persistence lock. put/put_cond call save under cond_lock, but delete_one (315-335) deletes under the lock and api.rs:979/1107 save after release; delete/reset/import_snapshot/crash_lose_last save unlocked. persist.rs:43 uses one shared .meta.tmp-<pid>. Interleaved saves can remove a just-acked PUT's file (lost on restart) or rewrite a deleted key from a stale snapshot. Object temp files are unique (TMP_SEQ).",
+      "corrected_claim": "MockStore::save is unsynchronized; DELETE persists only after releasing cond_lock, so concurrent PUT/DELETE on different keys can diverge disk from memory (lost or resurrected objects on restart) and concurrent saves share one .meta.tmp-<pid>.",
+      "evidence": "crates/kvs3-mocks3/src/store.rs:257-260 (save), :315-335 (delete_one), :346-350 (delete); crates/kvs3-mocks3/src/api.rs:977-979, 1097-1107; crates/kvs3-mocks3/src/persist.rs:43, 63-64, 73-82",
+      "notes": "Code reading. Reachable with two concurrent HTTP requests (PUT X + DELETE K) when --data-dir is set; mocks3-only test infrastructure."
+    },
+    {
+      "claim_id": "C242",
+      "verdict": "PARTIAL",
+      "severity_assessment": "low",
+      "fact_check": "list_xml emits only Key/Size/ETag (rustfs_rules.rs:68-101) and list_bucket_inner never reads delimiter (api.rs:1137-1166). MemoryStore::list sets last_modified: None (memory.rs:416-433); StoredObject has no timestamp, so kvcat WAL cleanup (snapshot.rs:413) treats every segment as expired against mocks3. However CP-13 is a planned, unlanded design item (catalog.md:1522/1545) that schedules ListOpts/common_prefixes/last_modified for mocks3; it is not an in-force requirement at HEAD.",
+      "corrected_claim": "mocks3 LIST lacks LastModified and delimiter/CommonPrefixes, and MemoryStore/mocks3 carry no last_modified, so ListEntry.last_modified is None against mocks3 and kvcat's 7-day WAL retention (snapshot.rs:413) is bypassed/untestable there. CP-13 (planned, not yet landed) schedules this fix.",
+      "evidence": "crates/kvs3-mocks3/src/rustfs_rules.rs:68-101; crates/kvs3-mocks3/src/api.rs:1137-1166; crates/kvs3-common/src/s3/memory.rs:166-188, 416-433; crates/kvs3-kvcat/src/snapshot.rs:405-420; dev-docs/review_r5/design/catalog.md:1522,1545",
+      "notes": "grep delimiter/CommonPrefixes/LastModified in mocks3: none. MemoryStore is used only by tests, mocks3 and loadgen. Overstated normative framing ('violating CP-13')."
+    },
+    {
+      "claim_id": "C243",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "get_sync clones the whole StoredObject (memory.rs:142-149) and the GET handler clones the body again (api.rs:518) before range slicing. list_sync clones every matching object (memory.rs:179) before truncating to max_keys, so even a max-keys=1 page copies the entire prefix; api.rs:1158-1161 then uses only len/etag. StoredObject.body is Vec<u8> (no Bytes/Arc). verification.md:1253 documents this as the HEAD baseline EN12-6 must fix.",
+      "corrected_claim": "mocks3 GET copies each body twice and LIST clones all matching bodies before truncation although only size/etag are used; EN12-6's ≤64 MiB bound is not met at HEAD.",
+      "evidence": "crates/kvs3-common/src/s3/memory.rs:142-149, 166-188; crates/kvs3-mocks3/src/api.rs:499, 518, 1158-1161; dev-docs/review_r5/design/verification.md:1160-1172, 1253",
+      "notes": "Code reading. Test-infrastructure performance only; fix already planned in EN12 design item ① (Bytes/Arc)."
+    },
+    {
+      "claim_id": "C244",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "record_fixtures.py never creates --bucket nor PUTs the If-Match target, so on RustFS the not_found/precondition cases would record NoSuchBucket or 404 NoSuchKey rather than the intended bodies. The 'access_denied' case signs with 'wrong-secret' (line 56), which yields 403 SignatureDoesNotMatch. Output defaults to fixtures/recorded (line 37), which does not exist and nothing reads. rustfs_rules.rs:143-145 consts claim 'collected in T0.4/T0.5' yet carry <RequestId>mocks3</RequestId>; ms06_fidelity_fixtures (187-195) only compares each const to the same hand-written file.",
+      "corrected_claim": "RustFS fixture recorder records wrong cases (no bucket/precondition object; wrong-secret mislabeled access_denied) to an unconsumed directory, and Rust fixture tests compare hand-written consts to identical hand-written files.",
+      "evidence": "tests/mocks3/record_fixtures.py:37, 46-62; crates/kvs3-mocks3/src/rustfs_rules.rs:143-145, 187-195; tests/contract/test_en12_persistence.py:44-52; tests/mocks3/fixtures/README.md",
+      "notes": "ls tests/mocks3/fixtures shows no recorded/ dir; grep 'recorded' across tests/crates/ci finds only the script's own usage line."
+    },
+    {
+      "claim_id": "C245",
+      "verdict": "REJECTED",
+      "severity_assessment": "low",
+      "fact_check": "decode_snapshot_bytes (snapfmt.rs:154-181) explicitly falls back to JSON when the body lacks the KVS3SNP2 magic ('JSON backward compatibility', line 1). FakeKvcat returns {ns,seq,keys,filter:null,built_at_ms}, which deserializes into proto::Snapshot; fetch_snapshot's ns check passes (lib.rs:2817-2823) and apply_decoded_snapshot runs (lib.rs:1525-1546). The reload/apply path is therefore exercised. Residual weakness: the test only asserts snapshot_calls and read_ready, not the applied result.",
+      "corrected_claim": "FakeKvcat's JSON snapshot is accepted via the engine's JSON fallback, so the 410 reload test does exercise snapshot decoding/apply; it merely fails to assert catalog_down_start/presence after reload (minor test-strength gap, not a decode false-green).",
+      "evidence": "crates/kvs3-common/src/snapfmt.rs:1, 154-181; crates/kvs3-common/src/proto.rs:23-30; crates/kvs3-engine/src/kvcat_client.rs:776-789; crates/kvs3-engine/src/lib.rs:1525-1546, 2808-2831",
+      "notes": "Refuted by reading the decoder; raw_timeout performs no content-type check (kvcat_client.rs:703-716). No test run needed."
+    },
+    {
+      "claim_id": "C246",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "In write_body's inner loop pwrite uses offset `off + (n - left)` and then both `left -= r` and `off += r` are updated, so after a short write of r the next offset is written+2r instead of written+r. The buffer pointer is also never advanced (always buf.as_ptr()), so bytes are re-sent from the chunk start. Only triggers on a partial pwrite, which does not occur in practice for ≤64 KiB writes to a memfd.",
+      "corrected_claim": "write_body double-advances the offset (and does not advance the buffer) after a short pwrite; latent because memfd writes of ≤64 KiB chunks do not return short.",
+      "evidence": "crates/kvs3-bench/src/bodies.rs:118-144 (pwrite at 123-128, `left -= r`/`off += r` at 143-144); memfd_create at :30; CHUNK at :103",
+      "notes": "Code reading; no forced short-write test exists. Practically unreachable, hence low severity."
+    },
+    {
+      "claim_id": "C247",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "parse_query percent-decodes keys but keeps values verbatim (server.rs:962). S3Store builds LIST queries via build_query→uri_encode(v, true), so '/' becomes %2F (http1.rs:2702-2712; sigv4.rs:111-121,186-193). benchpeer then filters keys by the literal 'kv%2F…' string and skips the kv/ branch (server.rs:1008), returning an empty page.",
+      "corrected_claim": "benchpeer parse_query leaves query values percent-encoded, so standard clients listing any '/'-containing prefix receive an empty page.",
+      "evidence": "crates/kvs3-bench/src/server.rs:955-967, 997-1013; crates/kvs3-common/src/s3/http1.rs:2702-2712; crates/kvs3-common/src/s3/sigv4.rs:111-121, 186-193",
+      "notes": "Reproduced with target/debug/benchpeer: PUT a/b/c; prefix=a/b/ → 1 entry; prefix=a%2Fb%2F → empty. Note: even decoded, kv/-prefixed LIST returns empty on benchpeer (no else branch at server.rs:1008)."
+    },
+    {
+      "claim_id": "C248",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "The memory-table PUT handler takes the memory lock to read `existing` (1142), releases it, evaluates If-None-Match/If-Match (1148-1171), then takes a second lock to insert (1188). Two concurrent If-None-Match:* PUTs can both observe None and both insert, both returning 200.",
+      "corrected_claim": "benchpeer memory-table conditional PUT reads existence and inserts under separate lock acquisitions, so concurrent If-None-Match:* writers can all succeed.",
+      "evidence": "crates/kvs3-bench/src/server.rs:1142, 1148-1171, 1188",
+      "notes": "Reproduced with target/debug/benchpeer: 40 rounds × 16 concurrent If-None-Match:* PUTs on fresh keys → 62×200 / 578×412 (atomic would be 40×200). benchpeer is bench-only infra; EN12-2 formally targets mocks3."
+    },
+    {
+      "claim_id": "C249",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "Memory-table PUT inserts the MemObj (1188) and counts stats (1189) before select_action(\"PUT\") (1190-1195); send_payload then returns the injected Error/Blackhole/etc. mocks3 by contrast applies PUT faults before storing (api.rs:680-684 precedes put_cond at 721).",
+      "corrected_claim": "benchpeer commits memory-table objects before selecting the PUT fault action, so an injected Error still leaves the object persisted.",
+      "evidence": "crates/kvs3-bench/src/server.rs:1188-1205 (send_payload error path :651-669); crates/kvs3-mocks3/src/api.rs:680-684, 721",
+      "notes": "Reproduced: POST /_peer/rules with PUT error 503 for prefix mem/; PUT mem/x → 503; GET mem/x → 200 (object committed)."
+    },
+    {
+      "claim_id": "C250",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "KVCat.start waits only on /v1/healthz (harness.py:322), which returns {status:ok} unconditionally (kvcat api.rs:256-258). kvcat binds before background boot (main.rs:366-378) and role_mw returns 503 'loading' for non-health routes while role is Loading (api.rs:77-88). /v1/readyz exists with real ready_status logic (api.rs:260-269; boot.rs:423) but the harness and tests/env/tier1.sh:67 ignore it.",
+      "corrected_claim": "KVCat harness waits on /v1/healthz (always 200) instead of the implemented /v1/readyz, so tests may issue data/admin requests while kvcat is still Loading (503).",
+      "evidence": "tests/support/harness.py:321-323; crates/kvs3-kvcat/src/api.rs:77-88, 256-269; crates/kvs3-kvcat/src/main.rs:366-378; crates/kvs3-kvcat/src/boot.rs:423-490; dev-docs/review_r5/design/catalog.md:316",
+      "notes": "Code reading. Only tests/real/least_privilege/test_least_privilege.py:113 polls readyz."
+    },
+    {
+      "claim_id": "C251",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "Backend.reset only acts when proc is set (test_semantics.py:58-62); the rustfs backend is created with proc=None (97-103) under a module-scoped fixture, so nothing is cleaned between tests. test_list_09_empty_bucket lists the whole bucket and asserts KeyCount 0 (480-482), which fails on a shared RustFS bucket after earlier tests PUT keys.",
+      "corrected_claim": "In rustfs mode the semantics suite never resets state and test_list_09 assumes an empty shared bucket, making it order-dependent/failing against RustFS.",
+      "evidence": "tests/mocks3/test_semantics.py:58-62, 95-103, 111-114, 480-482",
+      "notes": "Code reading; rustfs mode also requires BUCKET to pre-exist (no create_bucket path for rustfs)."
+    },
+    {
+      "claim_id": "C252",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "grep KVS3_SEMANTICS across .github/, ci/, scripts/ returns nothing; nightly-rustfs.yml runs only tests/real/least_privilege (line 49). No waivers.toml exists. test_cond_12/13 return immediately when kind != mocks3 (305-306, 321-322) and pass without asserting; the overload test takes no `sem` fixture and always spins its own MockS3 (775+), so RustFS is never exercised for these cases.",
+      "corrected_claim": "The RustFS-mode semantics suite is never invoked in CI, has no waivers file, and fault/overload cases pass vacuously (early return or mocks3-only) when the rustfs backend is selected.",
+      "evidence": "tests/mocks3/test_semantics.py:97-109, 305-329, 775-783; .github/workflows/nightly-rustfs.yml:35-51",
+      "notes": "grep -rn KVS3_SEMANTICS .github ci scripts → empty; find -name waivers.toml → none. Semantics suite runs in PR CI only against mocks3 (ci.yml:308)."
+    },
+    {
+      "claim_id": "C253",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "audit's argument parser (298-315) has no credential flags or env lookup; Credentials are hardcoded to loadgen/loadgen (327-331) and passed to S3Store (339-345). list_all returns AuditError on any non-200 status (201-205), which leads to exit code 2 (365). Any IAM-enforcing backend (strict mocks3 with accounts.json, RustFS) rejects this signature.",
+      "corrected_claim": "kvs3-loadgen audit signs with hardcoded loadgen/loadgen credentials and offers no way to supply others, so it fails with 403 → exit 2 against strict mocks3 or RustFS.",
+      "evidence": "crates/kvs3-loadgen/src/audit.rs:298-315, 327-331, 339-345, 201-205, 365; dev-docs/review_r5/design/delivery.md:1489",
+      "notes": "grep access_key/secret_key/env::var in crates/kvs3-loadgen: only the hardcoded pair and drive.rs build-id vars."
+    },
+    {
+      "claim_id": "C254",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "drive's result JSON hardcodes env '0000000000000000', valid:true, invalid:[] and asserts:[] (drive.rs:773-789); build_id/artifact_sha256 default to 'unknown'/zeros from env. Metrics derive from possibly empty vectors and never affect validity (e.g., snap_success 0.0 still yields valid:true). kvs3-loadgen does not use kvs3-bench hostcpu::build_fingerprint/env_id, which hoststat does use.",
+      "corrected_claim": "kvs3-loadgen drive always emits valid=true with zeroed env, empty invalid/asserts, and env-defaulted build/artifact fields regardless of run outcome.",
+      "evidence": "crates/kvs3-loadgen/src/drive.rs:766-790; crates/kvs3-bench/src/hostcpu.rs:397, 447; consumers ci/check_claims.py:176 and ci/ga_report.py:79 accept valid:true",
+      "notes": "Code reading; kvs3-loadgen Cargo.toml has no dependency on kvs3-bench."
+    },
+    {
+      "claim_id": "C255",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "No workflow or ci script references llvm-cov, check_coverage or check_features. rust-test runs nextest only (ci.yml:120-143); py-unit emits coverage.xml without --cov-fail-under (246-248); the lint job (61-106) invokes neither script. check_coverage.py returns 0 when --report is absent (130-133), so naive wiring would be green; coverage-baselines.toml has covered/count = 0 (6-24).",
+      "corrected_claim": "EN-24 coverage ratchet (check_coverage.py, zero baselines) and GP-04 check_features.py exist but no CI job runs them; Rust coverage is never measured and Python coverage has no threshold; check_coverage exits 0 without --report.",
+      "evidence": ".github/workflows/ci.yml:61-106, 120-143, 242-248; ci/check_coverage.py:130-133; ci/coverage-baselines.toml:6-24; dev-docs/review_r5/design/verification.md:1779",
+      "notes": "grep -rn 'llvm-cov|check_coverage|check_features' .github ci scripts → only self-references and unit tests; `python3 ci/check_coverage.py` prints 'skipping' and exits 0."
+    }
+  ],
+  "notes": [
+    "HEAD verified: c207e92 (working tree clean except untracked dev-docs/review_r5 review archive).",
+    "Empirical checks used a prebuilt target/debug/benchpeer (built 2026-12-29 10:12, slightly older than the last server.rs commit 10:36); results matched the HEAD source reading for C247/C248/C249.",
+    "Notable refutation: C245 is false because kvs3_common::snapfmt::decode_snapshot_bytes keeps a JSON fallback (no KVS3SNP2 magic → serde_json), so FakeKvcat's JSON snapshot decodes and applies.",
+    "C242 downgraded to PARTIAL: descriptive facts hold, but CP-13 is an unlanded design item (catalog.md:1522/1545), not an in-force requirement; mocks3/MemoryStore are test-only code.",
+    "Severity calibration: all 15 claims concern test/bench/CI infrastructure (mocks3, benchpeer, harnesses, loadgen, CI gates); none affects production crates, so the highest independent severity assigned is medium."
+  ]
+}

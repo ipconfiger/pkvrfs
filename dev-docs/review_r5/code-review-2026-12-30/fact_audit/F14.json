@@ -1,0 +1,146 @@
+{
+  "batch": "F14",
+  "verdicts": [
+    {
+      "claim_id": "C196",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "main() builds RealContext first; its _collect runs up to 10 S3 + 3 kvcat HTTP calls (urlopen timeout=5 each) before run(ctx, budget_s) starts the monotonic budget. All 17 check_* functions accept timeout_s but never read it (grep: signatures only). Verified: with 0.3s-per-call fake urlopen and --budget-s 0.2, main() took 1.20s and made 4 HTTP calls before any check ran (all SKIP).",
+      "corrected_claim": "Doctor's --budget-s/60s budget covers only run(); RealContext collection (sequential HTTP, 5s socket timeout each, up to 13 calls) runs before it and timeout_s is unused, so total time can exceed 60s with slow-but-responding endpoints.",
+      "evidence": "scripts/kvs3_doctor.py:427-434 (_http timeout=5), 448-529 (_collect), 297-315 (CHECKS), 327-341 (run), 620-633 (main)",
+      "notes": "Direct run with monkeypatched urlopen. A fully hung endpoint aborts each try-block at first failure (~4 calls≈20s), so >60s needs slow-but-responding endpoints or slow-drip responses; hence low."
+    },
+    {
+      "claim_id": "C197",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "--role appears only in build_parser (choices edge|storage) and _collect_host line 553, where non-edge skips statvfs('/dev/shm'). No L0 sampling, disk-health, or RustFS env (RUSTFS_LOCKLESS_CACHE_BUCKETS) code exists in the script (grep: no l0/disk/lockless). Runbook lines 13-14 and EN-13 (verification.md:1332) document these storage-role checks, so the documented invocation silently omits them.",
+      "corrected_claim": "--role storage only skips the /dev/shm statvfs; none of the L0 sampling, disk-health, or RustFS env checks documented in ops-runbook.md:13-14 and EN-13 are implemented.",
+      "evidence": "scripts/kvs3_doctor.py:553,611; docs/ops-runbook.md:13-14; dev-docs/review_r5/design/verification.md:1332",
+      "notes": "grep -n role scripts/kvs3_doctor.py → 2 hits only."
+    },
+    {
+      "claim_id": "C198",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "rootfs kvs3-serve.rewrite_args appends the config file verbatim to --kv-transfer-config with no engine_id/instance_id injection (grep engine_id in python/kvs3/{vllm_tier,compat,identity,config}.py → none). serve.load_and_lint runs TierConfig.parse on the whole file: verified 'kv_connector: unknown key' → ValueError → prepare_serve 78. It reads KVS3_CONFIG_FILE, not KVS3_VLLM_CONFIG; with only the latter set, code 0 and argv lacks kv-transfer-config/prefix-caching.",
+      "corrected_claim": "Neither launcher injects engine_id/instance_id into the vLLM config; package serve.py rejects real vLLM templates (78), ignores KVS3_VLLM_CONFIG, and never emits --kv-transfer-config/--enable-prefix-caching.",
+      "evidence": "deploy/docker/rootfs/opt/kvs3/bin/kvs3-serve:84-104,127-154; python/kvs3/tools/serve.py:101-109,119-130,143-187 (168 env key); python/kvs3/config.py:23-29,69-75; Dockerfile:87",
+      "notes": "Ran prepare_serve/load_and_lint against deploy/vllm/llama31-70b.json. The 'sweep misses UUID shm files' impact relies on design citation delivery.md:1187; vLLM source not available locally to verify."
+    },
+    {
+      "claim_id": "C199",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "Rootfs _cmd_probe: live returns 10 only when pid is dead, otherwise 0 when /health is 200 (no /health_generate, no 180s logic); ready returns 0 on health 200 + alive, ignoring deep_ok; tier reads state['tier_ready'], which rootfs write_state never writes (keys: pid, port, engine_id, freed_bytes, started_at, draining) so it always returns 3. _cmd_drain sets draining=True and returns 0 without polling /metrics.",
+      "corrected_claim": "Rootfs probe live/ready omit the deep probe and 180s death logic, tier reads a never-written tier_ready key, and drain only flips a flag without waiting for in-flight requests to reach zero.",
+      "evidence": "deploy/docker/rootfs/usr/local/bin/kvs3:158-163,166-198,201-215,146; rootfs opt/kvs3/bin/kvs3-serve:107-116; python/kvs3/tools/serve.py:133-140; tests/contract/test_en28_supervision.py:80-85",
+      "notes": "Code reading; test injects tier_ready at line 83 to pass. Deployed paths (statefulset.yaml, kvs3-vllm-live@.service) use this rootfs probe."
+    },
+    {
+      "claim_id": "C200",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "rootfs kvs3-serve writes freed_bytes and started_at=time.time() under KVS3_SERVE_STATE_DIR; rootfs kvs3 reads KVS3_SERVE_STATE_FILE. Package write_serve_state writes freed, started_at=time.monotonic() and deep_ok/deep_first_timeout_at/last_probe_*; serve.py/probe.py never read env for the state dir. Verified: probe_live on rootfs-shaped state with is_listening=False returns 0 (monotonic now minus epoch started_at is hugely negative).",
+      "corrected_claim": "The two implementations diverge in state schema (freed_bytes vs freed, wall-clock vs monotonic started_at, missing probe fields) and env vars; on rootfs-written state the package startup timeout never expires.",
+      "evidence": "rootfs kvs3-serve:23-24,107-116; rootfs kvs3:146; python/kvs3/tools/serve.py:16,133-140; python/kvs3/tools/probe.py:18,153-158",
+      "notes": "Direct probe_live run. Package probe tolerates missing probe fields via .get(); deployed path pairs rootfs writer with rootfs probe, so impact arises only when mixed."
+    },
+    {
+      "claim_id": "C201",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "probe_live read_state()s without the lock (145), checks the 60s cache from that snapshot, runs _deep_probe (180), and only afterward update_state() writes last_probe_at/result (193). Verified: 3 concurrent callers with a 0.4s deep probe → 3 deep probes launched; a sequential pair → 1. upd() sets/clears deep_first_timeout_at without comparing probe start times, so a slow stale result can overwrite a newer one. /health TimeoutError bypasses the cache.",
+      "corrected_claim": "probe_live's 60s cache is written after the deep probe rather than reserved under lock at launch, so concurrent callers each launch /health_generate and timeout/success updates can overwrite each other out of order.",
+      "evidence": "python/kvs3/tools/probe.py:145-196,199-213; design delivery.md:1296-1298",
+      "notes": "Threaded direct call test. Python probe is not reachable from rootfs `kvs3 probe` in the image, limiting impact."
+    },
+    {
+      "claim_id": "C202",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "serve.main(['drain',...]) declares --port required; drain() only marks state (draining=True, ready=False) and polls 127.0.0.1:{port}/metrics, never reading the port from state.json. Verified serve.main(['drain']) → SystemExit 2 even with state.json present. statefulset.yaml preStop runs ['kvs3','drain']; vllm-stop.sh runs `timeout 60 kvs3 drain`; design delivery.md:1280 specifies `kvs3 drain`.",
+      "corrected_claim": "Package drain requires --port and ignores state.json, whereas manifest, stop script and design invoke `kvs3 drain` with no arguments.",
+      "evidence": "python/kvs3/tools/serve.py:199-236; deploy/vllm/k8s/statefulset.yaml:60-63; deploy/vllm/vllm-stop.sh:9-10; delivery.md:1280",
+      "notes": "Latent: the image's `kvs3 drain` is rootfs _cmd_drain (no-arg OK). Becomes breaking only if the Python CLI replaces rootfs as EN-28 intends."
+    },
+    {
+      "claim_id": "C203",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "Rootfs _cmd_hold never writes /run/kvs3-serve/hold; Dockerfile CMD ['hold'] and the entrypoint default to hold (unchanged since the initial commit), while EN-28 item 7 (delivery.md:1302) says default becomes serve and hold writes a marker. Rootfs kvs3-serve returns 78 for missing KVS3_ENGINE_ID with no compat branch (README:122 docker exec ... kvs3 serve omits it). Package prepare_serve with the marker keeps an invalid nonempty eid: verified 'bad id!' → code 0 and lock 'kvs3-bad id!.lock' created.",
+      "corrected_claim": "Hold marker is never written though Dockerfile/entrypoint default to hold; rootfs kvs3-serve has no hold compat branch (78), and the package hold branch skips validation for invalid nonempty eids and still locks/sweeps.",
+      "evidence": "rootfs kvs3:108-143,250-251; Dockerfile:97-98; kvs3-entrypoint:3-4; rootfs kvs3-serve:127-129; python/kvs3/tools/serve.py:149-157; delivery.md:1302",
+      "notes": "Ran prepare_serve with hold marker: eid='bad id!' → 0 with lock created; eid='' → 0 with random eid."
+    },
+    {
+      "claim_id": "C204",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "describe.py resolves DEFAULT_KEYSPACE via find_repo_root('ci/keyspace.toml'), whose fallback is module parents[2]. Dockerfile copies only rootfs scripts, deploy/vllm/*.json, fixtures, assert_image.sh, kvs3_doctor.py and the maturin wheel (python-source only); no ci/keyspace.toml and no KVS3_REPO_ROOT/KVS3_ROOT env. Simulated image layout (package under <root>/site, cwd elsewhere): `python -m kvs3.tools.describe` → 'No such file or directory: <root>/ci/keyspace.toml', exit 2.",
+      "corrected_claim": "The shipped image lacks ci/keyspace.toml, so python -m kvs3.tools.describe resolves a nonexistent /opt/kvs3/ci/keyspace.toml and exits 2.",
+      "evidence": "python/kvs3/tools/describe.py:14-15,91-100; python/kvs3/_paths.py:14-31; deploy/docker/Dockerfile:44-51,69,80-94; deploy/docker/scripts/build-artifacts.sh:83-85",
+      "notes": "Simulated copy under /tmp/opencode/f14/site. Works from the repo root (CI), and nothing in-image depends on it, hence low."
+    },
+    {
+      "claim_id": "C205",
+      "verdict": "PARTIAL",
+      "severity_assessment": "low",
+      "fact_check": "pyproject.toml has no [project.scripts]; python/kvs3/tools has no cli.py or doctor.py. Rootfs kvs3 dispatch omits logs/describe/issue_token (unknown command → exit 2); doctor tries importing kvs3.tools.doctor then execs /opt/kvs3/scripts/kvs3_doctor.py (Dockerfile:51). But EN-25 specifies only `python -m kvs3.tools.describe` (no CLI entry), issue_token is not documented anywhere, and ops-runbook.md:21-22 explicitly acknowledges the interim script.",
+      "corrected_claim": "pyproject lacks [project.scripts] and kvs3.tools.cli/doctor modules, so EN-13 (cli registry, console script, rootfs forwarding to cli) and EN-22 (`kvs3 logs`) are unmet; rootfs `kvs3` returns 2 for logs, while doctor works in-image only via a documented script fallback.",
+      "evidence": "pyproject.toml:5-38; python/kvs3/tools/ listing; deploy/docker/rootfs/usr/local/bin/kvs3:218-264 (232-247); Dockerfile:51; docs/ops-runbook.md:21-22; delivery.md:796,1129",
+      "notes": "EN-25 (delivery.md:1129) names only `python -m kvs3.tools.describe`; issue_token appears in no docs. `python3 -m kvs3.tools.logs` works in image via PYTHONPATH."
+    },
+    {
+      "claim_id": "C206",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "test_doctor.py only calls doctor.run/render with SimpleNamespace contexts and compares CHECKS ids; no test references RealContext, _s3_sign, build_parser, _collect_host or main (grep: only test_doctor.py mentions kvs3_doctor). test_en28_supervision asserts substrings in unit/manifest files and injects tier_ready (line 83) so tier passes. test_r53_tools uses a fake http_get sequentially; prepare_serve tests assert only --port, with no hold-marker or concurrency case. RealContext never sets read_latency_p99_ms/read_throughput.",
+      "corrected_claim": "Doctor/supervision tests exercise only synthetic contexts, substring presence and sequential fakes, leaving RealContext collection, argv injection, rootfs probe/drain semantics and concurrency untested.",
+      "evidence": "tests/contract/test_doctor.py:18-53,56-77,95-99; tests/contract/test_en28_supervision.py:17-49,71-85; tests/unit/test_r53_tools.py:45-61,64-161; scripts/kvs3_doctor.py:420-421",
+      "notes": "pytest not installed locally; verified by reading tests and by direct behavioral runs (C196, C198-C210) that these tests do not cover."
+    },
+    {
+      "claim_id": "C207",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "describe.main catches (OSError, ValueError, tomllib.TOMLDecodeError) and returns 2, while EXIT_CODES (also emitted in describe() output as exit_codes) advertises bad_config=78, and delivery.md:51 defines 78 for config errors (TOML/JSON). EXIT_CODES lacks the delivery table's 3/4 codes. test_r53_tools.py:182-183 asserts a missing keyspace → 2.",
+      "corrected_claim": "describe.main returns 2 (usage) for keyspace config errors despite advertising bad_config=78; test encodes the 2.",
+      "evidence": "python/kvs3/tools/describe.py:17-24,91-100; delivery.md:46-51; tests/unit/test_r53_tools.py:182-183",
+      "notes": "Code reading; exit 2 also observed in the simulated image run."
+    },
+    {
+      "claim_id": "C208",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "logs.main line 55: `return 0 if count or (args.req is None and args.event is None) else 0` — both branches return 0, so a filter matching nothing exits 0. The only main() test (test_r53_tools.py:255-257) uses a matching --req filter.",
+      "corrected_claim": "logs.main's final conditional has identical branches (always 0); the no-match exit code is undefined and untested.",
+      "evidence": "python/kvs3/tools/logs.py:47-55; tests/unit/test_r53_tools.py:244-257",
+      "notes": "Literal code; no documented no-match exit code found, so this is a dead/misleading conditional rather than a broken contract."
+    },
+    {
+      "claim_id": "C209",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "statefulset.yaml startup/liveness (sh -c 'kvs3 probe live; [ $? -ne 10 ]') and readiness (kvs3 probe ready) set periodSeconds/failureThreshold but no timeoutSeconds (grep count 0), so kubelet's 1s default applies. Rootfs _health uses urlopen(timeout=3); package probe_ready allows 2s /health plus a deep probe of up to deep_timeout_s+1=21s. Any /health slower than ~1s (minus exec/Python startup) fails the probe.",
+      "corrected_claim": "StatefulSet exec probes omit timeoutSeconds (default 1s) while the probe scripts budget 3s (rootfs) to 21s (package) for /health and deep probes.",
+      "evidence": "deploy/vllm/k8s/statefulset.yaml:46-59; deploy/docker/rootfs/usr/local/bin/kvs3:158-163; python/kvs3/tools/probe.py:229-249",
+      "notes": "Manifest uses the rootfs probe (3s budget); the 21s package case applies only if the CLI is switched. vLLM /health is normally fast, hence low."
+    },
+    {
+      "claim_id": "C210",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "acquire_engine_lock opens with O_NOFOLLOW; a symlink raises OSError(ELOOP=40), which is neither BlockingIOError nor PermissionError nor Busy, so prepare_serve lets it propagate — verified uncaught OSError errno 40 via prepare_serve and serve.main. Rootfs kvs3-serve:131-138 has the same gap (verified traceback, exit 1; Restart=always exempts only 78). serve.main(['serve','--dry-run']) verified to delete a stale vllm_offload_e.mmap, create kvs3-e.lock and write state.json before printing argv.",
+      "corrected_claim": "Symlinked lock files raise uncaught ELOOP (traceback exit 1) in both launchers, and --dry-run performs lock, sweep and state writes.",
+      "evidence": "python/kvs3/tools/serve.py:75-83,155-166,241-250; rootfs opt/kvs3/bin/kvs3-serve:131-138; deploy/vllm/kvs3-vllm@.service:22-24",
+      "notes": "Ran under /tmp/opencode/f14; a symlink in /dev/shm was created and removed for the rootfs test."
+    }
+  ],
+  "notes": [
+    "Verified at HEAD c207e92; repo left unmodified (git status shows only the untracked review archive). Scratch work under /tmp/opencode/f14.",
+    "pytest is not installed in the system Python, so the three test files were verified by reading rather than execution; behaviors were reproduced with direct Python calls into kvs3.tools.{serve,probe,describe} and a monkeypatched doctor module.",
+    "vLLM 0.35.0 source is not available locally; C198's 'sweep misses UUID-named shm files' impact relies on the design citation at delivery.md:1187 and could not be independently verified.",
+    "Result: 14 CONFIRMED, 1 PARTIAL (C205 overstates EN-25/issue_token coverage), 0 REJECTED. Severity lowered relative to the reviewer for C196 (low), C200-C202 (low), C204 (low), C209-C210 (low)."
+  ]
+}

@@ -1,0 +1,417 @@
+{
+  "batch": "B5b",
+  "total_input_findings": 30,
+  "merged_claims": [
+    {
+      "title": "mocks3 error body RequestId hardcoded to mocks3, disagrees with x-amz-request-id header",
+      "severity": "medium",
+      "category": "protocol/fidelity",
+      "area": "kvs3-mocks3",
+      "claim": "Every mocks3 error XML hardcodes <RequestId>mocks3</RequestId> while middleware emits a unique x-amz-request-id, violating delivery header/body consistency.",
+      "evidence": "crates/kvs3-mocks3/src/api.rs:42-59 unique header; rustfs_rules.rs:50-58 hardcoded RequestId; api.rs:230-233 error_xml omits id; delivery.md:667,792.",
+      "source_findings": [
+        "R18-F1"
+      ],
+      "impact": "Error bodies cannot be correlated to response headers; any test asserting equality fails, and fixtures encode the wrong id.",
+      "recommended_fix": "Pass request id into error_xml (or rewrite placeholder) and assert header/body equality in tests.",
+      "verification": "Request a missing key; compare x-amz-request-id header with body RequestId in tests/mocks3."
+    },
+    {
+      "title": "DeleteObjects requires s3:ListBucket before per-key s3:DeleteObject",
+      "severity": "medium",
+      "category": "protocol/API",
+      "area": "kvs3-mocks3",
+      "claim": "mocks3 rejects DeleteObjects with 403 unless account has s3:ListBucket, before per-key s3:DeleteObject checks, contrary to EN-12 action map and verify->authz->object order.",
+      "evidence": "crates/kvs3-mocks3/src/api.rs:1050-1052 bucket ListBucket gate; per-key DeleteObject at api.rs:1088-1094; verification.md:1209.",
+      "source_findings": [
+        "R18-F2"
+      ],
+      "impact": "Least-privilege DeleteObject-only credentials fail on mocks3 but succeed on RustFS/S3; fixtures grant ListBucket so suite cannot catch it.",
+      "recommended_fix": "Remove bucket-level ListBucket gate; rely on bucket existence and per-key s3:DeleteObject; add semantic case.",
+      "verification": "POST ?delete= with only s3:DeleteObject policy on mocks3 and RustFS; expect 200 with Deleted."
+    },
+    {
+      "title": "mocks3 fault injection and stats bypassed on DELETE, multipart POST, non-first DeleteObjects keys",
+      "severity": "medium",
+      "category": "fault-injection/fidelity",
+      "area": "kvs3-mocks3",
+      "claim": "Single-object DELETE and multipart POST skip stats guard and fault matching, and DeleteObjects evaluates DELETE rules only against the first key, so faults for other keys never fire.",
+      "evidence": "crates/kvs3-mocks3/src/api.rs:930-984 delete_object_or_abort; api.rs:800-928 multipart_post; api.rs:1065-1074 first_key-only matching.",
+      "source_findings": [
+        "R18-F3"
+      ],
+      "impact": "DELETE/multipart fault tests cannot inject failures; faults for later batch keys are silently ignored; _mock/stats omits DELETE/POST activity.",
+      "recommended_fix": "Add stats guard and match_rule/delay/status handling to both paths; evaluate DeleteObjects faults per key and test.",
+      "verification": "Set DELETE fault and issue single DELETE; send batch whose second key matches rule; assert status, delay, stats."
+    },
+    {
+      "title": "mocks3 does not persist bucket metadata across --data-dir restart",
+      "severity": "medium",
+      "category": "persistence/data-integrity",
+      "area": "kvs3-mocks3",
+      "claim": "Persistence stores only objects; buckets are rebuilt from objects on load, so empty/strict buckets disappear after restart, and admin create-bucket skips save().",
+      "evidence": "crates/kvs3-mocks3/src/store.rs:223-236,362-369; api.rs:1242-1245; persist.rs:52-83 saves only object files.",
+      "source_findings": [
+        "R18-F4"
+      ],
+      "impact": "Strict-buckets restart before any write returns NoSuchBucket for existing buckets; lifecycle tests false-fail or hide missing persistence.",
+      "recommended_fix": "Persist an atomic bucket manifest, load in with_strict, and save on create/delete/admin create under persistence lock.",
+      "verification": "Create bucket via admin/signed PUT with strict_buckets and data_dir, restart, assert HEAD/LIST succeed and unknown bucket 404."
+    },
+    {
+      "title": "mocks3 save_snapshot races concurrent mutations and shares one meta temp file",
+      "severity": "medium",
+      "category": "concurrency/lifecycle",
+      "area": "kvs3-mocks3",
+      "claim": "MockStore::save takes no lock and snapshots separately; delete_one returns without saving while cond_lock held, and concurrent saves share .meta.tmp-<pid>, risking resurrected or deleted files.",
+      "evidence": "crates/kvs3-mocks3/src/store.rs:257-260,315-335; api.rs:977-979,1097-1107; persist.rs:43,73-82.",
+      "source_findings": [
+        "R18-F5"
+      ],
+      "impact": "Concurrent PUT/DELETE with --data-dir can diverge disk from memory, resurrect deleted objects on restart, or corrupt shared meta temp.",
+      "recommended_fix": "Add persistence mutex held over snapshot+write+cleanup, save under cond_lock, and use unique temp names.",
+      "verification": "Stress concurrent PUTs/Deletes with --data-dir, restart, compare loaded objects; run concurrent saves for errors."
+    },
+    {
+      "title": "mocks3 LIST omits LastModified and delimiter/CommonPrefixes",
+      "severity": "medium",
+      "category": "protocol/API",
+      "area": "kvs3-mocks3",
+      "claim": "mocks3 LIST XML emits only Key/Size/ETag, ignores delimiter, and MemoryStore list_sync lacks options/last_modified, violating CP-13 ListOpts requirements.",
+      "evidence": "crates/kvs3-mocks3/src/rustfs_rules.rs:68-101; api.rs:1137-1166; crates/kvs3-common/src/s3/memory.rs:166-188; catalog.md:1522,1545.",
+      "source_findings": [
+        "R18-F6"
+      ],
+      "impact": "Delimiter listings lack CommonPrefixes; kvcat WAL cleanup retention relying on ListEntry.last_modified is untestable against mocks3.",
+      "recommended_fix": "Extend store objects/listing with last_modified and delimiter/token; emit CommonPrefixes and LastModified XML; add semantic cases.",
+      "verification": "List with delimiter=/ against mocks3 and RustFS; assert LastModified parsed non-None and CommonPrefixes match."
+    },
+    {
+      "title": "mocks3 GET/LIST clone full object bodies despite EN12-6 storage requirement",
+      "severity": "medium",
+      "category": "performance/design-gap",
+      "area": "kvs3-mocks3",
+      "claim": "MemoryStore get_sync/list_sync clone full StoredObject Vec bodies, and GET clones the body again; LIST clones every row body though only size/etag are needed.",
+      "evidence": "crates/kvs3-common/src/s3/memory.rs:142-149,174-180; crates/kvs3-mocks3/src/api.rs:499,518,1158-1165; verification.md:1160-1172,1253.",
+      "source_findings": [
+        "R18-F7"
+      ],
+      "impact": "GET makes two full-body copies; a large LIST page allocates gigabytes transiently, risking OOM and contradicting claimed EN12-6 bound.",
+      "recommended_fix": "Use Bytes/Arc bodies and cheap handles in get/list so mocks3 streams without cloning; add memory check.",
+      "verification": "Measure RSS delta for 512 concurrent GETs and 1000-row LIST of large objects against design bound."
+    },
+    {
+      "title": "RustFS fixture recorder records wrong cases and tests never consume recorded fixtures",
+      "severity": "medium",
+      "category": "test-quality/false-green",
+      "area": "tests/fixtures",
+      "claim": "record_fixtures.py never creates the bucket or precondition object, mislabels wrong-secret signature failure as access_denied, writes to fixtures/recorded, while Rust tests assert hand-written mocks3 fixtures.",
+      "evidence": "tests/mocks3/record_fixtures.py:46-62; crates/kvs3-mocks3/src/rustfs_rules.rs:144-145,187-195; tests/contract/test_en12_persistence.py:44-52.",
+      "source_findings": [
+        "R18-F8"
+      ],
+      "impact": "Recorded RustFS path would capture incorrect statuses; current fixture tests are circular (mock output vs mock-authored file), giving false error-body confidence.",
+      "recommended_fix": "Create bucket/precondition objects, use a real low-privilege account for AccessDenied, record headers/status/body, wire tests to recorded artifacts.",
+      "verification": "Run recorder against RustFS 1.1.0; assert recorded statuses 412/403-policy/404 and contract test loads them."
+    },
+    {
+      "title": "FakeKvcat returns JSON from /snapshot while engine expects binary KVS3SNP2, making reload test false-green",
+      "severity": "high",
+      "category": "test-double/false-green",
+      "area": "tests/engine",
+      "claim": "FakeKvcat /snapshot returns JSON, but the engine decodes KVS3SNP2 binary; the 410 reload test only checks snapshot_calls and read_ready, so it passes though decoding fails.",
+      "evidence": "tests/engine/fake_kvcat.py:74-78 returns JSON; crates/kvs3-engine/src/kvcat_client.rs:778-789 decode_snapshot_bytes; lib.rs:4073-4100 logs failure; tests/engine/test_engine.py:275-285.",
+      "source_findings": [
+        "R18-F9"
+      ],
+      "impact": "Snapshot reload/apply path is never exercised; broken decoder or content type still passes and the engine enters catalog-down state invisibly.",
+      "recommended_fix": "Make FakeKvcat serve a valid minimal KVS3SNP2 snapshot; assert catalog_down_start cleared and expected presence applied.",
+      "verification": "Serve corrupt snapshot (test must fail), then valid binary snapshot and assert known key present after reload."
+    },
+    {
+      "title": "benchpeer BodyStore::write_body double-advances pwrite offset on short writes",
+      "severity": "medium",
+      "category": "correctness/data-integrity",
+      "area": "kvs3-bench",
+      "claim": "write_body passes offset off + (n - left) to pwrite while also incrementing off += r, so a short pwrite writes subsequent data at a double-advanced offset and corrupts the body.",
+      "evidence": "crates/kvs3-bench/src/bodies.rs:118-145 pwrite offset and off increment; xxh3 computed from source buffer.",
+      "source_findings": [
+        "R18-F10"
+      ],
+      "impact": "On partial pwrite, benchmark object has gaps or wrong bytes mismatching advertised xxh3, causing false spot-check failures.",
+      "recommended_fix": "Use a single offset variable and add a forced short-write unit test.",
+      "verification": "Force short pwrite returns; assert generated file content equals expected pattern and xxh3."
+    },
+    {
+      "title": "benchpeer parse_query leaves query values percent-encoded, breaking prefix/token semantics",
+      "severity": "high",
+      "category": "protocol/API",
+      "area": "kvs3-bench",
+      "claim": "benchpeer decodes query keys but stores values verbatim, so encoded prefix values like prefix=kv%2F... match literally instead of decoded, breaking standard S3 LIST semantics.",
+      "evidence": "crates/kvs3-bench/src/server.rs:955-967 value not decoded; server.rs:997-1013 prefix filtering; crates/kvs3-common/src/s3/sigv4.rs:187-193 encodes values.",
+      "source_findings": [
+        "R18-F11"
+      ],
+      "impact": "Standard clients listing prefixes containing '/' get empty or wrong pages; LIST-based audits against benchpeer silently see no keys.",
+      "recommended_fix": "Percent-decode query values per RFC3986 (document/test '+' handling) and add a decode test.",
+      "verification": "Run S3Store::list against benchpeer with prefix kv/ns/ and assert entries; unit-test parse_query encoding."
+    },
+    {
+      "title": "benchpeer memory-table conditional PUT is not atomic across locks",
+      "severity": "high",
+      "category": "concurrency/conditional-put",
+      "area": "kvs3-bench",
+      "claim": "Memory-table PUT reads existing under one mutex, checks If-None-Match/If-Match, then inserts under a second lock, allowing concurrent If-None-Match:* writers both to succeed.",
+      "evidence": "crates/kvs3-bench/src/server.rs:1142 separate get lock, conditional checks 1148-1171, separate insert lock at 1188.",
+      "source_findings": [
+        "R18-F12"
+      ],
+      "impact": "Violates one-winner conditional write requirement (EN12-2/AV-02); concurrent state or probe writes can both return 200, masking fencing bugs.",
+      "recommended_fix": "Hold one memory guard across existence check and insert; add concurrent conditional PUT test.",
+      "verification": "Fire 64 concurrent If-None-Match:* PUTs to same key; assert one 200 and 63 412 responses."
+    },
+    {
+      "title": "benchpeer applies PUT faults after inserting memory-table object",
+      "severity": "medium",
+      "category": "fault-injection/fidelity",
+      "area": "kvs3-bench",
+      "claim": "handle_memory_object inserts the MemObj and increments put stats before selecting a PUT fault action, so injected Error/Reset/Truncate still commits the object.",
+      "evidence": "crates/kvs3-bench/src/server.rs:1188 insert, 1189 stats, 1190-1205 select_action and send_payload error response.",
+      "source_findings": [
+        "R18-F13"
+      ],
+      "impact": "Clients receiving injected PUT failure see a persisted object and retry gets 412, diverging from mocks3/S3 fault semantics.",
+      "recommended_fix": "Select fault action before mutation; skip insert for Error/Reset/Blackhole unless explicit apply_then_error.",
+      "verification": "Set PUT error rule, send PUT expect 503, then GET/conditional PUT assert object absent."
+    },
+    {
+      "title": "KVCat harness waits on /v1/healthz instead of /v1/readyz",
+      "severity": "medium",
+      "category": "test-harness/lifecycle",
+      "area": "tests/support",
+      "claim": "Harness waits only for /v1/healthz, which returns 200 unconditionally while role middleware returns 503 loading on data routes until ready; design requires waiting on /v1/readyz.",
+      "evidence": "tests/support/harness.py:321-323; crates/kvs3-kvcat/src/api.rs:256-267 healthz/readyz; api.rs:77-88 loading gate; catalog.md:316.",
+      "source_findings": [
+        "R18-F14"
+      ],
+      "impact": "Tests start engines or send data requests before kvcat finishes loading, causing speed-dependent 503 loading flakes.",
+      "recommended_fix": "Wait for GET /v1/readyz == 200 in KVCat.start and add a test requiring readyz.",
+      "verification": "Delay kvcat state load; assert start blocks until readyz 200 and immediate data request cannot 503 loading."
+    },
+    {
+      "title": "Semantics suite has no RustFS reset and test_list_09 assumes an empty shared bucket",
+      "severity": "medium",
+      "category": "test-quality/compatibility",
+      "area": "tests/mocks3",
+      "claim": "In rustfs mode Backend.reset() no-ops because proc is None while fixture is module-scoped; test_list_09 lists the whole bucket expecting zero keys after earlier tests wrote keys.",
+      "evidence": "tests/mocks3/test_semantics.py:58-62,95-103,111-114,480-482.",
+      "source_findings": [
+        "R18-F15"
+      ],
+      "impact": "RustFS run fails or is order-dependent on whole-bucket emptiness cases, so the two backends do not run equivalent tests.",
+      "recommended_fix": "Use unique per-test prefixes and prefix-scoped assertions, or implement RustFS cleanup.",
+      "verification": "Run semantics suite with KVS3_SEMANTICS_BACKEND=rustfs against RustFS and observe test_list_09 ordering."
+    },
+    {
+      "title": "RustFS semantics suite never run in nightly and fault cases return early as passing on rustfs",
+      "severity": "high",
+      "category": "test-quality/false-green",
+      "area": "tests/mocks3",
+      "claim": "Nightly never sets KVS3_SEMANTICS_BACKEND=rustfs, no waivers.toml exists, and cond_12/cond_13 plus overload test silently return/pass on rustfs, so GN-02 RustFS parity is unverified.",
+      "evidence": "tests/mocks3/test_semantics.py:97-109,305-329,775-783; .github/workflows/nightly-rustfs.yml:35-51; grep KVS3_SEMANTICS in workflows empty.",
+      "source_findings": [
+        "R18-F16",
+        "R19-F6"
+      ],
+      "impact": "RustFS-vs-mocks3 divergences in errors/IAM/multipart/delete and overload semantics are never validated; two cases pass vacuously if run manually.",
+      "recommended_fix": "Wire RustFS backend into nightly-rustfs.yml with accounts; use pytest.skip/xfail with waivers.toml; make overload backend-aware or waive.",
+      "verification": "grep KVS3_SEMANTICS in workflows empty; run cond_12 with rustfs env and observe early return without assertion."
+    },
+    {
+      "title": "loadgen audit hardcodes loadgen/loadgen credentials",
+      "severity": "medium",
+      "category": "loadgen/correctness",
+      "area": "kvs3-loadgen",
+      "claim": "kvs3-loadgen audit has no credential options and signs with loadgen/loadgen, receiving 403 and exit 2 against strict mocks3 or RustFS deployments.",
+      "evidence": "crates/kvs3-loadgen/src/audit.rs:298-315 CLI args, 327-331 hardcoded Credentials, 339-345 S3Store; delivery.md:1489 D-4.",
+      "source_findings": [
+        "R18-F17"
+      ],
+      "impact": "D-4 rollback audit cannot run against real deployment or strict accounts, blocking EN-07 bidirectional audit evidence.",
+      "recommended_fix": "Add credential flags/env resolution and clear 403 error; test against strict mocks3 accounts.",
+      "verification": "Run audit against strict mocks3 with accounts.json; observe 403 before fix and success with credentials."
+    },
+    {
+      "title": "loadgen drive always emits valid:true with hardcoded env/artifact fields and no assertions",
+      "severity": "medium",
+      "category": "benchmark/metric-definition",
+      "area": "kvs3-loadgen",
+      "claim": "kvs3-loadgen drive always emits valid=true, invalid=[], asserts=[], env all zeros, and default artifact_sha256 regardless of whether claims, snapshots, or traffic succeeded.",
+      "evidence": "crates/kvs3-loadgen/src/drive.rs:766-790 hardcoded fields; metrics from possibly empty vectors; compare hostcpu.rs:397-490.",
+      "source_findings": [
+        "R18-F18"
+      ],
+      "impact": "Dead kvcat or zero-traffic run yields schema-valid valid=true evidence for gates; environment attribution and metric ratios are untrustworthy.",
+      "recommended_fix": "Populate env from hoststat fingerprint; fail/validate on zero totals or error thresholds; record errors in invalid.",
+      "verification": "Run drive with unreachable kvcat; verify current valid=true/env zeros, then new behavior invalid/non-zero exit."
+    },
+    {
+      "title": "EN-24 coverage ratchet never run in CI, check_coverage skips with exit 0, Python coverage unthresholded",
+      "severity": "high",
+      "category": "CI gate loophole",
+      "area": "ci/coverage",
+      "claim": "check_coverage.py returns 0 skipping without --report; no workflow runs cargo llvm-cov or invokes it; baselines are zero; Python --cov output is never checked.",
+      "evidence": ".github/workflows/ci.yml:108-150,242-248; ci/check_coverage.py:131-133; ci/coverage-baselines.toml:6-24; verification.md:1779,1820.",
+      "source_findings": [
+        "R19-F1"
+      ],
+      "impact": "KPI-65/EN-24 unenforced: Rust coverage can regress arbitrarily and documented Python 100% branch coverage has no gate.",
+      "recommended_fix": "Add cargo llvm-cov and check_coverage --report in CI, error on missing report, seed baselines, enforce Python threshold.",
+      "verification": "Run check_coverage.py (exits 0 skipping); grep workflows for llvm-cov/check_coverage returns nothing."
+    },
+    {
+      "title": "EN-24 acceptance unmet in-tree: dead_code exemptions, oversized files, allowlists, no unwrap lint",
+      "severity": "high",
+      "category": "Implementation-vs-design",
+      "area": "ci/en24",
+      "claim": "Crate roots still allow dead_code; four source files exceed 2500 lines under allowlist; unused-pub allowlist has 20 entries; no unwrap lint configured, while handoff claims EN-24 implemented.",
+      "evidence": "crates/kvs3-engine/src/lib.rs:1, kvcat/src/lib.rs:1, kvcat/src/main.rs:1, mocks3/src/main.rs:1; engine/lib.rs 6928 lines; kvcat/state.rs 4083; common/s3/http1.rs 2930; mocks3/api.rs 2569; ci/file-size-allowlist.toml; ci/unused-pub-allowlist.toml; docs/handoff-r5.md:13.",
+      "source_findings": [
+        "R19-F2"
+      ],
+      "impact": "Dead code and monoliths remain hidden; the handoff status is factually wrong for a P2 item.",
+      "recommended_fix": "Complete splits/removals and delete allowlists, or disclose open EN-24 items in handoff; enable unwrap_used lint.",
+      "verification": "grep allow(dead_code) roots; wc -l four files; grep unwrap_used/expect_used returns no matches."
+    },
+    {
+      "title": "Handoff claims kvs3-sim and EN-20/29/33 implemented; no crate or runners exist",
+      "severity": "high",
+      "category": "Docs/claims overstatement",
+      "area": "docs/handoff",
+      "claim": "Handoff claims a kvs3-sim dry-run harness and EN-20/29/33 implemented, but no kvs3-sim crate, soak runner/plan, or tamper runners exist; only placeholder stats and not-run tests.",
+      "evidence": "docs/handoff-r5.md:3,13,16; Cargo.toml:3-12 has no kvs3-sim; tests/contract/test_en18_29_handoff.py:91 substring check; tests/support/soak only stats.py; tests/contract/test_en33_conditional.py:16,24,31,37; verification.md:1580,1905,2048.",
+      "source_findings": [
+        "R19-F3"
+      ],
+      "impact": "Readers believe KPI-66 simulation, GN-06/GN-07, CH-18 and tamper coverage exist; the contract test gives false confidence via strings.",
+      "recommended_fix": "Correct handoff to mark EN-20/29/33/kvs3-sim unimplemented or implement them; replace substring test with artifact existence.",
+      "verification": "find for *sim* returns nothing; ls tests/soak lacks plan/runner; no nightly-chaos/e2e workflows."
+    },
+    {
+      "title": "Chaos Runner never evaluates scenario checks and no workflow runs chaos",
+      "severity": "high",
+      "category": "Test-quality/false-green",
+      "area": "tests/support/chaos",
+      "claim": "Runner.run records events but never reads scenario.checks; without load_fn results=[] and it returns normally, tests only dry_run and assert checks non-empty, and no workflow runs chaos.",
+      "evidence": "tests/support/chaos/runner.py:35-98; scenarios.py:29-35; test_en18_29_handoff.py:16-31; test_en18_chaos.py:75-107; .github/workflows has no chaos job.",
+      "source_findings": [
+        "R19-F4"
+      ],
+      "impact": "EN-18/EN-29 chaos can be green with zero request/fault assertions; CH-01..CH-19 cannot fail a gate despite handoff claim.",
+      "recommended_fix": "Evaluate scn.checks with pass/fail verdicts and non-zero exit on failure; add nightly-chaos workflow or remove claim.",
+      "verification": "Run Runner without load_fn; results==[] with no failure; grep .checks only in test assert."
+    },
+    {
+      "title": "EN-21 e2e matrix never executed and NIXL stub only substring-checked",
+      "severity": "high",
+      "category": "Implementation-vs-design",
+      "area": "tests/e2e",
+      "claim": "Pairwise matrix exists only as JSON validated against its generator; no e2e test consumes cases.json, mocks3 has no rdma_sim/x-rustfs-nixl, and NIXL stub symbols are only string-searched.",
+      "evidence": "deploy/e2e/matrix/README.md:8-10; tests/contract/test_en21_matrix.py:14-28; ci/test-manifest/e2e-smoke.txt:1-6; tests/conftest.py:61; tests/contract/test_en18_29_handoff.py:81-85; verification.md:1664-1765.",
+      "source_findings": [
+        "R19-F5"
+      ],
+      "impact": "RC-44 unaddressed: production-size e2e matrix and real NIXL RDMA FFI paths never exercised; tests/real/nixl_stub README stale.",
+      "recommended_fix": "Add matrix/long runners, mocks3 RDMA simulator, PR subset via e2e-smoke, and integration test building libnixl_capi.so.",
+      "verification": "grep cases.json finds only contract test; grep x-rustfs-nixl empty; ls mocks3 src lacks rdma_sim."
+    },
+    {
+      "title": "Nightly workflows bypass gate.py --suite and lack per-suite manifests",
+      "severity": "high",
+      "category": "CI gate loophole",
+      "area": "ci/workflows",
+      "claim": "No nightly workflow invokes gate.py --suite and only four PR manifests exist, so skipped, xfailed or disappeared nightly tests are never gated by manifest equality.",
+      "evidence": "verification.md:97; ci/gate.py:292-324 check_suite; grep gate.py --suite in workflows empty; .github/workflows/nightly-contract.yml:46; ci/test-manifest only e2e-smoke/py-*/rust-test.",
+      "source_findings": [
+        "R19-F7"
+      ],
+      "impact": "Nightly green is weaker than design: strict-xfail hides failures, skipped or removed tests pass pytest exit 0, and RC-03 xfail is indistinguishable from missing.",
+      "recommended_fix": "Add ci/test-manifest/<suite>.txt per nightly suite and run gate.py --suite after pytest; upload JUnit XML.",
+      "verification": "grep for gate.py --suite in workflows is empty; ls ci/test-manifest shows no nightly manifests."
+    },
+    {
+      "title": "EN-19 symbol snapshot drift undetected; snapshot contains extra OffloadingConnectorStats symbol",
+      "severity": "medium",
+      "category": "Claims/evidence mismatch",
+      "area": "tests/vllm_contract",
+      "claim": "README claims nightly/main-lane compare exports, but nightly only runs pytest; main-lane swallows --compare failure via || echo SYMBOL_DIFF; snapshot has 21 symbols vs 20 in used.toml.",
+      "evidence": "tests/vllm_contract/symbols/README.md:7-15; .github/workflows/nightly-contract.yml:36-46,129-141; ci/vllm_symbols.py:209-221; extra snapshot symbol; test checks only used subset snapshot.",
+      "source_findings": [
+        "R19-F8"
+      ],
+      "impact": "EN-19 drift detection is not enforced; snapshot cannot be regenerated from current used.toml and main-lane diff never fails.",
+      "recommended_fix": "Run export/compare in nightly and fail on diff; consume diff output; regenerate snapshot or remove stale symbol.",
+      "verification": "grep main-diff for consumers; compare snapshot symbols with used.toml; run export_snapshot and diff."
+    },
+    {
+      "title": "EN-23 monitoring gate whitelists unexported metrics and kvcat --describe advertises them",
+      "severity": "medium",
+      "category": "False-green test",
+      "area": "ci/monitoring",
+      "claim": "SLO/alerts PromQL references kvcat metrics absent from tree; check_monitoring accepts them via pending-metrics.toml without expiry, so KPI-69 '6 SLOs computable' is false; --describe lists them.",
+      "evidence": "deploy/monitoring/pending-metrics.toml:1-10+; ci/check_monitoring.py:141-147; deploy/monitoring/slo.toml:75,89,96,187; tests/contract/test_monitoring.py:14-15; crates/kvs3-kvcat/src/main.rs:103-110.",
+      "source_findings": [
+        "R19-F9"
+      ],
+      "impact": "Production alerts for pending names silently have no series; SLO computability requirement unmet; describe misreports available metrics.",
+      "recommended_fix": "Export missing metrics or fail check_monitoring (require expiry); derive --describe from actual registration and test.",
+      "verification": "Grep pending metrics in kvs3-kvcat/src returns absent; run check_monitoring.py exits 0."
+    },
+    {
+      "title": "nightly-rustfs.yml uses unpinned actions, floating versions and un-locked builds on self-hosted runner",
+      "severity": "medium",
+      "category": "CI security/reproducibility",
+      "area": "ci/workflows",
+      "claim": "nightly-rustfs.yml uses tag-pinned actions, rust-toolchain@stable, unpinned maturin/pytest, and builds cargo/maturin without --locked on a self-hosted runner.",
+      "evidence": ".github/workflows/nightly-rustfs.yml:12,15-17,24-26,54; compare ci.yml:31,104; ci/tool-versions.toml pins maturin=1.17.1 pytest=9.2.0 rust=1.98.0; verification.md:148.",
+      "source_findings": [
+        "R19-F10"
+      ],
+      "impact": "Supply-chain compromise of a tag reaches runner credentials; GN-02 may test wheels with a different toolchain than CI, harming reproducibility.",
+      "recommended_fix": "Pin actions to SHAs, source pinned tool versions/rust-toolchain, install pinned maturin/pytest, add --locked.",
+      "verification": "Read nightly-rustfs.yml:15-26; grep uses in workflows for unpinned actions finds nightly-rustfs."
+    },
+    {
+      "title": "Contract tests assert absence of future proof/rollout/GA evidence, causing future false-red",
+      "severity": "medium",
+      "category": "Test-quality/future false-red",
+      "area": "tests/contract",
+      "claim": "Tests assert no status=proven, no proof/ga DECISION.md, no proof/conditional ROLL.json, and not-built status, so they pass only while evidence is absent.",
+      "evidence": "tests/contract/test_en18_29_handoff.py:93-95; test_en33_conditional.py:16,24,31,37; test_en31_rollback_drills.py:77-80; docs/handoff-r5.md:19-24.",
+      "source_findings": [
+        "R19-F11"
+      ],
+      "impact": "Publishing legitimate GA or rollout evidence turns py-integration CI red; tests reward missing evidence and validate nothing.",
+      "recommended_fix": "Replace absence assertions with conditional schema/content validation when artifacts exist, else pending check.",
+      "verification": "Create temp proof/ga DECISION.md or set a claim proven; observe listed tests fail."
+    },
+    {
+      "title": "check_claims exempt-path/no-claim loopholes let unregistered claims pass",
+      "severity": "low",
+      "category": "Claims gate loophole",
+      "area": "ci/claims",
+      "claim": "check_claims.py exempts all of docs/config-reference.md and accepts any >=2-char no-claim reason, letting measured statements and the blanket handoff completion statement pass.",
+      "evidence": "ci/check_claims.py:24-27,65-67,232-233,250-255; docs/config-reference.md:148; docs/handoff-r5.md:3,13; tests/contract/test_claims.py:152-156 lacks duplicate-id check; verification.md:996-998.",
+      "source_findings": [
+        "R19-F12"
+      ],
+      "impact": "KPI-63 no-unregistered-numbers bypassed by an exempt path and boilerplate markers; an overclaiming handoff passes GP-11.",
+      "recommended_fix": "Narrow exemption to generated rows, restrict no-claim reasons, deny on completion claims, add duplicate-id test.",
+      "verification": "Run check_claims.py passes with config-reference.md:148; inspect handoff line 3."
+    }
+  ],
+  "notes": [
+    "Merged R18-F16 and R19-F6: same root cause (RustFS semantics fault/overload cases return early as passing and suite is never wired to RustFS).",
+    "Kept R18-F15 separate: RustFS reset/empty-bucket assumption is a distinct defect."
+  ]
+}

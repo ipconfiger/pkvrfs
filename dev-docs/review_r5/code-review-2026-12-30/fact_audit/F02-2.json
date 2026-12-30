@@ -1,0 +1,57 @@
+{
+  "batch": "F02-2",
+  "verdicts": [
+    {
+      "claim_id": "C021",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "read_response rejects Content-Length>max_body before any status check; TooLarge maps to StoreError::TooLarge and probe_endpoint's catch-all turns it into ProbeErr::NoReply, so a real S3 404 XML body (>64B) never reaches the 404/PUT fallback. Line refs verified accurate.",
+      "corrected_claim": "GET recovery probe (max_body=64) turns any 404 with XML body >64B (always true for S3/mocks3, ~190B) into NoReply; the PUT-then-GET fallback in probe_endpoint is unreachable against real S3.",
+      "evidence": "crates/kvs3-common/src/s3/http1.rs:1351-1353 (TooLarge before status), :1475 (TooLarge->StoreError::TooLarge), :1770-1779 (probe GET max_body=64, Err(_)->NoReply), :1780 (404 branch unreachable); crates/kvs3-mocks3/src/rustfs_rules.rs:144 SAMPLE_404_BODY (~190B); design data-plane.md:904.",
+      "notes": "Verified by code reading (sed/grep at HEAD c207e92); no test exercises probe_endpoint GET+404. Severity lowered from high: default endpoint_health=observe never ejects (endpoints.rs:400-403), so recovery probes only run with endpoint_health=on; probe object is normally PUT at startup (lib.rs:3647 background_probe_put), so impact is confined to missing-probe-object cases."
+    },
+    {
+      "claim_id": "C022",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "Both GET paths return Ok(r.status) when status==200 even if body.len()!=16, so the 16-byte check is a no-op; recovery_code_ok(get=true) accepts any 200. Bodies >64B fail as TooLarge/NoReply by accident; bodies 0-15 or 17-64B with 200 recover the endpoint.",
+      "corrected_claim": "probe_endpoint's 16-byte body check is ineffective: any HTTP 200 with body <=64B (not just 16B) is returned as Ok(200) and recovery_code_ok marks the endpoint recovered.",
+      "evidence": "crates/kvs3-common/src/s3/http1.rs:1803-1806 (if r2.status==200 && len==16 {Ok(200)} else Ok(r2.status)), :1813-1816 (same for r); crates/kvs3-common/src/s3/endpoints.rs:726-732 recovery_code_ok; design data-plane.md:904.",
+      "notes": "Verified by code reading at HEAD. Severity lowered from low-medium to low: requires a misbehaving endpoint/proxy returning 200 with a short non-16B body; real S3 returns the 16B object. Still a clear logic bug (else branch should not yield Ok(200)). No test covers this case."
+    },
+    {
+      "claim_id": "C023",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "fetch_segment_span passes raw slot_mut slices into RangeRowTarget; perform_range streams directly into row.dst before engine-side xxh3/MAC checks. No SlotClearOnFailure guard exists in the segment path; FAIL_CORRUPT/FAIL_TRANSIENT/FAIL_CANCELLED rows and dropped (cancelled) futures leave bytes in slots.",
+      "corrected_claim": "Segment GET (fetch_segment_span) never zeroes destination slots after bytes were written, on xxh3/MAC mismatch, non-200/206, timeout, deadline or cancellation; SlotClearOnFailure is used only in legacy fetch_one_inner and v2 fetch_row.",
+      "evidence": "crates/kvs3-engine/src/get.rs:1012-1017 (slot_mut->RangeRowTarget), :1165-1167 (get_range_into), :1184-1191 (post-OK deadline), :1194-1222 (per-row FAIL_CORRUPT, no clear), :1256-1310 (non-OK/timeout); crates/kvs3-common/src/s3/http1.rs:1228-1233 (read_into row.dst); SlotClearOnFailure only at get.rs:579 and read_exec.rs:1394.",
+      "notes": "Verified by grep for SlotClearOnFailure/fill(0)/slot_mut at HEAD. Scope note: segment reads are opt-in; segment_reads_enabled requires io.segment_max_chunks>=2 (get.rs:905-907), default is 0 (config.rs:68). Pre-write failure paths write nothing; only post-write paths are affected."
+    },
+    {
+      "claim_id": "C024",
+      "verdict": "PARTIAL",
+      "severity_assessment": "medium",
+      "fact_check": "Core is true: legacy maps VerifyHeader(mac) to FAIL_CORRUPT and queue_corrupt, and records breaker errors for timeout, connect/other Err, protocol/length errors, 401/403 and every non-200 status. Two details are overstated: 404 NoSuchKey does NOT record a breaker error (only non-NoSuchKey 404s), and v2 applies no per-key cooldown for 'mac' (only 'parent').",
+      "corrected_claim": "Legacy fetch_one_inner treats MAC mismatch as CORRUPT with corrupt report and feeds the breaker with timeout/connect/protocol/401/403/non-NoSuchKey-404/other non-200 errors; v2 maps 'mac' to LOCAL without corrupt report (no cooldown), and records breaker errors only for 408/429/5xx.",
+      "evidence": "crates/kvs3-engine/src/get.rs:700-753 (Err arms, VerifyHeader->mark_absent_raw_key(corrupt=true)+FAIL_CORRUPT at 733-741), :756-768 (NoSuchKey 404 -> FAIL_NOT_FOUND, no breaker), :774,795,810,824,840 (record_error); read_exec.rs:1325-1334 (v2 breaker only 408|429|5xx), :1341-1353 ('mac'->local, no cooldown); lib.rs:1940-1962 queue_corrupt; data-plane.md:956-958; R5_DEV_PLAN.md:427-436.",
+      "notes": "Verified by sed/grep at HEAD. Breaker opens at >=20 samples and >5% error rate for 30s (breaker.rs:170-190, config.rs:85-87). Legacy is the default read path (features.read_exec default 'v1', python/kvs3/features.py:103), so severity medium stands."
+    },
+    {
+      "claim_id": "C025",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "S3Store holds immutable Credentials; refresh_s3_credentials unconditionally calls build_s3, which creates a new HttpClient pool, a new EndpointSet (all Healthy) with prober, and replaces ctrl.s3. Each 401/403 call site invokes it directly with only a per-request flag; no single-flight or 5s throttle. Legacy temp-bucket retry uses the pre-refresh s3 Arc. Shutdown is never called on the retired store's EndpointSet.",
+      "corrected_claim": "Every 401/403 (GET legacy/v2, PUT) triggers a full S3Store/HttpClient/EndpointSet rebuild with credentials file reread, no coalescing; ejection state and pooled connections are discarded; a retired store's recovery task is never stopped (leaks only if an endpoint was Ejected at refresh time); legacy temp-bucket retry uses stale store.",
+      "evidence": "crates/kvs3-engine/src/lib.rs:2764-2788 (build_s3 -> S3Store::with_http_config + install_endpoint_health), :2795-2805 (refresh, unconditional); crates/kvs3-common/src/s3/http1.rs:1626-1638 (creds immutable, comment 'credential reload builds a new store'), :1651-1660 (new HttpClient); call sites get.rs:623,675; put.rs:465,1007; read_exec.rs:1265; get.rs:647-660 (temp retry uses stale s3); endpoints.rs:275-278 shutdown has no caller for S3Store sets (only exec set at lib.rs:6854); data-plane.md:963, DP06-E7.",
+      "notes": "Verified by grep of refresh_s3_credentials callers and EndpointSet::shutdown callers at HEAD. No test covers DP06-E7/E10. Design explicitly requires single-flight with >=5s spacing and long-lived pool (data-plane.md:963). Severity medium: default-path behavior on every auth blip; churn plus loss of ejection state in endpoint_health=on mode."
+    }
+  ],
+  "notes": [
+    "All five claims verified by direct source reading at HEAD c207e92 (git rev-parse); reviewer line refs were accurate or within a few lines.",
+    "Scope caveats found: endpoint recovery probes (C021/C022) only run with features.endpoint_health=on (default 'observe' never ejects, endpoints.rs:400-403); segment GET path (C023) only active with io.segment_max_chunks>=2 (default 0); legacy fetch_one_inner (C024) and credential refresh (C025) are on the default path.",
+    "C024 downgraded to PARTIAL: 404 NoSuchKey does not feed the breaker in legacy (get.rs:756-768), and v2 does not apply per-key cooldown for 'mac' (read_exec.rs:1350-1353), contrary to the claim's wording.",
+    "No existing tests exercise probe_endpoint GET+404, non-16B probe bodies, segment slot clearing on failure, or concurrent 401/403 refresh counts (greps for DP06-E7/E10 tests returned nothing).",
+    "Read-only audit: no files were modified."
+  ]
+}

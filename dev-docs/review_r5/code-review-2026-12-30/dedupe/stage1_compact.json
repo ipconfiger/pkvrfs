@@ -1,0 +1,2249 @@
+[
+  {
+    "id": "B1a-C01",
+    "severity": "high",
+    "title": "Single 503 sets 1 s congestion flag and may_retry denies retry of that 503",
+    "claim": "A 503/429 emits EpEvent::Congested; the ReadExec hook records congested_ms, overloaded(now) stays true for 1000 ms, and may_retry then denies retry of that same 503 even when get_retries>0. With default endpoint_health=observe, one injected 503 causes FAIL_TRANSIENT and halts the job, defeating DP-05 retry criteria.",
+    "evidence": "endpoints.rs:675-691 emits Congested on 503/429; read_exec.rs:571-577,921-925,961-965; row_get.rs:671; config.rs:408-414 default observe."
+  },
+  {
+    "id": "B1a-C02",
+    "severity": "medium",
+    "title": "One congestion event repeatedly shrinks ReadWindow up to five times over 1 s",
+    "claim": "tick_window calls ReadWindow::congested whenever the ticker passes congested or overloaded(now) is true. overloaded(now) remains true for 1000 ms after one Congested event, while window debounce is only 200 ms, so a single event multiplies the window by 0.7 up to five times.",
+    "evidence": "read_exec.rs:972-985,920-925,539-544; ticker at 1520-1527; endpoints.rs:688-691 emits one Congested per 503."
+  },
+  {
+    "id": "B1a-C03",
+    "severity": "high",
+    "title": "v2 ReadExec uses private TcpProber endpoint set disconnected from S3Store auth probe and pool clearing",
+    "claim": "ReadExec constructs its own EndpointSet with TcpProber and hook that only updates ep_down/congested. TcpProber sends unauthenticated GET / while recovery requires 200, and it never uses S3Store's signed S3Prober or clears HttpClient pool on Ejected, so ejected endpoints cannot recover and stale connections persist.",
+    "evidence": "read_exec.rs:564-580; endpoints.rs:201-204,726-730,783-819; http1.rs:1675-1699,1737-1818; lib.rs:2780-2788; S3Store::endpoint_set has no callers."
+  },
+  {
+    "id": "B1a-C04",
+    "severity": "high",
+    "title": "No per-endpoint first-byte signal or header watchdog; blackhole GETs never eject endpoint in v2",
+    "claim": "Ticker never calls endpoints.on_no_first_byte on NoFirstByte, stopped, or deadline job ends, and ReadJob lacks per-endpoint first-send tracking. get_row's header wait is a single timeout with no Watch on_tick calls, making Watch::Header unreachable, so blackholed header waits produce no endpoint-health signal before job abort.",
+    "evidence": "read_exec.rs:317-338,1545-1637,1584-1592; endpoints.rs:644-669; row_get.rs:518-532,761-770,313-316."
+  },
+  {
+    "id": "B1a-C05",
+    "severity": "high",
+    "title": "Rate meter is fed row-completion bytes instead of received bytes, distorting B and gap",
+    "claim": "RateMeter consumes deltas of ReadExec.rx_total, which increments only by full row_bytes on successful completion, while per-chunk bytes only update per-job rx in RowSink::on_bytes. Large rows create sparse multi-megabyte deltas, overestimating B and making gap reflect completion ticks rather than byte arrivals.",
+    "evidence": "read_exec.rs:1140-1152,1207-1219,1455-1460,206-231; data-plane.md DP-04 section 2 line 570."
+  },
+  {
+    "id": "B1a-C06",
+    "severity": "medium",
+    "title": "Retry budget charges resumed bytes as duplicates and omits row<bad and time checks",
+    "claim": "get_object sets dup=sink.filled() for Reset/Stalled retries even though the next request is a Range resume with zero duplicate bytes, inflating retry_bytes. may_retry also lacks the row<bad and remaining-time>=bytes/B conditions from DP-05 section 5.",
+    "evidence": "read_exec.rs:1295-1306,944-970; data-plane.md DP-05 section 5 lines 754-756."
+  },
+  {
+    "id": "B1a-C07",
+    "severity": "high",
+    "title": "submit accepts jobs while EXEC_BREAKER/EXEC_EP_DOWN are set; AllDown not set under core lock",
+    "claim": "submit refuses only when CLOSED, DRAIN, or FAILED bits are set, omitting EXEC_BREAKER and EXEC_EP_DOWN. Ticker ends jobs only on live-snapshot bit transitions, while AllDown stores only an atomic hook flag. Jobs submitted while breaker open or all endpoints down are accepted, never dispatched, and never ended by transition handling.",
+    "evidence": "read_exec.rs:687-707,1479-1497,571-573,736; data-plane.md:363 and 917."
+  },
+  {
+    "id": "B1a-C08",
+    "severity": "medium",
+    "title": "first_get_ms misused as no-GET-sent proxy; pre-GET Abort classified Stopped and no submit-time feasibility check",
+    "claim": "Ticker treats first_get_ms==0 as no GET issued, but first_get is set before endpoint pick/get_row and after key/presence/lock prep, so it can be set without a request and still be zero after issue. Undispatched jobs aborted by decide end as Stopped, and feasibility runs only in ticker, not at submit as DP-04 requires.",
+    "evidence": "read_exec.rs:1134-1137,1171-1184,1583-1608,1610-1634; data-plane.md:623,625."
+  },
+  {
+    "id": "B1a-C09",
+    "severity": "medium",
+    "title": "Remaining-byte accounting counts cancelled unissued rows of halted jobs, inflating ahead and demand",
+    "claim": "Remaining bytes are computed as len-done in prio, ticker ahead, bytes_ahead, and demand. After halt, unissued rows keep FAIL_CANCELLED and never settle, so done never counts them; halted or ended jobs keep reporting nearly full remaining bytes while in-flight rows drain, though DP-04 counts only in-flight bytes for stopped jobs.",
+    "evidence": "read_exec.rs:882-883,897-898,1579,1591,1606,1632,1637,1038-1041; job_state.rs:61-74 settle behavior; data-plane.md:595."
+  },
+  {
+    "id": "B1a-C10",
+    "severity": "medium",
+    "title": "DP-07 50 ms fallback permanently pins fleet_limit to 2 during catalog outage",
+    "claim": "read_pending_since_ms is cleared only on heartbeat Ok; Err neither updates last_permit_ms nor clears pending. The ticker 50 ms fallback condition stays true forever after a failure, and for readers<=28 sets fleet_limit=min(2,lanes).max(1) every 20 ms, overwriting the intended 5 s degraded clamp.",
+    "evidence": "lib.rs:4336-4337,4484-4511,5473-5478; read_exec.rs:1503-1519."
+  },
+  {
+    "id": "B1a-C11",
+    "severity": "medium",
+    "title": "DP-08 BwEstimator samples always rejected on HEAD kvcat because offer=None never falls back to grant",
+    "claim": "finish passes Sample offer from b.offer, which stays 0 on HEAD/legacy kvcat replies lacking read_offer_bytes_per_s. BwEstimator::observe rejects offer below 0.9*link, though design requires using grant>=0.9*link when HEAD kvcat supplies no offer, so no sample is ever valid and cap never adapts.",
+    "evidence": "read_exec.rs:794-817; budget.rs:285-298,42-50; kvcat_client.rs:107-110; tests/read_exec.rs:1003-1036; data-plane.md:1059-1070."
+  },
+  {
+    "id": "B1a-C12",
+    "severity": "medium",
+    "title": "DP-08 Sample.blocked hardcoded 0 and rate timed from row issue, admitting throttled samples",
+    "claim": "finish sets blocked=0.0 and secs from first row issue, computing rate as j.rx/secs where rx includes failed/reset attempt bytes. Design defines blocked as fraction of job time limited below max_inflight_reads and rate from first body byte to end, rejecting blocked>=0.05; throttled jobs therefore lower the cap.",
+    "evidence": "read_exec.rs:794-817; budget.rs:42-50,1-15; data-plane.md:1055-1068."
+  },
+  {
+    "id": "B1a-C13",
+    "severity": "medium",
+    "title": "row_get/http1 stale pooled-connection defects: no liveness peek, resume retry blocked, dead ident check",
+    "claim": "pop_pooled omits the MSG_PEEK/FIONREAD liveness probe. get_row allows transparent fresh-connection retry only when sink.filled==0, so a resumed GET on a stale pooled connection fails and consumes retry budget. On 200-ignore-Range, sink.reset clears ident before comparing it, making Changed detection unreachable.",
+    "evidence": "http1.rs:167-186; row_get.rs:509-527,728-742,494-505; data-plane.md:719-730,763-767."
+  },
+  {
+    "id": "B1a-C14",
+    "severity": "low",
+    "title": "Lane drops PermitGate guard before RowLease settles, reversing documented order",
+    "claim": "The lane explicitly drops the PermitGate guard before the RowLease, which is declared after permit and destroyed at loop end. RowLease::drop stores row code, sets bad/halt, settles JobState, and calls finish, so the permit is released before settlement, violating DP-03's settle-first then release-permit ordering.",
+    "evidence": "read_exec.rs:1413-1429; data-plane.md:414."
+  },
+  {
+    "id": "B1a-C15",
+    "severity": "medium",
+    "title": "read_exec engine tests are false-green and far below DP-04/DP-05 matrix",
+    "claim": "dp05_resume_after_reset never resumes: the first request returns HTTP 500 with an empty body, so filled stays 0 and no Range/If-Match/206 path runs. dp04_decide_table ends with unasserted decide call. Many DP03/04/05 matrix tests are absent, while docs/handoff-r5.md claims local gates cover all code-level P1-P3 items.",
+    "evidence": "tests/read_exec.rs:399-410,610-629,139-155; docs/handoff-r5.md:1-30."
+  },
+  {
+    "id": "B1a-C16",
+    "severity": "low",
+    "title": "finish acquires control lock per successful key instead of one batch",
+    "claim": "finish loops over FAIL_OK rows and calls queue_access_raw per key, acquiring EngineInner.control for each key. DP-03 specifies one batch report_access(j.ok_keys()) lock for the whole job, so large jobs contend heavily with heartbeat/control before completion publication.",
+    "evidence": "read_exec.rs:779-786; lib.rs:1866-1890; data-plane.md:387."
+  },
+  {
+    "id": "B1a-C17",
+    "severity": "low",
+    "title": "Heartbeat get_permits_cap reports local max_inflight_reads, ignoring congestion window",
+    "claim": "heartbeat_ext reports get_permits_cap as local max_inflight_reads, but fleet design requires min(local cap, DP-06 congestion window w) so kvcat knows the maximum the instance can currently use. ReadWindow is internal to ReadExec and not exposed to the heartbeat.",
+    "evidence": "lib.rs:4257-4271; fleet.md:253,1624; read_exec.rs:522-551."
+  },
+  {
+    "id": "B1a-C18",
+    "severity": "high",
+    "title": "Stale pooled-connection retry reissues RDMA GET into same slot while prior native transfer may be pending",
+    "claim": "request_into_parts_rdma transparently retries the request on a pooled connection after any HttpError::Io or ShortBody{got:0}, even when RDMA headers were attached and the first request may have triggered a native write into dst. A second RDMA GET can target the same slot concurrently.",
+    "evidence": "http1.rs:414-445,417-428,564-566; data-plane.md:685 explicitly names this defect."
+  },
+  {
+    "id": "B1a-C19",
+    "severity": "high",
+    "title": "RDMA pre-send connect failures marked uncertain, blocking endpoint failover and quarantining slots",
+    "claim": "classify_rdma_outcome marks every error with RDMA headers attached uncertain, including TCP connect refusal or timeout before request headers were sent. get_into_rdma returns immediately without trying other endpoints, and the engine adds an RDMA release token, quarantining the slot for T+margin.",
+    "evidence": "http1.rs:1502-1515,2057-2076,235-246; get.rs:698-712,743-753,1646-1650,1768-1772; protocol.md:17; tests/mod.rs:3125-3142 locks in opposite."
+  },
+  {
+    "id": "B1a-C20",
+    "severity": "medium",
+    "title": "Plain S3 501 or error decline without x-amz-rdma-reply is uncertain with no plain-HTTP retry",
+    "claim": "rdma_declined is set only when a non-200 response includes an x-amz-rdma-reply header. An HTTP 501 or S3 error decline to an RDMA-headed GET without that header becomes uncertain (status>=500) and is not retried once over plain HTTP, contrary to protocol and deploy docs.",
+    "evidence": "http1.rs:864-875,1492-1499,2072-2076; get.rs:597-605; protocol.md:16; install-deploy.md:364."
+  },
+  {
+    "id": "B1a-C21",
+    "severity": "high",
+    "title": "read_response applies max_body to error responses, hiding probe 404 body as TooLarge/NoReply",
+    "claim": "read_response rejects any Content-Length above max_body before checking status. probe_endpoint passes max_body=64 for recovery GET and expects Ok(404) to trigger PUT-then-GET, but a normal S3/mocks3 404 XML body over 64 bytes becomes TooLarge mapped to NoReply, so the PUT probe is never sent.",
+    "evidence": "http1.rs:1348-1353,1770-1778,1780-1812; mocks3 rustfs_rules.rs:144 SAMPLE_404_BODY; endpoints.rs:480-499,726-732."
+  },
+  {
+    "id": "B1a-C22",
+    "severity": "medium",
+    "title": "Recovery GET probe accepts HTTP 200 with any body length despite requiring 16 bytes",
+    "claim": "Both probe_endpoint recovery-GET 200 return paths accept status 200 even when body length is not 16, and recovery_code_ok treats any 200 as recovered. A proxy error page or endpoint returning empty 200s is therefore marked healthy despite the documented 16-byte probe body requirement.",
+    "evidence": "http1.rs:1803-1806,1813-1816,1737-1738; endpoints.rs:480-495,726-732 recovery_code_ok."
+  },
+  {
+    "id": "B1a-C23",
+    "severity": "medium",
+    "title": "Segment GET path never clears destination slots on validation failure, timeout, cancellation, or deadline",
+    "claim": "fetch_segment_span passes slot_mut slices directly into RangeRowTarget and perform_range writes them before per-row xxh3/MAC/length verification. Failure, cancellation, or deadline paths leave those bytes in the slot; only legacy fetch_one_inner and v2 fetch_row use SlotClearOnFailure.",
+    "evidence": "get.rs:1011-1018,1175-1259,1261-1310,579-583,892-903; read_exec.rs:1394; no SlotClearOnFailure in segment code."
+  },
+  {
+    "id": "B1a-C24",
+    "severity": "medium",
+    "title": "Legacy error classification contradicts R5: MAC mismatch reported corrupt and non-5xx errors feed breaker",
+    "claim": "Legacy fetch_one_inner maps VerifyHeader(mac) to FAIL_CORRUPT and reports absent key as corrupt, while R5 and v2 map MAC failures to LOCAL with per-key cooldown and no corrupt report. Legacy also records breaker errors for connect, timeout, 403/404, protocol, length, and all non-200 statuses, not only final 5xx/408/429.",
+    "evidence": "get.rs:714-753,756-843; read_exec.rs:1342-1359; R5_DEV_PLAN.md:427-436; data-plane.md:956-958."
+  },
+  {
+    "id": "B1a-C25",
+    "severity": "medium",
+    "title": "Legacy/range endpoint failover timeout preempted by outer deadline; 5xx statuses never fail over",
+    "claim": "S3Store read_timeout equals get_timeout_ms with total_timeout=None, while fetch_one sets an outer fetch_deadline of min(job deadline, now+get_timeout_ms) wrapping get_into_rdma. The inner timeout starts after connect/write, so the outer timeout fires first, dropping get_into_rdma before endpoint failover. Segment uses the same outer timeout; Ok responses including 5xx/408/429 return without failover.",
+    "evidence": "lib.rs:2752-2758; get.rs:584-596,90-101,1164-1167; http1.rs:2057-2080,2146-2176; data-plane.md:964-965."
+  },
+  {
+    "id": "B1a-C26",
+    "severity": "medium",
+    "title": "401/403 credential refresh rebuilds S3Store/HttpClient/EndpointSet per key without single-flight",
+    "claim": "refresh_s3_credentials calls build_s3, creating a new S3Store, HttpClient pool, and EndpointSet with prober, and replaces ctrl.s3 for every concurrent 401/403 with no single-flight or 5 s throttle. Old recovery tasks are not shut down, and the temp-bucket retry uses the stale pre-refresh s3 Arc.",
+    "evidence": "get.rs:616-633,643-693; lib.rs:2764-2806; endpoints.rs:456-499; data-plane.md:963."
+  },
+  {
+    "id": "B1a-C27",
+    "severity": "high",
+    "title": "Segment read fails open on empty row.mac with mac_key configured and trusts unvalidated seg placement",
+    "claim": "fetch_segment_span skips MAC verification whenever row.mac is empty or mac_key is None, even if mac_key is configured; legacy validate_kv_headers is fail-closed. Segment row seg, offset, xxh3, and mac come from kvcat segmap without verifying seg belongs to the current namespace.",
+    "evidence": "get.rs:1210-1218,1134-1141,1203-1209,1284-1290; http1.rs:768-779; R5_ISSUES.md:871-876 RC-94."
+  },
+  {
+    "id": "B1a-C28",
+    "severity": "low",
+    "title": "Prefetch Ready hit copies full row under global prefetch mutex; dead prefetch path remains",
+    "claim": "The match scrutinee holds the global prefetch MutexGuard through the Ready arm's dst.copy_from_slice of a full row, blocking all GETs that consult prefetch. submit_prefetch and cache also remain despite DP-17 removal and Python rejecting nonzero prefetch_window, leaving a latent budget-bypassing path.",
+    "evidence": "get.rs:439-456; lib.rs:5644-5701,6383-6425; python/kvs3/config.py:522-526; tier-policy.md:1703-1706; R5_ISSUES.md:277-281 RC-21."
+  },
+  {
+    "id": "B1b-C01",
+    "severity": "medium",
+    "title": "Instance IAM omits s3:AbortMultipartUpload for RDMA PUT abort path",
+    "claim": "RDMA multipart abort calls DELETE ?uploadId (s3:AbortMultipartUpload), but ci/keyspace.toml and deploy/iam/instance-policy.json grant no abort permission to the instance account.",
+    "evidence": "put.rs:569-580 abort_best_effort -> s3.abort_multipart; callers put.rs:669,699,716,750,779; http1.rs:2388-2399 DELETE uploadId; ci/keyspace.toml:9-14 engine=[Get,Put]; instance-pol"
+  },
+  {
+    "id": "B1b-C02",
+    "severity": "medium",
+    "title": "Segment v1 PUT/delete permissions absent and 403 hidden as silent fallback",
+    "claim": "Engine writes and best-effort deletes seg/... objects for segment packing, but seg-v1 grants no engine/kvcat permissions; segment 401/403 failures silently fall back to per-key PUTs without record_config_error.",
+    "evidence": "put.rs:366-373,447-452 segment PUT; put.rs:530-536 orphan accounting and best-effort delete; put.rs:459-473 401/403 without record_config_error vs put.rs:1077-1079; ci/keyspace.tom"
+  },
+  {
+    "id": "B1b-C03",
+    "severity": "medium",
+    "title": "Claim TTL derives from put_timeout_ms, not expandable DP-14 job deadline",
+    "claim": "Claim TTL is fixed to max(CLAIM_TTL_S, put_timeout_ms/1000+10), so default 20s timeout yields 60s even when write_partial_grant sets a job deadline up to 120s, violating DP-14 ttl_s=clamp(D+10,60,600).",
+    "evidence": "put.rs:1375 claim_ttl_s; config.rs:13 CLAIM_TTL_S=60; lib.rs:5569-5584 partial-grant deadline clamp 20s-120s; put.rs:1689/1706,1466/1492 send ttl_s; data-plane.md:1563; claims.rs:7"
+  },
+  {
+    "id": "B1b-C04",
+    "severity": "medium",
+    "title": "Advisory claim mode not converted to sync under write_partial_grant; 1s timeout discards prefix",
+    "claim": "With write_partial_grant=true and claim_mode=advisory, run_put_job_inner still takes the advisory branch: one 1s claim attempt, no retry, and with allow_unclaimed_writes=false discards uploaded rows and marks the whole job FAIL_SKIPPED, contrary to DP-14.",
+    "evidence": "put.rs:1465 advisory branch independent of write_partial_grant; put.rs:1478-1501 single claim with claim_wait min(remaining,1000ms), no retry; put.rs:1553-1568 FAIL_SKIPPED/release"
+  },
+  {
+    "id": "B1b-C05",
+    "severity": "medium",
+    "title": "DP-14 prefix-hole semantics missing: rows after busy/tombstoned/failed row still uploaded",
+    "claim": "The sync partial-grant path lacks DP-14 hole tracking/batching: a Busy/Tombstoned claim fails without recording a hole and later granted keys, and later windows after a mid-prefix upload failure, still upload and publish contrary to stepped batches stopping at the first hole.",
+    "evidence": "put.rs:1781-1837 pushes every Granted index, sets FAIL_SKIPPED for Busy/Tombstoned/Unknown without hole; put.rs:1188-1245, perform_uploads keeps launching windows; data-plane.md:15"
+  },
+  {
+    "id": "B1b-C06",
+    "severity": "medium",
+    "title": "Exact-overdraft job can skip all uploads because write_ready uses strict >",
+    "claim": "try_take_write accepts jobs leaving write_tokens exactly -overdraft, while write_ready requires strict > -overdraft; upload_one/upload_segment_group recheck readiness, so an admitted job can skip all PUTs and return FAIL_SKIPPED.",
+    "evidence": "budget.rs:433-447 try_take_write accepts >= -overdraft without take_rows epsilon clamp (budget.rs:363-371); budget.rs:450-458 strict >; put.rs:1431 take, put.rs:815-821,328-330 FAI"
+  },
+  {
+    "id": "B1b-C07",
+    "severity": "low",
+    "title": "Prepaid partial-grant tokens leak when inner job exits early on closed/draining",
+    "claim": "In write_partial_grant, take_rows prepays k*row bytes, but run_put_job_inner checks closed/draining and returns before constructing WriteBudgetGuard, leaking prepaid tokens when drain/close races in or panic precedes guard creation.",
+    "evidence": "put.rs:1280-1293 outer check then take_rows; put.rs:1337-1342 truncates and calls inner Some(k*row); put.rs:1387-1420 early closed/draining return before WriteBudgetGuard creation "
+  },
+  {
+    "id": "B1b-C08",
+    "severity": "low",
+    "title": "DP-14 shrinkable deadline double-counts current job's bytes",
+    "claim": "submit_put_items increments inflight_write_bytes by job_bytes before computing the deadline, then computes 3*(inflight_write_bytes+job_bytes)/rate, double-counting current job bytes relative to design ahead+job_bytes.",
+    "evidence": "lib.rs:5565 increments inflight_write_bytes; lib.rs:5572-5583 reads it as ahead and adds job_bytes; data-plane.md:1524 defines D from ahead plus job bytes; a single 128x20MiB job a"
+  },
+  {
+    "id": "B1b-C09",
+    "severity": "low",
+    "title": "note_put_congestion can increase PUT permit limit from 1 to 2",
+    "claim": "On 503/429, note_put_congestion computes next=max(floor(cur*0.7), min(2,local)); with current permit limit 1 and local>=2 this rises to 2 instead of shrinking.",
+    "evidence": "lib.rs:1448-1465 cur=put_gate.limit().min(local); next=floor(cur*0.7).max(min(2,local)); put_gate.set_limit(next); called put.rs:1022,480 on 503/429."
+  },
+  {
+    "id": "B1b-C10",
+    "severity": "medium",
+    "title": "DP-14 busy/unclaimed/claim_retries/put_rate metrics and store_truncated logs missing",
+    "claim": "EngineMetrics defines write_rows_busy/write_rows_unclaimed with match arms, but no code increments them; claim_retries, put_rate_bytes_per_s and store_truncated logs are absent despite DP-14 requiring them.",
+    "evidence": "metrics.rs:56-57,292-303 fields/arms; put.rs:1802-1815,1608-1614 handle Busy/Tombstoned/Unknown/None without write_rows; put.rs:1738-1768,1553-1568 no unclaimed call; grep finds ze"
+  },
+  {
+    "id": "B1b-C11",
+    "severity": "low",
+    "title": "Sync claim retry ignores Retry-After and retries non-retryable errors with fixed backoff",
+    "claim": "The sync claim retry loop sleeps fixed 200ms and retries any error including 4xx/connect; kvcat_client still returns String errors, so DP-14/CP-07 error classification and 503 Retry-After waits are not implemented.",
+    "evidence": "put.rs:1691-1729 loops [(1000ms,Some(200)),(2000,None)] matching Ok(Err)|Err uniformly; kvcat_client.rs:862-894 returns Result<_,String> discarding status; data-plane.md:1531-1557 "
+  },
+  {
+    "id": "B1b-C12",
+    "severity": "low",
+    "title": "Partial-grant suffix reports invalid keys as FAIL_SKIPPED instead of FAIL_LOCAL",
+    "claim": "When write_partial_grant truncates k>0 rows, suffix rows are all emitted as FAIL_SKIPPED even if their offload key is unparseable, unlike k==0 and non-partial budget-denied paths mapping invalid keys to FAIL_LOCAL.",
+    "evidence": "put.rs:1343-1345 extend failures with FAIL_SKIPPED for n-k without key check; compare put.rs:1312-1319 and 1432-1437 map invalid to FAIL_LOCAL; lib.rs:809-811 submit_put_typed cont"
+  },
+  {
+    "id": "B1b-C13",
+    "severity": "low",
+    "title": "DP-14 test coverage is happy-path only, letting defects pass CI green",
+    "claim": "The only DP-14 engine test covers a happy-path 100-row prefix; there are no engine tests for DP14-E1/E2/E4/E5 (retry/Retry-After, hole stop, refund, drain/close accounting) or busy/unclaimed/claim TTL assertions.",
+    "evidence": "read_exec.rs:1082-1140 only checks OK prefix, SKIPPED suffix, bytes=800, PUT count=100; ci/test-manifest/rust-test.txt:287 lists only that test; data-plane.md:1617-1623 DP14-E1..E5"
+  },
+  {
+    "id": "B1b-C14",
+    "severity": "high",
+    "title": "Readiness bitmap race in set_block_bit and direct block-bit writers bypass hot bits",
+    "claim": "With hot_ready=true, concurrent set_block_bit calls do fetch_or/and on block then separately update HOT_MISS_ONLY, allowing interleaving to leave block!=0 while hot reports readable; direct block/write_block writers bypass hot bits.",
+    "evidence": "lib.rs:1564-1580 separate block and HOT_MISS_ONLY atomics; direct writers lib.rs:2997-3000,3047,3015-3028,3134-3136,3152-3156; data-plane.md:1638-1643 warns of exact interleaving; "
+  },
+  {
+    "id": "B1b-C15",
+    "severity": "high",
+    "title": "Poisoned locks never enter FAILED and AV-06 test asserts opposite",
+    "claim": "All engine lock poison sites call note_poison() then continue with the inner value, but none call EngineInner::fail()/set EXEC_FAILED; the test asserts read_ready remains true after poisoning control.",
+    "evidence": "kvs3-sync/src/lock.rs:14-27 note_poison only increments POISONED_TOTAL, 38-40,80-98; lib.rs:1284-1287,1483-1486,2135-2138 poison sites; fail called only lib.rs:5384,5403 and superv"
+  },
+  {
+    "id": "B1b-C16",
+    "severity": "high",
+    "title": "Default v1 submit paths ignore closed/draining/FAILED; post-close submits hang, FAILED code wrong",
+    "claim": "Default v1 enqueue_get/submit_put_items never check closed/draining/EXEC_FAILED, and dispatcher gates reads only on read_breaker_closed: post-panic jobs execute, post-close/drain jobs are stranded without completion, and v2 FAILED maps to FAIL_CANCELLED(4) not FAIL_LOCAL(5).",
+    "evidence": "lib.rs:5483-5520 enqueue_get, 5536-5638 submit_put_items no state check; lib.rs:5147-5196 dispatcher checks closed/draining/breaker; get.rs:315-322,1335-1340,1697-1735 no EXEC; rea"
+  },
+  {
+    "id": "B1b-C17",
+    "severity": "high",
+    "title": "start/close lifecycle lock held across allow_threads: GIL deadlock and start/close race",
+    "claim": "start/close acquire the lifecycle mutex while holding the GIL then call py.allow_threads, so concurrent start/close deadlocks; start's closed check precedes the lock, allowing start on a closed engine, and duplicate start ignores region conflicts.",
+    "evidence": "lib.rs:5819 closed check; 5833-5837 lifecycle.lock then allow_threads; 5951-5955 runtime store; 6757-6762 close lock then allow_threads; 6763-6765 closed.swap early return; 5838-58"
+  },
+  {
+    "id": "B1b-C18",
+    "severity": "high",
+    "title": "Engine has no Drop implementation; prefault/RDMA lifetime unbounded on destruction",
+    "claim": "Engine has no Drop impl; dropping a live Engine without close detaches the prefault std::thread and drops the tokio Runtime without bounded shutdown/RDMA isolation, while prefault holds Arc<SlotRegion> with a raw vLLM pointer.",
+    "evidence": "lib.rs:5364-5370 Engine {inner,runtime,lifecycle} no Drop; prefault_handle lib.rs:1254, spawn 5917-5929; joined only close lib.rs:6842-6853; slots.rs:356-370 spawn_prefault raw poi"
+  },
+  {
+    "id": "B1b-C19",
+    "severity": "high",
+    "title": "start() failure path leaks prefault/executor state and can panic uncaught",
+    "claim": "When start's startup_probe='fail' initial_init fails after spawning prefault/executor/dispatcher, error path clears slot_region/rdma/rt_handle and calls shutdown_background() but never stops/joins prefault_handle or resets exec/slots; retry overwrites handle; spawn_prefault uses expect inside unguarded start.",
+    "evidence": "lib.rs:5909-5931 spawns exec/read_exec/prefault/dispatcher; 5932-5947 failure path no prefault stop/join/reset; 5951-5955 runtime stored on success; slots.rs:361-370 spawn_prefault"
+  },
+  {
+    "id": "B1b-C20",
+    "severity": "medium",
+    "title": "Engine FAILED state incomplete: ready stays 1, hot bits unrefreshed, live jobs not wound up",
+    "claim": "EngineInner::fail() only logs, counts a panic under 'ffi', sets EXEC_FAILED and increments config_error; it does not set ready=false, refresh the hot bitmap, or end/halt live read jobs, so stats ready stays 1 after FAILED/close.",
+    "evidence": "lib.rs:1268-1273 fail body; lib.rs:2645-2652 stats ready; refresh_hot only at lib.rs:3334,4942,6674,6702,6727,6864 none in fail/close; end_all only drain/close lib.rs:6643,6773; da"
+  },
+  {
+    "id": "B1b-C21",
+    "severity": "high",
+    "title": "In-flight publish/release batches lost on cancellation; close only flushes one batch",
+    "claim": "flush_pending_publishes removes batches with take_all/load before awaiting publish_ack and lacks a Drop guard to requeue on cancellation; close wraps one bounded flush then shuts the runtime, losing up to 32/500 uploaded objects and release keys.",
+    "evidence": "lib.rs:4667-4690 take_all/load(keep) before RPC; 4698-4710 await publish_ack; 4711-4746 requeue only on returned failure; 4754-4777 releases removed before RPC; 6805-6826 single fl"
+  },
+  {
+    "id": "B1b-C22",
+    "severity": "medium",
+    "title": "Segment GET failure/corrupt paths leave partial or unverified bytes in vLLM slots",
+    "claim": "fetch_segment_span streams into raw slot slices via get_range_into and on timeout/error/non-200 or per-row length/xxh3/mac failure returns failure without zeroing target slots; SlotClearOnFailure was added only to fetch_one and fetch_row.",
+    "evidence": "get.rs:1012-1021 slot_mut targets; 1164-1168 get_range_into; 1184-1191 deadline return; 1194-1249 per-row verification continues without clearing; 1261-1290 non-OK/timeout/404; Slo"
+  },
+  {
+    "id": "B1b-C23",
+    "severity": "medium",
+    "title": "Critical background loops and executor tasks unsupervised; supervise mk() panic escapes",
+    "claim": "Only seven spawn_loops loops use supervise; dispatcher_loop, background_init, switch retry task, and read_exec lanes/ticker are raw spawned, and supervise::supervised evaluates mk() outside catch_unwind, so panics silently kill critical state instead of restart/FAILED.",
+    "evidence": "lib.rs:3526-3634 supervised loops; 5931 dispatcher, 5949 background_init raw; 3469 switch retry sets switch_in_flight true at 3466 clears 3522/3485; read_exec.rs:1642-1660 raw lane"
+  },
+  {
+    "id": "B1b-C24",
+    "severity": "medium",
+    "title": "FFI panic boundary incomplete; CompletionDebt can double-complete on post-accept panic",
+    "claim": "Several pymethods lack guard/catch_unwind (start, stats, verify_nonehash, packed presence/absorb, prefetch, log_event, new); start has a panicking expect; poll loses drained completions on panic; submit paths pay CompletionDebt only after enqueue so post-accept panic can double-complete.",
+    "evidence": "lib.rs:5705-5960 unguarded start (spawn_prefault expect slots.rs:370); 6039-6211 packed; 6385-6429 prefetch; 6522-6530 poll drain; 6544-6593 verify_nonehash; 6742-6748 stats; debt."
+  },
+  {
+    "id": "B1b-C25",
+    "severity": "high",
+    "title": "CS-05/DP-16 FFI missing and new JSON weights_version_file format incompatible",
+    "claim": "CS-05/DP-16 FFI (fence_drain/fp_request/submit_weights_fp, run/stats entries; removing fence/fence_for_epoch) is absent, so Python disables the new state machine; read_weights_version treats the version file as text while the tool writes JSON, preventing confirmation.",
+    "evidence": "lib.rs:2935-2958 raw trimmed weights_version_path, 2961-2983 literal equality; 6687-6730 fence/fence_for_epoch retained; no CS-05 methods; python/kvs3/weights.py:99 _new_ffi=hasatt"
+  },
+  {
+    "id": "B1b-C26",
+    "severity": "medium",
+    "title": "Required loom models and AV-06 lifecycle/fault tests missing; close helper hides failures",
+    "claim": "Nightly loom covers only JobState/SlotLease; missing PermitGate DP07-L1, PublishQueue DP15-L1, readiness bitmap DP15-L2 and relaxed-settle DP03-L2 models; missing AV-06 tests for concurrent start/close, poison->FAILED, per-FFI panic, Drop/prefault/RDMA; the test close helper swallows BaseException.",
+    "evidence": "kvs3-sync/src/tests/gate.rs:18-86 all not(loom); publish.rs:3-48 non-loom only; nightly-robust.yml:17-25 only kvs3-sync loom/planted_early_release; rust-test.txt:535-543 only non-l"
+  },
+  {
+    "id": "B2-C01",
+    "severity": "high",
+    "title": "Engine cumulative counters re-emitted as fresh increments every get_stats scrape",
+    "claim": "stats_map returns cumulative engine counter values, but _fill_real_stats forwards every engine counter except verify_fail to increase_counter without differencing, so each 1 Hz get_stats flush adds the full cumulative value again.",
+    "evidence": "crates/kvs3-engine/src/lib.rs:2483-2486, 2554-2583, 2619-2644 cumulative counters; python/kvs3/vllm_tier.py:1391-1397 only deltas verify_fail; python/kvs3/metrics.py:291-334 increa"
+  },
+  {
+    "id": "B2-C02",
+    "severity": "medium",
+    "title": "register_rejected_total emitted and counted twice per reason",
+    "claim": "stats_map inserts both register_rejected_total:<reason> and register_rejected:<reason>, and _fill_real_stats maps both prefixes to the same register_rejected_total{reason} counter, doubling the value every scrape.",
+    "evidence": "crates/kvs3-engine/src/lib.rs:2641-2644 inserts both keys with same count; python/kvs3/metrics.py:299-309 handles both 'register_rejected_total:' and 'register_rejected:' prefixes "
+  },
+  {
+    "id": "B2-C03",
+    "severity": "high",
+    "title": "EN-14 descriptor/frame contract unimplemented: engine_metric_descs wrong shape, Emitter dead/broken",
+    "claim": "Rust engine_metric_descs returns 9 (name,kind) 2-tuples instead of designed 4-tuples (name,kind,labels,help) and no stats_frame/drain_samples/frame_loop exists; _engine_metric_defs silently discards all descriptors and Emitter throws ValueError on real native descriptors.",
+    "evidence": "crates/kvs3-engine/src/lib.rs:6889-6904 returns 9 Vec<(String,String)> entries (prefault_blocks kind mismatch vs python/kvs3/metrics.py:66-69 gauge); python/kvs3/metrics.py:216-236"
+  },
+  {
+    "id": "B2-C04",
+    "severity": "high",
+    "title": "Presence delta batching corrupted by concurrent namespace switch/snapshot and clobbers ctrl.seq",
+    "claim": "apply_delta_batched releases presence write lock between 256-entry chunks without checking applied sequence/namespace/generation, and delta_loop unconditionally sets ctrl.seq=d.seq after the batch without rechecking ns/generation, allowing old-namespace delta entries after reset and overwriting new namespace seq.",
+    "evidence": "crates/kvs3-engine/src/lib.rs:3938-3986 releases/reacquires presence.write() per add/remove chunk and tentative replacement with no epoch/ns/applied check; delta_loop checks ns/gen"
+  },
+  {
+    "id": "B2-C05",
+    "severity": "high",
+    "title": "EN-22 logger is synchronous/blocking with global mutex, log_dropped counts suppression, log_level ignored, kvcat prints bypass it",
+    "claim": "obs::log_event performs a process-global Mutex<HashMap> rate-limit update, allocations and synchronous eprintln! on the calling thread with no bounded queue/writer thread; LOG_DROPPED_TOTAL is incremented for rate-limit suppression instead of queue-full/write failure; features.log_level is never read; and kvcat retains 102 direct eprintln!/println! production sites bypassing the structured logger.",
+    "evidence": "crates/kvs3-common/src/obs.rs:77-102 global ratelimit().lock() and LOG_DROPPED_TOTAL.fetch_add on suppression (94), obs.rs:83 level not filtered, obs.rs:107-144 builds String and e"
+  },
+  {
+    "id": "B2-C06",
+    "severity": "high",
+    "title": "log_raw collapses engine logs to generic event 'log' empty ctx; req16/S3/job correlation and event catalogue missing",
+    "claim": "log_raw always emits event='log' with LogCtx::default(), making the rate-limit key ('log','') so only one unrelated engine log_raw line per second is emitted; call sites never pass required events or correlation fields (req16/job_id/key16/ep/status/s3_request_id), and submit_get_packed accepts req16 then discards it (`let _ = req16;`) while Python never passes it.",
+    "evidence": "crates/kvs3-common/src/obs.rs:168-171 log_raw builds LogCtx::default() and log_event('log','info',...); obs.rs:83-104 rate key (event, ctx.ep) suppresses within 1000ms; engine site"
+  },
+  {
+    "id": "B2-C07",
+    "severity": "high",
+    "title": "EN-22 Python->Rust log bridge dead: _native.log_event unexported and Engine::log_event discards kv",
+    "claim": "obslog looks up module-level _native.log_event, but the extension only exposes Engine.log_event (a pymethod requiring &self that does `let _ = kv`) and no module-level log_event in #[pymodule], so install_logging() returns False and Python events fall back to plain logging while factory-monkeypatched tests hide the mismatch.",
+    "evidence": "python/kvs3/obslog.py:141-153 getattr(_native,'log_event',None) calling fn(event,level,msg=...,req16=...,kv=...); obslog.py:214-229 install_logging returns False when absent; crate"
+  },
+  {
+    "id": "B2-C08",
+    "severity": "high",
+    "title": "obs JSON line truncation panics on UTF-8 boundary and emits invalid/oversized JSON",
+    "claim": "log_event truncates the assembled JSON String at byte 3072 with String::truncate and appends '}', which panics when byte 3072 is not a UTF-8 char boundary and for ASCII yields invalid JSON that can be 3073 bytes despite the <=3072-byte contract.",
+    "evidence": "crates/kvs3-common/src/obs.rs:107-143 builds line from esc(msg,256) and up to 12 kv pairs (esc(v,64), key 32) where esc counts characters not bytes (58-72), then 138-142 line.trunc"
+  },
+  {
+    "id": "B2-C09",
+    "severity": "low",
+    "title": "engine_failed event fields passed in wrong argument order",
+    "claim": "EngineInner::fail calls logging::log_event('engine_failed','error', reason, '', '', '', msg), but logging::log_event parameter 3 is msg and parameter 7 is status, so reason is logged as msg and the panic/error text as status (truncated to 32 chars).",
+    "evidence": "crates/kvs3-engine/src/lib.rs:1268-1272 fail(reason,msg) call; crates/kvs3-engine/src/logging.rs:6-15 signature (event,level,msg,req16,key16,ep,status); crates/kvs3-common/src/obs."
+  },
+  {
+    "id": "B2-C10",
+    "severity": "medium",
+    "title": "R5.1/DP-15 metrics missing or label-mismatched (object_seconds, admit_bandwidth_bytes_per_s, read_permits, control_lock_hot, publish_queue_len)",
+    "claim": "Metrics defined/accepted in the table are never emitted in real paths: object_seconds has no observation, admit_bandwidth_bytes_per_s and read_permits are never set (engine emits read_permits_in_use/read_permits_cwnd), and design-mandated kind labels/control_lock_hot/publish_queue_len are absent.",
+    "evidence": "python/kvs3/metrics.py:37 object_seconds, 77 admit_bandwidth_bytes_per_s (no kind label), 78 read_permits (no labels/never set), 443-448 only Emitter sample series; no grep observa"
+  },
+  {
+    "id": "B2-C11",
+    "severity": "medium",
+    "title": "Monitoring alert Kvs3ReadRetries can never evaluate: requests_total{op=get,result=ok} never emitted and labels mismatch",
+    "claim": "requests_total is only emitted for parse-invalid requests, never op=get/result=ok, and the Kvs3ReadRetries alert compares get_retries_total (reason label) with requests_total{op,result} without matching labels, so the expression returns no series and can never fire; check_monitoring only checks that names exist in MetricDefs.",
+    "evidence": "deploy/monitoring/slo.toml:180 expression, generated alerts.yml:266; python/kvs3/request_state.py:368 only metrics.inc('requests_total',{'op':'parse','result':'invalid'}); python/k"
+  },
+  {
+    "id": "B2-C12",
+    "severity": "medium",
+    "title": "Metric-registry consistency tests are false-green and miss actual metric defects",
+    "claim": "The consistency test feeds every stats_map key value 1.0 into _fill_real_stats and only asserts at least one call, never checking names/labels, duplicate emission, cumulative deltas or reachability; contract tests assert every definition appears in render_prometheus (which prints zero lines for all definitions), and designed expected_metrics.toml is absent.",
+    "evidence": "tests/unit/test_metrics_defs.py:128-164 builds {k:1.0 for k in keys} and asserts stats.calls only; tests/unit/test_r51_tier.py:231-287 uses synthetic descs/fake stats_frame; tests/"
+  },
+  {
+    "id": "B2-C13",
+    "severity": "low",
+    "title": "identity.py emits unregistered secret_reload_failed_total swallowed by broad except and with unbounded file label",
+    "claim": "HMAC/gateway secret loaders call metrics.inc('secret_reload_failed_total',{'file': absolute_path}) but the name is not in _METRIC_DEFS; the KeyError is swallowed by try/except so the event is never exported, and the per-path label would create unbounded cardinality.",
+    "evidence": "python/kvs3/identity.py:184-191 and 288-295 inside try/except Exception; python/kvs3/metrics.py _METRIC_DEFS lacks secret_reload_failed_total; metrics.py:280-282 looks up defs[name"
+  },
+  {
+    "id": "B2-C14",
+    "severity": "low",
+    "title": "Docs still claim removed prefetch metrics exported as gauges and prefetch_window supported",
+    "claim": "docs/config-reference.md documents prefetch_window as valid and says prefetch_requests/hits/drops are exported as Python gauges, and docs/architecture.md repeats the export claim, while TierConfig rejects nonzero prefetch_window and _METRIC_DEFS no longer defines those metrics.",
+    "evidence": "docs/config-reference.md:150-152, docs/architecture.md:73-75; python/kvs3/config.py:522-527 raises ConfigError for prefetch_window!=0; python/kvs3/metrics.py lacks prefetch metrics"
+  },
+  {
+    "id": "B2-C15",
+    "severity": "high",
+    "title": "Recovery GET probe 64-byte body cap rejects 404 XML, making missing-probe PUT fallback unreachable",
+    "claim": "probe_endpoint sends GET probes with max_body=64; read_response returns HttpError::TooLarge whenever Content-Length exceeds max_body regardless of status, and get_once maps non-StoreError::Http errors to ProbeErr::NoReply, so a 404 XML body >64B never reaches the `if r.status==404` PUT-then-GET fallback and a missing probe object cannot be recreated.",
+    "evidence": "crates/kvs3-common/src/s3/http1.rs:1770-1779 probe GET request_parts_inner(...,false,64) and Err->ProbeErr::NoReply; 1780-1811 404 PUT fallback; 1348-1352 TooLarge when expected>ma"
+  },
+  {
+    "id": "B2-C16",
+    "severity": "high",
+    "title": "Engine v2 read path uses TcpProber GET / in separate EndpointSet; ejected read endpoints never recover and pool ejection unhooked",
+    "claim": "ReadExec::new builds its own EndpointSet with TcpProber and leases from it; default recovery_get=true makes recovery send unsigned `GET /` and accept only 200, which RustFS (403) and mocks3 (404) reject, so endpoints ejected by v2 reads never become Healthy; ReadExec hook ignores Ejected and never clears pooled connections, while S3Store installs a second separate EndpointSet.",
+    "evidence": "crates/kvs3-engine/src/read_exec.rs:564-580 TcpProber/EndpointSet::new/hook ignores Ejected, 1167-1184 row_get leases; crates/kvs3-common/src/s3/endpoints.rs:201-204 recovery_get=t"
+  },
+  {
+    "id": "B2-C17",
+    "severity": "high",
+    "title": "Three independent OnceLock clocks mixed in EndpointSet timestamps, making idle-probe silence zero",
+    "claim": "endpoints.rs, http1.rs and row_get.rs each define a separate private now_ms() with separate OnceLock<Instant>; EndpointSet stores caller timestamps from different bases and run_idle_probe computes silent() with endpoints.rs's own clock, so when that clock initializes later now_ms() is smaller than stored timestamps and saturating_sub yields 0, preventing dead_after ejection and Congested detection.",
+    "evidence": "crates/kvs3-common/src/s3/endpoints.rs:741-747 own now_ms, 595-598 now_ms().saturating_sub(last_rx.max(start)), 601-618 silent/congested/eject, 546-566 on_idle, 418-423/468-471 eje"
+  },
+  {
+    "id": "B2-C18",
+    "severity": "medium",
+    "title": "Observe mode skips would_eject and Congested for silent/idle probe failures",
+    "claim": "run_idle_probe wraps probe-result handling in `if self.mode == Mode::On`; in Observe it increments probe_total but never evaluates result, never calls eject (so would_eject stays 0), and never emits Congested; on_idle also only sets Suspect under On.",
+    "evidence": "crates/kvs3-common/src/s3/endpoints.rs:567-570 probe_total and On-only Suspect, 599-622 On-only match/no Observe handling, 392-403 eject Observe branch unreachable from run_idle_pr"
+  },
+  {
+    "id": "B2-C19",
+    "severity": "medium",
+    "title": "on_status never resets connect_fails, allowing non-consecutive connect failures to eject",
+    "claim": "EndpointSet::on_status resets server_errs on non-5xx but not connect_fails; S3Store send_raw_opts records every response via on_status not on_rx/on_success, so two connect timeouts + successful response + one timeout reach connect_fail_limit=3 and eject despite non-consecutive failures.",
+    "evidence": "crates/kvs3-common/src/s3/endpoints.rs:674-692 on_status resets server_errs only, 535 on_rx resets connect_fails, 702 on_success resets; http1.rs:1924-1925 send_raw_opts calls on_s"
+  },
+  {
+    "id": "B2-C20",
+    "severity": "medium",
+    "title": "put_conditional still exists with silent default and weak fallback, contrary to AV-02",
+    "claim": "ObjectStore::put_conditional retains a default implementation discarding if_match and doing normal put; S3Store::put_conditional ignores if_absent and CallOpts, MemoryStore's is non-atomic check-then-write, and kvcat conditional_put_epoch falls back to put_conditional on Unsupported, turning put_if_absent into unconditional PUT when if_match=None.",
+    "evidence": "crates/kvs3-common/src/s3/mod.rs:262-269 contradictory docs, 295-305 default put_conditional; http1.rs:2592-2620 S3Store impl; memory.rs:333-353 read-then-lock put; crates/kvs3-kvc"
+  },
+  {
+    "id": "B2-C21",
+    "severity": "high",
+    "title": "AV-04 presigned delete expiry unimplemented: sign_window unused, no presign_query, delete_objects lacks CallOpts",
+    "claim": "CallOpts::sign_window exists but no production code reads it; sigv4.rs has no query-string presigner/verifier (no X-Amz-Expires/X-Amz-Signature), ObjectStore::delete_objects has no CallOpts parameter, and S3Store::delete_objects always uses header-signed call_bucket_fast, so the AV-04 10-second expiring presigned delete window cannot be set or verified (MemoryStore/mocks3 also unchecked).",
+    "evidence": "crates/kvs3-common/src/s3/mod.rs:19-20 sign_window field, 307-311 delete_objects signature; http1.rs:2659-2693 delete uses call_bucket_fast header signing; sigv4.rs:613+ verify_req"
+  },
+  {
+    "id": "B2-C22",
+    "severity": "medium",
+    "title": "request_parts_inner retries PUT/POST after request bytes may already be written on stale pooled connection",
+    "claim": "HttpClient::request_parts_inner retries once on fresh connection when pooled attempt returns HttpError::Io or ShortBody{got:0}; write path writes entire head/body before reading with no phase tracking, so PUT/POST whose bytes were written and response read failed is re-sent, contradicting DP-06 #7.",
+    "evidence": "crates/kvs3-common/src/s3/http1.rs:320-351 retry loop after write_request+read_response, 324-333 write then read in one future, 564-566 retryable_stale_error matches any Io, 609-61"
+  },
+  {
+    "id": "B2-C23",
+    "severity": "medium",
+    "title": "Multi-endpoint failover skips HTTP error statuses for HEAD/LIST/PUT and legacy get_into",
+    "claim": "send_raw_opts returns Ok(resp) immediately for any HTTP status so its failover loop only fails over on transport errors; get_into_rdma similarly returns when outcome.result.is_ok() (true for non-200 IntoResponse statuses when RDMA not uncertain), whereas DP-06 #7 allows GET/HEAD/LIST to switch endpoints after any failure.",
+    "evidence": "crates/kvs3-common/src/s3/http1.rs:1904-1938 loop/Ok(resp) return at 1932, 2072-2083 get_into_rdma returns on result.is_ok at 2078, 1487-1516 classify_rdma_outcome, 1228-1240 perfo"
+  },
+  {
+    "id": "B2-C24",
+    "severity": "medium",
+    "title": "probe_endpoint accepts 200 response with non-16-byte body as successful recovery",
+    "claim": "probe_endpoint returns Ok(r.status) when status==200 regardless of body length, and after PUT-then-GET returns Ok(r2.status) even when r2 body length !=16; recovery_code_ok(get=true,code) accepts any 200, so the documented 16-byte probe-body requirement is not enforced.",
+    "evidence": "crates/kvs3-common/src/s3/http1.rs:1737-1738 doc requires 200 with 16-byte body, 1803-1806, 1813-1816; crates/kvs3-common/src/s3/endpoints.rs:726-733 GET checks only code==200; des"
+  },
+  {
+    "id": "B2-C25",
+    "severity": "medium",
+    "title": "Credential refresh rebuilds S3Store, dropping EndpointSet and connection pool; no single-flight/cooldown",
+    "claim": "S3Store stores immutable Credentials with no set_credentials/CredState; engine refresh_s3_credentials always calls build_s3, creating a new S3Store with fresh HttpClient pool and fresh EndpointSet (all endpoints Healthy) with no single-flight or >=5s cooldown, and every 401/403 call site invokes refresh directly.",
+    "evidence": "crates/kvs3-common/src/s3/http1.rs:1626-1638 immutable creds/comment; crates/kvs3-engine/src/lib.rs:2764-2788 build_s3 installs fresh probes/set, 2795-2805 refresh creates fresh st"
+  },
+  {
+    "id": "B2-C26",
+    "severity": "medium",
+    "title": "kvcat never installs DP-06 endpoint health and feature registry lacks endpoint_health",
+    "claim": "kvcat constructs S3Store in main.rs but never calls install_endpoint_health or set_probe_target, and kvcat features.rs has no endpoint_health entry, so kvcat's S3Store has endpoint_set=None and uses round-robin with no ejection/recovery despite DP-06 #9.",
+    "evidence": "crates/kvs3-kvcat/src/main.rs:199-207 S3Store::with_http_config only; grep no install_endpoint_health/EndpointSet in kvcat; crates/kvs3-kvcat/src/features.rs:48-260 SPECS without e"
+  },
+  {
+    "id": "B2-C27",
+    "severity": "medium",
+    "title": "classify_rdma_outcome marks pre-send connect failures as uncertain",
+    "claim": "classify_rdma_outcome sets uncertain=true for any RDMA-attempted error except VerifyHeader/LengthMismatch; a TCP connect failure/timeout from HttpClient::acquire maps to StoreError::Http('connect failed: ...') and is reported uncertain even though no request bytes were sent, blocking multi-endpoint failover in get_into_rdma when rdma is Some.",
+    "evidence": "crates/kvs3-common/src/s3/http1.rs:1487-1516 classify_rdma_outcome, 2057-2077 get_into_rdma returns uncertain immediately, acquire/connect mapping; crates/kvs3-common/src/s3/mod.rs"
+  },
+  {
+    "id": "B2-C28",
+    "severity": "low",
+    "title": "SO_RCVLOWAT reset result/state untracked; pool guard passed literal 1",
+    "claim": "SocketHint ignores setsockopt(SO_RCVLOWAT) return values and callers always invoke return_pooled_lowat(authority,stream,1) with literal 1 rather than tracking actual lowat; DP-12 Conn lowat state, closing on failed reset and lowat_leak/rx_wakeups metrics are absent so failed reset still pools socket.",
+    "evidence": "crates/kvs3-common/src/s3/row_get.rs:217-238 setsockopt errors ignored, 391-393 reset call, 675,798 return_pooled_lowat(...,1); http1.rs:190-216 checks only passed argument; no low"
+  },
+  {
+    "id": "B2-C29",
+    "severity": "low",
+    "title": "Memory conditional-write concurrency test is false-green",
+    "claim": "The test memory_conditional_writes_are_atomic is a single join_all polled on one task for one round, not 64 concurrent tasks x 1000 rounds; put_if_match runs synchronously without yielding, so even non-atomic check-then-write passes, contrary to AV02-U1.",
+    "evidence": "crates/kvs3-kvcat/src/tests/lease.rs:5-48 64 futures in one join_all one round; crates/kvs3-common/src/tests/s3_memory.rs:97-115 still tests legacy put_conditional; design fleet.md"
+  },
+  {
+    "id": "B2-C30",
+    "severity": "high",
+    "title": "CP-05 bf16 snapshot format undecodable by shared decoder and built synchronously on HTTP request path",
+    "claim": "kvcat can emit bf16 snapshot with flags 0b11, timeline and trailing crc32, but kvs3_common::snapfmt::decode_snapshot_bytes rejects any flag bit other than bit0 and only supports fuse16, so filter_bf16 returns 200 bytes no engine using common decoder can decode; bf16 path also builds O(N) synchronously on HTTP handler without snapcache.",
+    "evidence": "crates/kvs3-kvcat/src/bf16.rs:225-253 writes magic+flags 0b11+timeline+'bf16'+crc32; api.rs:334-343 serves ?filter=bf16 when filter_bf16 on; crates/kvs3-common/src/snapfmt.rs:4-8 d"
+  },
+  {
+    "id": "B2-C31",
+    "severity": "high",
+    "title": "SE-02 canonical key validation absent: parse_key_id permissive, strict_parse bypass, no KeyId/NsId types",
+    "claim": "kvs3-common has no KeyId/NsId strong types; parse_key_id accepts uppercase hex, leading-zero/plus group numbers and short hashes; validate_key_id accepts short hashes; kvcat validate_key_strict returns Ok unconditionally when strict_parse=false and when true only calls parse_key_id without canonical re-encoding, allowing non-canonical key ids into the directory in either mode.",
+    "evidence": "crates/kvs3-common/src/key.rs:127-143 hex::decode (uppercase) and u32::parse (leading zeros/'+') only nonempty hash; key.rs:544-553 compare key_id(parse) with any nonempty hash (va"
+  },
+  {
+    "id": "B2-C32",
+    "severity": "high",
+    "title": "proto.rs lags §3.4 wire fields and engine drops segmented tentative rows/ETA from kvcat deltas",
+    "claim": "Common proto types omit required §3.4 fields (TentativeKey owner16/eta_ms/rows/last16/last_eta_ms, Delta.timeline, PublishResponse seq/timeline, Heartbeat extension fields, RetireResponse seq/durable, ClaimRequest boot_id/est_ms), while kvcat sends segmented tentative entries when instance supplied and engine deserializes only key/ttl_ms and stores ttl as expiry/ETA, under-reporting tentative rows and returning claim TTL instead of transfer ETA.",
+    "evidence": "crates/kvs3-common/src/proto.rs:94-100 TentativeKey key+ttl_ms only, 102-113 Delta no timeline, 154-158 PublishResponse lacks seq/timeline, 243-279 Heartbeat lacks caps/boot_id/hb_"
+  },
+  {
+    "id": "B2-C33",
+    "severity": "medium",
+    "title": "describe_key misclassifies canonical epoch and v1-frozen keys",
+    "claim": "describe_key never returns epoch for registry pattern _epoch/{bucket}.json and classifies kvcat-meta/{bucket}/v1-frozen/{ns}/state-latest.zst as meta-state-v1 because generic /state-latest.zst branch runs before v1-frozen.",
+    "evidence": "crates/kvs3-common/src/key.rs:167-219: _epoch checks only inside object.starts_with('kvcat-meta/') (211) and legacy ends_with('_epoch.json') (215), so '_epoch/kv-tier1.json' return"
+  },
+  {
+    "id": "B2-C34",
+    "severity": "medium",
+    "title": "deletable_seg_key approves non-canonical segment object keys",
+    "claim": "deletable_seg_key only checks parse_segment_object_key succeeds and p.ns==ns; parse_segment_object_key accepts uppercase shard hex, short/non-hex inst16/job ids and leading-zero timestamps/counters with no canonical re-encoding equality check, so DeletableKey can be constructed for non-canonical seg keys.",
+    "evidence": "crates/kvs3-common/src/key.rs:406-415 deletable_seg_key checks ns nonempty/not '_' and p.ns==ns only; 488-532 parse_segment_object_key uses is_ascii_hexdigit (uppercase), ts_ms u64"
+  },
+  {
+    "id": "B2-C35",
+    "severity": "high",
+    "title": "SlotLease safe API with unsafe Sync allows data races and aliased &mut references from safe code",
+    "claim": "SlotLease wraps cells in UnsafeCell and declares unsafe impl<T: Send> Sync/Send, while write_row/with_row/with_row_mut are safe &self methods dereferencing raw pointers, so safe callers can share Arc<SlotLease<T>> across threads, concurrently mutate same index, or nest callbacks to create conflicting &mut T and &T aliases (UB without unsafe).",
+    "evidence": "crates/kvs3-sync/src/slot_lease.rs:11-15 unsafe impl<T: Send> Sync for SlotLease<T>; 46-67 safe &self write_row/with_row/with_row_mut UnsafeCell derefs; reexported at crates/kvs3-s"
+  },
+  {
+    "id": "B2-C36",
+    "severity": "medium",
+    "title": "xxh3 dispatch fails non-x86 build and safe with_kernel(Avx2) executes AVX2 without CPU check",
+    "claim": "Kernel::Avx2 is an unconditional enum variant but its match arms in do_accumulate/do_scramble are cfg-gated to x86/x86_64, so non-x86 targets (aarch64 Portable=NEON in DP-13 design) fail with non-exhaustive match; on x86_64 safe RowXxh3::with_kernel(len,Kernel::Avx2) calls #[target_feature(enable='avx2')] functions without is_x86_feature_detected!, and dp13_u1 unconditionally tests Avx2 causing SIGILL/UB on SSE2-only hosts.",
+    "evidence": "crates/kvs3-common/src/xxh3.rs:53-57 enum Kernel { Avx2, Portable } no cfg; 186-200 Kernel::Avx2 arm cfg-gated only x86/x86_64 leaving non-exhaustive elsewhere (reproduces E0004); "
+  },
+  {
+    "id": "B2-C37",
+    "severity": "high",
+    "title": "Loom build broken (non-const loom AtomicU64 in static) and gate/publish have no loom models",
+    "claim": "`RUSTFLAGS='--cfg loom' cargo test -p kvs3-sync --release --lib --locked` fails at crates/kvs3-sync/src/lock.rs:10 because under cfg(loom) shim AtomicU64 is loom::sync::atomic::AtomicU64 whose new() is not const for a static; additionally all gate.rs/publish.rs tests are cfg(not(loom)), so loom covers only job_state/slot_lease, not DP-07 PermitGate or DP-15 PublishQueue models.",
+    "evidence": "crates/kvs3-sync/src/lock.rs:1 imports shim::atomic::{AtomicU64,Ordering}, line 10 `pub static POISONED_TOTAL: AtomicU64 = AtomicU64::new(0);`; shim.rs:8-12 reexports loom atomics "
+  },
+  {
+    "id": "B2-C38",
+    "severity": "low",
+    "title": "supervised() evaluates mk() before catch_unwind, so factory panic escapes containment",
+    "claim": "supervised calls Contain::new(AssertUnwindSafe(mk())) before catch_unwind is polled, so a panic from the mk factory closure itself is not caught, does not call note_panic/give_up, and silently terminates the supervised task, contradicting AV-06 which wraps mk() inside the catch_unwind future.",
+    "evidence": "crates/kvs3-common/src/supervise.rs:138-142 `let r = Contain::new(std::panic::AssertUnwindSafe(mk())).catch_unwind().await;` evaluates mk() before entering poll; design data-plane."
+  },
+  {
+    "id": "B3a-C01",
+    "severity": "critical",
+    "title": "GC data deletes bypass delete_checked quarantine/audit",
+    "claim": "gc_tick issues data-bucket DELETEs through delete_on directly (gc.rs:958), bypassing delete_checked's delete_mode=audit guard and deletes_allowed takeover quarantine (deleter.rs:65-86); other callers use delete_checked.",
+    "evidence": "gc.rs:958 delete_on; deleter.rs:65-85 audit/deletes_allowed only in delete_checked; reconcile.rs:259,410 and snapshot.rs:466 use delete_checked."
+  },
+  {
+    "id": "B3a-C02",
+    "severity": "critical",
+    "title": "GC delete planning state/gen-blind; republish during DELETE loses object",
+    "claim": "gc_tick removes due tombstones and plans deletes, releases lock for async DELETE, and rechecks only ObjState::Tomb afterwards; publish_with_seq accepts a Tomb key and marks Present without claim, so republish can interleave.",
+    "evidence": "gc.rs:677-795,810-875,958,1030-1045; state.rs:2868-2874,930-951; no DEL_INTENT/gen fields state.rs:86-91."
+  },
+  {
+    "id": "B3a-C03",
+    "severity": "high",
+    "title": "GC tombstone and delta append use separate locks",
+    "claim": "Temp-TTL and LRU GC apply tombstones under short write locks, collect removed keys, then reacquire locks to append remove deltas; a publish between scopes appends add then stale remove while state is Present.",
+    "evidence": "gc.rs:498-542,547-590,594-602 append_delta without state check; state.rs:925-927 publish add delta."
+  },
+  {
+    "id": "B3a-C04",
+    "severity": "critical",
+    "title": "Reconcile blind-deletes HEAD-404 and invalid-metadata objects",
+    "claim": "reconcile_ns adds HEAD-404 Missing and invalid-metadata keys to invalid_keys and after the listing loop physically deletes them via delete_checked/purge with no generation/claim recheck; HEAD 404 is not ignored as CP-13 requires.",
+    "evidence": "reconcile.rs:193-214,235-237,248-275."
+  },
+  {
+    "id": "B3a-C05",
+    "severity": "high",
+    "title": "Truncated reconcile misses Tomb restore and clears truncated after one pass",
+    "claim": "reconcile_ns treats Present and Tomb as already_known, never HEADs Tomb keys in truncated namespaces to restore objects rewritten later, never checks Present keys absent from LIST, and clears st.truncated after one unsharded pass.",
+    "evidence": "reconcile.rs:149-155,294-300; no ListEntry.last_modified or present_not_in logic."
+  },
+  {
+    "id": "B3a-C06",
+    "severity": "high",
+    "title": "Verify corrupt report short-circuits on matching HEAD metadata",
+    "claim": "verify_one returns Some(false) for corrupt reports whenever HEAD length and x-amz-meta-kv-xxh3 match, without GETting body; item.reason is unused, verify_kind dead, and 404 reports skip bucket LIST max-keys=1 check.",
+    "evidence": "gc.rs:150-171,130-183; verify.rs:47-53 verify_kind no production caller."
+  },
+  {
+    "id": "B3a-C07",
+    "severity": "high",
+    "title": "Verify verdicts lack generation/reporter isolation",
+    "claim": "PendingVerify lacks a generation field; verify_pending_tombstones calls tombstone after async checks without gen/state recheck, and production never calls note_reporter_verdict so reporters map is never isolated.",
+    "evidence": "state.rs:1401-1411; gc.rs:247-255; state.rs:1887-1894,3063-3064; gc.rs:189-296 no note_reporter_verdict."
+  },
+  {
+    "id": "B3a-C08",
+    "severity": "critical",
+    "title": "CP-12 state machine dead; legacy 10-failure poison live",
+    "claim": "DeleteEntry/DeleteOutcome/DeleteMode::On have no non-test callers; live ObjState lacks Deleting/reason/flags, claim_full returns tombstoned for all Tomb except quarantine, and gc_record_delete_failure permanently isolates after 10 failures.",
+    "evidence": "delete.rs:53-164 unused; state.rs:30,619-644,2815-2819,86-91."
+  },
+  {
+    "id": "B3a-C09",
+    "severity": "critical",
+    "title": "publish_with_seq lacks SE-02 ownership/content checks",
+    "claim": "publish_with_seq only rejects keys claimed by another owner; insert_present_impl overwrites existing Present with different content metadata and accepts any Tomb without checking reason/unrecoverable/delete_mode or 20s cleared quarantine.",
+    "evidence": "state.rs:2860-2879,871-929,930-951,1344-1347 only segment_v1 reject metric."
+  },
+  {
+    "id": "B3a-C10",
+    "severity": "high",
+    "title": "Same-content durable-to-temp publish indexed with old t_store",
+    "claim": "insert_present_impl's same-object branch accepts durable-to-temp conversion, calls temp_index_add with the old durable t_store and leaves t_store unchanged, so GC TTL immediately expires it.",
+    "evidence": "state.rs:871-897; gc.rs:518-525."
+  },
+  {
+    "id": "B3a-C11",
+    "severity": "medium",
+    "title": "Duplicate claim keys corrupt ClaimTable bitmaps",
+    "claim": "ClaimTable::grant_full treats duplicate keys in one request as independent indices, marking both; by_key.insert keeps only the last index, so on_published/release clears only that one and leaves the first open bit. API does not deduplicate.",
+    "evidence": "claims.rs:242-288,304-313; api.rs:539-559."
+  },
+  {
+    "id": "B3a-C12",
+    "severity": "high",
+    "title": "Delta log ignores delta_log_max_changes and emits per-object seqs",
+    "claim": "delta_log_max_changes (default 131,072) is parsed but never read outside features.rs; append_delta trims by entry-count capacity (8,000), and publish_with_seq inserts objects one by one, emitting a seq/delta per object.",
+    "evidence": "features.rs:131-137; state.rs:501-517,925-927,949,967,2860-2880; config.rs:60."
+  },
+  {
+    "id": "B3a-C13",
+    "severity": "medium",
+    "title": "settle_permits returns early when get_total==0, skipping PUT ledger",
+    "claim": "Arbiter::settle_permits returns immediately when get_total==0 after clearing GET fields, before the PUT ledger block, even though get_permits_total=0 and put_permits_total are independently valid.",
+    "evidence": "shares.rs:598-606 early return; PUT ledger shares.rs:712; features.rs:381-385 allows 0."
+  },
+  {
+    "id": "B3a-C14",
+    "severity": "high",
+    "title": "v2 WAL damage/transient errors mishandled; boot ignores damaged_wal and gap lookahead",
+    "claim": "read_wal turns any transient GET error into Damaged and only looks one id ahead for gaps; recover_v2 sets damaged_wal, but v2 boot returns truncated None and ignores damaged_wal, marking namespace Ready without CP-11 truncation/ReadOnly rewrite or fork reset.",
+    "evidence": "persist2/io.rs:296-307; persist2/runtime.rs:611-637; snapshot.rs:1869-1891."
+  },
+  {
+    "id": "B3a-C15",
+    "severity": "high",
+    "title": "apply_record replay lacks seq gates and records incorrect TOMB/FENCE semantics",
+    "claim": "apply_record gates PUT on incoming payload.mod_seq instead of existing record (dropping WAL-only PUTs, letting stale PUTs overwrite), ignores seq gates for PURGE/RESET/DESCRIPTOR, creates orphan TOMBs for any reason, and FENCE replay does not update writer_epoch/timeline.",
+    "evidence": "runtime.rs:647-658,660-681,697-729,766-787,282-287; tests/persist2_runtime.rs:27-40; snapshot.rs ns_state_to_recs."
+  },
+  {
+    "id": "B3a-C16",
+    "severity": "high",
+    "title": "persist_v2_ns skips empty shards, resurrecting purged objects",
+    "claim": "persist_v2_ns skips empty shards without clearing/rewriting their ShardRec; recover_v2 loads whatever old checkpoint MANIFEST still references, restoring purged objects.",
+    "evidence": "snapshot.rs:692-705; state.rs:739-769; persist2/runtime.rs:563-575,282-287."
+  },
+  {
+    "id": "B3a-C17",
+    "severity": "high",
+    "title": "Namespace creation unbounded and bypasses cap/strict_ns",
+    "claim": "ensure_ns_rotated inserts new namespaces with no 256 cap; snapshot/delta/claim/publish call it before any cap, while the cap exists only in register. claim/publish/release lack check_strict_ns, and strict_ns=false lets reads create namespaces.",
+    "evidence": "state.rs:1945-1966,3201-3206; api.rs:295-299,318-322,414-418,547,634,518-560,600-642."
+  },
+  {
+    "id": "B3a-C18",
+    "severity": "high",
+    "title": "strict_parse default no-op lets invalid keys/metadata enter state",
+    "claim": "validate_key_strict returns Ok immediately when strict_parse=false (default); claim/publish/state don't validate key canonicality, row len, class/durability enums or seg/mac; no strict_would_reject_total metric exists.",
+    "evidence": "api.rs:504-516; features.rs:319; state.rs:853-867,2860-2879."
+  },
+  {
+    "id": "B3a-C19",
+    "severity": "medium",
+    "title": "Timeline history/fork_seq unpopulated and delta lacks safe_seq check",
+    "claim": "Production lease acquisition sets st.timeline without calling record_timeline, so history stays empty and safe_seq_for=0; register always uses safe_seq_for(0) ignoring RegisterRequest.timeline; delta checks only timeline_acceptable and lacks since>safe_seq check.",
+    "evidence": "main.rs:291-294; state.rs:1737-1790,3265-3272,2666-2681; api.rs:424-455."
+  },
+  {
+    "id": "B3a-C20",
+    "severity": "medium",
+    "title": "CP-13 lifecycle dead code; GC reclaim bypasses freeze and leaves v2 metadata",
+    "claim": "lifecycle.rs has only unit-test callers; gc_tick reclaim_namespaces removes empty idle namespaces immediately after deleting only v1 snap-latest/state-latest, with no freeze, 7-day retention, purging state, or v2 MANIFEST/checkpoint/WAL cleanup.",
+    "evidence": "gc.rs:302-380; lifecycle.rs:1-65 no production callers."
+  },
+  {
+    "id": "B3a-C21",
+    "severity": "medium",
+    "title": "Tests encode legacy behavior and omit new R5 paths",
+    "claim": "Tests assert legacy behavior and omit new R5 paths: tests/reconcile expects immediate deletion of invalid objects; persist2 test uses old loader; verify tests only Reporter; shares lacks get_total=0/put_total>0; no tests for GC quarantine/republish, verify gen race, truncated restore.",
+    "evidence": "tests/reconcile.rs:58-79; tests/persist2_runtime.rs:142-163; tests/verify.rs:1-29; tests/shares.rs:273-309; tests/gc.rs."
+  },
+  {
+    "id": "B3a-C22",
+    "severity": "high",
+    "title": "No production v2 WAL/FENCE writes, shadow comparison or promotion",
+    "claim": "No production code calls append_wal, flush_journal, or fence_ns; the only v2 write path is persist_v2_ns full-state checkpoints. No mutation emits v2 WAL records and CP-11 shadow digest comparison/promotion is absent.",
+    "evidence": "snapshot.rs:659-707; runtime.rs:146,196; fence.rs:108 zero callers; state.rs imports no persist2 types; grep no shadow_mismatch/promote_refused."
+  },
+  {
+    "id": "B3a-C23",
+    "severity": "high",
+    "title": "persist_v2_ns rewrites all shards every cycle with nondeterministic ordering",
+    "claim": "persist_incremental_all calls persist_v2_ns even on Skip; persist_v2_ns reopens V2Runtime (full listing of v2/wal/) and checkpoints every non-empty shard, each committing MANIFEST. HashMap-ordered checkpoint encoding causes identical (epoch,base_seq) to conflict after restart.",
+    "evidence": "snapshot.rs:777-796,659-705; runtime.rs:68-82,226-279,245,250-262,963-970."
+  },
+  {
+    "id": "B3a-C24",
+    "severity": "high",
+    "title": "MANIFEST CAS retry drops pending updates and accepts competing manifest",
+    "claim": "commit_manifest overwrites self.manifest with remote cur on Conflict/Missing, calls commit_manifest_with cloning remote (losing pending shard/role/epoch updates), and returns Ok when cur generation+epoch match without content comparison; the retry loop returns immediately.",
+    "evidence": "persist2/runtime.rs:301-397 (303,360-365,370-372,387,392-398)."
+  },
+  {
+    "id": "B3a-C25",
+    "severity": "high",
+    "title": "recover_v2 ignores missing shards; manifest.prev fallback never populated",
+    "claim": "For ShardRec n>0 with checkpoint 404, recover_v2 loops over manifest.prev (never populated) and ignores recovered=false, continuing as if shard empty without error or truncated/fork_seq; corrupt checkpoints fail whole namespace.",
+    "evidence": "runtime.rs:576-599; format.rs:173,199 prev never written; runtime.rs:568-572."
+  },
+  {
+    "id": "B3a-C26",
+    "severity": "high",
+    "title": "Manifest::validate accepts empty/default manifests and unknown features",
+    "claim": "Manifest uses serde(default) and validate checks only format==2 and size; {} or {format:2} validates with empty bucket/ns, shards=[] and features=[]. It rejects no min_reader>1, unknown features, bucket/ns mismatch, shards length, history/prev bounds or role/life.",
+    "evidence": "format.rs:152-176,178-203,207-216,287-307."
+  },
+  {
+    "id": "B3a-C27",
+    "severity": "medium",
+    "title": "WAL/checkpoint decoders ignore min_reader and unknown record kinds",
+    "claim": "decode_wal_body and decode_checkpoint check format/features but not min_reader; WalRecord::decode accepts any kind and apply_record's catch-all ignores unknown kinds including reserved type 8.",
+    "evidence": "codec.rs:49-55,158-164; wal.rs:94-116; runtime.rs:788."
+  },
+  {
+    "id": "B3a-C28",
+    "severity": "high",
+    "title": "ObjRec mapping/export loses segments, MAC, flags and truncates seg_off",
+    "claim": "obj_to_rec always sets seg_ref=0, gen=0, drops MAC/flags, truncates seg_off to u16 seg_row; rec_to_obj restores empty seg/mac and row as offset; export_v1_json hardcodes seg/seg_off/mac and state_id=1.",
+    "evidence": "runtime.rs:914-961,973-1013,863-877,888."
+  },
+  {
+    "id": "B3a-C29",
+    "severity": "high",
+    "title": "export-v1 CLI lacks lease/confirm/target/readback safety and shadow demotion",
+    "claim": "export-v1 does not verify LEASE release; --force skips bucket confirmation instead of requiring matching --confirm-bucket; --target is unparsed; no 64MiB head limit, readback verification, MANIFEST demotion to shadow, or dry-run; writes v1 state unconditionally.",
+    "evidence": "main.rs:44-92,910-999 (911,971-979); runtime.rs:841-896."
+  },
+  {
+    "id": "B3a-C30",
+    "severity": "medium",
+    "title": "verify-shadow --all is a no-op and never compares digests",
+    "claim": "verify-shadow --all sets namespaces=vec![] so loop does nothing and exits 0; named ns only calls recover_v2 printing ok/damaged_wal, never loads v1 or compares shard digests, never exits 70 on mismatch, and exits 0 on damaged WAL.",
+    "evidence": "main.rs:872-908 (873-875,881-907,898); runtime.rs:814-832 diff_shards no production caller."
+  },
+  {
+    "id": "B3a-C31",
+    "severity": "high",
+    "title": "v2 boot marks transient errors Failed and skips seq rotation/truncation handling",
+    "claim": "v2 boot maps every recover_v2 error except 'no v2 MANIFEST' to BootLoadErr::Failed, including single-attempt transient GET/LIST failures; on success it returns before v1-path seq rotation, reset_log, snapshot clearing and truncated handling.",
+    "evidence": "snapshot.rs:1869-1891,1977-1985; runtime.rs:568; format.rs:294-302; io.rs:396-410; boot.rs:262-305."
+  },
+  {
+    "id": "B3a-C32",
+    "severity": "high",
+    "title": "state_format switch/role/life/promotion/v1-freeze guards not implemented",
+    "claim": "CP-11 §8 matrix absent: boot never checks MANIFEST role/life/truncated; persist_v2_ns unconditionally sets role primary/shadow without digest compare; no v1-frozen freeze/delete; primary manifest under v1/shadow config not Failed; v2-only namespace loads empty under v1.",
+    "evidence": "snapshot.rs:1869-1893,683-691,1919-1934; runtime.rs:1015-1035; no promote_refused/v1-frozen symbols."
+  },
+  {
+    "id": "B3a-C33",
+    "severity": "medium",
+    "title": "Legacy namespace discovery drops mixed buckets and imports unowned namespaces",
+    "claim": "list_persisted_namespaces_checked scans legacy layout only when new-format out is empty, suppressing legacy namespaces once any new one exists; otherwise it imports all legacy namespaces without the CP-11 §9 HEAD ownership probe.",
+    "evidence": "snapshot.rs:1339-1370 (if out.is_empty()); no ownership probe."
+  },
+  {
+    "id": "B3a-C34",
+    "severity": "medium",
+    "title": "Manifest copies unretained/unpaginated; recovery selects stale generation",
+    "claim": "write_manifest_copy runs on every commit without retention and ignores copy failure; load_latest_manifest_copy lists max 1000 keys once and reverses ascending order, picking ~generation 1000 when >1000 copies exist.",
+    "evidence": "runtime.rs:341-346,494-535; io.rs:235-245; format.rs:258-264."
+  },
+  {
+    "id": "B3a-C35",
+    "severity": "medium",
+    "title": "FENCE record codec disagrees with WAL record layout",
+    "claim": "encode_fence_record sets len=32+holder and places holder at offset 36, but WAL record layout uses payload len=16+holder; decode_fence_record rejects real fence_ns records when holder<16 and drops first 16 holder bytes when len>=32; golden test round-trips the mutually wrong pair.",
+    "evidence": "persist2/fence.rs:26-75,119-130; persist2/wal.rs:80-116; tests/persist2_fence.rs:12-21."
+  },
+  {
+    "id": "B3a-C36",
+    "severity": "medium",
+    "title": "V2Runtime open/recover mishandles prev_crc/next_wal and WAL LIST errors",
+    "claim": "open initializes prev_crc=0 despite existing WAL, sets next_wal=max+1 ignoring higher manifest.wal_floor when max_existing exists, and treats LIST error as None; recover_v2 on Damaged sets next_wal=last_good+1 and prev_crc=0, breaking the prev_crc chain.",
+    "evidence": "runtime.rs:80-82,122-137,460-474,620-623; io.rs:272-280,286-294."
+  },
+  {
+    "id": "B3a-C37",
+    "severity": "medium",
+    "title": "Config validation omits CS-04 temp_grace_s and max_objects bounds; docs stale",
+    "claim": "Config::validate accepts temp_grace_s<60 and does not enforce max_objects>=10000 (parser min 0); docs/config-reference.md still shows 300/5 defaults and omits grace lower bound while code defaults are 3600/60.",
+    "evidence": "config.rs:24-29,448-596; features.rs:121-126,421-422; tests/config.rs:146-152; docs/config-reference.md:356-357,400."
+  },
+  {
+    "id": "B3a-C38",
+    "severity": "medium",
+    "title": "Non-boot loader skips v2-only namespaces and ignores WAL errors; test loads v1",
+    "claim": "load_all_persisted_checked treats absent state-latest/legacy as success/continue and never recovers v2-only namespaces; replay_wal_for_ns silently treats WAL LIST/GET failures as no WAL. The 'v2 boot/list' test passes only because persist_all also wrote v1 state-latest.",
+    "evidence": "snapshot.rs:1509-1517,1112-1130,1518-1534; tests/persist2_runtime.rs:114-162."
+  },
+  {
+    "id": "B3a-C39",
+    "severity": "medium",
+    "title": "takeover_reauthoritative calls persist_state_inner without persist_lock",
+    "claim": "takeover_reauthoritative calls persist_state_inner without acquiring state.persist_lock despite the documented precondition; main spawns it async on lease acquisition while background persistence may concurrently run persist_all/persist_incremental_all.",
+    "evidence": "snapshot.rs:578-581,1432-1458; main.rs:295-307,561-604."
+  },
+  {
+    "id": "B3b-C01",
+    "severity": "high",
+    "title": "SE-03 admin_listen/tls_cert/tls_key ignored as unknown features",
+    "claim": "[features] parser looks up SPECS and skips unknown keys before admin_listen/tls_cert/tls_key parse arms; these keys always warn and are ignored, so admin separation and TLS material never activate.",
+    "evidence": "features.rs:185-265,367-374,451-460; defaults 291-297,326-331; config.rs:478-493; main.rs:741-767; --check-config warns all three."
+  },
+  {
+    "id": "B3b-C02",
+    "severity": "high",
+    "title": "No kvcat TLS listener; control plane serves plaintext HTTP",
+    "claim": "main.rs always serves a plain TcpListener with axum::serve; Cargo.toml lacks rustls. tls.rs is only a watcher, validate_pair does substring-only PEM checks, and cert_not_after_s is never set.",
+    "evidence": "main.rs:700-727,801; Cargo.toml:15-33; tls.rs:1-3,32-44,47-62; no TlsListener/rustls or TLS metrics."
+  },
+  {
+    "id": "B3b-C03",
+    "severity": "high",
+    "title": "Admin routes remain on data router and admin_router is unreachable",
+    "claim": "The main router still registers /v1/admin/*; the separate admin_router only starts when admin_listen_set is true (always false), and admin bind errors are warnings. admin_router also lacks role_mw/metrics_mw/body-limit middleware.",
+    "evidence": "api.rs:25-51,54-68,59,585-587; main.rs:737-767 (bind Err only eprintln at 765)."
+  },
+  {
+    "id": "B3b-C04",
+    "severity": "high",
+    "title": "Instance-token auth returns no Principal and never enforces identity binding",
+    "claim": "check_auth verifies only the HMAC over X-KVS3-Instance and returns unit; handlers never compare that instance to request identities (heartbeat/register path, owner, report/delta instance), so no 403 identity_mismatch exists.",
+    "evidence": "api.rs:190-244,428-452,518-562,564-582,600-644,685-749; state.rs:3000-3003; no Principal/identity_mismatch."
+  },
+  {
+    "id": "B3b-C05",
+    "severity": "high",
+    "title": "AV-09 duplicate-instance rejection and 5 s replacement rules unimplemented",
+    "claim": "Heartbeat revokes claims and overwrites boot_id on any boot change without a 5 s duplicate_instance 409 window; register/register_with accepts duplicate instances and no duplicate_instance path exists.",
+    "evidence": "state.rs:3503-3518,3533-3544,3277-3315; duplicate_instance absent from kvcat; design/fleet.md AV-09 section 2."
+  },
+  {
+    "id": "B3b-C06",
+    "severity": "high",
+    "title": "strict_parse accepts non-canonical keys and non-strict mode skips nothing",
+    "claim": "validate_key_strict uses permissive parse_key_id instead of canonical KeyId::parse_kid, accepts all keys when strict_parse=false rather than skipping invalid ones, and never emits strict_would_reject_total.",
+    "evidence": "api.rs:504-516; key.rs:127-147; kernel.rs:17-30 canonical parser unused; no strict_would_reject_total."
+  },
+  {
+    "id": "B3b-C07",
+    "severity": "high",
+    "title": "Request validation omits namespace, identity, field, and list limits",
+    "claim": "Handlers do not validate path namespace, owner/instance charset/length, len/xxh3/enum fields, TTL, or release/segmap/report list caps; ClaimExt/HeartbeatExt decode failures silently fall back to defaults.",
+    "evidence": "api.rs:497-502,518-562,564-582,600-644,646-682,713-749; state.rs:846-852 enum fallback; design SE-02 table."
+  },
+  {
+    "id": "B3b-C08",
+    "severity": "high",
+    "title": "Publish ownership table unenforced: Present overwritten, Tomb accepted without claim",
+    "claim": "publish_with_seq only rejects competing claims; insert_present_impl unconditionally replaces differing Present rows and accepts publishing over any Tomb without a claim; Deleting is not distinguished.",
+    "evidence": "state.rs:2846-2898,868-952; design/catalog.md SE-02 section 3 ownership table."
+  },
+  {
+    "id": "B3b-C09",
+    "severity": "high",
+    "title": "strict_ns only guards snapshot/delta; unlimited namespaces created via data routes",
+    "claim": "check_strict_ns is called only by snapshot/delta, while POST claim/release/publish/report/segmap create unknown namespaces; ensure_ns/ensure_ns_rotated have no 256 cap and register_with creates ns_meta before validation.",
+    "evidence": "api.rs:295-300,318-322,414-418,445,547,580,634; state.rs:1913-1965,2798,2853,3011,3677,3201-3212,3283-3286."
+  },
+  {
+    "id": "B3b-C10",
+    "severity": "medium",
+    "title": "Auth and overload gating occur after JSON body extraction",
+    "claim": "Handlers extract typed/Value Json before check_auth and admit_lane; only DefaultBodyLimit 8 MiB runs earlier, with no auth/lane middleware before extraction and no spawn_blocking for large bodies.",
+    "evidence": "api.rs:25-50,518-524,600-606,646-652,666-672,685-691,713-719,800-805; design middleware order and 256 KiB spawn_blocking rule."
+  },
+  {
+    "id": "B3b-C11",
+    "severity": "high",
+    "title": "AV-12 secret hot reload and rotation/restore commands are dead or absent",
+    "claim": "SecretFile is unused by the server, tokens load once at startup, rotate-token/restore return not available, issue-token is unrecognized, rebuild is a stub, and rollback route and secret_generation metric are absent.",
+    "evidence": "secret.rs:5-84; config.rs:429-446; main.rs:35-42,850-870; api.rs:25-68; no secret_generation; SecretFile skips 0600/charset checks."
+  },
+  {
+    "id": "B3b-C12",
+    "severity": "medium",
+    "title": "Config accepts instance_tokens=require without fleet key and weak non-hex keys",
+    "claim": "validate() never requires fleet_key_file when instance_tokens is accept/require and read_token_file does not enforce >=64 hex per line; validation also checks only current data vs current admin tokens, allowing prev-token cross-role acceptance.",
+    "evidence": "config.rs:448-477,599-626; api.rs:210-234; --check-config accepts require without fleet_key_file and 5-byte key."
+  },
+  {
+    "id": "B3b-C13",
+    "severity": "medium",
+    "title": "Secret redaction incomplete: Config serializable and Debug leaks tokens",
+    "claim": "Config derives Serialize with plaintext token/key Strings and its Debug prints access_key; SecretFile derives Debug exposing current/previous token strings, contrary to SE-03 Secret redaction.",
+    "evidence": "config.rs:141-142,166-182,255-275; secret.rs:5-6; design/fleet.md SE-03 section 5."
+  },
+  {
+    "id": "B3b-C14",
+    "severity": "medium",
+    "title": "Instance flags endpoint in-memory only and 404 for unknown; admin_instances omits fields",
+    "claim": "POST /v1/admin/instances/{id}/flags mutates only in-memory Instance and returns 404 for unknown ids instead of persisting a flag:{id} rule and 200 prestaged; GET /v1/admin/instances omits build_id, token, peer, seq_lag, claims, last_error.",
+    "evidence": "admin.rs:5-13; state.rs:3664-3674; api.rs:760-786,897-916; design/fleet.md AV-10."
+  },
+  {
+    "id": "B3b-C15",
+    "severity": "medium",
+    "title": "PUT admin/rules applies in memory and returns 200 when persistence fails; no force guard",
+    "claim": "RuleSet::store errors or absent store set persisted=false but rules are still swapped in memory with HTTP 200; malformed expect_rev defaults to 0 and no force=true guard rejects rules matching over half active instances.",
+    "evidence": "api.rs:812,834-875,876-894; design/fleet.md AV-10 persist-before-apply and force risk note."
+  },
+  {
+    "id": "B3b-C16",
+    "severity": "low",
+    "title": "Report uses boot.check_read despite mutating state",
+    "claim": "POST /v1/ns/{ns}/report takes the write lane but checks boot.check_read, so it is accepted under Gate::ReadOnly/truncated while state.report mutates tombstones, verification queue, access and applied_seq.",
+    "evidence": "api.rs:666-682 (admit_lane write at 675, check_read at 679); boot.rs:114-129; state.rs:2987-3050."
+  },
+  {
+    "id": "B3b-C17",
+    "severity": "low",
+    "title": "role_mw predates authentication and leaks leader/holder on 407/421",
+    "claim": "role_mw is outermost for protected routes and returns 421 with lease_state.addr() and holder() for Standby (and 503 for other states) before check_auth, exposing role and leader identity to unauthenticated clients.",
+    "evidence": "api.rs:48-50,70-107 (leader/holder JSON at 89-97); design/fleet.md SE-03 trust boundary."
+  },
+  {
+    "id": "B3b-C18",
+    "severity": "medium",
+    "title": "kvcat API/feature/TLS tests are false-green for SE-02/SE-03/AV-09/AV-12 gaps",
+    "claim": "Tests never parse admin_listen/tls keys, call admin_router, exercise instance-token binding, test strict_parse or POST strict_ns, use fake PEMs for TLS validation, and mostly construct Config without validate/auth.",
+    "evidence": "tests/api.rs:10-26,587-606; tests/features.rs:3-21; tests/tls.rs:9-23; tests/secret.rs:4-27; tests/config.rs:4-207."
+  },
+  {
+    "id": "B3b-C19",
+    "severity": "medium",
+    "title": "deploy/kvcat token-file ownership conflicts with non-root unit and 0600 check",
+    "claim": "kvcat.toml instructs 0600 root:root token files while kvcat.service runs as User=kvs3-kvcat and read_token_file requires mode 0600; following the deploy comment makes mandatory token files unreadable at startup.",
+    "evidence": "deploy/kvcat/kvcat.toml:7-14; deploy/kvcat/kvcat.service:7-11; config.rs:429-446,599-609; EnvironmentFile mandatory while comment suggests optional."
+  },
+  {
+    "id": "B3b-C20",
+    "severity": "critical",
+    "title": "Takeover serves Active before authoritative reload, losing acknowledged writes",
+    "claim": "Lease takeover sets Role::Active before main spawns asynchronous takeover_reauthoritative; role_mw admits claim/publish/register/report to stale state while snapshot reload later replaces the namespace map and discards concurrent writes.",
+    "evidence": "lease.rs:748-756; main.rs:289-307; api.rs:80-87; snapshot.rs:1432-1457 (map.insert at 1450, persist at 1454)."
+  },
+  {
+    "id": "B3b-C21",
+    "severity": "high",
+    "title": "GC purge batches bypass takeover quarantine and delete_mode=audit",
+    "claim": "The main GC tombstone purge batch calls delete_on directly instead of delete_checked, so deletes_allowed() 20 s takeover quarantine and delete_mode=audit are bypassed for data-bucket deletions.",
+    "evidence": "gc.rs:953-963 uses delete_on; deleter.rs:73-85 guards only in delete_checked; gc.rs:360 is only delete_checked call."
+  },
+  {
+    "id": "B3b-C22",
+    "severity": "high",
+    "title": "Mount-derived write-meter device \"major:minor\" cannot be parsed, closing write gate",
+    "claim": "device_for_volume returns \"major:minor\", but block_stat_path expects a /dev node path and stats /dev/{name}, so every mount-derived meter source fails; with supplied template write_meter_source uses volumes and no smart_devices.",
+    "evidence": "dwpd.rs:281-312,331-355; state.rs:3409-3434 sets WRITE_GATE_METER_WRITE on Failed; deploy/kvcat/kvcat.toml:21-25."
+  },
+  {
+    "id": "B3b-C23",
+    "severity": "high",
+    "title": "CP-13 lifecycle state is helper-only; idle namespaces deleted immediately",
+    "claim": "lifecycle.rs Life/can_freeze/frozen_expired helpers have no production users; gc::reclaim_namespaces deletes meta keys and removes namespaces directly, restore_ns only clears failure flags, and persisted life/frozen fields are unused.",
+    "evidence": "lifecycle.rs:1-64; gc.rs:302-391,342-360,373-380; api.rs:936-968; persist2/format.rs:159-160; design CP-13 §5."
+  },
+  {
+    "id": "B3b-C24",
+    "severity": "medium",
+    "title": "CP-13 sharded rate-limited reconcile and reconcile_pages_per_s unimplemented",
+    "claim": "reconcile_pages_per_s is parsed but never used; reconcile_ns LISTs the whole kv/{ns}/ prefix sequentially with no 16/256-shard selection or global page token bucket.",
+    "evidence": "features.rs:153-160; reconcile.rs:84-127,492-537; lifecycle.rs:59 shard_prefix unused; no rate use."
+  },
+  {
+    "id": "B3b-C25",
+    "severity": "high",
+    "title": "AV-08 multi-bucket config accepted but runtime is single-bucket",
+    "claim": "features.buckets is validated but only allowed_bucket consumes it; main creates one LeaseClient for s3_bucket, and state authority/persistence/rules/snapshot/lease keys all use s3_bucket with no BucketRt/BucketSet/anchor_mismatch/per-bucket logic.",
+    "evidence": "config.rs:367-381; state.rs:1896-1907,3138-3148; main.rs:277-286; boot.rs:516-530; snapshot.rs:668-678; no anchor_mismatch."
+  },
+  {
+    "id": "B3b-C26",
+    "severity": "medium",
+    "title": "Graceful shutdown never calls release_once; lease slot never populated",
+    "claim": "lease_client_slot is initialized None and only assigned None; the active LeaseClient moves into the lease loop, so shutdown's slot.take() is always None and release_once is unreachable.",
+    "evidence": "main.rs:244-245,277-284,309,832-835; lease.rs:996-1009; design/fleet.md AV-03(5)."
+  },
+  {
+    "id": "B3b-C27",
+    "severity": "medium",
+    "title": "become_active writes flock without holding it and never retries",
+    "claim": "become_active ignores try_lock failure and writes flock contents unconditionally while the renewal loop never retries the lock; a later process acquiring flock reads the live primary's nonce and takes over immediately.",
+    "evidence": "lease.rs:748-762,652-655,870-878; main.rs:312-349; design AV-03(3) requires holding flock and 200 ms retry."
+  },
+  {
+    "id": "B3b-C28",
+    "severity": "high",
+    "title": "timeline_history never populated; fork_seq always 0 and stale timelines accepted",
+    "claim": "record_timeline has no production caller; timeline_history stays empty so safe_seq_for returns 0, heartbeat fork_seq is 0, and timeline_acceptable accepts any client timeline.",
+    "evidence": "state.rs:1737-1790,3655-3656; api.rs:434-443; only tests/state.rs:1410 calls record_timeline; persist2/runtime.rs:771-790 does not seed state."
+  },
+  {
+    "id": "B3b-C29",
+    "severity": "high",
+    "title": "AV-04 v2 FENCE placement dead code; fencing_mode never gates writes/persist",
+    "claim": "fence_ns has no production callers, main only stores fencing_mode without reading it for write/readyz gating, NsIo has no lease field, and append never constructs Append::Unconfirmed despite lease NotWriter errors.",
+    "evidence": "persist2/fence.rs:108-145; main.rs:254-275,680-699; persist2/io.rs:88-94,140-210; Append::Unconfirmed never constructed; design AV-04."
+  },
+  {
+    "id": "B3b-C30",
+    "severity": "medium",
+    "title": "fence_ns and commit_manifest have latent epoch/conflict bugs",
+    "claim": "fence_ns appends FENCE before updating manifest.writer_epoch (old header epoch), and commit_manifest on CAS conflict replaces self.manifest with baseline so commit_manifest_with increments from baseline, dropping new epoch/timeline/history mutations.",
+    "evidence": "persist2/fence.rs:130-133; persist2/runtime.rs:156-160,169-177,349-387,393-435; no manifest CAS-before-FENCE or bounds checks."
+  },
+  {
+    "id": "B3b-C31",
+    "severity": "medium",
+    "title": "Empty usage_volumes converted Failed to Ok; WRITE_GATE_METER_USAGE never set",
+    "claim": "meter_tick returns Failed with u_failed=0 for empty volumes, then the else-if u_failed==0 branch converts it to Ok, clearing or never setting WRITE_GATE_METER_USAGE.",
+    "evidence": "state.rs:3349-3371,3401-3408,3433-3434; dwpd.rs:254-256; design AV-05 §2/§3, AV05-U5."
+  },
+  {
+    "id": "B3b-C32",
+    "severity": "medium",
+    "title": "Suspended returns 503 for heartbeat/register; heartbeat ignores lease validity",
+    "claim": "role_mw treats Suspended as read-only only for snapshot/delta/segmap/epoch and returns 503 lease_expired for heartbeat/register; design requires normal heartbeat/register with write_enabled=false. heartbeat write_enabled also ignores lease validity.",
+    "evidence": "api.rs:80-107; state.rs:3633-3641; design/fleet.md §1.2 table lines 50-57."
+  },
+  {
+    "id": "B3b-C33",
+    "severity": "medium",
+    "title": "RULES not reloaded on takeover; multi-bucket copies unmaintained",
+    "claim": "load_rules runs only at boot and takeover never reloads RULES; state load_rules and admin PUT touch only cfg.s3_bucket, so post-boot primary rule changes are missing after failover and AV-10 multi-bucket backfill is absent.",
+    "evidence": "boot.rs:346-348; main.rs:289-307; state.rs:1849-1867; api.rs:835-853; rules.rs:197-201; AV10-X1/AV10-C1."
+  },
+  {
+    "id": "B3b-C34",
+    "severity": "medium",
+    "title": "DWPD sliding window mishandles cumulative counter resets",
+    "claim": "DwpdTracker::record stores raw cumulative values and bytes_in_window uses saturating_sub; after a counter reset window delta becomes 0 and calibrate restores base_w_avg instead of counting the new value.",
+    "evidence": "dwpd.rs:119-130,132-151,175-193; tests/dwpd.rs:44-95 omits reset; design AV-05 §1/AV05-U2."
+  },
+  {
+    "id": "B3b-C35",
+    "severity": "medium",
+    "title": "Fencing probe Degraded/Unknown verdicts not gating; Unsupported loops Standby",
+    "claim": "main records fencing_mode on Degraded/Unknown and proceeds to acquire lease without flock fallback or exit 4; fencing_mode is never read by write paths. Unsupported loops in acquire_once as Standby forever, and probe cleanup bypasses timeout and deleter.",
+    "evidence": "main.rs:253-289,351-355; lease.rs:380-383,529-540; no fencing_mode reads; design AV-02/AV-03."
+  },
+  {
+    "id": "B3b-C36",
+    "severity": "medium",
+    "title": "LeaseMode::Warn still flips role to Standby and returns 421",
+    "claim": "acquire_once sets Role::Standby when another holder is observed even in LeaseMode::Warn, and role_mw returns 421 for all non-active roles, contradicting warn semantics that only log/count and never block writes.",
+    "evidence": "lease.rs:933; state.rs:1655-1661; api.rs:84-98; main.rs:329,343; design/fleet.md AV-03 warn config."
+  },
+  {
+    "id": "B3b-C37",
+    "severity": "low",
+    "title": "DWPD/capacity calibration uses hardcoded 20x7.68 TB default vs measured statvfs",
+    "claim": "w_avg defaults to 20*7.68 TB and main calibrates DWPD using cfg.total_capacity_bytes(), while GC effective_total uses min(total_bytes, statvfs); smaller measured capacity is overstated in write budget.",
+    "evidence": "config.rs:399-408; main.rs:629-645; gc.rs:72-90; design AV-05 §4."
+  },
+  {
+    "id": "B3b-C38",
+    "severity": "medium",
+    "title": "Lifecycle/fencing/quotas tests false-green for production wiring",
+    "claim": "Tests cover detached helpers/codecs: lifecycle helpers have no production caller, frontier GEN_CAP swap untested, persist2_fence tests encode/decode only, lease tests skip flock/shutdown, rules tests skip takeover/persist failure, dwpd tests assert old empty-volumes Ok and omit reset.",
+    "evidence": "tests/lifecycle.rs:4-39; tests/frontier.rs:16-26; tests/persist2_fence.rs:4-41; tests/lease.rs:103-165; tests/dwpd.rs:161-167; tests/rules.rs:54-95."
+  },
+  {
+    "id": "B4a-C01",
+    "severity": "high",
+    "title": "Non-ASCII sig / lone-surrogate hint fields raise instead of rejecting",
+    "claim": "verify_hint() passes unchecked Unicode sig to hmac.compare_digest and encodes tenant unguarded; a client hint with non-ASCII sig or JSON surrogate raises out of ReqState.parse/on_new_request instead of returning (False, bad_fields).",
+    "evidence": "hints.py:152-154 lacks ASCII/hex/64-char check; :133-136 tenant.encode('utf-8') unguarded; :182-188 compare_digest; request_state.py:353-355 no try/except. Default trust_client_hin"
+  },
+  {
+    "id": "B4a-C02",
+    "severity": "high",
+    "title": "Default v1 tentative path suppresses waiting after HIT and allows HITs after RETRY",
+    "claim": "_lookup_v1 sets v1_hit_or_retry on any HIT, which _v1_tentative treats as already-RETRY returning None (turned into MISS without _try_wait). After a real RETRY, later present keys in the step are not suppressed and return HIT.",
+    "evidence": "vllm_tier.py:735-738 sets flag on HIT; :667-672 returns None on flag; :741-746 converts to MISS; :752-760/:727-738 lack RETRY suppression. FakeEngine: HIT then tentative=MISS; RETR"
+  },
+  {
+    "id": "B4a-C03",
+    "severity": "medium",
+    "title": "v2 waits after admitting prefix and leaves wait_t0 stale when p.loads blocks _try_wait",
+    "claim": "_replan's v.ok branch calls _try_wait after admitting prefix [i,hi), setting wait_t0/retry=hi and returning RETRY instead of prefix HIT then MISS. Later p.loads>0 makes _try_wait return hi without clearing wait_t0, so load time accumulates into waited and can trigger premature timeout/wait_over.",
+    "evidence": "vllm_tier.py:618-637 calls _try_wait in v.ok after admission; :510-511 early returns hi when p.loads without _end_wait; :541-548 sets wait_t0/retry; :486-492 computes waited from w"
+  },
+  {
+    "id": "B4a-C04",
+    "severity": "high",
+    "title": "sync_chain/prefix_info cache misses same-length position rewrites and main uses id(ctx)",
+    "claim": "sync_chain returns early when chain_synced and length unchanged, bypassing PrefixChain.sync same-length tail check/_rebuild. prefix_info keys on (id(positions), len), missing in-place same-length rewrites; without _offload_key_positions it uses id(ctx), stale for reused ctx and always-invalidating on main.",
+    "evidence": "request_state.py:309-310 early return; PrefixChain.sync :140-150 and _rebuild :177-215; prefix_info cache :263-275; EN-27 forbids id(ctx) on main. Verified {k1:4,k2:8}->{k1:4,k3:8}"
+  },
+  {
+    "id": "B4a-C05",
+    "severity": "medium",
+    "title": "on_request_keys appends unaligned VMain keys to PrefixChain, desyncing indices",
+    "claim": "on_request_keys uses positions only for truncation, then extends chain with all keys; extend ignores positions and accepts boundary/unaligned/gapped keys while compat.prefix_keys filters aligned keys, so chain and prefix indices diverge. Submit paths infer pos/parent from chain index.",
+    "evidence": "vllm_tier.py:786-813 filters p%tpc only for truncation and extends at :807; request_state.py:115-134 extend ignores positions; compat.py:76-93 filters unaligned; vllm_tier.py:865-8"
+  },
+  {
+    "id": "B4a-C06",
+    "severity": "medium",
+    "title": "VMain job.positions never used; load/store/cut rely on ctx getter",
+    "claim": "compat.VMain.job_position reads job.positions but has no callers; _submit_load, _submit_store fallback planning and _on_load_failed use ctx.get_offload_key_position, so main jobs carrying positions only on job lose them or default 0.",
+    "evidence": "compat.py:294-300 job_position unused; vllm_tier.py:832,838-848 ctx getter for first_pos/positions; :1254,:1264 cut/invalidating; policies.py:303-304 generic plan; EN-27 says main "
+  },
+  {
+    "id": "B4a-C07",
+    "severity": "medium",
+    "title": "ReadPolicy treats rows==0 as admissible with min_load_tokens=0 in throughput mode",
+    "claim": "decide() only rejects L<min_load_tokens; with min_load_tokens=0 and throughput mode, rows=0 returns Verdict(True,'eta'). _replan then records admission/hit and first_hit_at for a missing key and bypasses tentative handling. ReadPolicy.admit has same zero-row gap.",
+    "evidence": "policies.py:107-119 returns eta<=budget when L<min is false; vllm_tier.py:617-637 records admission/hit and skips tentative when run==0; policies.py:154-171 admit; config-reference"
+  },
+  {
+    "id": "B4a-C08",
+    "severity": "medium",
+    "title": "Stored KV events omit exists/skipped-present rows in non-coalesced path",
+    "claim": "Non-coalesced store events are built from codes==FAIL_OK rather than c.ok; exists/skipped rows have ok=true/failures=7 so are excluded, while coalesced path uses c_ok and emits them, violating D3 (events by ok flags).",
+    "evidence": "vllm_tier.py:1213-1221 ok from codes==FAIL_OK; :946-947 appends event only for ok; coalesced :1202-1210 uses c_ok; engine put.rs:1520-1525,1600-1607 sets exists ok=true failures=7;"
+  },
+  {
+    "id": "B4a-C09",
+    "severity": "medium",
+    "title": "Coalesced store parts over-report transfer_bytes for exists/skipped rows",
+    "claim": "store_parts computes transfer_bytes as len(part_ok)*row_bytes from completion.ok; exists rows have ok=true/failures=7 but transfer 0 bytes, so coalesced stores report row_bytes per skip to JobResult/bytes_total.",
+    "evidence": "vllm_tier.py:1202-1210 passes len(part_ok)*row_bytes; put.rs:1520-1525,1600-1607 exists ok=true failures=7 and :1909 notes 0 bytes; _record_store_result :948-958 accounts bytes; co"
+  },
+  {
+    "id": "B4a-C10",
+    "severity": "medium",
+    "title": "WritePolicy.plan emits duplicate keys/slots; test hides via set assertion",
+    "claim": "L4 dedup checks only present.get(key,False), not keys already added to out/reserved, so duplicate job keys append duplicate Plan keys/chunk_ids/pos. The intended duplicate-key test asserts only set(plan.keys).",
+    "evidence": "policies.py:331-362 L4 lacks reserved-key dedup; test_packed_hints_security.py:74-80 asserts set(plan.keys)=={k2,extra}. Verified job [k2,extra,k2] yields keys [9,2,2]."
+  },
+  {
+    "id": "B4a-C11",
+    "severity": "low",
+    "title": "lookup_decisions_total hit suppressed by admission decision dedup",
+    "claim": "_count_admission returns early when last_admit/last_reason unchanged, before incrementing both read_admission_total and lookup_decisions_total hit; design only specifies dedup for read_admission_total. Multi-step admissions with same reason only record the first interval.",
+    "evidence": "vllm_tier.py:466-477 early return precedes hit increment; design tier-policy.md:1005; :613-615 admitted-interval branch never calls _count_admission."
+  },
+  {
+    "id": "B4a-C12",
+    "severity": "low",
+    "title": "PrefixChain.single_group never returns True after clear/rebuild",
+    "claim": "single_group is set False on any group mismatch but only __init__ sets it True; _clear() and successful _rebuild/extend never restore it, so fallback/discover mode persists after transient multi-group state.",
+    "evidence": "request_state.py:97 initializes True; :126-128,:198-200 set False; _clear :99-103 and _rebuild success :206-215 do not reset; consumers :289 and compat.py:291."
+  },
+  {
+    "id": "B4a-C13",
+    "severity": "low",
+    "title": "DP-17 prefetch removal incomplete and its test is vacuous",
+    "claim": "handoff claims DP-17 done, but Python still registers/docs prefetch_unsafe while engine retains PrefetchCache/submit_prefetch/clear_prefetch/prefetch_fail; test_w8_python uses `or True` on FakeEngine so cannot fail.",
+    "evidence": "handoff-r5.md:11; features.py:98 registers prefetch_unsafe, :180-188; config-reference.md:213; ci/features.toml:29; Rust lib.rs:1053,5648,6385,6420 and get.rs:140; test_w8_python.p"
+  },
+  {
+    "id": "B4a-C14",
+    "severity": "low",
+    "title": "Vacuous assertions and reduced coverage in tier unit tests",
+    "claim": "Focus tests contain tautological assertions hiding defects: metric checks `or True`, `lookup==HIT or hi==0` passing on RETRY, `frontier is not None or cut==1<<30`, set-only key test; DP16-4 runs 500 not 100000 iterations and lacks multi-group/frontier-missing cases.",
+    "evidence": "test_vllm_tier.py:243,:344 `or True`; test_r51_tier.py:198 lookup/hi fallback, :209 frontier/cut fallback, :354-405 500 iterations; test_scan.py:114-121 RETRY-after-HIT has no unit"
+  },
+  {
+    "id": "B4a-C15",
+    "severity": "high",
+    "title": "Generated schema validator accepts configs TierConfig.parse rejects",
+    "claim": "_schema_gen.validate accepts null object sections (io/write_policy/breaker/prefill_cost), partial/empty prefill_cost, and zero for fields parser requires >0, so schema validation is not a faithful gate for TierConfig.parse.",
+    "evidence": "_schema_gen.py:155-196 null->{} and absent children default; schema/config.json:568-595 prefill_cost lacks required, :217-220,447-460,503-506,531-534 min:0; config.py:391-399,494-4"
+  },
+  {
+    "id": "B4a-C16",
+    "severity": "high",
+    "title": "Python accepts https catalog URLs with control_tls=off while engine rejects",
+    "claim": "TierConfig.parse accepts https:// catalog_url/catalog_urls when control_tls is off/omitted, but Rust EngineConfig::parse rejects https catalogues unless control_tls=on; configure validation only checks endpoints for https.",
+    "evidence": "config.py:418-421 catalog_url regex allows https and 736-759 scheme check only when control_tls==on; configure.py:1096-1101 only endpoints; config.rs:548-584 allowed_url rejects ht"
+  },
+  {
+    "id": "B4a-C17",
+    "severity": "high",
+    "title": "CS-04 durability_by_class default diverges across schema/Python, Rust, templates and docs",
+    "claim": "Schema/Python default durability_by_class to all durable, but Rust config.rs defaults auto/session to temp and its tests assert temp; deploy templates omit durability_by_class despite CS-04 requiring explicit all-durable, and docs still show temp.",
+    "evidence": "schema/config.json:711-717 and config.py:55 all durable; config.rs:104-112 temp for auto/session; tests/config.rs:42-50 assert temp; deploy/vllm/llama31-70b.json:72-80 and session-"
+  },
+  {
+    "id": "B4a-C18",
+    "severity": "high",
+    "title": "gen_config freshness gate false-green for missing Rust/docs artifacts",
+    "claim": "ci/gen_config.py calls generator with only --check and returns 0 if tool missing; gen_config --check treats non-existent rust/docs outputs as fresh, render_rust is a stub, and config-reference has no CONFIG SCHEMA marker, so missing/stale EN-26 artifacts pass CI.",
+    "evidence": "ci/gen_config.py:23-31; tools/gen_config.py:338-353 skips non-existent paths, :284-298 stub, :301-321 docs render overwrites whole file; config-reference.md:208 only BEGIN FEATURES"
+  },
+  {
+    "id": "B4a-C19",
+    "severity": "medium",
+    "title": "Rust engine hand-parses config; validate_config accepts configs Python rejects",
+    "claim": "_native.validate_config delegates to handwritten EngineConfig::parse using serde(default) without deny_unknown_fields, accepts prefetch_window>0, missing/empty endpoints, and silently normalizes zeros unlike Python; no tests call validate_config and the >=200-case differential suite is missing.",
+    "evidence": "config.rs:438-465 no deny_unknown_fields, 466-495, 633-640 zero replacement, 334/350 prefetch_window unrejected; lib.rs:6881-6887 delegates; design tier-policy.md:2210,2234,2264,22"
+  },
+  {
+    "id": "B4a-C20",
+    "severity": "medium",
+    "title": "features.log_level accepted/forwarded but has no consumer",
+    "claim": "features.log_level is registered as consumer 'both' and documented, but no Python or Rust code reads it; FeaturesCfg lacks log_level and obslog.install_logging takes no config.",
+    "evidence": "features.py:117; config-reference.md:232; obslog.py:208-228 no level handling; config.rs:360-378 FeaturesCfg lacks log_level; delivery.md:798 requires default info/clamping; grep l"
+  },
+  {
+    "id": "B4a-C21",
+    "severity": "medium",
+    "title": "check_features.py not wired into CI and test never checks real docs",
+    "claim": "ci/check_features.py is not invoked by any CI workflow, and test_r50_features checks docs only against a synthetic docs.md built from markdown(), never real config-reference.md, so feature-table drift passes CI.",
+    "evidence": "ci.yml:95-102 omits check_features; test_r50_features.py:242-277 builds tmp_path/docs.md and tampers only that; ci/check_features.py has no workflow reference."
+  },
+  {
+    "id": "B4a-C22",
+    "severity": "medium",
+    "title": "docs/config-reference.md tables contradict implementation",
+    "claim": "config-reference still documents prefetch_window as supported (>=0), durability_by_class default temp, and prefix_closed active, while Python rejects nonzero prefetch_window, defaults all-durable, and treats prefix_closed as no effect.",
+    "evidence": "config-reference.md:150,152,162,170,173,389 and example 329-333; config.py:522-527 rejects prefetch_window!=0; schema:644-650 prefix_closed consumer none; schema:711-717 and config"
+  },
+  {
+    "id": "B4a-C23",
+    "severity": "medium",
+    "title": "kvs3-lint credential scan misses access_key/secret_key names",
+    "claim": "_CRED_KEYS omits access_key and secret_key though docs promise kvs3-lint scans access_key/secret_key/access_key_id/aws_* and rejects credentials in config JSON.",
+    "evidence": "lint.py:12 _CRED_KEYS has access_key_id, secret_access_key, session_token, aws_*; config-reference.md:435 and install-deploy.md:146 promise scanning/plaintext AK/SK rejection."
+  },
+  {
+    "id": "B4a-C24",
+    "severity": "medium",
+    "title": "configure fingerprint OSError escapes as traceback/exit 1 instead of exit 2",
+    "claim": "build_plan_core and cmd_check catch only FingerprintError around compute_fingerprint; fingerprint helpers raise OSError (PermissionError, missing/disappearing file), so configure.main exits 1 with traceback instead of documented input/IO exit 2.",
+    "evidence": "configure.py:983-993,1281-1290 catch only FingerprintError; fingerprint.py:156-158,190-191 os.path.getsize/os.open; configure.py:1448-1459 catches only ConfigureError; docs/model-a"
+  },
+  {
+    "id": "B4a-C25",
+    "severity": "medium",
+    "title": "configure check ignores stored features.fp_extras; --full-hash is no-op",
+    "claim": "generate writes non-default fp_extras and computes model_fp from CLI extras, but cmd_check always recomputes expected_fp from CLI defaults, so generated config fails check unless flags repeated; --full-hash is parsed then deleted by compute_fingerprint.",
+    "evidence": "configure.py:1371-1376 argparse defaults, 1023-1028 writes features.fp_extras, 1284-1288 check recomputes from ns, 983-993 generate; fingerprint.py:324-333 del full_hash; model-ada"
+  },
+  {
+    "id": "B4a-C26",
+    "severity": "low",
+    "title": "configure generate output-path checks omit --kvcat-out collisions",
+    "claim": "_check_output_paths validates only --out vs --report; --kvcat-out is unchecked against --out, --report, and '-', and written without --force/existing checks, so it can overwrite config or concatenate JSON+TOML on stdout.",
+    "evidence": "configure.py:1171-1175 checks only out/report; :1196,1220-1234 writes out then kvcat_out then report; argparse :1428-1433."
+  },
+  {
+    "id": "B4a-C27",
+    "severity": "low",
+    "title": "Regex validation accepts trailing newline in bucket/model_fp/catalog_url",
+    "claim": "Patterns use ^...$ with re.match, so Python $ matches before a final newline; schema validator and TierConfig.parse accept bucket, model_fp, and catalog_url with trailing newline, and engine has no equivalent regex re-check.",
+    "evidence": "config.py:16-20 patterns use $, re.match at 411,419,440; _schema_gen.py:121-133 re.match; config.rs:548-568 has no bucket/model_fp regex validation."
+  },
+  {
+    "id": "B4b-C01",
+    "severity": "high",
+    "title": "Non-ASCII hint sig raises TypeError instead of bad_sig",
+    "claim": "hints._check_common_fields accepts non-ASCII Unicode sig (only control chars <0x20/0x7F rejected); verify_hint calls hmac.compare_digest on str, raising TypeError. ReqState.parse and gateway _accept_client_hints do not catch it.",
+    "evidence": "python/kvs3/hints.py:152-154,182-189; callers request_state.py:353-355, gateway/plugin.py:49; repro sig='é' raises TypeError."
+  },
+  {
+    "id": "B4b-C02",
+    "severity": "high",
+    "title": "CS-05 fenced state machine unimplemented end-to-end",
+    "claim": "Rust Engine exposes only old fence() APIs (no fence_drain, fp_request, submit_weights_fp), so WeightsVerifier._new_ffi is false and _run_new never runs; vllm_tier uses old Engine.fence(). weights_version writes JSON versions the engine compares as raw text, so versions/acks cannot confirm.",
+    "evidence": "crates/kvs3-engine/src/lib.rs:2954-2984,4360-4445,6691-6706; python/kvs3/weights.py:99,391-435; vllm_tier.py:1291-1300; tools/weights_version.py:90-104."
+  },
+  {
+    "id": "B4b-C03",
+    "severity": "high",
+    "title": "EN-22 log bridge targets nonexistent _native.log_event",
+    "claim": "obslog._native_log_event and install_logging require module-level _native.log_event, but pyo3 exports only Engine/Completion and functions; log_event is only an Engine method (which discards kv). install_logging(force=False) returns False, so vllm_tier installs no ObsLogHandler/fallback.",
+    "evidence": "python/kvs3/obslog.py:141-153,214-229; vllm_tier.py:215; crates/kvs3-engine/src/lib.rs:6150-6162,6916-6925; dir(_native) lacks log_event."
+  },
+  {
+    "id": "B4b-C04",
+    "severity": "high",
+    "title": "Fallback metrics re-add cumulative engine counters and double-count register_rejected",
+    "claim": "Engine lacks stats_frame, so _get_stats uses stats() fallback; only verify_fail keys are deltad. Other cumulative stats_map counters (load_outcome_total, write_rows_total, register_rejected_total, etc.) pass unchanged to _fill_real_stats, which increases every scrape; duplicate register_rejected_total and register_rejected aliases are both matched, doubling values.",
+    "evidence": "python/kvs3/vllm_tier.py:1388-1416; python/kvs3/metrics.py:291-334,299-309; crates/kvs3-engine/src/lib.rs:2227-2650,2635-2643."
+  },
+  {
+    "id": "B4b-C05",
+    "severity": "high",
+    "title": "Gateway accepts captured signed client hints without rid/replay check and re-signs",
+    "claim": "plugin._accept_client_hints verifies client kvs3 via hints.verify_hint(raw,hmac_key,now=now) without req_id/replay, then rewrite re-signs a fresh v2 hint with new rid/nonce/ts. A captured signed hint for the tenant can be replayed on new requests within 60s, bypassing rid binding and ReplayTable.",
+    "evidence": "python/kvs3/gateway/plugin.py:34-50,63-64,78-103; hints.py:191-199; tests/unit/test_packed_hints_security.py:220-228."
+  },
+  {
+    "id": "B4b-C06",
+    "severity": "high",
+    "title": "Gateway tenant loader accepts empty API keys and missing secrets",
+    "claim": "load_tenants derives sha256 of item.get('api_key','') without rejecting empty values and does not validate salt_key/hmac_key/name uniqueness. authenticate accepts 'Authorization: Bearer ' because token.strip() is empty and matches sha256(''); missing salt_key yields b'' and shared predictable cache_salt.",
+    "evidence": "examples/gateway/server.py:32-53; no server tests found (test_gateway_tools covers only helpers)."
+  },
+  {
+    "id": "B4b-C07",
+    "severity": "high",
+    "title": "Weights ack boot always empty because KVS3_BOOT_ID is never set or passed",
+    "claim": "WeightsVerifier._write_ack writes boot from os.environ.get('KVS3_BOOT_ID',''), but no code/deploy sets it. vllm_tier computes self._boot_id=identity.boot_id() but constructs WeightsVerifier without it. weights_version.commit compares begin/commit acks' boot to detect restarts; both empty means the check never triggers.",
+    "evidence": "python/kvs3/weights.py:313-329; vllm_tier.py:198,302-312; tools/weights_version.py:96-105,132-141; grep finds no KVS3_BOOT_ID setter."
+  },
+  {
+    "id": "B4b-C08",
+    "severity": "medium",
+    "title": "WeightsVerifier._run_new wedges pending pairs after transient failures",
+    "claim": "If _start_proc finds no model dir or Popen raises OSError, _proc stays None while _pending_pair is already set; _finish_proc returns immediately and fp_request repeats the same pair with the equality guard skipping restart. Same wedge occurs on nonzero fingerprint exit or invalid JSON.",
+    "evidence": "python/kvs3/weights.py:333-350,366-389,399-428."
+  },
+  {
+    "id": "B4b-C09",
+    "severity": "medium",
+    "title": "WeightsVerifier._run_new leaks subprocesses and submits stale fp under new signature",
+    "claim": "_start_proc overwrites self._proc without terminating the old subprocess, and loading (pair None) does not terminate a running one, contrary to design. _finish_proc computes signature after the old process exits and submits/caches old fp under the new signature; _run_new also reuses a signature cached up to 1s before fp_request.",
+    "evidence": "python/kvs3/weights.py:366-389,399-408,351-358,394-398,419-423; design tier-policy.md:2069,2078."
+  },
+  {
+    "id": "B4b-C10",
+    "severity": "medium",
+    "title": "engine_metric_descs returns 2-tuples vs Python's expected 4-tuples",
+    "claim": "Rust engine_metric_descs returns Vec<(String,String)> (name,kind), while Python _engine_metric_defs unpacks 4-tuples and silently skips every descriptor; Emitter.__init__ unpacks 4-tuples unguarded and raises ValueError (swallowed by vllm_tier). Engine also lacks stats_frame/drain_samples, so EN-14 frame path is nonfunctional.",
+    "evidence": "crates/kvs3-engine/src/lib.rs:6889-6904; python/kvs3/metrics.py:216-236,488-502; vllm_tier.py:1378-1385; tests use fake 4-tuples (test_r51_tier.py:250-265)."
+  },
+  {
+    "id": "B4b-C11",
+    "severity": "medium",
+    "title": "Weights fingerprint subprocess PYTHONPATH off by one directory",
+    "claim": "Both weights._compute and _start_proc compute pkg_root with three dirname() calls from python/kvs3/weights.py, yielding repo root, then check os.path.isdir(pkg_root/'kvs3'), false in this layout; PYTHONPATH should point at /repo/python. Subprocess python -m kvs3.tools.fingerprint fails unless kvs3 is installed or PYTHONPATH exported.",
+    "evidence": "python/kvs3/weights.py:191-199,374-382; three dirname gives /home/alex/Projects/KVS3 lacking kvs3/."
+  },
+  {
+    "id": "B4b-C12",
+    "severity": "medium",
+    "title": "Non-UTF-8 secret/key files raise uncaught UnicodeDecodeError",
+    "claim": "SecretFile._read, TokenFile.reload and HintKeys._poll_once read utf-8 but catch only OSError; a binary/partially written/non-UTF-8 key file raises UnicodeDecodeError. In constructors this propagates and crashes startup; in background threads it kills the reload thread leaving old keys with no polling or metric.",
+    "evidence": "python/kvs3/identity.py:156-160,280-289; python/kvs3/hints.py:224-246; background threads identity.py:129,238; hints.py:225."
+  },
+  {
+    "id": "B4b-C13",
+    "severity": "medium",
+    "title": "HintKeys secret handling diverges and skips file-permission validation",
+    "claim": "HintKeys strips env KVS3_GATEWAY_HMAC_KEY while gateway._resolve_hmac_key and request_state._load_hmac_key use raw env bytes, so whitespace keys sign/verify with different bytes causing bad_sig. HintKeys._poll_once also lacks regular-file/0600/owner checks and silently truncates >2 lines (lines[:2]), unlike SecretFile and AV-12.",
+    "evidence": "python/kvs3/hints.py:217-220,231-253; gateway/plugin.py:25-31; request_state.py:34-37; identity.py:152-155."
+  },
+  {
+    "id": "B4b-C14",
+    "severity": "medium",
+    "title": "Gateway X-Session-Id affinity lookup is case-sensitive",
+    "claim": "server.pick_upstream reads only exact 'X-Session-Id' or 'x-session-id', so common 'X-Session-ID' (used by plugin test) yields None and routes by prompt hash; classify._session_header scans case-insensitively and marks class=session. HTTP header names are case-insensitive.",
+    "evidence": "examples/gateway/server.py:88-96; python/kvs3/gateway/classify.py:51-57; test_gateway_tools.py:90 uses 'X-Session-ID'."
+  },
+  {
+    "id": "B4b-C15",
+    "severity": "low",
+    "title": "Gateway GET /v1/models forwards without upstream Authorization",
+    "claim": "POST branch builds sanitized headers and upstream Bearer key, but GET branch calls session.get(target) with no headers, so --upstream-key is never sent for /v1/models.",
+    "evidence": "examples/gateway/server.py:119-126 vs server.py:64-68,131-141."
+  },
+  {
+    "id": "B4b-C16",
+    "severity": "medium",
+    "title": "SE-05/CS-05/EN-22/EN-14 tests are false-green, missing real integration paths",
+    "claim": "Gates avoid real wire boundaries: obslog test monkeypatches kvs3._native with fake log_event; weights tests use FakeEngine lacking fp_request and test only legacy run(); SE-05 tests omit replay through gateway/rewrite, expiry, polling thread, file permissions; no tests import examples/gateway/server.py; metrics tests use synthetic key=1 values, no two-scrape delta or real descriptor shape.",
+    "evidence": "tests/unit/test_r53_tools.py:202-219,259-266; test_r50_weights.py:149-230; fake_engine.py; test_r51_tier.py:404-475; test_metrics_defs.py:128-164; no examples.gateway tests."
+  },
+  {
+    "id": "B4b-C17",
+    "severity": "low",
+    "title": "identity helpers emit undefined metric secret_reload_failed_total",
+    "claim": "SecretFile.reload and TokenFile.reload increment secret_reload_failed_total with file label, but metrics.py defines no such MetricDef; with a production metrics object _fill_real_stats does defs[name]/assert and raises. AV-12's secret_generation{file} gauge is also unimplemented.",
+    "evidence": "python/kvs3/identity.py:189,293; python/kvs3/metrics.py:34-166,280-282,329-330."
+  },
+  {
+    "id": "B4b-C18",
+    "severity": "low",
+    "title": "obslog filter_kv drops designed weights_verdict fields content and dir",
+    "claim": "_EVENT_KV['weights_verdict'] allows only verdict/expected/actual/latency_ms, and _ALL_KV_ALLOWED lacks content and dir, so filter_kv('weights_verdict', {...}) drops content/dir despite EN-22 and weights._publish defining them.",
+    "evidence": "python/kvs3/obslog.py:45,54-64,78-101; python/kvs3/weights.py:237-248; design delivery.md EN-22 field list."
+  },
+  {
+    "id": "B4b-C19",
+    "severity": "low",
+    "title": "Docs still document gateway_sig and kvs3.tenant metadata",
+    "claim": "docs/config-reference.md documents gateway_sig signature field and kvs3.tenant metadata/tenant dimension; docs/migration-r3.md repeats gateway_sig. Code uses `sig` and parses tenant into ReqState but never writes it to metadata/metrics; design flags these as known doc defects.",
+    "evidence": "docs/config-reference.md:446,455; docs/migration-r3.md:63; design tier-policy.md:1800; python/kvs3/hints.py:16-17,54-63; request_state.py:365."
+  },
+  {
+    "id": "B4b-C20",
+    "severity": "low",
+    "title": "identity.parse_registration_error mismatches actual kvcat 409 body",
+    "claim": "parse_registration_error substring-matches duplicate/descriptor/bucket/row_bytes/seg2_read else returns 'conflict'; actual kvcat 409 bodies are {\"status\":\"mismatch\",\"fields\":[...]} matching none, so Python returns 'conflict' while Rust register_field_reason maps ns_id/unknown fields to 'descriptor'. Tests use fabricated duplicate_instance body.",
+    "evidence": "python/kvs3/identity.py:91-105; crates/kvs3-kvcat/src/state.rs:3160-3202; crates/kvs3-engine/src/lib.rs:2984-2993; tests/unit/test_r52_tier.py:141-144."
+  },
+  {
+    "id": "B4b-C21",
+    "severity": "low",
+    "title": "weights_version _read_acks exposes _begin.json as instance ack",
+    "claim": "_read_acks lists all non-dot entries under <file>.ack, but begin writes _begin.json there; leading underscore is not filtered, so show reports it as an instance ack and begin/commit iterate it (harmless only because keys differ).",
+    "evidence": "python/kvs3/tools/weights_version.py:47-65,103-105,156-160."
+  },
+  {
+    "id": "B4c-C01",
+    "severity": "high",
+    "title": "Doctor conditional-write probe collides with IAM probe key",
+    "claim": "RealContext IAM probe unconditionally PUTs kv/_kvs3_probe/<sha(ak)[:16]>, then conditional-write probe PUTs If-None-Match:* to the same key; first response is 412, not expected 200. Repeat runs also see the existing key.",
+    "evidence": "scripts/kvs3_doctor.py:500-517 (IAM PUT 505; conditional PUT 511-515); expects 200 at 254-262."
+  },
+  {
+    "id": "B4c-C02",
+    "severity": "high",
+    "title": "Doctor SigV4 signs bucket paths with trailing slash but sends none",
+    "claim": "_s3_sign signs f\"/{bucket}/{key}\" even when key is empty (canonical /bucket/), while the request URL uses /bucket, causing SignatureDoesNotMatch on ListObjectsV2 and HEAD bucket.",
+    "evidence": "scripts/kvs3_doctor.py:383, 440, 442-443, 467, 503."
+  },
+  {
+    "id": "B4c-C03",
+    "severity": "high",
+    "title": "Doctor kvcat check probes healthz and hardcodes fencing/p99",
+    "claim": "check_kvcat treats /v1/healthz 200 as ready and sets claim_p99_ms=None and fencing_mode='ok' unconditionally; healthz always returns 200 while readyz is the readiness endpoint.",
+    "evidence": "scripts/kvs3_doctor.py:474-482,522-529,239-251; crates/kvs3-kvcat/src/api.rs:256-268."
+  },
+  {
+    "id": "B4c-C04",
+    "severity": "high",
+    "title": "Doctor permits check parses nonexistent metrics and cannot sum instances",
+    "claim": "_parse_permits scans /metrics for get_permits_total/put_permits_total, which kvcat's renderer never exports (names are config specs only), so the permits check is always SKIP; single --kvcat-url prevents summing instances.",
+    "evidence": "scripts/kvs3_doctor.py:531-548,217-226,609; crates/kvs3-kvcat/src/features.rs:64-79; state.rs:2045-2140."
+  },
+  {
+    "id": "B4c-C05",
+    "severity": "high",
+    "title": "RealContext leaves core check inputs permanently unpopulated",
+    "claim": "RealContext leaves remote_build/numa/rdma/read_latency/read_throughput as None and main maps default cpu_bytes_to_use=0 to None, so build/numa/rdma/latency/throughput always SKIP and shm always OK by default.",
+    "evidence": "scripts/kvs3_doctor.py:411-425,591,608-615,626-629,79-87,149-155,187-195,229-236,265-287."
+  },
+  {
+    "id": "B4c-C06",
+    "severity": "medium",
+    "title": "Doctor cfg check returns OK for absent/invalid config and early-returns host checks",
+    "claim": "check_cfg keys only off cfg_error, which stays None when --config omitted; RealContext only json.loads without TierConfig.parse/schema validation; the credential early return skips _collect_host.",
+    "evidence": "scripts/kvs3_doctor.py:72-76,411,457-463."
+  },
+  {
+    "id": "B4c-C07",
+    "severity": "high",
+    "title": "Doctor kernel check uses unaligned memory and wrong MADV advice",
+    "claim": "Kernel check calls madvise with advice 22 (MADV_POPULATE_READ) on a ctypes heap pointer that is not page-aligned; Linux returns EINVAL, making madv_populate_write False on healthy kernels. It should use advice 23 (WRITE).",
+    "evidence": "scripts/kvs3_doctor.py:565-572; mman-common.h:75-76 (READ=22,WRITE=23); observed unaligned ptr/EINVAL, aligned mmap succeeds."
+  },
+  {
+    "id": "B4c-C08",
+    "severity": "medium",
+    "title": "Doctor sysctl check passes because template is absent from image",
+    "claim": "_sysctl_template reads <ROOT>/deploy/rustfs/sysctl.conf; inside the image ROOT=/opt/kvs3 and Dockerfile never copies that file, so the template is empty and check_sysctl always returns OK.",
+    "evidence": "scripts/kvs3_doctor.py:32,158-184; deploy/docker/Dockerfile:44-51; rootfs kvs3:238-247."
+  },
+  {
+    "id": "B4c-C09",
+    "severity": "medium",
+    "title": "Doctor 60s budget excludes RealContext collection and timeout_s is unused",
+    "claim": "main builds RealContext (sequential HTTP/S3 calls, 5s timeout each) before run() starts the budget; check functions ignore timeout_s, so slow endpoints exceed the 60s EN-13 limit.",
+    "evidence": "scripts/kvs3_doctor.py:427-434,448-529,297-315,327-341,625-629."
+  },
+  {
+    "id": "B4c-C10",
+    "severity": "medium",
+    "title": "Doctor --role storage implements no storage checks",
+    "claim": "--role storage is used only to skip /dev/shm statvfs for non-edge; no L0 sampling, disk-health, or RustFS env checks (including RUSTFS_LOCKLESS_CACHE_BUCKETS) exist despite runbook and EN-13.",
+    "evidence": "scripts/kvs3_doctor.py:550-553,611; docs/ops-runbook.md:10-22; verification.md:1332."
+  },
+  {
+    "id": "B4c-C11",
+    "severity": "high",
+    "title": "serve.py vLLM config handling fails injection, validation, and flag forwarding",
+    "claim": "Neither rootfs kvs3-serve nor package serve.py injects engine_id/instance_id into vLLM config. serve.py load_and_lint runs TierConfig.parse on the whole config (rejecting kv_connector), reads KVS3_CONFIG_FILE not KVS3_VLLM_CONFIG, and with_defaults ignores config for --kv-transfer-config/prefix-caching.",
+    "evidence": "rootfs kvs3-serve:84-104,127-154; python/kvs3/tools/serve.py:101-130,143-187; vllm_tier.py:190-197; llama31-70b.json:1-5; Dockerfile:87."
+  },
+  {
+    "id": "B4c-C12",
+    "severity": "high",
+    "title": "Rootfs probe/drain keep old semantics and tier_ready is unwritten",
+    "claim": "Rootfs probe live returns 0 for any live pid with /health 200 (ignores /health_generate/180s timeout); probe ready returns 0 without deep_ok; probe tier reads unwritten state['tier_ready']; drain only sets draining=true without waiting for counters to zero.",
+    "evidence": "rootfs kvs3:158-215,146; rootfs kvs3-serve:107-116; python/kvs3/tools/serve.py:133-140; test_en28_supervision.py:80-85."
+  },
+  {
+    "id": "B4c-C13",
+    "severity": "medium",
+    "title": "Rootfs and package state schemas, clocks, and env vars diverge",
+    "claim": "Rootfs kvs3-serve writes started_at=time.time(), freed_bytes, and no deep_ok/last_probe/tier_ready; package serve/probe expect started_at=time.monotonic(), freed, probe fields, and different env vars (KVS3_SERVE_STATE_DIR vs FILE; package ignores env for state dir).",
+    "evidence": "rootfs kvs3-serve:23-24,107-116; serve.py:133-140; probe.py:135-154; rootfs kvs3:146; delivery.md:1286-1298."
+  },
+  {
+    "id": "B4c-C14",
+    "severity": "high",
+    "title": "Systemd host timer/stop invoke host kvs3 while state is container tmpfs",
+    "claim": "The service mounts /run/kvs3-serve as container tmpfs, but host systemd liveness timer and vllm-stop.sh run host /usr/local/bin/kvs3 probe/drain, so they cannot see container state.json (and host kvs3 may be absent).",
+    "evidence": "deploy/vllm/kvs3-vllm@.service:15; kvs3-vllm-live@.service:7; vllm-stop.sh:9-10; k8s/statefulset.yaml:56-63."
+  },
+  {
+    "id": "B4c-C15",
+    "severity": "medium",
+    "title": "probe_live cache is not single-flight and races on timeout state",
+    "claim": "probe_live reads state/cache outside the lock and writes last_probe_at only after the deep HTTP probe; concurrent callers all launch /health_generate, and success/timeout updates can race on deep_first_timeout_at; /health timeout is not cached.",
+    "evidence": "python/kvs3/tools/probe.py:145-196,199-213; design delivery.md:1294-1298; test_r53_tools.py:124-154 sequential."
+  },
+  {
+    "id": "B4c-C16",
+    "severity": "medium",
+    "title": "serve.py drain CLI requires --port despite no-arg documented callers",
+    "claim": "serve.py drain requires --port and never reads state.json, while K8s preStop, vllm-stop.sh, and design invoke `kvs3 drain` with no arguments.",
+    "evidence": "python/kvs3/tools/serve.py:228-236; deploy/vllm/k8s/statefulset.yaml:60-63; deploy/vllm/vllm-stop.sh:9-10; delivery.md:1214-1234,1280."
+  },
+  {
+    "id": "B4c-C17",
+    "severity": "medium",
+    "title": "Hold compatibility mode is unwired and bypasses eid validation",
+    "claim": "Rootfs kvs3 hold never writes /run/kvs3-serve/hold, yet Dockerfile/entrypoint default to hold; rootfs kvs3-serve rejects missing KVS3_ENGINE_ID instead of hold compat; package hold branch keeps any invalid nonempty eid and still locks/sweeps.",
+    "evidence": "rootfs kvs3:108-143; Dockerfile:98; kvs3-entrypoint:3-4; rootfs kvs3-serve:127-129; serve.py:145,150-157; delivery.md:1302."
+  },
+  {
+    "id": "B4c-C18",
+    "severity": "medium",
+    "title": "describe.py keyspace asset missing from shipped image",
+    "claim": "describe.py resolves DEFAULT_KEYSPACE via find_repo_root('ci/keyspace.toml'), but the image installs only the wheel and copies no ci/keyspace.toml/schema, so ROOT=/opt/kvs3 and /opt/kvs3/ci/keyspace.toml is absent.",
+    "evidence": "python/kvs3/tools/describe.py:14-15,92-100; python/kvs3/_paths.py:14-31; Dockerfile:44-51; build-artifacts.sh:83-105."
+  },
+  {
+    "id": "B4c-C19",
+    "severity": "medium",
+    "title": "CLI integration lacks cli.py, doctor.py, console script, and rootfs commands",
+    "claim": "pyproject lacks [project.scripts] kvs3 entrypoint and cli.py/doctor.py modules; rootfs kvs3 command table omits logs/describe/issue_token and doctor falls back to a script, violating EN-13/22/25 CLI integration.",
+    "evidence": "pyproject.toml:5-18; python/kvs3/tools listing; rootfs kvs3:17-32,218-247; verification.md:1294,1340; delivery.md:796,1308; ops-runbook.md:22."
+  },
+  {
+    "id": "B4c-C20",
+    "severity": "medium",
+    "title": "Doctor and supervision tests are false-green for real paths",
+    "claim": "Test suite is false-green: test_doctor uses synthetic SimpleNamespace contexts and never RealContext/sign/parser/_collect_host/main; test_en28_supervision checks literal strings and injects tier_ready; test_r53_tools uses fake http_get and skips injection/concurrency.",
+    "evidence": "tests/contract/test_doctor.py:18-53,56-77,95-99; test_en28_supervision.py:17-49,71-85; tests/unit/test_r53_tools.py:45-61,64-161,167-183."
+  },
+  {
+    "id": "B4c-C21",
+    "severity": "low",
+    "title": "describe.py returns 2 for bad keyspace config despite advertising 78",
+    "claim": "describe.main returns 2 on keyspace OSError/ValueError/TOML decode errors despite its EXIT_CODES map advertising bad_config=78 and delivery's config-parse exit table; the test encodes 2.",
+    "evidence": "python/kvs3/tools/describe.py:17-24,91-100; delivery.md:42-50; test_r53_tools.py:182-183."
+  },
+  {
+    "id": "B4c-C22",
+    "severity": "low",
+    "title": "logs.py main return conditional is dead code and always 0",
+    "claim": "logs.main ends with `return 0 if count or (args.req is None and args.event is None) else 0`, identical branches, so no-match invocations always exit 0 and the dead conditional signals an unfinished contract.",
+    "evidence": "python/kvs3/tools/logs.py:47-55; test_r53_tools.py:244-257 covers only a matching filter."
+  },
+  {
+    "id": "B4c-C23",
+    "severity": "medium",
+    "title": "K8s exec probes omit timeoutSeconds for multi-second probes",
+    "claim": "StatefulSet probes omit timeoutSeconds (kubelet default 1s), while rootfs probe _health uses 3s urlopen and package probe_ready can take 2s plus a 20s deep probe, so slow responses cause kubelet probe timeouts.",
+    "evidence": "deploy/vllm/k8s/statefulset.yaml:46-59; rootfs kvs3:158-163; python/kvs3/tools/probe.py:229-249."
+  },
+  {
+    "id": "B4c-C24",
+    "severity": "low",
+    "title": "serve.prepare_serve ELOOP uncaught and --dry-run mutates state/shm",
+    "claim": "acquire_engine_lock uses O_NOFOLLOW but prepare_serve catches only BlockingIOError/Busy/PermissionError, so a symlink lock triggers ELOOP traceback/exit 1; --dry-run still acquires the lock, sweeps/deletes stale shm, and writes state before printing argv.",
+    "evidence": "python/kvs3/tools/serve.py:75-83,155-166,241-250; rootfs kvs3-serve:131-138."
+  },
+  {
+    "id": "B5a-C01",
+    "severity": "high",
+    "title": "Shipped token/credential ownership (root:root 0600) incompatible with non-root runtime users",
+    "claim": "Shipped kvcat service/template and Docker/install docs instruct creating auth tokens and creds as root:root 0600, but kvcat.service runs as User=kvs3-kvcat and the image runs as UID 2000:0, so the service/image cannot read tokens or write generated config.",
+    "evidence": "deploy/kvcat/kvcat.service:8-9 User=kvs3-kvcat; deploy/kvcat/kvcat.toml:7-14 root:root 0600 openssl commands; docs/install-deploy.md:161-166,320-321; deploy/docker/Dockerfile:96 US"
+  },
+  {
+    "id": "B5a-C02",
+    "severity": "high",
+    "title": "vLLM watchdog and stop scripts invoke host kvs3 against container-private state; drain/port args broken",
+    "claim": "kvs3-vllm-live@.service and vllm-stop.sh run host /usr/local/bin/kvs3 against container-private state under --tmpfs /run/kvs3-serve; the host CLI/state are absent and Python kvs3 drain also requires --port, which vllm-stop.sh omits.",
+    "evidence": "deploy/vllm/kvs3-vllm-live@.service:7 host probe then docker kill; kvs3-vllm@.service:15 --tmpfs /run/kvs3-serve; vllm-stop.sh:9-10 timeout 60 kvs3 drain; deploy/docker/Dockerfile:"
+  },
+  {
+    "id": "B5a-C03",
+    "severity": "high",
+    "title": "Template smart_log meter fails permanently; write gate blocks all claims after ~30s",
+    "claim": "deploy/kvcat/kvcat.toml enables smart_log write meter but no [features] smart_devices; dwpd device_for_volume returns major:minor strings that block_stat_path cannot stat, so every meter read errors and the write gate blocks claims.",
+    "evidence": "deploy/kvcat/kvcat.toml:21-25; dwpd.rs:302-312 major:minor, :281-291 block_stat_path stats /dev/<name>/literal dev; :331-350 errors; state.rs:3409-3434,3641 sets WRITE_GATE_METER_W"
+  },
+  {
+    "id": "B5a-C04",
+    "severity": "high",
+    "title": "iam-init --rotate leaves old access-key users active",
+    "claim": "iam-init.sh --rotate generates new INSTANCE_AK/KVCAT_AK keys, writes new creds, and creates/policies only new users; it never disables or deletes the previous access-key users.",
+    "evidence": "deploy/rustfs/iam-init.sh:49 rotation usage; :279-284 reads old creds only when ROTATE=0; :286-296 new keys and overwrite creds; :364-371 add-user/set-user-or-group-policy for new "
+  },
+  {
+    "id": "B5a-C05",
+    "severity": "medium",
+    "title": "Engine probes unauthorized legacy snapshot key; LP tap/LP-07 masks the 403",
+    "claim": "Engine fetch_snapshot includes fallback key kvcat-meta/{ns}/snap-latest denied by instance policy, while s3_tap treats any meta-snap-v1 403 as allowed and LP-07 requires that legacy key, masking a permanent unauthorized call.",
+    "evidence": "crates/kvs3-engine/src/lib.rs:2836-2839 legacy fallback; deploy/iam/instance-policy.json:5-12 new key only; tests/support/iam_eval.py policy_allows False; tests/real/least_privileg"
+  },
+  {
+    "id": "B5a-C06",
+    "severity": "medium",
+    "title": "iam-init writes new credentials before admin API calls succeed, with no rollback",
+    "claim": "iam-init.sh writes new /etc/kvs3/creds.json and kvcat.env before RustFS admin user/policy calls succeed, with no backup or rollback on failure.",
+    "evidence": "deploy/rustfs/iam-init.sh:286-296 write creds before :298-371 admin requests; :331-339 exits 78/nonzero on errors; no restore or backup of prior files."
+  },
+  {
+    "id": "B5a-C07",
+    "severity": "medium",
+    "title": "keyspace registry and Python key mirror diverge; LP-10 under-tests cells and seg2 since is wrong",
+    "claim": "tests/support/keyspace.py hardcodes a different since table and extra NO_CURRENT_CALLER exemptions than authoritative ci/keyspace.toml; LP-10 uses the Python mirror, exempting allowed cells and marking seg2/v1 since R5.1 instead of R5.5.",
+    "evidence": "ci/keyspace.toml:83-135,144,153; tests/support/keyspace.py:92-115,120-129; test_lp:866-869; test_keyspace.py:52-63; delivery.md:380,401; R5_DEV_PLAN.md:340-341."
+  },
+  {
+    "id": "B5a-C08",
+    "severity": "medium",
+    "title": "kvcat template does not enable admin_listen; port 7071 unbound and admin stays on 7070",
+    "claim": "kvcat.toml template has no [features] admin_listen setting; main.rs binds the separate admin listener only when admin_listen_set is true, so documented kvcat_admin port 7071 is unbound and /v1/admin/* remains on data port 7070.",
+    "evidence": "ci/keyspace.toml:155-158 ports; deploy/kvcat/kvcat.toml no [features]/admin_listen; crates/kvs3-kvcat/src/main.rs:741-765; features.rs:326,331 default 127.0.0.1:7071 but admin_list"
+  },
+  {
+    "id": "B5a-C09",
+    "severity": "low",
+    "title": "Dockerfile defaults to hold and lacks HEALTHCHECK despite EN-28 serve/probe design",
+    "claim": "Dockerfile still defaults CMD to hold, entrypoint defaults to hold with no args, and image has no HEALTHCHECK despite EN-28 design requiring serve default plus probe-live HEALTHCHECK.",
+    "evidence": "deploy/docker/Dockerfile:96-98 CMD [\"hold\"], no HEALTHCHECK; deploy/docker/rootfs/usr/local/bin/kvs3-entrypoint:3-4; design delivery.md:1291,1296,1302,1310."
+  },
+  {
+    "id": "B5a-C10",
+    "severity": "low",
+    "title": "migrate-owner.sh masks RustFS restart failure and aborts with service stopped",
+    "claim": "migrate-owner.sh runs `systemctl start rustfs.service || true` and always echoes done/exit 0, masking restart failure; exceeding MAX_SECONDS exits 1 with rustfs still stopped.",
+    "evidence": "deploy/rustfs/migrate-owner.sh:25-27 stop, :46-50 budget abort before start, :62 start || true, :64 unconditional done; deploy/README.md:55."
+  },
+  {
+    "id": "B5a-C11",
+    "severity": "medium",
+    "title": "Release attestation omits SBOM/image-digest evidence and verify-release checks are shallow",
+    "claim": "attest generates SBOMs only for kvs3-kvcat and kvs3-mocks3 (no wheel), signs only SHA256SUMS (not image digest), MANIFEST lacks image digest/epoch; verify-release.sh checks only build_id presence/existence, not subject digests, and EN30-4 mocks cosign.",
+    "evidence": ".github/workflows/release.yml:156-182; :117-135 no digest; deploy/docker/scripts/build-artifacts.sh:127-133; deploy/verify-release.sh:42-50; tests/contract/test_en30_release.py:157"
+  },
+  {
+    "id": "B5a-C12",
+    "severity": "medium",
+    "title": "Build/nightly tooling unpinned: maturin lacks hash lock, actions float, nightly-rustfs lacks permissions/locked builds",
+    "claim": "Artifact build scripts install maturin by version only without hash constraints, and nightly-rustfs uses floating action tags, unpinned maturin/pytest, cargo build without --locked, default checkout credentials, and no permissions block.",
+    "evidence": "deploy/docker/scripts/build-artifacts.sh:70-73; ci/build_artifacts.sh:90-92; .github/workflows/nightly-rustfs.yml:1-34 (:15 @v4, :16 @stable, :24 maturin>=1,<2, :25-26 no --locked,"
+  },
+  {
+    "id": "B5a-C13",
+    "severity": "low",
+    "title": "bucket-init silently skips durability/etag configuration on non-JSON HTTP 200",
+    "claim": "bucket-init.sh treats HTTP 200 non-JSON durability response as unsupported RustFS, warns, skips durability/etag config for all buckets, and exits 0 despite 1.1.0 requiring admin steps succeed.",
+    "evidence": "deploy/rustfs/bucket-init.sh:165-173 json_valid_file fallback, :207-212 skip configure; deploy/README.md:40; docs/migration-r3.md:51-55."
+  },
+  {
+    "id": "B5a-C14",
+    "severity": "high",
+    "title": "Release publish job has no checkout step and calls missing deploy/verify-release.sh",
+    "claim": "release.yml publish job has no actions/checkout but runs deploy/verify-release.sh release; the downloaded release-signed artifact contains only release/ tree and not the script.",
+    "evidence": ".github/workflows/release.yml:189-204 (download-artifact :196, script :204, no checkout); :183-187 uploads only release; deploy/docker/scripts/build-artifacts.sh:107-108."
+  },
+  {
+    "id": "B5a-C15",
+    "severity": "high",
+    "title": "cosign is never installed in release attest/publish jobs",
+    "claim": "attest and publish steps abort if `command -v cosign` fails, but no workflow installs cosign and the ubuntu-24.04 runner image does not include it.",
+    "evidence": ".github/workflows/release.yml:177-182,200-204; deploy/verify-release.sh:12-16; no cosign install step found; runner-image tools omit cosign."
+  },
+  {
+    "id": "B5a-C16",
+    "severity": "high",
+    "title": "Release artifacts uploaded via upload-artifact lose executable bits",
+    "claim": "release.yml uploads out-a/out-b trees with upload-artifact default archive mode, which strips executable bits (0644), but downstream build-image.sh and verify-release.sh require and execute bin/kvcat and bin/mocks3.",
+    "evidence": ".github/workflows/release.yml:67-71,86-90 uploads; :125-135,:152-155 downloads; deploy/docker/build-image.sh:157-158 -x checks, :229-234 execute; deploy/verify-release.sh:53 ./bin/"
+  },
+  {
+    "id": "B5a-C17",
+    "severity": "high",
+    "title": "Publish glob skips nested release assets and publishes without draft/readback verification",
+    "claim": "publish runs `gh release create \"$TAG\" release/*`, expanding to top-level directories bin/wheel/config/sbom rather than nested files; readback skips non-regular entries; release is created immediately instead of draft-then-verify.",
+    "evidence": ".github/workflows/release.yml:205-216 (:211 glob, :213-214 [ -f ] || continue); release/sbom/*.json :159-164; design delivery.md:1406."
+  },
+  {
+    "id": "B5a-C18",
+    "severity": "high",
+    "title": "fetch_artifacts --baseline does not bind artifact to requested commit and fails open on hash file",
+    "claim": "fetch_artifacts.sh --baseline leaves BUILD_ID empty and sets it from MANIFEST after extraction, so expected_build never matches requested baseline commit; ARTIFACTS.toml is optional and its hash checked only when wanted keys exist.",
+    "evidence": "ci/fetch_artifacts.sh:51-58 optional ARTIFACTS.toml; :78-93 conditional hash check; :103-121 sets BUILD_ID from MANIFEST when empty; :165-166 logs baseline build_id."
+  },
+  {
+    "id": "B5a-C19",
+    "severity": "high",
+    "title": "Nightly contract/RustFS suites lack gate.py manifests and invocation",
+    "claim": "nightly-contract.yml and nightly-rustfs.yml never run ci/gate.py --suite despite design requiring same gate verdict; ci/test-manifest has no gn01-gn05 manifests, so check_suite would fail.",
+    "evidence": ".github/workflows/nightly-contract.yml:36-56; nightly-rustfs.yml:35-63; ci/gate.py:292-300 manifest requirement; ci/test-manifest only e2e-smoke/py-integration/py-unit/rust-test; d"
+  },
+  {
+    "id": "B5a-C20",
+    "severity": "high",
+    "title": "EN-01 gate protection files CODEOWNERS and ci/ruleset-main.json absent",
+    "claim": "Repository tracks no CODEOWNERS and no ci/ruleset-main.json, although EN-01 requires protecting ci/, .github/, and proof/red/ plus a checked-in code-owner ruleset; PR-checked-out gate.py/manifests can be edited by any PR.",
+    "evidence": "design verification.md:326,360,384; git ls-files finds no CODEOWNERS/ruleset-main.json; .github has no CODEOWNERS; ci/gate.py no check."
+  },
+  {
+    "id": "B5a-C21",
+    "severity": "medium",
+    "title": "check_claims whole-file exemption hides design-cited performance claims in docs/config-reference.md",
+    "claim": "check_claims.py exempts entire docs/config-reference.md path, skipping cited performance claims at :148 and :394 that design EN-10 flags as unregistered.",
+    "evidence": "ci/check_claims.py:24-27 EXEMPT_PATHS, :232-233 skip; docs/config-reference.md:148,394; design verification.md:978; proof/claims.toml lacks entries."
+  },
+  {
+    "id": "B5a-C22",
+    "severity": "medium",
+    "title": "EN-24 coverage and GP-04 feature-registry checks exist but are not wired into CI",
+    "claim": "check_features.py (GP-04) and check_coverage.py (EN-24 ratchet) exist but no workflow invokes them; rust-test runs no llvm-cov/report and py-unit emits coverage.xml without threshold; check_coverage returns 0 when --report absent.",
+    "evidence": ".github/workflows/ci.yml:61-106 lint omissions, :120-150 nextest only, :242-248 coverage.xml; no workflow grep matches; ci/check_coverage.py:131-133 returns 0 without report; desig"
+  },
+  {
+    "id": "B5a-C23",
+    "severity": "medium",
+    "title": "EN-10 perf gate, nightly freshness and GP-09 hot-icount are not wired; hot.rs absent",
+    "claim": "No workflow invokes perf_guard.py --changed-files/--statuses, nightly_freshness.py, or hot_icount.py; gate.py has no perf/patch-id logic; crates/kvs3-bench/src/bin/hot.rs is absent and nightly_perf.py --run returns 78.",
+    "evidence": "grep .github only --test at ci.yml:84/nightly-perf.yml:41; ci/nightly_freshness.py and hot_icount.py no callers; ci/gate.py no perf logic; crates/kvs3-bench/src/bin lacks hot.rs; c"
+  },
+  {
+    "id": "B5a-C24",
+    "severity": "medium",
+    "title": "Nightly-contract main-lane never fetches artifacts and ignores wheel install failure",
+    "claim": "nightly-contract.yml main-lane job has no fetch_artifacts step, mounts repo only, ignores pip install failure with `|| true`, sets no KVS3_BIN_DIR/KVS3_ARTIFACTS_DIR, while tests/vllm_contract need built extension/binaries.",
+    "evidence": ".github/workflows/nightly-contract.yml:117-143 (pip install ... || true :142, no fetch/env); compare contract job :24-46; tests/vllm_contract/conftest.py:65-75."
+  },
+  {
+    "id": "B5a-C25",
+    "severity": "medium",
+    "title": "Red-proof registry trusted without archive/build-id/assertion validation",
+    "claim": "ci/red.py archive never verifies build_id equals HEAD, always writes valid=true, accepts passed=true/nonnumeric actuals and exits 0; gate.py trusts any red entry without checking archive existence/assertion consistency.",
+    "evidence": "ci/red.py:97,113-115,121-159; ci/gate.py:112-138,242,273-274; proof/red/index.toml no archive validation; design verification.md:89,594."
+  },
+  {
+    "id": "B5a-C26",
+    "severity": "medium",
+    "title": "Version/dependency pinning parity and pip-audit coverage gaps",
+    "claim": "gate.py --check-config parity omits KVS3_NIGHTLY_VERSION and KVS3_CARGO_FUZZ_VERSION; dependency-gate hardcodes tool versions and pip-audit audits only contract/bench requirements, while ci.yml installs versions.env tools without hashes; pytest versions disagree.",
+    "evidence": "ci/gate.py:405-421 mapping; ci/versions.env:15-16; ci/tool-versions.toml:16-17; .github/workflows/dependency-gate.yml:43,58,62-65; ci.yml:42,225,233; ci/requirements-contract.txt p"
+  },
+  {
+    "id": "B5a-C27",
+    "severity": "medium",
+    "title": "fuzz/Cargo.lock is stale; fuzz builds and --locked metadata checks fail or run unlocked",
+    "claim": "fuzz/Cargo.lock is stale: cargo metadata --locked --manifest-path fuzz/Cargo.toml exits 101, and lock lists omit current kvs3-common/kvs3-kvcat root dependencies; fuzz CI/nightly commands run without --locked.",
+    "evidence": "cargo metadata --locked fuzz/Cargo.toml exit 101; fuzz/Cargo.lock:487-536 missing futures/crc32fast/hmac/http-body-util/sha2/tower; fuzz/Cargo.toml:10-15; ci.yml:396-397 and nightl"
+  },
+  {
+    "id": "B5a-C28",
+    "severity": "low",
+    "title": "Self-test checks are vacuous/false-green (perf_guard --test, loom planted defect)",
+    "claim": "perf_guard.py --test prints check result but unconditionally returns 0, so its CI validation cannot fail; nightly-robust planted-defect accepts any nonzero cargo test exit and normal loom has no test-count assertion.",
+    "evidence": "ci/perf_guard.py:119-121; ci.yml:84; .github/workflows/nightly-robust.yml:17-25 (only rc nonzero), compare :42/:64 test result grep; design verification.md:965-966."
+  },
+  {
+    "id": "B5a-C29",
+    "severity": "low",
+    "title": "check_prebuilt does not validate MANIFEST files map and accepts empty SHA256SUMS",
+    "claim": "check_prebuilt.py verifies SHA256SUMS and manifest build_id/version but never checks MANIFEST files map; empty SHA256SUMS skips required-file membership and missing version is allowed.",
+    "evidence": "ci/check_prebuilt.py:27-34 manifest fields; :35-51 hashes only SHA256SUMS entries; :59-61 `if entries and rel not in entries`; deploy/docker/build-image.sh:149; design delivery.md "
+  },
+  {
+    "id": "B5b-C01",
+    "severity": "medium",
+    "title": "mocks3 error body RequestId hardcoded to mocks3, disagrees with x-amz-request-id header",
+    "claim": "Every mocks3 error XML hardcodes <RequestId>mocks3</RequestId> while middleware emits a unique x-amz-request-id, violating delivery header/body consistency.",
+    "evidence": "crates/kvs3-mocks3/src/api.rs:42-59 unique header; rustfs_rules.rs:50-58 hardcoded RequestId; api.rs:230-233 error_xml omits id; delivery.md:667,792."
+  },
+  {
+    "id": "B5b-C02",
+    "severity": "medium",
+    "title": "DeleteObjects requires s3:ListBucket before per-key s3:DeleteObject",
+    "claim": "mocks3 rejects DeleteObjects with 403 unless account has s3:ListBucket, before per-key s3:DeleteObject checks, contrary to EN-12 action map and verify->authz->object order.",
+    "evidence": "crates/kvs3-mocks3/src/api.rs:1050-1052 bucket ListBucket gate; per-key DeleteObject at api.rs:1088-1094; verification.md:1209."
+  },
+  {
+    "id": "B5b-C03",
+    "severity": "medium",
+    "title": "mocks3 fault injection and stats bypassed on DELETE, multipart POST, non-first DeleteObjects keys",
+    "claim": "Single-object DELETE and multipart POST skip stats guard and fault matching, and DeleteObjects evaluates DELETE rules only against the first key, so faults for other keys never fire.",
+    "evidence": "crates/kvs3-mocks3/src/api.rs:930-984 delete_object_or_abort; api.rs:800-928 multipart_post; api.rs:1065-1074 first_key-only matching."
+  },
+  {
+    "id": "B5b-C04",
+    "severity": "medium",
+    "title": "mocks3 does not persist bucket metadata across --data-dir restart",
+    "claim": "Persistence stores only objects; buckets are rebuilt from objects on load, so empty/strict buckets disappear after restart, and admin create-bucket skips save().",
+    "evidence": "crates/kvs3-mocks3/src/store.rs:223-236,362-369; api.rs:1242-1245; persist.rs:52-83 saves only object files."
+  },
+  {
+    "id": "B5b-C05",
+    "severity": "medium",
+    "title": "mocks3 save_snapshot races concurrent mutations and shares one meta temp file",
+    "claim": "MockStore::save takes no lock and snapshots separately; delete_one returns without saving while cond_lock held, and concurrent saves share .meta.tmp-<pid>, risking resurrected or deleted files.",
+    "evidence": "crates/kvs3-mocks3/src/store.rs:257-260,315-335; api.rs:977-979,1097-1107; persist.rs:43,73-82."
+  },
+  {
+    "id": "B5b-C06",
+    "severity": "medium",
+    "title": "mocks3 LIST omits LastModified and delimiter/CommonPrefixes",
+    "claim": "mocks3 LIST XML emits only Key/Size/ETag, ignores delimiter, and MemoryStore list_sync lacks options/last_modified, violating CP-13 ListOpts requirements.",
+    "evidence": "crates/kvs3-mocks3/src/rustfs_rules.rs:68-101; api.rs:1137-1166; crates/kvs3-common/src/s3/memory.rs:166-188; catalog.md:1522,1545."
+  },
+  {
+    "id": "B5b-C07",
+    "severity": "medium",
+    "title": "mocks3 GET/LIST clone full object bodies despite EN12-6 storage requirement",
+    "claim": "MemoryStore get_sync/list_sync clone full StoredObject Vec bodies, and GET clones the body again; LIST clones every row body though only size/etag are needed.",
+    "evidence": "crates/kvs3-common/src/s3/memory.rs:142-149,174-180; crates/kvs3-mocks3/src/api.rs:499,518,1158-1165; verification.md:1160-1172,1253."
+  },
+  {
+    "id": "B5b-C08",
+    "severity": "medium",
+    "title": "RustFS fixture recorder records wrong cases and tests never consume recorded fixtures",
+    "claim": "record_fixtures.py never creates the bucket or precondition object, mislabels wrong-secret signature failure as access_denied, writes to fixtures/recorded, while Rust tests assert hand-written mocks3 fixtures.",
+    "evidence": "tests/mocks3/record_fixtures.py:46-62; crates/kvs3-mocks3/src/rustfs_rules.rs:144-145,187-195; tests/contract/test_en12_persistence.py:44-52."
+  },
+  {
+    "id": "B5b-C09",
+    "severity": "high",
+    "title": "FakeKvcat returns JSON from /snapshot while engine expects binary KVS3SNP2, making reload test false-green",
+    "claim": "FakeKvcat /snapshot returns JSON, but the engine decodes KVS3SNP2 binary; the 410 reload test only checks snapshot_calls and read_ready, so it passes though decoding fails.",
+    "evidence": "tests/engine/fake_kvcat.py:74-78 returns JSON; crates/kvs3-engine/src/kvcat_client.rs:778-789 decode_snapshot_bytes; lib.rs:4073-4100 logs failure; tests/engine/test_engine.py:275-"
+  },
+  {
+    "id": "B5b-C10",
+    "severity": "medium",
+    "title": "benchpeer BodyStore::write_body double-advances pwrite offset on short writes",
+    "claim": "write_body passes offset off + (n - left) to pwrite while also incrementing off += r, so a short pwrite writes subsequent data at a double-advanced offset and corrupts the body.",
+    "evidence": "crates/kvs3-bench/src/bodies.rs:118-145 pwrite offset and off increment; xxh3 computed from source buffer."
+  },
+  {
+    "id": "B5b-C11",
+    "severity": "high",
+    "title": "benchpeer parse_query leaves query values percent-encoded, breaking prefix/token semantics",
+    "claim": "benchpeer decodes query keys but stores values verbatim, so encoded prefix values like prefix=kv%2F... match literally instead of decoded, breaking standard S3 LIST semantics.",
+    "evidence": "crates/kvs3-bench/src/server.rs:955-967 value not decoded; server.rs:997-1013 prefix filtering; crates/kvs3-common/src/s3/sigv4.rs:187-193 encodes values."
+  },
+  {
+    "id": "B5b-C12",
+    "severity": "high",
+    "title": "benchpeer memory-table conditional PUT is not atomic across locks",
+    "claim": "Memory-table PUT reads existing under one mutex, checks If-None-Match/If-Match, then inserts under a second lock, allowing concurrent If-None-Match:* writers both to succeed.",
+    "evidence": "crates/kvs3-bench/src/server.rs:1142 separate get lock, conditional checks 1148-1171, separate insert lock at 1188."
+  },
+  {
+    "id": "B5b-C13",
+    "severity": "medium",
+    "title": "benchpeer applies PUT faults after inserting memory-table object",
+    "claim": "handle_memory_object inserts the MemObj and increments put stats before selecting a PUT fault action, so injected Error/Reset/Truncate still commits the object.",
+    "evidence": "crates/kvs3-bench/src/server.rs:1188 insert, 1189 stats, 1190-1205 select_action and send_payload error response."
+  },
+  {
+    "id": "B5b-C14",
+    "severity": "medium",
+    "title": "KVCat harness waits on /v1/healthz instead of /v1/readyz",
+    "claim": "Harness waits only for /v1/healthz, which returns 200 unconditionally while role middleware returns 503 loading on data routes until ready; design requires waiting on /v1/readyz.",
+    "evidence": "tests/support/harness.py:321-323; crates/kvs3-kvcat/src/api.rs:256-267 healthz/readyz; api.rs:77-88 loading gate; catalog.md:316."
+  },
+  {
+    "id": "B5b-C15",
+    "severity": "medium",
+    "title": "Semantics suite has no RustFS reset and test_list_09 assumes an empty shared bucket",
+    "claim": "In rustfs mode Backend.reset() no-ops because proc is None while fixture is module-scoped; test_list_09 lists the whole bucket expecting zero keys after earlier tests wrote keys.",
+    "evidence": "tests/mocks3/test_semantics.py:58-62,95-103,111-114,480-482."
+  },
+  {
+    "id": "B5b-C16",
+    "severity": "high",
+    "title": "RustFS semantics suite never run in nightly and fault cases return early as passing on rustfs",
+    "claim": "Nightly never sets KVS3_SEMANTICS_BACKEND=rustfs, no waivers.toml exists, and cond_12/cond_13 plus overload test silently return/pass on rustfs, so GN-02 RustFS parity is unverified.",
+    "evidence": "tests/mocks3/test_semantics.py:97-109,305-329,775-783; .github/workflows/nightly-rustfs.yml:35-51; grep KVS3_SEMANTICS in workflows empty."
+  },
+  {
+    "id": "B5b-C17",
+    "severity": "medium",
+    "title": "loadgen audit hardcodes loadgen/loadgen credentials",
+    "claim": "kvs3-loadgen audit has no credential options and signs with loadgen/loadgen, receiving 403 and exit 2 against strict mocks3 or RustFS deployments.",
+    "evidence": "crates/kvs3-loadgen/src/audit.rs:298-315 CLI args, 327-331 hardcoded Credentials, 339-345 S3Store; delivery.md:1489 D-4."
+  },
+  {
+    "id": "B5b-C18",
+    "severity": "medium",
+    "title": "loadgen drive always emits valid:true with hardcoded env/artifact fields and no assertions",
+    "claim": "kvs3-loadgen drive always emits valid=true, invalid=[], asserts=[], env all zeros, and default artifact_sha256 regardless of whether claims, snapshots, or traffic succeeded.",
+    "evidence": "crates/kvs3-loadgen/src/drive.rs:766-790 hardcoded fields; metrics from possibly empty vectors; compare hostcpu.rs:397-490."
+  },
+  {
+    "id": "B5b-C19",
+    "severity": "high",
+    "title": "EN-24 coverage ratchet never run in CI, check_coverage skips with exit 0, Python coverage unthresholded",
+    "claim": "check_coverage.py returns 0 skipping without --report; no workflow runs cargo llvm-cov or invokes it; baselines are zero; Python --cov output is never checked.",
+    "evidence": ".github/workflows/ci.yml:108-150,242-248; ci/check_coverage.py:131-133; ci/coverage-baselines.toml:6-24; verification.md:1779,1820."
+  },
+  {
+    "id": "B5b-C20",
+    "severity": "high",
+    "title": "EN-24 acceptance unmet in-tree: dead_code exemptions, oversized files, allowlists, no unwrap lint",
+    "claim": "Crate roots still allow dead_code; four source files exceed 2500 lines under allowlist; unused-pub allowlist has 20 entries; no unwrap lint configured, while handoff claims EN-24 implemented.",
+    "evidence": "crates/kvs3-engine/src/lib.rs:1, kvcat/src/lib.rs:1, kvcat/src/main.rs:1, mocks3/src/main.rs:1; engine/lib.rs 6928 lines; kvcat/state.rs 4083; common/s3/http1.rs 2930; mocks3/api.r"
+  },
+  {
+    "id": "B5b-C21",
+    "severity": "high",
+    "title": "Handoff claims kvs3-sim and EN-20/29/33 implemented; no crate or runners exist",
+    "claim": "Handoff claims a kvs3-sim dry-run harness and EN-20/29/33 implemented, but no kvs3-sim crate, soak runner/plan, or tamper runners exist; only placeholder stats and not-run tests.",
+    "evidence": "docs/handoff-r5.md:3,13,16; Cargo.toml:3-12 has no kvs3-sim; tests/contract/test_en18_29_handoff.py:91 substring check; tests/support/soak only stats.py; tests/contract/test_en33_c"
+  },
+  {
+    "id": "B5b-C22",
+    "severity": "high",
+    "title": "Chaos Runner never evaluates scenario checks and no workflow runs chaos",
+    "claim": "Runner.run records events but never reads scenario.checks; without load_fn results=[] and it returns normally, tests only dry_run and assert checks non-empty, and no workflow runs chaos.",
+    "evidence": "tests/support/chaos/runner.py:35-98; scenarios.py:29-35; test_en18_29_handoff.py:16-31; test_en18_chaos.py:75-107; .github/workflows has no chaos job."
+  },
+  {
+    "id": "B5b-C23",
+    "severity": "high",
+    "title": "EN-21 e2e matrix never executed and NIXL stub only substring-checked",
+    "claim": "Pairwise matrix exists only as JSON validated against its generator; no e2e test consumes cases.json, mocks3 has no rdma_sim/x-rustfs-nixl, and NIXL stub symbols are only string-searched.",
+    "evidence": "deploy/e2e/matrix/README.md:8-10; tests/contract/test_en21_matrix.py:14-28; ci/test-manifest/e2e-smoke.txt:1-6; tests/conftest.py:61; tests/contract/test_en18_29_handoff.py:81-85; "
+  },
+  {
+    "id": "B5b-C24",
+    "severity": "high",
+    "title": "Nightly workflows bypass gate.py --suite and lack per-suite manifests",
+    "claim": "No nightly workflow invokes gate.py --suite and only four PR manifests exist, so skipped, xfailed or disappeared nightly tests are never gated by manifest equality.",
+    "evidence": "verification.md:97; ci/gate.py:292-324 check_suite; grep gate.py --suite in workflows empty; .github/workflows/nightly-contract.yml:46; ci/test-manifest only e2e-smoke/py-*/rust-te"
+  },
+  {
+    "id": "B5b-C25",
+    "severity": "medium",
+    "title": "EN-19 symbol snapshot drift undetected; snapshot contains extra OffloadingConnectorStats symbol",
+    "claim": "README claims nightly/main-lane compare exports, but nightly only runs pytest; main-lane swallows --compare failure via || echo SYMBOL_DIFF; snapshot has 21 symbols vs 20 in used.toml.",
+    "evidence": "tests/vllm_contract/symbols/README.md:7-15; .github/workflows/nightly-contract.yml:36-46,129-141; ci/vllm_symbols.py:209-221; extra snapshot symbol; test checks only used subset sn"
+  },
+  {
+    "id": "B5b-C26",
+    "severity": "medium",
+    "title": "EN-23 monitoring gate whitelists unexported metrics and kvcat --describe advertises them",
+    "claim": "SLO/alerts PromQL references kvcat metrics absent from tree; check_monitoring accepts them via pending-metrics.toml without expiry, so KPI-69 '6 SLOs computable' is false; --describe lists them.",
+    "evidence": "deploy/monitoring/pending-metrics.toml:1-10+; ci/check_monitoring.py:141-147; deploy/monitoring/slo.toml:75,89,96,187; tests/contract/test_monitoring.py:14-15; crates/kvs3-kvcat/sr"
+  },
+  {
+    "id": "B5b-C27",
+    "severity": "medium",
+    "title": "nightly-rustfs.yml uses unpinned actions, floating versions and un-locked builds on self-hosted runner",
+    "claim": "nightly-rustfs.yml uses tag-pinned actions, rust-toolchain@stable, unpinned maturin/pytest, and builds cargo/maturin without --locked on a self-hosted runner.",
+    "evidence": ".github/workflows/nightly-rustfs.yml:12,15-17,24-26,54; compare ci.yml:31,104; ci/tool-versions.toml pins maturin=1.17.1 pytest=9.2.0 rust=1.98.0; verification.md:148."
+  },
+  {
+    "id": "B5b-C28",
+    "severity": "medium",
+    "title": "Contract tests assert absence of future proof/rollout/GA evidence, causing future false-red",
+    "claim": "Tests assert no status=proven, no proof/ga DECISION.md, no proof/conditional ROLL.json, and not-built status, so they pass only while evidence is absent.",
+    "evidence": "tests/contract/test_en18_29_handoff.py:93-95; test_en33_conditional.py:16,24,31,37; test_en31_rollback_drills.py:77-80; docs/handoff-r5.md:19-24."
+  },
+  {
+    "id": "B5b-C29",
+    "severity": "low",
+    "title": "check_claims exempt-path/no-claim loopholes let unregistered claims pass",
+    "claim": "check_claims.py exempts all of docs/config-reference.md and accepts any >=2-char no-claim reason, letting measured statements and the blanket handoff completion statement pass.",
+    "evidence": "ci/check_claims.py:24-27,65-67,232-233,250-255; docs/config-reference.md:148; docs/handoff-r5.md:3,13; tests/contract/test_claims.py:152-156 lacks duplicate-id check; verification."
+  },
+  {
+    "id": "B5c-C01",
+    "severity": "high",
+    "title": "R5 P1-P3 default feature flips absent; default deployment runs pre-R5 paths",
+    "claim": "Python and kvcat feature registries still default to pre-R5 values (read_exec=v1, read_stop=false, admission_bw=v1, endpoint_health=observe, get_retries=0, write_partial_grant=false, hot_ready=false; snapshot_mode=exact, filter_bf16=false, state_format=v1, delete_mode=legacy, lease=off, instance_tokens=off), and deploy/vllm/*.json lack a features block, so §3.6 default flips are inactive.",
+    "evidence": "python/kvs3/features.py:103-123; crates/kvs3-kvcat/src/features.rs:81-244; crates/kvs3-engine/src/config.rs:404-428; deploy/vllm/*.json has no features key."
+  },
+  {
+    "id": "B5c-C02",
+    "severity": "high",
+    "title": "instance_tokens=require still accepts shared token; token identity unbound to request",
+    "claim": "check_auth returns Ok for any matching shared auth_token even when instance_tokens=require (unconditional shared_ok return), and a verified X-KVS3-Instance header identity is never compared to the request owner/path/body instance, so one valid token can act as any instance.",
+    "evidence": "crates/kvs3-kvcat/src/api.rs:190-244 (shared_ok lines 236-238); handlers api.rs:551-559,635,713-742."
+  },
+  {
+    "id": "B5c-C03",
+    "severity": "high",
+    "title": "GC bulk purge bypasses delete_checked, ignoring audit mode and quarantine",
+    "claim": "Main GC purge calls deleter::delete_on directly instead of delete_checked, bypassing delete_mode=audit and deletes_allowed takeover-quarantine guards.",
+    "evidence": "crates/kvs3-kvcat/src/gc.rs:952-959; crates/kvs3-kvcat/src/deleter.rs:65-85 is only guard site; delete_mode unused elsewhere in non-test kvcat code."
+  },
+  {
+    "id": "B5c-C04",
+    "severity": "high",
+    "title": "CP-12 delete state machine dead code; delete_mode=on same as legacy",
+    "claim": "delete.rs DeleteEntry/DeleteState/backoff is never referenced outside its tests; delete_mode only special-cases 'audit', and claim_full treats any Tomb outside quarantine as tombstoned regardless of delete_mode or revivability.",
+    "evidence": "crates/kvs3-kvcat/src/delete.rs:1-240; no non-test delete:: references; crates/kvs3-kvcat/src/deleter.rs:73-75; crates/kvs3-kvcat/src/state.rs:2815-2819."
+  },
+  {
+    "id": "B5c-C05",
+    "severity": "high",
+    "title": "v2 persistence full-rewrites 256-shard checkpoint each cycle without WAL",
+    "claim": "persist_incremental_all calls persist_v2_ns every 30s; persist_v2_ns serializes the whole namespace into 256 shards, checkpoint_shard commits MANIFEST per nonempty shard, production never calls append_wal/flush_journal, and row_bytes is hardcoded 128.",
+    "evidence": "crates/kvs3-kvcat/src/snapshot.rs:658-706,777-796; crates/kvs3-kvcat/src/main.rs:561-602; crates/kvs3-kvcat/src/persist2/runtime.rs:226-280; append_wal/flush_journal tests only."
+  },
+  {
+    "id": "B5c-C06",
+    "severity": "high",
+    "title": "recover_v2 silently skips missing shards; manifest.prev fallback dead code",
+    "claim": "On missing shard (404) recover_v2 tries manifest.prev copies, but manifest.prev is never populated anywhere; the recovered result is ignored (`let _ = recovered;`), so boot succeeds with a partial namespace.",
+    "evidence": "crates/kvs3-kvcat/src/persist2/runtime.rs:567-599 (fallback 576-598); manifest.prev only read at runtime.rs:579, never assigned."
+  },
+  {
+    "id": "B5c-C07",
+    "severity": "medium",
+    "title": "v2 MANIFEST CAS conflict drops pending shard update",
+    "claim": "On MANIFEST CAS conflict, commit_manifest replaces self.manifest with the server copy and calls commit_manifest_with, which ignores its _body argument and re-clones self.manifest, discarding the shard entry set by checkpoint_shard before the conflict.",
+    "evidence": "crates/kvs3-kvcat/src/persist2/runtime.rs:349-398 (self.manifest=cur line 370; helper ignores _body 392-398); shard update runtime.rs:272-278."
+  },
+  {
+    "id": "B5c-C08",
+    "severity": "high",
+    "title": "Admin API mounted on public data listener; default admin_listen not started",
+    "claim": "Main router always mounts /v1/admin/* routes, while the separate admin listener spawns only if admin_listen_set is true; admin_listen defaults to 127.0.0.1:7071 with set=false and deploy/kvcat/kvcat.toml omits it, contradicting fleet.md:1578-1583 404 safety net.",
+    "evidence": "crates/kvs3-kvcat/src/api.rs:25-68 (admin routes 40-46); crates/kvs3-kvcat/src/main.rs:740-744; crates/kvs3-kvcat/src/features.rs:326-331,451-453; deploy/kvcat/kvcat.toml no featur"
+  },
+  {
+    "id": "B5c-C09",
+    "severity": "high",
+    "title": "kvcat rebuild false success; restore/rotate-token and rollback/none_hash routes missing",
+    "claim": "`kvcat rebuild` validates only --bucket and prints {\"ok\":true} returning 0 without rebuilding; restore/rotate-token return 78 not-available; api.rs lacks /v1/admin/ns/{ns}/rollback and /v1/admin/none_hash/reset; drill scripts pass unsupported args (restore --generation, export-v1 --out).",
+    "evidence": "crates/kvs3-kvcat/src/main.rs:850-871; crates/kvs3-kvcat/src/api.rs:26-46; scripts/drills/manifest_restore.sh:41; scripts/drills/export_v1.sh:44; design fleet.md:1414-1476."
+  },
+  {
+    "id": "B5c-C10",
+    "severity": "high",
+    "title": "AV-12 secret rotation/hot-reload missing on kvcat and engine",
+    "claim": "kvcat loads auth/admin/fleet token files only at startup; kvcat::secret::SecretFile and reload_if_changed are unused; engine loads catalog_token_file only at init; no secret_generation/restore_seconds metrics or secret_reloaded events exist; rotate-token/issue-token subcommands are absent.",
+    "evidence": "crates/kvs3-kvcat/src/config.rs:428-445; crates/kvs3-kvcat/src/secret.rs:6-54 (no non-test callers); crates/kvs3-kvcat/src/main.rs:701-726 TLS only; crates/kvs3-engine/src/lib.rs:2"
+  },
+  {
+    "id": "B5c-C11",
+    "severity": "high",
+    "title": "Many parsed kvcat features never consumed; AV-08 multi-bucket scheduling missing",
+    "claim": "max_objects, delta_log_max_changes, ckpt_round_s, reconcile_pages_per_s, ha, read_focus and rule_bucket appear only in features.rs parsing/defaults with no non-test readers; buckets() is only an allowlist and hier_share has no production caller.",
+    "evidence": "crates/kvs3-kvcat/src/features.rs:121-156,218-244; crates/kvs3-kvcat/src/state.rs:1906; crates/kvs3-kvcat/src/shares.rs:159-209; crates/kvs3-kvcat/src/config.rs:367-380."
+  },
+  {
+    "id": "B5c-C12",
+    "severity": "high",
+    "title": "CP-09 compact kernel not integrated; live directory uses legacy String kernel",
+    "claim": "kernel.rs documents the live directory still uses the legacy String kernel with KeyId/Slab/time-wheel types unused in production; NsState keeps HashMap<String, Obj>, String-keyed BTreeSets and string key tables.",
+    "evidence": "crates/kvs3-kvcat/src/kernel.rs:1-4; no non-test kernel::/Kernel refs; crates/kvs3-kvcat/src/state.rs:207-277."
+  },
+  {
+    "id": "B5c-C13",
+    "severity": "high",
+    "title": "Engine metric FFI contract diverges: 2-tuple descs, missing stats_frame/drain_samples",
+    "claim": "Rust engine_metric_descs returns 9 (name,kind) 2-tuples while Python Emitter/_engine_metric_defs unpack 4-tuples; Rust Engine lacks stats_frame and drain_samples, so vllm_tier._get_stats never constructs Emitter in native deployments; tests use a fake Engine masking it.",
+    "evidence": "crates/kvs3-engine/src/lib.rs:6889-6904; python/kvs3/metrics.py:219-230,490-514; python/kvs3/vllm_tier.py:1378-1385; tests/unit/test_r51_tier.py:250-266."
+  },
+  {
+    "id": "B5c-C14",
+    "severity": "medium",
+    "title": "Real _native.Completion lacks merged field required by §3.3/CS-08",
+    "claim": "CompletionData/Completion in Rust has no merged field or getter and Python never reads c.merged; §3.3 requires merged: bool default false and 0 bytes reported for merged segment writes, while tests only construct mock Completion with merged=True.",
+    "evidence": "crates/kvs3-engine/src/lib.rs:472-485,5297-5318; python/kvs3/vllm_tier.py:939-985,1170-1197; tests/mock_vllm/vllm/v1/kv_offload/tiering/base.py:83,104."
+  },
+  {
+    "id": "B5c-C15",
+    "severity": "medium",
+    "title": "Engine::log_event drops Python kv fields; logger can panic on UTF-8 truncation",
+    "claim": "PyO3 Engine::log_event ignores its kv argument and calls logging::log_event with an empty kv slice, dropping EN-22 structured fields; obs::log_event truncates at byte 3072 with String::truncate, panicking if that byte is not a UTF-8 char boundary.",
+    "evidence": "crates/kvs3-engine/src/lib.rs:6152-6162; crates/kvs3-engine/src/logging.rs:16-25; crates/kvs3-common/src/obs.rs:138-143."
+  },
+  {
+    "id": "B5c-C16",
+    "severity": "medium",
+    "title": "BwEstimator accepts invalid samples: blocked=0, elapsed includes waits, 40s growth",
+    "claim": "ReadExec::finish always builds Sample with blocked: 0.0 and computes rate as rx/elapsed from first-row dispatch time, so permit/retry/abort waits lower the rate; budget.rs gates validity on blocked<0.05 but never sees nonzero; cap() grows exploration only after 40s, not 30s.",
+    "evidence": "crates/kvs3-engine/src/read_exec.rs:794-817,755-764; crates/kvs3-engine/src/budget.rs:42-50,59-75."
+  },
+  {
+    "id": "B5c-C17",
+    "severity": "high",
+    "title": "Fencing degraded mode only metric/log; HA/v2 not blocked when conditional writes fail",
+    "claim": "When probe_fencing returns Degraded/Unknown, main only stores fencing_mode and logs; no gate restricts to single instance + flock or forbids ha/state_format=v2, and `ha` is never read, so ADR-12 degradation contract is not enforced on RustFS 1.0.7.",
+    "evidence": "crates/kvs3-kvcat/src/main.rs:253-276,679-698; fencing_mode only metric reads; crates/kvs3-kvcat/src/features.rs:218-224; crates/kvs3-kvcat/src/config.rs validate."
+  },
+  {
+    "id": "B5c-C18",
+    "severity": "medium",
+    "title": "RegisterResponse authority hardcodes row_bytes=0, state_format=v1; no duplicate_instance 409",
+    "claim": "KvcatState::authority always returns row_bytes:0 and state_format:\"v1\" regardless of config; register_with simply overwrites boot_id/caps without 409 duplicate_instance or revoking old-boot claims when the prior boot recently heartbeated.",
+    "evidence": "crates/kvs3-kvcat/src/state.rs:3138-3148,3277-3314,3513-3515; design §3.4/ADR-20."
+  },
+  {
+    "id": "B5c-C19",
+    "severity": "medium",
+    "title": "Capability advertisement omits bf16/seg2_read and advertises unimplemented mac_v2",
+    "claim": "Register sends snap_fuzzy/timeline/permits/publish_replay and heartbeat adds mac_v2; bf16 and seg2_read are never advertised even if configured, mac_v2 is advertised despite no engine MAC v2 implementation, and the engine never requests ?filter=bf16, leaving CP-05 server-side bf16 dead code.",
+    "evidence": "crates/kvs3-engine/src/lib.rs:3085-3090,4240-4247; python/kvs3/features.py:118-123; design §3.4/§3.6."
+  },
+  {
+    "id": "B5c-C20",
+    "severity": "medium",
+    "title": "drain_jobs flushes stores then cancels queued PUTs; drain ignores flush_ms/publish queue",
+    "claim": "Python drain_jobs flushes all _pending_stores via _flush_bucket (submitting PUTs) then calls eng.drain(cancel_queued=True); engine drain immediately fail_queued_puts with FAIL_CANCELLED before waiting, ignores flush_ms and never flushes pending_publishes.",
+    "evidence": "python/kvs3/vllm_tier.py:1271-1275; crates/kvs3-engine/src/lib.rs:6629-6644,4814-4866; design RC-74/§3.3."
+  },
+  {
+    "id": "B5c-C21",
+    "severity": "low",
+    "title": "Duplicate claim reaper/verify loops in production",
+    "claim": "main.rs spawns 500ms claim_reaper and verify_interval_ms loops while also spawning kvs3_kvcat::runtime::run, which every 500ms calls claim_reaper_tick and verify_pending_tombstones again; verify_interval_ms is ignored by the runtime loop.",
+    "evidence": "crates/kvs3-kvcat/src/main.rs:463-507,728-735; crates/kvs3-kvcat/src/runtime.rs:22-47."
+  },
+  {
+    "id": "B5c-C22",
+    "severity": "low",
+    "title": "Credentials derives Debug exposing secret_access_key/session_token (SE-03 not implemented)",
+    "claim": "kvs3_common::s3::sigv4::Credentials derives Debug and prints secret_access_key/session_token in cleartext; SE-03's Secret newtype/redaction across Credentials/kvcat/engine tokens was not implemented (only Kvcat Config has manual Debug redaction).",
+    "evidence": "crates/kvs3-common/src/s3/sigv4.rs:8-12; crates/kvs3-kvcat/src/config.rs:255-277; no crates/kvs3-common/src/secret.rs; design fleet.md:1585-1595."
+  }
+]

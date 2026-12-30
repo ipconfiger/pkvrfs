@@ -1,0 +1,21 @@
+[
+  {
+    "title": "Advisory claim mode not converted to sync under write_partial_grant; 1s timeout discards prefix",
+    "severity": "medium",
+    "category": "implementation-vs-design",
+    "area": "B1b/claim-advisory",
+    "claim": "With write_partial_grant=true and claim_mode=advisory, run_put_job_inner still takes the advisory branch: one 1s claim attempt, no retry, and with allow_unclaimed_writes=false discards uploaded rows and marks the whole job FAIL_SKIPPED, contrary to DP-14.",
+    "evidence": "put.rs:1465 advisory branch independent of write_partial_grant; put.rs:1478-1501 single claim with claim_wait min(remaining,1000ms), no retry; put.rs:1553-1568 FAIL_SKIPPED/release all; put.rs:1620-1631 orphan cleanup; data-plane.md:1553,1565-1575.",
+    "source_findings": [
+      "R03-F4"
+    ],
+    "source_claim_ids": [
+      "B1b-C04"
+    ],
+    "merge_reason": "singleton",
+    "impact": "A transient >1s claim RPC or 5xx causes the engine to discard the entire budget-granted prefix after spending upload bandwidth, defeating DP-14's requirement that claim timeout must not drop the job.",
+    "recommended_fix": "Route advisory to the sync claim/retry path when write_partial_grant is enabled (with design warning), or add claim_retry before discarding uploads; add DP14-E2 tests for both modes.",
+    "verification": "Test claim_mode=advisory, write_partial_grant=true, 1.5s claim delay; assert claim retried and rows written/published instead of all FAIL_SKIPPED with orphan bytes.",
+    "id": "C030"
+  }
+]

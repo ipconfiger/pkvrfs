@@ -1,0 +1,18 @@
+{
+  "batch": "F02-3-1",
+  "verdicts": [
+    {
+      "claim_id": "C026",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "Verified at HEAD c207e92 by code reading. get.rs:1210-1218: mac_ok defaults true; with mac_key Some and row.mac empty the MAC block is skipped and the row gets FAIL_OK. Legacy validate_kv_headers (http1.rs:768-779) requires an exact MAC when mac_key is configured. get.rs builds SegRow directly from segmap entry seg/seg_off/xxh3/mac/durability; no seg-prefix or namespace check exists anywhere in get.rs. No test covers empty mac with key configured.",
+      "corrected_claim": "fetch_segment_span skips MAC verification when row.mac is empty even if mac_key is configured, returning FAIL_OK; legacy validate_kv_headers is fail-closed. Segment rows take seg, seg_off, xxh3, mac and durability verbatim from kvcat /segmap with no check that seg lies under seg/{ns}/; only offset alignment/overlap are validated. Path reachable only when segment reads are enabled (segment_max_chunks>=2, http mode; default off).",
+      "evidence": "crates/kvs3-engine/src/get.rs:1210-1218 fetch_segment_span mac block; get.rs:1500-1512 SegRow from SegMapEntry; get.rs:1385-1390 only e.seg.is_empty() check; get.rs:1166-1168 span.seg used as S3 key; crates/kvs3-common/src/s3/http1.rs:768-779 validate_kv_headers; crates/kvs3-kvcat/src/state.rs:2861 publish (no mac/prefix validation); get.rs:905-907 segment_reads_enabled; config.rs:68 default 0.",
+      "notes": "Cited line numbers accurate at HEAD; RC-94's own refs (get.rs:1042/1254, http1.rs:727) are stale. Nit: 'mac_key is None' skip is not fail-open since nothing is verifiable. Impact preconditions: segment reads on (non-default), mac_key configured (non-default), kvcat segment_v1_unsafe on, attacker holds data token. Not executed; tests/mod.rs:6282-6367 cover bad-mac/bad-xxh3 only, none assert empty-mac behavior."
+    }
+  ],
+  "notes": [
+    "Read-only audit; no files modified. Single claim C026 audited; verdict CONFIRMED with severity high retained (consistent with R5_ISSUES.md RC-94), conditional on non-default segment reads + mac_key + segment_v1_unsafe + data-token attacker.",
+    "Verification was by static code reading only; the reviewer's proposed test (segmap mac=\"\" with configured mac_key -> currently FAIL_OK) was not executed but the code path is unambiguous."
+  ]
+}

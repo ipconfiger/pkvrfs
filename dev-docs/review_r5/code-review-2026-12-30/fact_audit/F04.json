@@ -1,0 +1,149 @@
+{
+  "batch": "F04",
+  "verdicts": [
+    {
+      "claim_id": "C046",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "fail() (lib.rs:1268-1272) only note_panic(\"ffi\"), sets EXEC_FAILED, metrics.config_error(), logs engine_failed. No ready.store(false), no refresh_hot(), no exec.end_all(). stats_map 'ready' reads self.ready (2646-2648), stays 1 after FAILED and after close (close never clears ready). hot bitmap is refreshed only by timer_loop every 1s (4887-4942); with features.hot_ready=true read_ready stays true <=1s after FAILED; default false (config.rs:426) so slow path (2120-2131) returns false immediately.",
+      "corrected_claim": "EngineInner::fail() sets EXEC_FAILED and logs but does not clear ready, refresh hot, or end live jobs; stats.ready stays 1 after FAILED/close; hot_ready probes stale up to ~1s when features.hot_ready=true (default false).",
+      "evidence": "crates/kvs3-engine/src/lib.rs:1268-1272 fail(); 2042-2112 refresh_hot; 2120-2131 is_read_ready_slow; 2162-2166 hot read; 2646-2648 stats ready; 4887-4942 timer_loop; 6754-6884 close(); dev-docs/review_r5/design/data-plane.md:1393.",
+      "notes": "grep refresh_hot: 3334,4942,6674,6702,6727,6864 — 6864 IS inside close(), so close does refresh hot (claim's evidence string wrong there); fail() does not. EXEC_FAILED only stops issuing new rows (read_exec.rs:33,635,689); live jobs run to deadline."
+    },
+    {
+      "claim_id": "C047",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "flush_pending_publishes take_all()s pending publishes, keeps unmatched via load(keep), and holds matched objs in a plain Vec while awaiting publish_ack (<=2s) (lib.rs:4667-4703); requeue only on returned failure (4711-4746). Releases use mem::take (4754-4777). No Drop guard: dropping the future loses the taken batch uncounted. close() runs one timeout(1s, flush) (6805-6811) then shutdown_timeout(2s) (6872-6874); leftovers only logged (6812-6826). Design data-plane.md:1461: loop until empty/5s.",
+      "corrected_claim": "Taken publish/release batches are not requeued on cancellation; close flushes once with a 1s timeout (< 2s RPC timeout) then shuts the runtime down, so up to 32/500 uploaded-but-unpublished objects plus release keys can be lost silently.",
+      "evidence": "crates/kvs3-engine/src/lib.rs:4667-4710 take_all/load + await publish_ack; 4711-4746 requeue on failure only; 4754-4777 releases; 6805-6826 close flush; 6872-6874 shutdown_timeout; constants 260-261.",
+      "notes": "Code reading only (no fault injection run). publish_loop flush in flight at runtime shutdown is likewise dropped mid-RPC."
+    },
+    {
+      "claim_id": "C048",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "spawn_loops supervises 7 loops (delta/heartbeat/report/switch/timer/publish/frontier, lib.rs:3550-3617). dispatcher_loop (5931), background_init (5949), switch retry task (3469), and executor lanes/ticker (read_exec.rs:1654-1659) are raw handle.spawn. supervised() evaluates mk() eagerly in Contain::new(AssertUnwindSafe(mk())) (supervise.rs:140) before catch_unwind is polled, so a mk() panic escapes without note_panic/give_up. Design AV-06 wraps mk() inside the caught future.",
+      "corrected_claim": "Same as claim; note mk() escape is latent at HEAD because all supplied mk closures are trivial clone+async-block constructors.",
+      "evidence": "crates/kvs3-common/src/supervise.rs:138-142; crates/kvs3-engine/src/lib.rs:3541-3634, 3466-3469, 5931, 5949; crates/kvs3-engine/src/read_exec.rs:1409-1429, 1642-1660; data-plane.md:1395-1410.",
+      "notes": "Live risk is unsupervised dispatcher/ticker/switch panics (switch_in_flight stuck true at 3466). lane() wraps only fetch_row in catch_unwind. No test for mk panic (no supervise test file in kvs3-common/src/tests)."
+    },
+    {
+      "claim_id": "C049",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "Unguarded pymethods: new (5708), start (5811; slots.rs:370 expect), present_flags_packed/maybe_present_for_write_packed/is_absent_packed (6039-6092), contiguous_present_packed/mark_absent_packed/note_frontier_packed (6164-6210), submit_prefetch (6385), clear_prefetch, log_event, verify_nonehash (6544), stats (6742). poll drains queue inside guard (6522-6529): panic after drain loses items (design says guard restores them). CompletionDebt::pay() runs after exec.submit (5478-5484), so a post-accept panic double-completes.",
+      "corrected_claim": "Same as claim; the double-complete window is narrow (between exec.submit and debt.pay) but structurally present.",
+      "evidence": "crates/kvs3-engine/src/lib.rs:565-620 CompletionDebt; 5478-5484 pay after submit; 6522-6529 poll; unguarded methods listed above; crates/kvs3-engine/src/slots.rs:370; data-plane.md:1376-1386.",
+      "notes": "PyO3 0.23 (Cargo.toml:45) converts unwrapped panics to PanicException(BaseException). Code reading only."
+    },
+    {
+      "claim_id": "C050",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "No fence_drain/fp_request/submit_weights_fp/fence_tick in crates/; Engine exposes only fence/fence_for_epoch (lib.rs:6691-6730). weights.py:99 _new_ffi=hasattr(fp_request) is False; vllm_tier.py:1292-1296 falls back to fence(). read_weights_version (2954) returns raw trimmed file text; weights_version_confirmed (2961-2984) compares it literally with server version/epoch strings, while python/kvs3/tools/weights_version.py writes JSON payloads (lines 43, 94, 157) so confirmation never succeeds and the engine stays fenced.",
+      "corrected_claim": "Same as claim; tool path is python/kvs3/tools/weights_version.py.",
+      "evidence": "crates/kvs3-engine/src/lib.rs:2954-2984, 4361-4411 (stays fenced when wv_ok false), 6691-6730; python/kvs3/weights.py:99; python/kvs3/vllm_tier.py:1292-1296; python/kvs3/tools/weights_version.py:43,94,157.",
+      "notes": "grep for CS-05 symbols in crates/ python/ returned only Python getattr/hasattr sites. Built python/kvs3/_native.abi3.so (built 14:42, lib.rs mtime 14:42:18) dir(Engine) lacks the CS-05 methods."
+    },
+    {
+      "claim_id": "C051",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "stats_map emits cumulative counters (config_error 2484, dropped_publishes 2488, log_dropped_total 2628, load_outcome_total/write_rows_total 2636-2639, get_retries_total 2597, panics/poisoned 2578-2582). vllm_tier._get_stats (1388-1398) deltas only verify_fail:* keys; _fill_real_stats (metrics.py:291-334) increase_counter()s every other cumulative key on each 1 Hz scrape. Rust has no stats_frame/drain_samples. Reproduced: two flushes of {config_error:2, log_dropped_total:3, load_outcome_total:ok:4, write_rows_total:written:5, get_retries_total:timeout:7} gave 4,6,8,10,14.",
+      "corrected_claim": "Same as claim.",
+      "evidence": "crates/kvs3-engine/src/lib.rs:2227-2650 stats_map; python/kvs3/vllm_tier.py:1388-1408; python/kvs3/metrics.py:278-334.",
+      "notes": "Ran python3 stub-Stats script calling kvs3.metrics._fill_real_stats twice; confirmed doubling. Counters grow O(n^2) in scrapes."
+    },
+    {
+      "claim_id": "C052",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "stats_map inserts register_rejected_total:<reason> and register_rejected:<reason> with the same count (lib.rs:2641-2644). _fill_real_stats maps both prefixes to register_rejected_total{reason} (metrics.py:299-309). Reproduced: value 6.0 -> 12.0 after one flush, 24.0 after two.",
+      "corrected_claim": "Same as claim.",
+      "evidence": "crates/kvs3-engine/src/lib.rs:2640-2644; python/kvs3/metrics.py:299-309.",
+      "notes": "Same python3 stub run as C051."
+    },
+    {
+      "claim_id": "C053",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "engine_metric_descs returns Vec<(String,String)> with 9 entries (lib.rs:6891-6904); runtime confirmed 9 2-tuples. _engine_metric_defs unpacks 4 values and silently continues on ValueError (metrics.py:219-230) -> []. Emitter.__init__ default descs unpacks 4 unguarded (metrics.py:490-494) -> ValueError (reproduced), swallowed by vllm_tier._get_stats (1378-1385). Engine lacks stats_frame/drain_samples (runtime dir confirmed), so Emitter is never constructed natively. Tests use fake 4-tuples/fake engine (test_r51_tier.py:245-266).",
+      "corrected_claim": "Same as claim; severity medium because the stats() fallback still exports metrics (subject to C051) while the EN-14 frame/sample path is dead.",
+      "evidence": "crates/kvs3-engine/src/lib.rs:6889-6904, 6916-6925; python/kvs3/metrics.py:216-236, 483-508; python/kvs3/vllm_tier.py:1378-1385; tests/unit/test_r51_tier.py:245-266.",
+      "notes": "Imported built python/kvs3/_native.abi3.so: _engine_metric_defs()==[], Emitter(object, Metrics(), None) raises ValueError 'not enough values to unpack (expected 4, got 2)'. Also prefault_blocks kind drift (Rust counter vs Python gauge, metrics.py:66-67)."
+    },
+    {
+      "claim_id": "C054",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "apply_delta_batched (lib.rs:3938-3986) takes/releases presence.write() per 256-entry chunk with no ns/generation/seq check; apply_add_key/apply_remove_key (presence.rs:226-252) have no seq guard. delta_loop checks ns/generation once before apply (4047-4054), applies (4065), then unconditionally ctrl.seq = d.seq (4070). attempt_switch resets presence, applies snapshot, sets ctrl.seq = snap_seq (3408-3418) from a separately spawned task (3466-3469, called at 4453) on the multi-thread runtime (5845). Design DP15-U4 (data-plane.md:1717) requires discarding remaining entries.",
+      "corrected_claim": "Same as claim.",
+      "evidence": "crates/kvs3-engine/src/lib.rs:3938-3986, 4047-4070, 3408-3418, 3446-3469, 5845; crates/kvs3-engine/src/presence.rs:226-252.",
+      "notes": "Code reading; no race test executed. Needs >256-entry delta concurrent with switch/snapshot install."
+    },
+    {
+      "claim_id": "C055",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "obs::log_event takes a process-global Mutex<HashMap> (obs.rs:86), allocates Strings, and eprintln!s synchronously on the caller (144); no writer thread/queue. LOG_DROPPED_TOTAL is incremented for rate-limit suppression (94) while runbook (docs/ops-runbook.md:291-293) and alert (deploy/monitoring/slo.toml:236) define it as queue-full/write failure. level is emitted but never filters (83,110). features.log_level exists only in features.py:117 and config-reference.md:232; FeaturesCfg (config.rs:360-378) lacks it. kvcat: 102 eprintln!/println! sites, all production (main.rs 53, snapshot.rs 26, boot.rs 15, gc.rs 4, state.rs 4).",
+      "corrected_claim": "Same as claim.",
+      "evidence": "crates/kvs3-common/src/obs.rs:77-105, 144; crates/kvs3-engine/src/config.rs:360-378; python/kvs3/features.py:117; docs/ops-runbook.md:291-293; deploy/monitoring/slo.toml:236; crates/kvs3-kvcat/src/{main,snapshot,boot,gc,state}.rs.",
+      "notes": "grep counts; kvcat main/boot have no cfg(test) mods, snapshot.rs cfg(test) at 2018 with 0 prints after. R5_DEV_PLAN.md:1059 EN-22 acceptance: production eprintln=0."
+    },
+    {
+      "claim_id": "C056",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "log_raw (obs.rs:168-171) uses event 'log' and LogCtx::default(), so the rate key is ('log','') (obs.rs:90): one engine log_raw line per second process-wide; all others suppressed and counted as dropped. 61 log_raw call sites in engine (lib.rs 42, put.rs 14, get.rs 2...); only logging::log_event callers are fail() and Engine::log_event. submit_get_packed declares req16 then `let _ = req16;` (lib.rs:6348); Python omits req16 (vllm_tier.py:887-890). No FailureNote/S3 request-id correlation.",
+      "corrected_claim": "Same as claim.",
+      "evidence": "crates/kvs3-common/src/obs.rs:90-94, 168-171; crates/kvs3-engine/src/lib.rs:1272, 6161, 6334-6348; python/kvs3/vllm_tier.py:884-890.",
+      "notes": "Rate key excludes msg, so distinct messages share one budget. Observability-only impact -> medium."
+    },
+    {
+      "claim_id": "C057",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "obslog._native_log_event and install_logging require module-level _native.log_event (obslog.py:141-153, 214-229). #[pymodule] registers only Engine, Completion, __build_id__, __version__, validate_config, engine_metric_descs (lib.rs:6916-6925). log_event exists only as an Engine method that does `let _ = kv;` (6152-6161). Runtime: hasattr(_native,'log_event') False; install_logging() False; vllm_tier.py:215 calls install_logging() without force. Tests monkeypatch a fake _native (test_r53_tools.py:202-219, 259-266).",
+      "corrected_claim": "Same as claim.",
+      "evidence": "python/kvs3/obslog.py:141-153, 214-229; python/kvs3/vllm_tier.py:215; crates/kvs3-engine/src/lib.rs:6152-6161, 6916-6925; tests/unit/test_r53_tools.py:202-219.",
+      "notes": "Verified against built python/kvs3/_native.abi3.so (dir: Completion, Engine, engine_metric_descs, validate_config)."
+    },
+    {
+      "claim_id": "C058",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "obs.rs:138-142: if line.len()>3072 then String::truncate(3072) (panics on non-char-boundary) and push('}') if needed. esc() limits chars not bytes (58-72), so multibyte msg/kv can exceed 3072 bytes. Standalone probe linking obs.rs with U+00E9 fields: shifts 0,2,4,6,8 -> panic at obs.rs:139:14; shifts 1,3,5,7 -> 3073-byte line, invalid JSON ('Unterminated string'). Engine::log_event discards kv (lib.rs:6159). Existing test parses neither JSON nor bound (tests/obs.rs:13-29).",
+      "corrected_claim": "Same as claim.",
+      "evidence": "crates/kvs3-common/src/obs.rs:58-72, 106-144; crates/kvs3-engine/src/lib.rs:6152-6161; crates/kvs3-common/src/tests/obs.rs:13-29.",
+      "notes": "rustc probe compiled from a copy of obs.rs in /tmp/opencode (removed afterwards); panic and 3073-byte invalid line both reproduced."
+    },
+    {
+      "claim_id": "C059",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "logging::log_event signature is (event, level, msg, req16, key16, ep, status) (logging.rs:6-15). fail() calls log_event(\"engine_failed\",\"error\", reason, \"\", \"\", \"\", msg) (lib.rs:1272), so msg=reason ('ffi', 'loop_give_up') and status=panic text or loop name, escaped to 32 chars (obs.rs:120). Callers: guard/guard_checked (5384, 5403) pass what + panic text; give_up closure (3545) passes 'loop_give_up' + name.",
+      "corrected_claim": "Same as claim.",
+      "evidence": "crates/kvs3-engine/src/logging.rs:6-15; crates/kvs3-engine/src/lib.rs:1268-1272, 3545, 5384, 5403; crates/kvs3-common/src/obs.rs:120,125.",
+      "notes": "Direct code reading."
+    },
+    {
+      "claim_id": "C060",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "object_seconds appears only in _METRIC_DEFS (metrics.py:37) and _SAMPLE_SERIES (443-448), which requires Engine.drain_samples (absent). admit_bandwidth_bytes_per_s (77) and read_permits (78) are defined but never set in python/ or crates/; engine exports read_permits_in_use/read_permits_cwnd gauges (lib.rs:2585-2586). control_lock_hot and publish_queue_len exist nowhere in code (design data-plane.md:1706). R5_DEV_PLAN.md:575 requires admit_bandwidth_bytes_per_s{kind} and read_permits{kind}; tier-policy.md:1336 lists object_seconds/read_permits for R5.1.",
+      "corrected_claim": "Same as claim.",
+      "evidence": "python/kvs3/metrics.py:37, 77-78, 443-448; python/kvs3/vllm_tier.py:955-958, 1196-1198; crates/kvs3-engine/src/lib.rs:2585-2586; dev-docs/review_r5/R5_DEV_PLAN.md:575.",
+      "notes": "Repo-wide grep for the metric names; no emission site found."
+    }
+  ],
+  "notes": [
+    "All 15 claims verified against HEAD c207e92 (working tree clean apart from untracked review docs); no files modified.",
+    "Runtime checks used the prebuilt python/kvs3/_native.abi3.so (built 2026-12-29 14:42:46; lib.rs mtime 14:42:18, obs.rs 12:25), so it matches HEAD sources.",
+    "Executed probes: python3 stub-Stats run of kvs3.metrics._fill_real_stats (C051/C052 doubling reproduced); import of built _native (C050/C053/C057 confirmed); rustc standalone probe of obs.rs truncation (C058 panic + 3073-byte invalid JSON reproduced); probe dir under /tmp/opencode removed afterwards.",
+    "Minor evidence corrections: C046 lists lib.rs:6864 as 'not in close' but 6864 is inside close() (close does refresh_hot; fail() does not). C050 tool path is python/kvs3/tools/weights_version.py, not tools/weights_version.py.",
+    "Severity adjustments vs reviewer: C053, C055, C056, C058 rated medium (observability/false-green or narrow trigger) rather than high; C051 and C054 kept high; C047 kept high (silent loss of uploaded objects).",
+    "C048 mk()-panic escape is real but latent at HEAD (all mk closures are trivial); the unsupervised dispatcher/ticker/switch tasks are the live exposure.",
+    "No full test suite run; race (C054) and cancellation (C047) claims verified by code reading only."
+  ]
+}

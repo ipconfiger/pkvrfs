@@ -1,0 +1,147 @@
+{
+  "batch": "F07",
+  "verdicts": [
+    {
+      "claim_id": "C091",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "ClaimTable::grant_full loops keys by index, marks open bit for every occurrence (by_key is updated only after the loop), then by_key.insert keeps the last (bid,idx). on_published/release remove by_key and clear only that idx; the first bit stays open until TTL expiry. state.rs claim_full and api.rs claim (518-560) do no dedup.",
+      "corrected_claim": "Duplicate keys in one claim request produce two open bits but one by_key mapping; publish/release clears only the last index, leaving a stale open bit (inflated open_count, key advertised as tentative, legacy st.claims re-synced) until batch TTL expiry. Bounded, client-triggered.",
+      "evidence": "claims.rs:242-288 (mark_granted idx at 281, by_key.insert at 287), on_published 304-313, release 319-343, open_count 620; state.rs:2788-2843 claim_full; api.rs:518-560",
+      "notes": "Read grant_full/on_published/release/expire; grep found no dedup in api.rs/claims.rs; no duplicate-key test in src/tests/claims.rs or api.rs."
+    },
+    {
+      "claim_id": "C092",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "delta_log_max_changes is parsed (features.rs:424-425) and stored (279, default 313) but never read elsewhere. append_delta trims by log_capacity entries (cfg delta_log_capacity=8000). publish_with_seq calls insert_present per object; insert_present_impl emits append_delta (seq+1) per inserted object.",
+      "corrected_claim": "delta_log_max_changes is a dead knob even in snapshot_mode=auto (design says it replaces delta_log_capacity there); delta window is 8000 log entries and each published object consumes one seq/delta.",
+      "evidence": "features.rs:131-139,279,313,424-425; state.rs:501-517 append_delta, 836-962 insert_present_impl (append_delta at ~924,949,967), 2846-2908 publish_with_seq; config.rs:60-62",
+      "notes": "grep -rn delta_log_max_changes crates/ -> only features.rs. Design catalog.md:510 conditions the knob on snapshot_mode=auto; implementation ignores it in all modes."
+    },
+    {
+      "claim_id": "C093",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "settle_permits returns when cfg.get_total==0 after resetting GET fields, before the PUT ledger block; output() then yields put_permits=None for put_controlled members since last_put_give is never set. features allow get_permits_total=0 with put_permits_total>0 (independent 0..=1024 ranges). Tests only use get_total=56.",
+      "corrected_claim": "With get_permits_total=0 and put_permits_total>0, PUT permit ledger is never computed and put_permits stays None (non-default config edge case).",
+      "evidence": "shares.rs:598-606 early return; PUT ledger 697-753; output 760-770; features.rs:381-385; state.rs:1673-1674",
+      "notes": "Read settle_permits/output; grep get_total in src/tests/shares.rs shows only 56. Non-default config required, hence low severity."
+    },
+    {
+      "claim_id": "C094",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "read_wal maps any get_bytes Err to WalEnd::Damaged without retry and probes only id+1 on 404. recover_v2 sets damaged_wal=true but load_ns_boot_once's v2 branch returns truncated:None and never reads damaged_wal. Impact is latent at HEAD because no production code writes v2 WAL segments.",
+      "corrected_claim": "Transient S3 GET errors are treated as WAL damage, gap lookahead is 1 id, and v2 boot ignores damaged_wal (no truncation/ReadOnly/fork reset). Latent until v2 WAL writes are wired.",
+      "evidence": "persist2/io.rs:249-331 (lookahead 298-299, Err->Damaged 318-326); runtime.rs:601-637 (damaged set, damaged_wal field); snapshot.rs:1869-1882",
+      "notes": "Code read only. No production append_wal caller (see C099), so WAL tail is empty in production today."
+    },
+    {
+      "claim_id": "C095",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "apply_record REC_PUT gates on payload obj.mod_seq (rec.seq <= obj.mod_seq -> drop) and inserts unconditionally otherwise, ignoring the existing record. PURGE remove and RESET clear have no seq gate; DESCRIPTOR has none; TOMB uses or_insert_with creating orphan tombs for any reason; FENCE only appends history, never updates writer_epoch/timeline.",
+      "corrected_claim": "apply_record replay is not idempotent/monotonic: PUT gate uses incoming payload, PURGE/RESET/DESCRIPTOR ignore seq, TOMB creates orphans, FENCE leaves epoch/timeline stale. Latent until production WAL writes exist; existing test masks it (WAL PUT with mod_seq==seq is dropped, checkpoint supplies the record).",
+      "evidence": "persist2/runtime.rs:647-658 (PUT gate 649), 660-681 (TOMB or_insert 666), 697-729 (PURGE remove 713), 771-777 (RESET/SEG_NEW), 775-787 (FENCE), 788; tests/persist2_runtime.rs:27-40",
+      "notes": "Code read; existing test v2_wal_checkpoint_manifest_recover_and_export passes because the checkpoint already contains the record."
+    },
+    {
+      "claim_id": "C096",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "persist_v2_ns skips shards with no records (continue) so their ShardRec in MANIFEST keeps referencing the old checkpoint; recover_v2 loads every shard with n>0 from MANIFEST. purge() removes objects from st.objs, and no production v2 WAL PURGE exists, so a restart after purge resurrects the deleted keys.",
+      "corrected_claim": "In state_format=v2/shadow, once a shard becomes empty its stale checkpoint remains referenced; v2 boot restores purged objects for that shard.",
+      "evidence": "snapshot.rs:658-706 (empty-shard skip 692-705); state.rs:739-769 purge; persist2/runtime.rs:563-575 recover loop",
+      "notes": "Code read; confirmed purge removes from objs and recover_v2 trusts manifest.shards entries."
+    },
+    {
+      "claim_id": "C097",
+      "verdict": "PARTIAL",
+      "severity_assessment": "medium",
+      "fact_check": "ensure_ns/ensure_ns_rotated have no 256 cap (only register checks len()>=256). check_strict_ns is applied only in snapshot and delta; claim/release/publish call ensure_ns_rotated unconditionally and report calls ensure_ns when access/absent/corrupt non-empty. register_with calls ensure_ns_meta before validation. However segmap does NOT create namespaces (read lock, returns empty).",
+      "corrected_claim": "Namespace creation is uncapped outside register; strict_ns is enforced only on GET snapshot/delta, so claim/release/publish/report(non-empty) create unknown namespaces and reads create them when strict_ns=false; segmap is read-only.",
+      "evidence": "state.rs:1913-1930 ensure_ns, 1945-1966 ensure_ns_rotated, 3201-3206 cap, 3277-3283 register_with, 3011 report ensure_ns, 2746-2750 segmap; api.rs:295-299,318-322,414-418,547,580,634",
+      "notes": "Read handlers and state fns. PARTIAL because the claim lists segmap as a creator; it is not."
+    },
+    {
+      "claim_id": "C098",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "tests/reconcile.rs asserts r.deleted==2 and objects gone immediately; persist2_runtime test boots via load_all_persisted_checked (not boot::load_ns_boot_once) and never damages WAL; tests/verify.rs (29 lines) tests Reporter/verify_kind only; shares tests use get_total=56 only; no gc tests for audit/quarantine bypass, republish race, verify generation race or truncated restore (only a takeover-quarantine claim test in state.rs:1372). 173 test attributes counted.",
+      "corrected_claim": "Rust test suite encodes current reconcile deletion behavior and lacks coverage for boot v2 path, WAL damage, shares get_total=0, GC audit/republish race, verify gen race and truncated restore.",
+      "evidence": "src/tests/reconcile.rs:58-79; src/tests/persist2_runtime.rs:114-163; src/tests/verify.rs:1-29; src/tests/shares.rs:170-180; src/tests/gc.rs (grep audit/race: none)",
+      "notes": "grep across src/tests and tests/ for load_ns_boot_once, quarantine, race, truncated; grep -c test attrs = 173. Did not run suite."
+    },
+    {
+      "claim_id": "C099",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "append_wal is called only by flush_journal and fence_ns; flush_journal and fence_ns have no production callers. Append::Unconfirmed is matched but never constructed. NsIo has no lease field. fencing_mode is only stored (main.rs:259,263,689,693) and never read for gating or exported (no metrics.rs entry). snapshot_digests/diff_shards exist but no shadow comparison/promotion code.",
+      "corrected_claim": "v2 persistence at HEAD consists solely of full checkpoints via persist_v2_ns; no WAL/FENCE emission, no lease-aware Unconfirmed, no shadow digest comparison/promotion, fencing_mode is write-only.",
+      "evidence": "persist2/runtime.rs:146,196; fence.rs:108-145 (no callers); io.rs:88-94,140-210; main.rs:254-275,680-699; state.rs:1614,1721; snapshot.rs:658-706",
+      "notes": "grep -rn for append_wal|flush_journal|fence_ns|Append::Unconfirmed|fencing_mode|shadow_mismatch|promote_refused excluding tests."
+    },
+    {
+      "claim_id": "C100",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "persist_incremental_all calls persist_v2_ns whenever persist_incremental_ns_locked returns Ok, including IncrementalPlan::Skip. persist_v2_ns opens V2Runtime (lists v2/wal/), rebuilds all 256 shards, checkpoints each non-empty shard (commit_manifest per shard), hardcodes row_bytes=128. Records are ordered by HashMap iteration (objs: HashMap), so same (epoch,base_seq) key can carry different bytes after restart.",
+      "corrected_claim": "Every 30s incremental cycle re-checkpoints all non-empty shards of every namespace in shadow/v2 mode with per-shard MANIFEST commits; no dirty check, no WAL; ordering nondeterminism can cause occupied-different-bytes errors on unchanged state after restart.",
+      "evidence": "snapshot.rs:658-706 (row_bytes 666, empty skip 692-705), 777-796 (else-if 788); runtime.rs:68-82 open/list, 226-279 checkpoint_shard (commit 278), 301-390 commit_manifest; state.rs:208 objs HashMap; main.rs:561-602",
+      "notes": "Code read; default persist_interval_s=30 (config.rs:111-113). Non-default state_format, so medium."
+    },
+    {
+      "claim_id": "C101",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "commit_manifest clones pending state into next; on Conflict/Missing it overwrites self.manifest with cur (dropping pending shard/role/epoch edits), accepts cur when only generation+epoch match (no content check), then calls commit_manifest_with(now_ms,&body2) which ignores _body, re-clones self.manifest and writes once; the for-loop always returns on first iteration. fence_ns appends FENCE before updating writer_epoch so the WAL header carries the old epoch.",
+      "corrected_claim": "MANIFEST CAS conflict silently discards pending manifest mutations (e.g. new ShardRec) and returns Ok; competing same-generation manifest is accepted; FENCE segment header uses stale epoch. No production caller triggers conflicts today beyond stale etag.",
+      "evidence": "persist2/runtime.rs:301-390 (self.manifest=cur 363,370; return helper 387), 392-443 (_body unused 392, re-clone 395); checkpoint_shard 275; fence.rs:128-133",
+      "notes": "Code read; no conflict-injection test exists in src/tests/persist2_runtime.rs."
+    },
+    {
+      "claim_id": "C102",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "high",
+      "fact_check": "recover_v2: for shards with n>0 and GET 404 it loops manifest.prev (never populated anywhere) and ignores the recovered flag (let _ = recovered), continuing with an empty shard and Ok. A shard that decodes with error fails the whole namespace via ?. No truncated/fork_seq signal is produced.",
+      "corrected_claim": "Missing shard checkpoints are silently treated as empty on v2 boot (partial namespace, Ready); prev-generation fallback is dead code.",
+      "evidence": "persist2/runtime.rs:563-599 (prev loop 579, let _ = recovered 598, decode ? 569); format.rs:173,199 prev only initialized; grep .prev -> only runtime.rs:579",
+      "notes": "grep -rn '\\.prev\\b' crates/kvs3-kvcat/src -> only read site. Production v2 boot path (snapshot.rs:1869)."
+    },
+    {
+      "claim_id": "C103",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "Manifest derives serde(default) with manual Default (format=2, role primary, life active); validate() checks only format==2 and serialized size <=64KiB. No checks for bucket/ns, min_reader, features, role/life, shards length, history/prev bounds. recover_v2 enumerates shards and casts index as u8, so >256 entries wrap.",
+      "corrected_claim": "Manifest::validate accepts {} and {format:2} as valid empty manifests and performs no structural validation beyond format and size.",
+      "evidence": "format.rs:152-176 (serde(default), struct), 178-203 Default, 207-216 validate; runtime.rs:563-565 shard as u8",
+      "notes": "Code read; serde container-level default fills missing fields from Manifest::default()."
+    },
+    {
+      "claim_id": "C104",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "decode_wal_body checks format==1 and features==0 only; decode_checkpoint checks format, rec_size and features; neither inspects min_reader. WalRecord::decode accepts any kind byte and apply_record's catch-all (_ => {}) silently ignores unknown kinds including undefined type 8 (REC_RESET=9).",
+      "corrected_claim": "WAL/checkpoint decoders do not enforce min_reader and unknown/reserved WAL record kinds are silently skipped during replay.",
+      "evidence": "codec.rs:49-55, 158-164; wal.rs:94-116, 9-19; runtime.rs:788",
+      "notes": "Code read. CRC and count checks still guard corruption, hence low."
+    },
+    {
+      "claim_id": "C105",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "obj_to_rec sets gen=0, seg_ref=0, seg_off clamped to u16 seg_row, keeps only FLAG_SEG_REF and has no MAC field; rec_to_obj restores seg=\"\", mac=\"\", seg_off=row. export_v1_json hardcodes seg/seg_off/mac empty, hits=0 and state_id=1.",
+      "corrected_claim": "v2 ObjRec mapping drops segment reference, MAC, gen and most flags and reduces seg_off to u16 row; v1 export hardcodes empty seg/mac and state_id=1.",
+      "evidence": "persist2/runtime.rs:914-961 obj_to_rec, 973-1013 rec_to_obj, 863-900 export_v1_json (seg 873-875, state_id 888)",
+      "notes": "Code read. Note seg_off is clamped (saturating), not wrapped."
+    }
+  ],
+  "notes": [
+    "Verified at HEAD c207e92 (git rev-parse). All evidence line numbers re-derived via grep/sed on current files; tests live in crates/kvs3-kvcat/src/tests/ (not tests/).",
+    "Reviewer paths like tests/*.rs map to crates/kvs3-kvcat/src/tests/*.rs; evidence refs were otherwise accurate except the segmap sub-claim in C097 and unrelated runtime.rs:282-287 refs in C095/C096.",
+    "Key cross-cutting fact: no production code calls append_wal/flush_journal/fence_ns and Append::Unconfirmed is never constructed, so WAL-replay defects (C094, C095, parts of C101) are latent at HEAD; persist_v2_ns/recover_v2 are live in state_format=v2/shadow (non-default).",
+    "delta_log_max_changes confirmed dead (only features.rs references); design catalog.md:510 says it replaces delta_log_capacity only under snapshot_mode=auto, but it is unused in all modes.",
+    "No files modified; full test suite not run (173 test attributes counted via grep to corroborate C098)."
+  ]
+}

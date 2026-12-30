@@ -1,0 +1,21 @@
+[
+  {
+    "title": "Segment v1 PUT/delete permissions absent and 403 hidden as silent fallback",
+    "severity": "medium",
+    "category": "compatibility/deploy",
+    "area": "B1b/IAM-segment",
+    "claim": "Engine writes and best-effort deletes seg/... objects for segment packing, but seg-v1 grants no engine/kvcat permissions; segment 401/403 failures silently fall back to per-key PUTs without record_config_error.",
+    "evidence": "put.rs:366-373,447-452 segment PUT; put.rs:530-536 orphan accounting and best-effort delete; put.rs:459-473 401/403 without record_config_error vs put.rs:1077-1079; ci/keyspace.toml:146-152 seg-v1 engine=[]; instance-policy.json:1-47 no seg Allow/DeleteObject; docs/install-deploy.md:352.",
+    "source_findings": [
+      "R03-F2"
+    ],
+    "source_claim_ids": [
+      "B1b-C02"
+    ],
+    "merge_reason": "singleton",
+    "impact": "With documented opt-in, segment PUTs 403 and every job silently falls back; attempt/physical bytes double, orphan bytes are charged for a segment never created, and config_error_count stays 0, hiding misconfiguration.",
+    "recommended_fix": "Grant PutObject/DeleteObject on seg/* when segment_v1_unsafe is enabled and regenerate policies/matrix; call record_config_error on segment 4xx/403.",
+    "verification": "Run segment PUT with max_chunks=2 and unsafe flag under rendered policy; assert segment PUT 200, failed-segment delete 2xx, forced 403 increments config_errors and is not counted as orphan bytes.",
+    "id": "C028"
+  }
+]

@@ -1,0 +1,334 @@
+{
+  "duplicate_groups": [
+    {
+      "primary_id": "B1a-C03",
+      "duplicate_ids": [
+        "B2-C16"
+      ],
+      "reason": "ReadExec builds separate EndpointSet with TcpProber and no S3Store recovery/pool hook."
+    },
+    {
+      "primary_id": "B1a-C12",
+      "duplicate_ids": [
+        "B5c-C16"
+      ],
+      "reason": "Same BwEstimator sample construction: blocked hardcoded zero and elapsed timed from row issue."
+    },
+    {
+      "primary_id": "B1a-C19",
+      "duplicate_ids": [
+        "B2-C27"
+      ],
+      "reason": "Same RDMA classifier marks pre-send connect failures uncertain, blocking failover."
+    },
+    {
+      "primary_id": "B1a-C21",
+      "duplicate_ids": [
+        "B2-C15"
+      ],
+      "reason": "Same probe 404 body >64B rejected as TooLarge, making PUT fallback unreachable."
+    },
+    {
+      "primary_id": "B1a-C22",
+      "duplicate_ids": [
+        "B2-C24"
+      ],
+      "reason": "Same recovery probe accepts any 200 body length instead of 16 bytes."
+    },
+    {
+      "primary_id": "B1a-C23",
+      "duplicate_ids": [
+        "B1b-C22"
+      ],
+      "reason": "Same segment GET failure paths leave unvalidated bytes in destination slots."
+    },
+    {
+      "primary_id": "B1a-C26",
+      "duplicate_ids": [
+        "B2-C25"
+      ],
+      "reason": "Same credential refresh rebuilds S3Store, pool, and EndpointSet without single-flight."
+    },
+    {
+      "primary_id": "B1a-C18",
+      "duplicate_ids": [
+        "B2-C22"
+      ],
+      "reason": "Same pooled-connection retry re-sends after request bytes or RDMA transfer may have started."
+    },
+    {
+      "primary_id": "B2-C23",
+      "duplicate_ids": [
+        "B1a-C25"
+      ],
+      "reason": "Same failover logic returns OK for HTTP error statuses and skips endpoint switch."
+    },
+    {
+      "primary_id": "B4a-C13",
+      "duplicate_ids": [
+        "B1a-C28"
+      ],
+      "reason": "Same unfinished DP-17 prefetch removal retains dead prefetch path and tests."
+    },
+    {
+      "primary_id": "B1b-C23",
+      "duplicate_ids": [
+        "B2-C38"
+      ],
+      "reason": "Same supervised mk() evaluation outside catch_unwind lets factory panic escape."
+    },
+    {
+      "primary_id": "B1b-C25",
+      "duplicate_ids": [
+        "B4b-C02"
+      ],
+      "reason": "Same CS-05 FFI/state machine absent and JSON weights file incompatible with raw-text reader."
+    },
+    {
+      "primary_id": "B2-C01",
+      "duplicate_ids": [
+        "B4b-C04"
+      ],
+      "reason": "Same cumulative engine counters are re-added every scrape without differencing."
+    },
+    {
+      "primary_id": "B2-C03",
+      "duplicate_ids": [
+        "B4b-C10",
+        "B5c-C13"
+      ],
+      "reason": "Same EN-14 metric descriptor shape mismatch and missing frame FFI."
+    },
+    {
+      "primary_id": "B2-C05",
+      "duplicate_ids": [
+        "B4a-C20"
+      ],
+      "reason": "Same registered log_level feature has no consumer in Python or Rust."
+    },
+    {
+      "primary_id": "B2-C07",
+      "duplicate_ids": [
+        "B4b-C03"
+      ],
+      "reason": "Same missing module-level _native.log_event leaves Python log bridge dead."
+    },
+    {
+      "primary_id": "B2-C08",
+      "duplicate_ids": [
+        "B5c-C15"
+      ],
+      "reason": "Same UTF-8 boundary truncation panic in obs JSON logger."
+    },
+    {
+      "primary_id": "B2-C13",
+      "duplicate_ids": [
+        "B4b-C17"
+      ],
+      "reason": "Same unregistered secret_reload_failed_total metric swallowed and never exported."
+    },
+    {
+      "primary_id": "B4a-C22",
+      "duplicate_ids": [
+        "B2-C14"
+      ],
+      "reason": "Same stale config docs claim prefetch_window supported and metrics exported."
+    },
+    {
+      "primary_id": "B2-C31",
+      "duplicate_ids": [
+        "B3a-C18",
+        "B3b-C06"
+      ],
+      "reason": "Same permissive/noncanonical key validation and strict_parse no-op allow bad keys."
+    },
+    {
+      "primary_id": "B3a-C01",
+      "duplicate_ids": [
+        "B3b-C21",
+        "B5c-C03"
+      ],
+      "reason": "Same GC purge calls delete_on directly, bypassing delete_checked audit/quarantine guards."
+    },
+    {
+      "primary_id": "B3a-C08",
+      "duplicate_ids": [
+        "B5c-C04"
+      ],
+      "reason": "Same CP-12 delete state machine unused and legacy delete behavior remains."
+    },
+    {
+      "primary_id": "B3a-C09",
+      "duplicate_ids": [
+        "B3b-C08"
+      ],
+      "reason": "Same publish_with_seq lacks ownership/content checks, overwriting Present and accepting Tomb."
+    },
+    {
+      "primary_id": "B3a-C17",
+      "duplicate_ids": [
+        "B3b-C09"
+      ],
+      "reason": "Same strict_ns checks absent, allowing uncapped namespaces via data routes."
+    },
+    {
+      "primary_id": "B3b-C28",
+      "duplicate_ids": [
+        "B3a-C19"
+      ],
+      "reason": "Same timeline history unpopulated and fork_seq always zero."
+    },
+    {
+      "primary_id": "B3b-C23",
+      "duplicate_ids": [
+        "B3a-C20"
+      ],
+      "reason": "Same CP-13 lifecycle helpers unused and GC reclaim deletes idle namespaces directly."
+    },
+    {
+      "primary_id": "B3a-C23",
+      "duplicate_ids": [
+        "B5c-C05"
+      ],
+      "reason": "Same persist_v2_ns rewrites every shard each cycle instead of incremental/WAL persistence."
+    },
+    {
+      "primary_id": "B3a-C24",
+      "duplicate_ids": [
+        "B5c-C07",
+        "B3b-C30"
+      ],
+      "reason": "Same commit_manifest CAS conflict discards pending manifest/shard updates."
+    },
+    {
+      "primary_id": "B3a-C25",
+      "duplicate_ids": [
+        "B5c-C06"
+      ],
+      "reason": "Same recover_v2 ignores missing shards and dead manifest.prev fallback."
+    },
+    {
+      "primary_id": "B3b-C03",
+      "duplicate_ids": [
+        "B5c-C08",
+        "B5a-C08"
+      ],
+      "reason": "Same admin routes stay on public data listener because admin listener is not enabled."
+    },
+    {
+      "primary_id": "B3b-C04",
+      "duplicate_ids": [
+        "B5c-C02"
+      ],
+      "reason": "Same instance-token auth never binds verified identity to request identity."
+    },
+    {
+      "primary_id": "B3b-C05",
+      "duplicate_ids": [
+        "B5c-C18"
+      ],
+      "reason": "Same missing duplicate-instance 409 rule; register overwrites boot without replacement window."
+    },
+    {
+      "primary_id": "B3b-C11",
+      "duplicate_ids": [
+        "B5c-C10"
+      ],
+      "reason": "Same AV-12 hot reload and secret rotation commands/routes absent."
+    },
+    {
+      "primary_id": "B3b-C13",
+      "duplicate_ids": [
+        "B5c-C22"
+      ],
+      "reason": "Same SE-03 incomplete secret redaction leaks credentials via Debug/Serialize."
+    },
+    {
+      "primary_id": "B3b-C22",
+      "duplicate_ids": [
+        "B5a-C03"
+      ],
+      "reason": "Same mount-derived major:minor write-meter path unparseable, making meter fail and gate writes."
+    },
+    {
+      "primary_id": "B3b-C25",
+      "duplicate_ids": [
+        "B5c-C11"
+      ],
+      "reason": "Same AV-08 multi-bucket config unsupported; runtime remains single-bucket."
+    },
+    {
+      "primary_id": "B5c-C17",
+      "duplicate_ids": [
+        "B3b-C35"
+      ],
+      "reason": "Same fencing degraded/unknown probe verdicts not gating writes/HA/v2."
+    },
+    {
+      "primary_id": "B4a-C01",
+      "duplicate_ids": [
+        "B4b-C01"
+      ],
+      "reason": "Same unvalidated Unicode hint sig/tenant raises instead of rejecting bad hint."
+    },
+    {
+      "primary_id": "B5a-C01",
+      "duplicate_ids": [
+        "B3b-C19"
+      ],
+      "reason": "Same root:root 0600 token ownership unreadable by non-root runtime users."
+    },
+    {
+      "primary_id": "B5a-C02",
+      "duplicate_ids": [
+        "B4c-C14"
+      ],
+      "reason": "Same host probe/stop scripts access container-private state instead of container state."
+    },
+    {
+      "primary_id": "B5a-C12",
+      "duplicate_ids": [
+        "B5b-C27"
+      ],
+      "reason": "Same unpinned actions/tool versions and unlocked nightly builds."
+    },
+    {
+      "primary_id": "B5a-C19",
+      "duplicate_ids": [
+        "B5b-C24"
+      ],
+      "reason": "Same nightly suites bypass gate.py and lack suite manifests."
+    },
+    {
+      "primary_id": "B5a-C21",
+      "duplicate_ids": [
+        "B5b-C29"
+      ],
+      "reason": "Same check_claims path/no-claim exemptions hide unregistered claims."
+    },
+    {
+      "primary_id": "B5b-C19",
+      "duplicate_ids": [
+        "B5a-C22"
+      ],
+      "reason": "Same coverage gate not wired into CI and returns zero when report absent."
+    },
+    {
+      "primary_id": "B2-C37",
+      "duplicate_ids": [
+        "B1b-C26"
+      ],
+      "reason": "Same loom models missing or build broken for gate/publish coverage."
+    },
+    {
+      "primary_id": "B3a-C22",
+      "duplicate_ids": [
+        "B3b-C29"
+      ],
+      "reason": "Same production v2 WAL/FENCE write path absent; fence_ns unused."
+    }
+  ],
+  "notes": [
+    "Deduplicated 321 claims into 46 root-cause groups; each claim ID appears at most once."
+  ]
+}

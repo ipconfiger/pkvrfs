@@ -1,0 +1,293 @@
+[
+  {
+    "title": "AV-08 multi-bucket config accepted but runtime is single-bucket",
+    "severity": "high",
+    "category": "multi-bucket/lease",
+    "area": "kvcat fleet",
+    "claim": "features.buckets is validated but only allowed_bucket consumes it; main creates one LeaseClient for s3_bucket, and state authority/persistence/rules/snapshot/lease keys all use s3_bucket with no BucketRt/BucketSet/anchor_mismatch/per-bucket logic. ALSO: max_objects, delta_log_max_changes, ckpt_round_s, reconcile_pages_per_s, ha, read_focus and rule_bucket appear only in features.rs parsing/defaults with no non-test readers; buckets() is only an allowlist and hier_share has no production caller.",
+    "evidence": "config.rs:367-381; state.rs:1896-1907,3138-3148; main.rs:277-286; boot.rs:516-530; snapshot.rs:668-678; no anchor_mismatch. | crates/kvs3-kvcat/src/features.rs:121-156,218-244; crates/kvs3-kvcat/src/state.rs:1906; crates/kvs3-kvcat/src/shares.rs:159-209; crates/kvs3-kvcat/src/config.rs:367-380.",
+    "source_findings": [
+      "R11-F6",
+      "R20-F11"
+    ],
+    "source_claim_ids": [
+      "B3b-C25",
+      "B5c-C11"
+    ],
+    "merge_reason": "Same AV-08 multi-bucket config unsupported; runtime remains single-bucket.",
+    "impact": "Additional buckets are never leased, fenced, written, or reported; another process can write them without coordination, breaking single-writer guarantees. | Configuring CS-04 capacity, CP-04 delta bound, CP-10 pacing, CP-13 reconcile pace, AV-07 HA, DP-18 read_focus, AV-10 rule_bucket and AV-08 multi-bucket allocation has no effect or warning; design guarantees unmet.",
+    "recommended_fix": "Implement BucketRt/BucketSet with per-bucket anchored leases, anchor_mismatch, ns routing, shares and readyz, or reject multi-bucket config. | Implement each behavior or reject/flag unsupported with warning/metric; wire buckets()/hier_share into per-bucket allocation and accounting; add behavior tests, not parser-only.",
+    "verification": "buckets=[A,B] test expects leases for both and anchor mismatch handling. | Set each feature to non-default and assert observable behavior (max_objects stops eviction/writes; delta_log_max_changes trims log; buckets allocates shares).",
+    "id": "C136"
+  },
+  {
+    "title": "Graceful shutdown never calls release_once; lease slot never populated",
+    "severity": "medium",
+    "category": "lease/lifecycle",
+    "area": "kvcat fleet",
+    "claim": "lease_client_slot is initialized None and only assigned None; the active LeaseClient moves into the lease loop, so shutdown's slot.take() is always None and release_once is unreachable.",
+    "evidence": "main.rs:244-245,277-284,309,832-835; lease.rs:996-1009; design/fleet.md AV-03(5).",
+    "source_findings": [
+      "R11-F7"
+    ],
+    "source_claim_ids": [
+      "B3b-C26"
+    ],
+    "merge_reason": "singleton",
+    "impact": "On SIGTERM LEASE is never marked released; cross-host standbys miss immediate takeover and must wait 6 s for ETag stability.",
+    "recommended_fix": "Share/store the active client or signal lease loop shutdown, then call release_once after final persist before exit.",
+    "verification": "Shutdown test with fake store asserts LEASE state=\released put_if_match occurs.",
+    "id": "C137"
+  },
+  {
+    "title": "become_active writes flock without holding it and never retries",
+    "severity": "medium",
+    "category": "lease/concurrency/fencing",
+    "area": "kvcat fleet",
+    "claim": "become_active ignores try_lock failure and writes flock contents unconditionally while the renewal loop never retries the lock; a later process acquiring flock reads the live primary's nonce and takes over immediately.",
+    "evidence": "lease.rs:748-762,652-655,870-878; main.rs:312-349; design AV-03(3) requires holding flock and 200 ms retry.",
+    "source_findings": [
+      "R11-F8"
+    ],
+    "source_claim_ids": [
+      "B3b-C27"
+    ],
+    "merge_reason": "singleton",
+    "impact": "P3 can falsely take over from live P2 via matching nonce, causing epoch bump and reload window; crash fast path for new primary is lost.",
+    "recommended_fix": "Write lock contents only while flock is held, retry every 200 ms until acquired, release on lease loss, and avoid truncating unheld lock files.",
+    "verification": "Three-client test: P3 after P2 ETag takeover and P1 flock release must remain Standby.",
+    "id": "C138"
+  },
+  {
+    "title": "timeline_history never populated; fork_seq always 0 and stale timelines accepted",
+    "severity": "high",
+    "category": "timeline/fencing/protocol",
+    "area": "kvcat fleet",
+    "claim": "record_timeline has no production caller; timeline_history stays empty so safe_seq_for returns 0, heartbeat fork_seq is 0, and timeline_acceptable accepts any client timeline. ALSO: Production lease acquisition sets st.timeline without calling record_timeline, so history stays empty and safe_seq_for=0; register always uses safe_seq_for(0) ignoring RegisterRequest.timeline; delta checks only timeline_acceptable and lacks since>safe_seq check.",
+    "evidence": "state.rs:1737-1790,3655-3656; api.rs:434-443; only tests/state.rs:1410 calls record_timeline; persist2/runtime.rs:771-790 does not seed state. | main.rs:291-294; state.rs:1737-1790,3265-3272,2666-2681; api.rs:424-455.",
+    "source_findings": [
+      "R11-F9",
+      "R08-F19"
+    ],
+    "source_claim_ids": [
+      "B3b-C28",
+      "B3a-C19"
+    ],
+    "merge_reason": "Same timeline history unpopulated and fork_seq always zero.",
+    "impact": "Every failover heartbeat forces full snapshot resync instead of fork_seq bound, and delta never returns 410 timeline_changed for stale clients; AV-04 timeline safety unimplemented. | After writer-epoch switch register/heartbeat return fork_seq=0 and delta returns 200 instead of 410 timeline_changed when since exceeds safe_seq; CP-11/X-14 contract unenforced.",
+    "recommended_fix": "Record timeline transitions and fork_seq on takeover/reload, seed from MANIFEST on boot, and implement delta 410 timeline_changed check. | Call record_timeline on every timeline transition/recovery; use RegisterRequest.timeline for fork_seq; pass client timeline to delta and return 410 when since>safe_seq.",
+    "verification": "Takeover test expects heartbeat fork_seq at fork point and stale delta rejected 410. | With recorded history, delta old timeline since>safe_seq returns 410; register with req.timeline returns matching fork_seq.",
+    "id": "C139"
+  },
+  {
+    "title": "Empty usage_volumes converted Failed to Ok; WRITE_GATE_METER_USAGE never set",
+    "severity": "medium",
+    "category": "quotas/write-gate",
+    "area": "kvcat fleet",
+    "claim": "meter_tick returns Failed with u_failed=0 for empty volumes, then the else-if u_failed==0 branch converts it to Ok, clearing or never setting WRITE_GATE_METER_USAGE.",
+    "evidence": "state.rs:3349-3371,3401-3408,3433-3434; dwpd.rs:254-256; design AV-05 §2/§3, AV05-U5.",
+    "source_findings": [
+      "R11-F12"
+    ],
+    "source_claim_ids": [
+      "B3b-C31"
+    ],
+    "merge_reason": "singleton",
+    "impact": "With statvfs/accounted and no usage volumes, kvcat clears METER_USAGE and accepts writes with no usage signal; GC sees zero usage so watermark eviction never triggers.",
+    "recommended_fix": "Keep empty-volume failure as Failed with nonzero failed count; distinguish accounted intentional Ok explicitly so METER_USAGE stays set.",
+    "verification": "Empty usage_volumes meter_tick must return Failed and METER_USAGE gate set; claims busy.",
+    "id": "C140"
+  },
+  {
+    "title": "Suspended returns 503 for heartbeat/register; heartbeat ignores lease validity",
+    "severity": "medium",
+    "category": "read-write-gates/protocol",
+    "area": "kvcat fleet",
+    "claim": "role_mw treats Suspended as read-only only for snapshot/delta/segmap/epoch and returns 503 lease_expired for heartbeat/register; design requires normal heartbeat/register with write_enabled=false. heartbeat write_enabled also ignores lease validity.",
+    "evidence": "api.rs:80-107; state.rs:3633-3641; design/fleet.md §1.2 table lines 50-57.",
+    "source_findings": [
+      "R11-F13"
+    ],
+    "source_claim_ids": [
+      "B3b-C32"
+    ],
+    "merge_reason": "singleton",
+    "impact": "During lease expiry engines get 503 instead of write_enabled=false, cannot update grants/views, and if gates were fixed heartbeat would still report write_enabled=true.",
+    "recommended_fix": "Allow heartbeat/register in Suspended and reads in Draining, set write_enabled=false when suspended, and include lease validity in write checks.",
+    "verification": "Expired lease heartbeat/register must return 200 write_enabled=false, not 503.",
+    "id": "C141"
+  },
+  {
+    "title": "RULES not reloaded on takeover; multi-bucket copies unmaintained",
+    "severity": "medium",
+    "category": "rules/failover",
+    "area": "kvcat fleet",
+    "claim": "load_rules runs only at boot and takeover never reloads RULES; state load_rules and admin PUT touch only cfg.s3_bucket, so post-boot primary rule changes are missing after failover and AV-10 multi-bucket backfill is absent.",
+    "evidence": "boot.rs:346-348; main.rs:289-307; state.rs:1849-1867; api.rs:835-853; rules.rs:197-201; AV10-X1/AV10-C1.",
+    "source_findings": [
+      "R11-F14"
+    ],
+    "source_claim_ids": [
+      "B3b-C33"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Isolation/flag rules created on primary after standby boot vanish after failover, re-enabling isolated instances; other buckets' RULES copies are never written or read.",
+    "recommended_fix": "Reload all buckets' RULES choosing max rev and backfill lagging buckets on every takeover before opening writes; make PUT write all buckets.",
+    "verification": "Failover test with modified RULES object asserts eval_rules reflects new write=false rule.",
+    "id": "C142"
+  },
+  {
+    "title": "DWPD sliding window mishandles cumulative counter resets",
+    "severity": "medium",
+    "category": "quotas/accounting",
+    "area": "kvcat fleet",
+    "claim": "DwpdTracker::record stores raw cumulative values and bytes_in_window uses saturating_sub; after a counter reset window delta becomes 0 and calibrate restores base_w_avg instead of counting the new value.",
+    "evidence": "dwpd.rs:119-130,132-151,175-193; tests/dwpd.rs:44-95 omits reset; design AV-05 §1/AV05-U2.",
+    "source_findings": [
+      "R11-F17"
+    ],
+    "source_claim_ids": [
+      "B3b-C34"
+    ],
+    "merge_reason": "singleton",
+    "impact": "After reboot/controller reset, up to 7 days of pre-reset samples mask writes; DWPD reads 0, full write rate restored, alerts suppressed, allowing over-budget writes.",
+    "recommended_fix": "Track counter epochs; when new value < previous treat delta as new value or rebase, truncate pre-reset samples, and test reset sequence.",
+    "verification": "record(0,1000) then record(day,100) must yield bytes_24h==100.",
+    "id": "C143"
+  },
+  {
+    "title": "LeaseMode::Warn still flips role to Standby and returns 421",
+    "severity": "medium",
+    "category": "lease/role-gate",
+    "area": "kvcat fleet",
+    "claim": "acquire_once sets Role::Standby when another holder is observed even in LeaseMode::Warn, and role_mw returns 421 for all non-active roles, contradicting warn semantics that only log/count and never block writes.",
+    "evidence": "lease.rs:933; state.rs:1655-1661; api.rs:84-98; main.rs:329,343; design/fleet.md AV-03 warn config.",
+    "source_findings": [
+      "R11-F19"
+    ],
+    "source_claim_ids": [
+      "B3b-C36"
+    ],
+    "merge_reason": "singleton",
+    "impact": "In R5.2 warn rollout, an observing instance rejects all data/control clients with 421 instead of continuing warn behavior, breaking mixed-version operation.",
+    "recommended_fix": "Keep role Active in Warn or make role_mw derive blocking from LeaseMode so only Enforce returns 421; add two-client warn test.",
+    "verification": "Warn mode with existing LEASE must keep data routes allowed, not 421.",
+    "id": "C144"
+  },
+  {
+    "title": "DWPD/capacity calibration uses hardcoded 20x7.68 TB default vs measured statvfs",
+    "severity": "low",
+    "category": "quotas/capacity",
+    "area": "kvcat fleet",
+    "claim": "w_avg defaults to 20*7.68 TB and main calibrates DWPD using cfg.total_capacity_bytes(), while GC effective_total uses min(total_bytes, statvfs); smaller measured capacity is overstated in write budget.",
+    "evidence": "config.rs:399-408; main.rs:629-645; gc.rs:72-90; design AV-05 §4.",
+    "source_findings": [
+      "R11-F20"
+    ],
+    "source_claim_ids": [
+      "B3b-C37"
+    ],
+    "merge_reason": "singleton",
+    "impact": "On smaller arrays GC and DWPD disagree: DWPD understated and write rate over-allowed; seven-day alert threshold uses wrong capacity.",
+    "recommended_fix": "Compute effective capacity once per tick as min(statvfs, total_bytes) and use it for GC, DWPD calibration, and w_avg derivation.",
+    "verification": "With total_bytes=None and smaller fake statvfs, GC and DWPD capacities must match.",
+    "id": "C145"
+  },
+  {
+    "title": "Lifecycle/fencing/quotas tests false-green for production wiring",
+    "severity": "medium",
+    "category": "test-quality",
+    "area": "kvcat fleet",
+    "claim": "Tests cover detached helpers/codecs: lifecycle helpers have no production caller, frontier GEN_CAP swap untested, persist2_fence tests encode/decode only, lease tests skip flock/shutdown, rules tests skip takeover/persist failure, dwpd tests assert old empty-volumes Ok and omit reset.",
+    "evidence": "tests/lifecycle.rs:4-39; tests/frontier.rs:16-26; tests/persist2_fence.rs:4-41; tests/lease.rs:103-165; tests/dwpd.rs:161-167; tests/rules.rs:54-95.",
+    "source_findings": [
+      "R11-F21"
+    ],
+    "source_claim_ids": [
+      "B3b-C38"
+    ],
+    "merge_reason": "singleton",
+    "impact": "CI passes while lifecycle, fence_ns, frontier cap, shutdown release, takeover RULES, and meter fail-closed paths are dead or broken.",
+    "recommended_fix": "Add integration/contract tests driving production call paths and failure injection for CP-13, AV02/03/04/08/10, AV05, DP02 boundaries.",
+    "verification": "Mutating production wiring must fail tests; assert record_timeline/fence_ns/delete_checked calls.",
+    "id": "C146"
+  },
+  {
+    "title": "Non-ASCII sig / lone-surrogate hint fields raise instead of rejecting",
+    "severity": "high",
+    "category": "security/robustness",
+    "area": "python/kvs3/hints.py",
+    "claim": "verify_hint() passes unchecked Unicode sig to hmac.compare_digest and encodes tenant unguarded; a client hint with non-ASCII sig or JSON surrogate raises out of ReqState.parse/on_new_request instead of returning (False, bad_fields). ALSO: hints._check_common_fields accepts non-ASCII Unicode sig (only control chars <0x20/0x7F rejected); verify_hint calls hmac.compare_digest on str, raising TypeError. ReqState.parse and gateway _accept_client_hints do not catch it.",
+    "evidence": "hints.py:152-154 lacks ASCII/hex/64-char check; :133-136 tenant.encode('utf-8') unguarded; :182-188 compare_digest; request_state.py:353-355 no try/except. Default trust_client_hints='signed'. | python/kvs3/hints.py:152-154,182-189; callers request_state.py:353-355, gateway/plugin.py:49; repro sig='é' raises TypeError.",
+    "source_findings": [
+      "R12-F1",
+      "R14-F1"
+    ],
+    "source_claim_ids": [
+      "B4a-C01",
+      "B4b-C01"
+    ],
+    "merge_reason": "Same unvalidated Unicode hint sig/tenant raises instead of rejecting bad hint.",
+    "impact": "Unauthenticated request can force an unhandled exception on scheduler request creation (or gateway 500), bypassing reject-and-fallback-to-auto. | Any client sending kv_transfer_params.kvs3 triggers an uncaught exception in ReqState.parse/_on_new_request or gateway rewrite, yielding 500; rejection metrics and fallback bypassed.",
+    "recommended_fix": "Validate sig as 64 ASCII hex chars and UTF-8 encodability, or catch UnicodeError/TypeError in verify_hint returning bad_fields; add non-ASCII/surrogate tests. | Validate sig as 64 lowercase hex chars or compare ASCII bytes in try/except; return (False,'bad_sig') on Unicode/TypeError; add non-ASCII and wrong-length tests.",
+    "verification": "verify_hint with sig='é'*64 and tenant='\\\\ud800' should return (False,'bad_fields'), not raise; run request_state and hints security tests. | Call hints.verify_hint with sig='é' and valid fields; currently TypeError, after fix returns (False,'bad_sig' or 'bad_fields').",
+    "id": "C147"
+  },
+  {
+    "title": "Default v1 tentative path suppresses waiting after HIT and allows HITs after RETRY",
+    "severity": "high",
+    "category": "correctness/protocol/DP-10",
+    "area": "python/kvs3/vllm_tier.py",
+    "claim": "_lookup_v1 sets v1_hit_or_retry on any HIT, which _v1_tentative treats as already-RETRY returning None (turned into MISS without _try_wait). After a real RETRY, later present keys in the step are not suppressed and return HIT.",
+    "evidence": "vllm_tier.py:735-738 sets flag on HIT; :667-672 returns None on flag; :741-746 converts to MISS; :752-760/:727-738 lack RETRY suppression. FakeEngine: HIT then tentative=MISS; RETRY then present=HIT. Default read_exec/admission_bw='v1'; contract test_scan.py:114-121 expects RETRY.",
+    "source_findings": [
+      "R12-F2"
+    ],
+    "source_claim_ids": [
+      "B4a-C02"
+    ],
+    "merge_reason": "singleton",
+    "impact": "With defaults, cold-HIT+tentative requests never evaluate bounded waiting and return MISS; after RETRY extra keys report HIT, breaking DP-10 semantics and scan/HIT counting.",
+    "recommended_fix": "Track retry separately from hit; call _try_wait on first tentative even after earlier HITs; after RETRY return MISS for remaining step lookups without caching/FFI; add sequence tests.",
+    "verification": "FakeEngine test k1 present/k2 tentative: expect HIT then RETRY (tentative_probe once); k1 RETRY then k2 present: expect MISS.",
+    "id": "C148"
+  },
+  {
+    "title": "v2 waits after admitting prefix and leaves wait_t0 stale when p.loads blocks _try_wait",
+    "severity": "medium",
+    "category": "concurrency/lifecycle/metrics/DP-10",
+    "area": "python/kvs3/vllm_tier.py",
+    "claim": "_replan's v.ok branch calls _try_wait after admitting prefix [i,hi), setting wait_t0/retry=hi and returning RETRY instead of prefix HIT then MISS. Later p.loads>0 makes _try_wait return hi without clearing wait_t0, so load time accumulates into waited and can trigger premature timeout/wait_over.",
+    "evidence": "vllm_tier.py:618-637 calls _try_wait in v.ok after admission; :510-511 early returns hi when p.loads without _end_wait; :541-548 sets wait_t0/retry; :486-492 computes waited from wait_t0.",
+    "source_findings": [
+      "R12-F3"
+    ],
+    "source_claim_ids": [
+      "B4a-C03"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Prefix-admitted requests are marked RETRY and charged wait budget during load; stale wait_t0 inflates tentative_wait_seconds and can disable later tentative waiting.",
+    "recommended_fix": "Do not call _try_wait when hi>i; or finalize/clear wait_t0 whenever _try_wait returns early for p.loads; add prefix-hit+tentative completion test.",
+    "verification": "v2 test k1 present/k2 tentative: lookup(k1), submit_load(k1), advance completion; assert no RETRY/stale wait_t0 and tentative_total behavior matches DP-10.",
+    "id": "C149"
+  },
+  {
+    "title": "sync_chain/prefix_info cache misses same-length position rewrites and main uses id(ctx)",
+    "severity": "high",
+    "category": "data-integrity/cache/lifecycle",
+    "area": "python/kvs3/request_state.py",
+    "claim": "sync_chain returns early when chain_synced and length unchanged, bypassing PrefixChain.sync same-length tail check/_rebuild. prefix_info keys on (id(positions), len), missing in-place same-length rewrites; without _offload_key_positions it uses id(ctx), stale for reused ctx and always-invalidating on main.",
+    "evidence": "request_state.py:309-310 early return; PrefixChain.sync :140-150 and _rebuild :177-215; prefix_info cache :263-275; EN-27 forbids id(ctx) on main. Verified {k1:4,k2:8}->{k1:4,k3:8} leaves chain [k1,k2].",
+    "source_findings": [
+      "R12-F4"
+    ],
+    "source_claim_ids": [
+      "B4a-C04"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Post-preemption/hash recompute lookups and loads use stale keys, positions, parents; v2 index_of misses new keys and main cache is ineffective.",
+    "recommended_fix": "Track source revision or always run cheap sync tail check; invalidate prefix_info on any key/position change; replace id(ctx) with chain/req_id state; add DP16-3 tests via ReqState.",
+    "verification": "Mutate positions same-length via ReqState and assert chain keys/ordered/parents update and lookup(k3) works; add same-length rewrite test.",
+    "id": "C150"
+  }
+]

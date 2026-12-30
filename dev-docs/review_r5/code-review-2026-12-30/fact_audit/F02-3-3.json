@@ -1,0 +1,20 @@
+{
+  "batch": "F02-3-3",
+  "verdicts": [
+    {
+      "claim_id": "C028",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "All core assertions verified at HEAD c207e92. Engine PUTs seg/ objects (put.rs:450) and best-effort DeleteObjects (put.rs:535); seg-v1 has engine=[] (ci/keyspace.toml:151), rendered instance-policy.json has no seg/* or DeleteObject and tests/iam/matrix.json locks engine Put/Delete on seg-v1 as expected:false. Segment 401/403 arm (put.rs:459-473) never calls record_config_error (only per-key path put.rs:1078/1137). Fallback accounts orphan bytes unconditionally (put.rs:534). Nuance: 'silently' is slightly overstated: a log_raw line (put.rs:531) and put_seg_fallbacks metric exist; only config_error_count stays 0.",
+      "corrected_claim": "Engine writes seg/* and issues best-effort DeleteObjects when segment packing is enabled, but seg-v1 grants no engine permissions (keyspace.toml engine=[]; rendered instance-policy.json lacks seg/* PutObject and any DeleteObject, and tests/iam/matrix.json asserts this). On segment 401/403 the engine logs and increments put_seg_fallbacks, counts orphan bytes for a never-created object, then falls back to per-key PUTs without record_config_error; startup probe (kv/_kvs3_probe) cannot detect it.",
+      "evidence": "crates/kvs3-engine/src/put.rs:367 segment_object_key; :447 add_put_attempt; :450 current_s3.put(seg_key); :459-473 401/403 arm (no record_config_error); :531 log_raw; :533 inc_put_seg_fallback; :534 add_put_orphan_bytes(total_bytes); :535 delete_object_best_effort -> s3.delete_objects (:253-262); :1078/:1137 record_config_error (per-key only). ci/keyspace.toml:146-153 seg-v1 engine=[]/kvcat=[]. deploy/iam/instance-policy.json (47 lines, no seg/*, no DeleteObject); deploy/rustfs/iam-init.sh:8,138 default template. tests/iam/matrix.json engine Put/Delete seg-v1 expected:false. docs/install-deploy.md:291 ('不授权 seg/*'), :352 (segment opt-in, no IAM note). crates/kvs3-engine/src/lib.rs:3650-3662 probe PUT only kv/_kvs3_probe. crates/kvs3-engine/src/tests/mod.rs:5788 put_segment_500_falls_back_to_per_key_puts asserts put_attempts=3, attempt_bytes=32, put_physical_wa=2.0, orphan_bytes=16.",
+      "notes": "Non-grant is deliberate and documented (deploy/iam/README.md:33, deploy/README.md:22) yet inconsistent with shipped write path; fix must change ci/keyspace.toml and regenerate via ci/gen_iam.py plus matrix.json. No test covers segment 401/403 or config_error_count after fallback (only 500/timeout at mod.rs:5788/5852). Docs gap: install-deploy.md:352 omits features.segment_v1_unsafe=true required by python/kvs3/config.py:694-698. In production, credential refresh makes 2 segment attempts before fallback (attempt bytes ~3x). Severity medium: opt-in unsafe flag, lossless fallback, but feature is 100% ineffective under shipped least-privilege policy and invisible to config_error_count."
+    }
+  ],
+  "notes": [
+    "Verified HEAD = c207e926ed788f61cb6485ed53631d72f66a912e. Working tree clean except untracked dev-docs/review_r5.",
+    "Reviewer line numbers are accurate: put.rs:366-373 (key build), 447-452 (attempt+PUT), 459-473 (401/403), 530-536 (fallback accounting/delete), 1077-1079 (per-key record_config_error); keyspace.toml:146-152; instance-policy.json 47 lines; install-deploy.md:352.",
+    "Only correction: 'silently' — fallback is logged (put.rs:531) and counted in put_seg_fallbacks (metrics.rs:270-272, exported lib.rs:2413); it is specifically config_error_count and the startup probe that miss it.",
+    "Additional context for the fix: tests/iam/matrix.json asserts engine Put/Delete on seg-v1 as expected:false, so a contract test currently locks in the gap; regenerating with ci/gen_iam.py will require updating that expectation."
+  ]
+}

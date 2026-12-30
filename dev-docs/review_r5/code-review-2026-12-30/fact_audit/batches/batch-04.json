@@ -1,0 +1,308 @@
+[
+  {
+    "title": "Engine FAILED state incomplete: ready stays 1, hot bits unrefreshed, live jobs not wound up",
+    "severity": "medium",
+    "category": "failure-handling",
+    "area": "B1b/lifecycle",
+    "claim": "EngineInner::fail() only logs, counts a panic under 'ffi', sets EXEC_FAILED and increments config_error; it does not set ready=false, refresh the hot bitmap, or end/halt live read jobs, so stats ready stays 1 after FAILED/close.",
+    "evidence": "lib.rs:1268-1273 fail body; lib.rs:2645-2652 stats ready; refresh_hot only at lib.rs:3334,4942,6674,6702,6727,6864 none in fail/close; end_all only drain/close lib.rs:6643,6773; data-plane.md:1393 requires ready metric 0/halt jobs.",
+    "source_findings": [
+      "R04-F7"
+    ],
+    "source_claim_ids": [
+      "B1b-C20"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Metrics report ready=1 after a panic or close; hot_ready probes stay true up to ~1s; in-flight v2 jobs continue until their hard deadline (up to 50s).",
+    "recommended_fix": "In fail(): store ready=false, set EXEC_FAILED, call exec.end_all per policy and refresh_hot(); close also sets ready=false and refreshes so loops observe FAILED/closed.",
+    "verification": "Trigger guard panic and close with hot_ready true/false; immediately assert read_ready/write_ready false, stats ready==0, active v2 jobs finish promptly.",
+    "id": "C046"
+  },
+  {
+    "title": "In-flight publish/release batches lost on cancellation; close only flushes one batch",
+    "severity": "high",
+    "category": "data-integrity/lifecycle",
+    "area": "B1b/lifecycle",
+    "claim": "flush_pending_publishes removes batches with take_all/load before awaiting publish_ack and lacks a Drop guard to requeue on cancellation; close wraps one bounded flush then shuts the runtime, losing up to 32/500 uploaded objects and release keys.",
+    "evidence": "lib.rs:4667-4690 take_all/load(keep) before RPC; 4698-4710 await publish_ack; 4711-4746 requeue only on returned failure; 4754-4777 releases removed before RPC; 6805-6826 single flush then logs leftovers; 6872-6874 shutdown_timeout; data-plane.md:1461 close flush loop until empty/5s.",
+    "source_findings": [
+      "R04-F8"
+    ],
+    "source_claim_ids": [
+      "B1b-C21"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Uploaded objects acknowledged locally can remain unpublished when close cancels the RPC or the task drops during runtime shutdown, causing invisible cold misses; orphan-byte metrics are not updated for lost batches.",
+    "recommended_fix": "Wrap taken batches/release keys in a guard requeueing on Drop unless committed; loop flush_pending_publishes in close until empty or 5s; test cancellation after take_all and close with >batch pending.",
+    "verification": "Enqueue >32 publishes to a slow endpoint, call close, assert all acked or explicitly accounted; cancel after take_all verifies batch requeued.",
+    "id": "C047"
+  },
+  {
+    "title": "Critical background loops and executor tasks unsupervised; supervise mk() panic escapes",
+    "severity": "medium",
+    "category": "concurrency/supervision",
+    "area": "B1b/supervision",
+    "claim": "Only seven spawn_loops loops use supervise; dispatcher_loop, background_init, switch retry task, and read_exec lanes/ticker are raw spawned, and supervise::supervised evaluates mk() outside catch_unwind, so panics silently kill critical state instead of restart/FAILED. ALSO: supervised calls Contain::new(AssertUnwindSafe(mk())) before catch_unwind is polled, so a panic from the mk factory closure itself is not caught, does not call note_panic/give_up, and silently terminates the supervised task, contradicting AV-06 which wraps mk() inside the catch_unwind future.",
+    "evidence": "lib.rs:3526-3634 supervised loops; 5931 dispatcher, 5949 background_init raw; 3469 switch retry sets switch_in_flight true at 3466 clears 3522/3485; read_exec.rs:1642-1660 raw lanes/ticker; supervise.rs:138-142 mk outside catch_unwind; fail logs ffi at lib.rs:1268-1272; data-plane.md:1393-1410 AV-06. | crates/kvs3-common/src/supervise.rs:138-142 `let r = Contain::new(std::panic::AssertUnwindSafe(mk())).catch_unwind().await;` evaluates mk() before entering poll; design data-plane.md AV-06 snippet uses AssertUnwindSafe(async { mk().await }); no test for panic in mk; engine spawns loops via this function (engine/lib.rs:3551-3617).",
+    "source_findings": [
+      "R04-F10",
+      "R07-F13"
+    ],
+    "source_claim_ids": [
+      "B1b-C23",
+      "B2-C38"
+    ],
+    "merge_reason": "Same supervised mk() evaluation outside catch_unwind lets factory panic escape.",
+    "impact": "A panicking dispatcher kills scheduling; a lane panic reduces concurrency; a ticker panic removes deadlines; a switch panic leaves switch_in_flight true and permanently fenced; mk/raw panics uncounted by component. | If factory closure panics (state/config bug or future change), background loop disappears without panic metrics/give_up/FAILED transition, optionally without restarting, violating AV-06 'background loops do not silently disappear' invariant.",
+    "recommended_fix": "Supervise dispatcher_loop, background_init, switch task, lanes, ticker with catch_unwind and give_up policies; evaluate mk inside catch_unwind; pass component names; add AV06-E3 fault tests. | Wrap factory call inside caught future e.g. Contain::new(AssertUnwindSafe(async { mk().await })).catch_unwind().await, and add test where mk panics asserting note_panic recorded and supervisor restarts or calls give_up.",
+    "verification": "Inject a panic once in delta/dispatcher/ticker/switch and assert restart/progress; three times in 5min in a loop assert Engine FAILED with named panics_total component. | Unit test mk panicking immediately: current spawned task ends with panic/JoinError and panic_total unchanged; after fix panic contained, counted and give_up/restart invoked.",
+    "id": "C048"
+  },
+  {
+    "title": "FFI panic boundary incomplete; CompletionDebt can double-complete on post-accept panic",
+    "severity": "medium",
+    "category": "FFI/panic-safety",
+    "area": "B1b/ffi",
+    "claim": "Several pymethods lack guard/catch_unwind (start, stats, verify_nonehash, packed presence/absorb, prefetch, log_event, new); start has a panicking expect; poll loses drained completions on panic; submit paths pay CompletionDebt only after enqueue so post-accept panic can double-complete.",
+    "evidence": "lib.rs:5705-5960 unguarded start (spawn_prefault expect slots.rs:370); 6039-6211 packed; 6385-6429 prefetch; 6522-6530 poll drain; 6544-6593 verify_nonehash; 6742-6748 stats; debt.pay 5472-5480,5626-5638; data-plane.md:1376-1386 AV-06.",
+    "source_findings": [
+      "R04-F11"
+    ],
+    "source_claim_ids": [
+      "B1b-C24"
+    ],
+    "merge_reason": "singleton",
+    "impact": "A Rust panic in an unwrapped pymethod becomes PyO3 PanicException(BaseException) uncatchable by vLLM except Exception, violating EngineCore survival; poll loses completions; duplicate completions break accounting.",
+    "recommended_fix": "Wrap every pymethod in guard/guard_checked, restore poll drained items on unwind, make CompletionDebt owned by an insert guard at the exact accept point; add AV06-E1/E2 fault tests.",
+    "verification": "Inject panics in each pymethod and submit acceptance points; assert no PyO3 PanicException, FAILED/MISS, exactly one completion per job.",
+    "id": "C049"
+  },
+  {
+    "title": "CS-05/DP-16 FFI missing and new JSON weights_version_file format incompatible",
+    "severity": "high",
+    "category": "API/design-gap",
+    "area": "B1b/ffi",
+    "claim": "CS-05/DP-16 FFI (fence_drain/fp_request/submit_weights_fp, run/stats entries; removing fence/fence_for_epoch) is absent, so Python disables the new state machine; read_weights_version treats the version file as text while the tool writes JSON, preventing confirmation. ALSO: Rust Engine exposes only old fence() APIs (no fence_drain, fp_request, submit_weights_fp), so WeightsVerifier._new_ffi is false and _run_new never runs; vllm_tier uses old Engine.fence(). weights_version writes JSON versions the engine compares as raw text, so versions/acks cannot confirm.",
+    "evidence": "lib.rs:2935-2958 raw trimmed weights_version_path, 2961-2983 literal equality; 6687-6730 fence/fence_for_epoch retained; no CS-05 methods; python/kvs3/weights.py:99 _new_ffi=hasattr(fp_request) false; vllm_tier.py:1292-1296 fence fallback; tools/weights_version.py:91,152 JSON; tier-policy.md:84-92,2064-2081,2110. | crates/kvs3-engine/src/lib.rs:2954-2984,4360-4445,6691-6706; python/kvs3/weights.py:99,391-435; vllm_tier.py:1291-1300; tools/weights_version.py:90-104.",
+    "source_findings": [
+      "R04-F12",
+      "R14-F2"
+    ],
+    "source_claim_ids": [
+      "B1b-C25",
+      "B4b-C02"
+    ],
+    "merge_reason": "Same CS-05 FFI/state machine absent and JSON weights file incompatible with raw-text reader.",
+    "impact": "RC-65 fenced-weights defects remain: the new state machine is dead code and old fence is used; a JSON version file never matches server version/epoch, leaving the engine permanently fenced; DP-16 hot-path absent. | CS-05 claimed implemented but fenced deployments cannot confirm versions or collect acks; Python fenced verifier is dead code; rolling updates stay fenced or keep old semantics.",
+    "recommended_fix": "Implement CS-05 engine state/FFI (fence_drain, fp_request, submit_weights_fp, fence_tick, JSON version parsing, remove old fence methods) and DP-16 entries, or document/align a legacy path; add real-engine tests. | Implement Rust CS-05 FFI/state machine (fence_drain, fp_request, submit_weights_fp, JSON-aware version parsing, ack state) with engine contract test; until then do not claim complete.",
+    "verification": "Run WeightsVerifier on real Engine with tool JSON file and epoch bump; assert _new_ffi true, fence_drain increments drain_no, fp_request pairs, switch only after matching version/model_fp. | grep Rust for fence_drain/fp_request/submit_weights_fp returns nothing; _native.Engine lacks them; tests only cover legacy path.",
+    "id": "C050"
+  },
+  {
+    "title": "Engine cumulative counters re-emitted as fresh increments every get_stats scrape",
+    "severity": "high",
+    "category": "metrics-correctness",
+    "area": "engine metrics (Rust stats_map + Python _fill_real_stats/vllm_tier)",
+    "claim": "stats_map returns cumulative engine counter values, but _fill_real_stats forwards every engine counter except verify_fail to increase_counter without differencing, so each 1 Hz get_stats flush adds the full cumulative value again. ALSO: Engine lacks stats_frame, so _get_stats uses stats() fallback; only verify_fail keys are deltad. Other cumulative stats_map counters (load_outcome_total, write_rows_total, register_rejected_total, etc.) pass unchanged to _fill_real_stats, which increases every scrape; duplicate register_rejected_total and register_rejected aliases are both matched, doubling values.",
+    "evidence": "crates/kvs3-engine/src/lib.rs:2483-2486, 2554-2583, 2619-2644 cumulative counters; python/kvs3/vllm_tier.py:1391-1397 only deltas verify_fail; python/kvs3/metrics.py:291-334 increase_counter for load_outcome_total/write_rows_total/register_rejected_total/get_retries_total/config_error/numa_bind_failures and counter defs. Two identical flushes of {config_error:2, log_dropped_total:3, load_outcome_total:ok:4, write_rows_total:written:5, get_retries_total:timeout:7} produced doubled values (4,6,8,10,14). | python/kvs3/vllm_tier.py:1388-1416; python/kvs3/metrics.py:291-334,299-309; crates/kvs3-engine/src/lib.rs:2227-2650,2635-2643.",
+    "source_findings": [
+      "R05-F1",
+      "R14-F4"
+    ],
+    "source_claim_ids": [
+      "B2-C01",
+      "B4b-C04"
+    ],
+    "merge_reason": "Same cumulative engine counters are re-added every scrape without differencing.",
+    "impact": "Prometheus counters for engine error/retry/write/publish/log/panic/register events grow multiple times faster than actual events; rate()/increase() and alerts such as Kvs3LogDropped, Kvs3ReadRetries and rollout gates fire spuriously or stay red; load/write outcome dashboards are wrong. | Prometheus counters over-count cumulatively each scrape (O(n^2) growth) and register_rejected doubles; dashboards and alerts on these counts are wrong.",
+    "recommended_fix": "Track previous cumulative engine counter value per key (or implement design frame/Emitter subtraction) and pass only deltas; reset baselines on engine generation change; apply same to per-label maps. | Delta every cumulative engine counter by name or implement stats_frame; dedupe register_rejected aliases; add two-scrape test asserting second report is delta/no-change.",
+    "verification": "Unit test calling _get_stats twice with unchanged cumulative stats and asserting zero deltas for every counter (except a real increase), and that one log_dropped_total event yields one increment. | Two-scrape unit test with non-zero stats: current code repeats full values; after fix second report delta only.",
+    "id": "C051"
+  },
+  {
+    "title": "register_rejected_total emitted and counted twice per reason",
+    "severity": "medium",
+    "category": "metrics-correctness",
+    "area": "engine metrics (stats_map + python metrics)",
+    "claim": "stats_map inserts both register_rejected_total:<reason> and register_rejected:<reason>, and _fill_real_stats maps both prefixes to the same register_rejected_total{reason} counter, doubling the value every scrape.",
+    "evidence": "crates/kvs3-engine/src/lib.rs:2641-2644 inserts both keys with same count; python/kvs3/metrics.py:299-309 handles both 'register_rejected_total:' and 'register_rejected:' prefixes by increase_counter('register_rejected_total', ...). Engine value 6 yielded 24 across two flushes (6 * 2 aliases * 2 flushes).",
+    "source_findings": [
+      "R05-F2"
+    ],
+    "source_claim_ids": [
+      "B2-C02"
+    ],
+    "merge_reason": "singleton",
+    "impact": "register_rejected_total{reason} is at least 2x real rejection count even after cumulative delta fix; rejection alerts/ops counts misleading.",
+    "recommended_fix": "Remove legacy register_rejected:<reason> key from stats_map (or alias branch from _fill_real_stats) and assert one reason produces exactly one counter update.",
+    "verification": "Feed a single register_rejected reason into _fill_real_stats once and assert increase_counter is called once with exact value.",
+    "id": "C052"
+  },
+  {
+    "title": "EN-14 descriptor/frame contract unimplemented: engine_metric_descs wrong shape, Emitter dead/broken",
+    "severity": "high",
+    "category": "implementation-vs-design",
+    "area": "engine metrics (native descriptors + Python Emitter)",
+    "claim": "Rust engine_metric_descs returns 9 (name,kind) 2-tuples instead of designed 4-tuples (name,kind,labels,help) and no stats_frame/drain_samples/frame_loop exists; _engine_metric_defs silently discards all descriptors and Emitter throws ValueError on real native descriptors. ALSO: Rust engine_metric_descs returns Vec<(String,String)> (name,kind), while Python _engine_metric_defs unpacks 4-tuples and silently skips every descriptor; Emitter.__init__ unpacks 4-tuples unguarded and raises ValueError (swallowed by vllm_tier). Engine also lacks stats_frame/drain_samples, so EN-14 frame path is nonfunctional. ALSO: Rust engine_metric_descs returns 9 (name,kind) 2-tuples while Python Emitter/_engine_metric_defs unpack 4-tuples; Rust Engine lacks stats_frame and drain_samples, so vllm_tier._get_stats never constructs Emitter in native deployments; tests use a fake Engine masking it.",
+    "evidence": "crates/kvs3-engine/src/lib.rs:6889-6904 returns 9 Vec<(String,String)> entries (prefault_blocks kind mismatch vs python/kvs3/metrics.py:66-69 gauge); python/kvs3/metrics.py:216-236 unpacks 4 values and catches (TypeError,ValueError) continue so _engine_metric_defs() returns []; metrics.py:483-504 Emitter unpacks 4 values uncaught; python/kvs3/vllm_tier.py:1378-1390 only uses Emitter if hasattr(eng,'stats_frame') and swallows construction exceptions; native dir(Engine) has only stats. Design dev-docs/review_r5/design/tier-policy.md:1220-1251,1325-1346; _native.engine_metric_descs() returned 9 2-tuples. | crates/kvs3-engine/src/lib.rs:6889-6904; python/kvs3/metrics.py:216-236,488-502; vllm_tier.py:1378-1385; tests use fake 4-tuples (test_r51_tier.py:250-265). | crates/kvs3-engine/src/lib.rs:6889-6904; python/kvs3/metrics.py:219-230,490-514; python/kvs3/vllm_tier.py:1378-1385; tests/unit/test_r51_tier.py:250-266.",
+    "source_findings": [
+      "R05-F3",
+      "R14-F10",
+      "R20-F13"
+    ],
+    "source_claim_ids": [
+      "B2-C03",
+      "B4b-C10",
+      "B5c-C13"
+    ],
+    "merge_reason": "Same EN-14 metric descriptor shape mismatch and missing frame FFI.",
+    "impact": "EN-14 native frame path, descriptor-driven definition merging and object/control-plane latency samples unreachable; Emitter default construction with real native module throws ValueError; descriptor kind/name drift undetected by gates despite handoff claiming EN-14 implemented. | Engine descriptor metadata never reaches vLLM definitions and Emitter cannot initialize against real module; combined with missing stats_frame, EN-14 sample emission is absent. | New engine metrics/histograms and per-step samples are not exported to vLLM in production (Emitter permanently disabled); EN-14/DP-16 observability is false-green.",
+    "recommended_fix": "Either implement designed single-source DESCS/DESC + stats_frame/drain_samples/frame_loop/Ring with 4-tuples from module-level engine_metric_descs, or align Python/docs/tests to actual stats() path and repair/remove Emitter; add arity/length/kind equivalence tests. | Unify descriptor ABI: return 4-tuples from Rust or accept both shapes in Python without silent drops; add test importing real _native.engine_metric_descs(). | Implement stats_frame()/drain_samples() on Engine and return 4-tuples (name, kind, labels, help); add contract test against real _native, not a fake engine.",
+    "verification": "Test calls _native.engine_metric_descs(), constructs Emitter with default descs against stub engine exposing stats_frame, asserts no exception and descriptor name/kind matches vllm_metric_definitions/frame index. | Print _native.engine_metric_descs()[:1] and metrics._engine_metric_defs(); currently 2-tuple and []; Emitter(descs=...) raises ValueError. | In installed-wheel test call _native.engine_metric_descs(), construct Emitter with Engine; assert nonempty descs, stats_frame/drain_samples exist, samples decode.",
+    "id": "C053"
+  },
+  {
+    "title": "Presence delta batching corrupted by concurrent namespace switch/snapshot and clobbers ctrl.seq",
+    "severity": "high",
+    "category": "concurrency/lifecycle",
+    "area": "engine presence delta/switch",
+    "claim": "apply_delta_batched releases presence write lock between 256-entry chunks without checking applied sequence/namespace/generation, and delta_loop unconditionally sets ctrl.seq=d.seq after the batch without rechecking ns/generation, allowing old-namespace delta entries after reset and overwriting new namespace seq.",
+    "evidence": "crates/kvs3-engine/src/lib.rs:3938-3986 releases/reacquires presence.write() per add/remove chunk and tentative replacement with no epoch/ns/applied check; delta_loop checks ns/generation only before apply at 4048-4054, calls apply_delta_batched at 4065, then sets ctrl.seq=d.seq at 4066-4071; attempt_switch resets presence/installs snapshot at 3399-3418; spawn_switch_task runs concurrently at 3446-3453 from heartbeat 4426-4453; runtime multi-thread 5845-5849; design DP-15 dev-docs/review_r5/design/data-plane.md:1708-1717.",
+    "source_findings": [
+      "R05-F4"
+    ],
+    "source_claim_ids": [
+      "B2-C04"
+    ],
+    "merge_reason": "singleton",
+    "impact": "During epoch/namespace switch or snapshot while a large delta (>256 adds/removes) applies, new namespace presence can be polluted with old keys and ctrl.seq regresses/mismatches, causing wrong presence answers, duplicate/missed delta replay and cross-namespace state corruption.",
+    "recommended_fix": "Add applied token (namespace id, generation, timeline, starting seq) verified under each presence write lock before applying a chunk; discard remaining chunks on mismatch; recheck ns/generation/expected seq before updating ctrl.seq under same synchronization; serialize snapshot/switch and delta application.",
+    "verification": "Test with >256-entry delta installing newer snapshot or switch_epoch between chunks, asserting no old keys survive and ctrl.seq equals new snapshot seq; add race/loom test for delta vs switch.",
+    "id": "C054"
+  },
+  {
+    "title": "EN-22 logger is synchronous/blocking with global mutex, log_dropped counts suppression, log_level ignored, kvcat prints bypass it",
+    "severity": "high",
+    "category": "observability/logging",
+    "area": "common/obs + kvcat logging + features.log_level",
+    "claim": "obs::log_event performs a process-global Mutex<HashMap> rate-limit update, allocations and synchronous eprintln! on the calling thread with no bounded queue/writer thread; LOG_DROPPED_TOTAL is incremented for rate-limit suppression instead of queue-full/write failure; features.log_level is never read; and kvcat retains 102 direct eprintln!/println! production sites bypassing the structured logger. ALSO: features.log_level is registered as consumer 'both' and documented, but no Python or Rust code reads it; FeaturesCfg lacks log_level and obslog.install_logging takes no config.",
+    "evidence": "crates/kvs3-common/src/obs.rs:77-102 global ratelimit().lock() and LOG_DROPPED_TOTAL.fetch_add on suppression (94), obs.rs:83 level not filtered, obs.rs:107-144 builds String and eprintln! on caller (144), no writer thread/try_send; docs/ops-runbook.md:291-293 describes queue-full/output-failure semantics; deploy/monitoring/slo.toml:236 alert increase(log_dropped_total[5m])>0; design EN-22 delivery.md:672-730; python/kvs3/features.py:117 and docs/config-reference.md:231 document features.log_level, no Rust consumer; kvcat grep eprintln!/println! production = 102 (main.rs:88,133,371; snapshot.rs:190,430; boot.rs:204,242); R5_DEV_PLAN EN-22 acceptance production eprintln=0 and blocked pipe 60s no throughput impact. | features.py:117; config-reference.md:232; obslog.py:208-228 no level handling; config.rs:360-378 FeaturesCfg lacks log_level; delivery.md:798 requires default info/clamping; grep log_level only in features.py/ci/docs.",
+    "source_findings": [
+      "R05-F5",
+      "R05-F13",
+      "R07-F5",
+      "R13-F6"
+    ],
+    "source_claim_ids": [
+      "B2-C05",
+      "B4a-C20"
+    ],
+    "merge_reason": "Same registered log_level feature has no consumer in Python or Rust.",
+    "impact": "Blocked/slow stderr/journal stalls tokio worker or FFI caller threads in write(2), stalling data-plane I/O; error storms serialize threads on global mutex with per-call allocations; ordinary suppressed repeats falsely trigger Kvs3LogDropped while actual blocked writes are never counted; features.log_level has no effect; kvcat messages lack structured/correlated schema and rate limiting. | Setting features.log_level=debug/error is accepted and emitted but silently ignored; EN-22 logging control and registry contract unimplemented.",
+    "recommended_fix": "Implement EN-22 bounded non-blocking queue + dedicated writer thread (or equivalent try_send writer), move formatting/rate limiting off caller path, separate suppressed counts from actual dropped-line counts, honor log_level/clamping, convert kvcat prints to typed events, update alert/runbook semantics, and add full-pipe/burst/log_level tests. | Implement log-level resolution in tier obslog and engine/kvcat (and generated FeaturesCfg) or remove/disable feature; add filtering test.",
+    "verification": "Unit test 8 threads x 100k events asserts callers don't block and dropped counts only actual queue-full/write failures; integration with full stderr pipe asserts throughput and drop metric; test log_level='error' suppresses info in Rust/Python; grep confirms no production eprintln/println in kvcat and log_level is read. | grep log_level outside features/ci/docs empty; TierConfig log_level='debug' leaves logger level unchanged.",
+    "id": "C055"
+  },
+  {
+    "title": "log_raw collapses engine logs to generic event 'log' empty ctx; req16/S3/job correlation and event catalogue missing",
+    "severity": "high",
+    "category": "observability/trace",
+    "area": "common/obs log_raw + engine log call sites",
+    "claim": "log_raw always emits event='log' with LogCtx::default(), making the rate-limit key ('log','') so only one unrelated engine log_raw line per second is emitted; call sites never pass required events or correlation fields (req16/job_id/key16/ep/status/s3_request_id), and submit_get_packed accepts req16 then discards it (`let _ = req16;`) while Python never passes it.",
+    "evidence": "crates/kvs3-common/src/obs.rs:168-171 log_raw builds LogCtx::default() and log_event('log','info',...); obs.rs:83-104 rate key (event, ctx.ep) suppresses within 1000ms; engine sites e.g. lib.rs:1856-1858,1858,1990,3058,3195; get.rs:563,619-622; put.rs:530,613,635; logging.rs:4 reexports log_raw; lib.rs:6334-6348 submit_get_packed declares req16 and discards it; python/kvs3/vllm_tier.py:887-890 omits req16; no Rust FailureNote/S3 request-id capture; design EN-22 event catalogue/fields dev-docs/review_r5/design/delivery.md:748-798.",
+    "source_findings": [
+      "R05-F6",
+      "R07-F3"
+    ],
+    "source_claim_ids": [
+      "B2-C06"
+    ],
+    "merge_reason": "singleton",
+    "impact": "During startup/error storms only first log_raw line per second survives and others are silently dropped; independent failures and job/S3 correlation chains cannot be traced (kvs3 logs --req cannot link failed load to engine/S3); documented events (load_done/get_failed/store_failed/report_failed/s3_auth_rejected) never appear; log_dropped_total only gives global count with no per-event breakdown.",
+    "recommended_fix": "Replace log_raw sites with event-specific log_event calls carrying typed LogCtx (req16, job_id, key16, ep, status, s3_request_id) and FailureNote capture; pass/retain req16 through Python->Rust submit path; if legacy fallback retained, include stable event/category in rate key; add traceability and two-distinct-message tests.",
+    "verification": "Call log_raw('first') then log_raw('second') within 1s: only first printed. Inject GET 500 and assert line has event=get_failed/load_done, matching req16, job_id and s3_request_id; assert log_dropped_total does not increase for two distinct events in same second.",
+    "id": "C056"
+  },
+  {
+    "title": "EN-22 Python->Rust log bridge dead: _native.log_event unexported and Engine::log_event discards kv",
+    "severity": "high",
+    "category": "observability/logging",
+    "area": "Python obslog + Rust pymodule binding",
+    "claim": "obslog looks up module-level _native.log_event, but the extension only exposes Engine.log_event (a pymethod requiring &self that does `let _ = kv`) and no module-level log_event in #[pymodule], so install_logging() returns False and Python events fall back to plain logging while factory-monkeypatched tests hide the mismatch. ALSO: obslog._native_log_event and install_logging require module-level _native.log_event, but pyo3 exports only Engine/Completion and functions; log_event is only an Engine method (which discards kv). install_logging(force=False) returns False, so vllm_tier installs no ObsLogHandler/fallback.",
+    "evidence": "python/kvs3/obslog.py:141-153 getattr(_native,'log_event',None) calling fn(event,level,msg=...,req16=...,kv=...); obslog.py:214-229 install_logging returns False when absent; crates/kvs3-engine/src/lib.rs:6150-6162 Engine pymethod log_event ignores kv; lib.rs:6916-6927 #[pymodule] registers only __build_id__,__version__,validate_config,engine_metric_descs; runtime hasattr(_native,'log_event') False, hasattr(Engine,'log_event') True, install_logging() False; tests/unit/test_r53_tools.py:202-219,259-266 monkeypatch fake _native exposing static log_event. | python/kvs3/obslog.py:141-153,214-229; vllm_tier.py:215; crates/kvs3-engine/src/lib.rs:6150-6162,6916-6925; dir(_native) lacks log_event.",
+    "source_findings": [
+      "R05-F7",
+      "R07-F2",
+      "R14-F3"
+    ],
+    "source_claim_ids": [
+      "B2-C07",
+      "B4b-C03"
+    ],
+    "merge_reason": "Same missing module-level _native.log_event leaves Python log bridge dead.",
+    "impact": "Python EN-22 events (engine_start, tier_layout, config_note, admission_deny, tentative_timeout, ffi_contract_broken, etc.) never enter shared JSON logger with kv/rate limiting; no handler installed; even Engine.log_event discards kv; tests falsely green. | Python structured events (engine_start, tier_layout, config_note, admission_deny, hints) never reach Rust logger/rate limiter; INFO events may drop via lastResort.",
+    "recommended_fix": "Expose real module-level #[pyfunction] log_event(event, level, msg='', req16='', kv=None) serializing kv via kvs3_common::obs, register in _native, fix/remove Engine::log_event kv discard, update obslog to use real API, and test the actual compiled module or assert symbol presence rather than fake monkeypatch. | Add module-level #[pyfunction] log_event mapping kv to Rust obs logger and register it; ensure fallback if EN-22 requires; test real _native, not fake.",
+    "verification": "Rebuild wheel and assert hasattr(kvs3._native,'log_event') True and obslog.install_logging() True; emit and verify JSON line with event/kv/req16; run ObsLogHandler test against real module. | hasattr(_native,'log_event') prints False; Engine has log_event; vllm_tier init attaches no ObsLogHandler.",
+    "id": "C057"
+  },
+  {
+    "title": "obs JSON line truncation panics on UTF-8 boundary and emits invalid/oversized JSON",
+    "severity": "high",
+    "category": "logging-correctness",
+    "area": "common/obs JSON encoding",
+    "claim": "log_event truncates the assembled JSON String at byte 3072 with String::truncate and appends '}', which panics when byte 3072 is not a UTF-8 char boundary and for ASCII yields invalid JSON that can be 3073 bytes despite the <=3072-byte contract. ALSO: PyO3 Engine::log_event ignores its kv argument and calls logging::log_event with an empty kv slice, dropping EN-22 structured fields; obs::log_event truncates at byte 3072 with String::truncate, panicking if that byte is not a UTF-8 char boundary.",
+    "evidence": "crates/kvs3-common/src/obs.rs:107-143 builds line from esc(msg,256) and up to 12 kv pairs (esc(v,64), key 32) where esc counts characters not bytes (58-72), then 138-142 line.truncate(3072) and push('}'); standalone probe linking kvs3_common with Unicode (U+00E9) ctx/kv reproduced panic at shift=0/2/3; design EN22-6 dev-docs/review_r5/design/delivery.md:720-746. | crates/kvs3-engine/src/lib.rs:6152-6162; crates/kvs3-engine/src/logging.rs:16-25; crates/kvs3-common/src/obs.rs:138-143.",
+    "source_findings": [
+      "R05-F10",
+      "R07-F4",
+      "R20-F15"
+    ],
+    "source_claim_ids": [
+      "B2-C08",
+      "B5c-C15"
+    ],
+    "merge_reason": "Same UTF-8 boundary truncation panic in obs JSON logger.",
+    "impact": "Any >3072-byte log line can panic inside logging on caller thread (possibly aborting or losing diagnostics on error paths); non-panicking cases produce malformed or >3 KiB lines that JSON log collectors drop/misparse; existing test parses neither JSON nor bound. | admission_deny/tentative_timeout/weights_verdict lose all structured kv fields over the native log bridge; >3KiB JSON lines with multibyte values can panic the logging/background call path.",
+    "recommended_fix": "Use byte-budget-aware JSON encoder truncating individual msg/kv fields on char boundaries before assembly, close all JSON constructs, guarantee final length including braces <=3072, never call String::truncate at arbitrary offset; add serde_json parse and byte-length tests with multibyte inputs. | Convert Python dict to bounded (&str,&str) pairs (whitelist/truncate) before obs::log_event; truncate on a char boundary via is_char_boundary.",
+    "verification": "Unit test with 256-char multibyte msg and 12 max-length Unicode kv entries: assert len<=3072, valid JSON via serde_json::from_str, and no panic including UTF-8 boundary crossing byte 3072. | Call _native.log_event with kv dict and capture stderr to assert fields appear; property-test obs::log_event with multibyte strings >3KiB.",
+    "id": "C058"
+  },
+  {
+    "title": "engine_failed event fields passed in wrong argument order",
+    "severity": "low",
+    "category": "logging-correctness",
+    "area": "engine logging::log_event call",
+    "claim": "EngineInner::fail calls logging::log_event('engine_failed','error', reason, '', '', '', msg), but logging::log_event parameter 3 is msg and parameter 7 is status, so reason is logged as msg and the panic/error text as status (truncated to 32 chars).",
+    "evidence": "crates/kvs3-engine/src/lib.rs:1268-1272 fail(reason,msg) call; crates/kvs3-engine/src/logging.rs:6-15 signature (event,level,msg,req16,key16,ep,status); crates/kvs3-common/src/obs.rs:109-125 writes status esc 32 and msg esc 256; callers lib.rs:5384,5403 pass panic text and 3545 reason='loop_give_up'.",
+    "source_findings": [
+      "R05-F11"
+    ],
+    "source_claim_ids": [
+      "B2-C09"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Failure diagnostics lose panic text after 32 chars and mislabel it as status; msg only contains component name, degrading crash triage and violating structured schema.",
+    "recommended_fix": "Call logging::log_event('engine_failed','error', msg, '', '', '', reason) or add typed event with explicit reason/component kv fields.",
+    "verification": "Trigger Engine::guard panic or unit-call fail, parse emitted JSON, assert msg contains panic text and reason/status match schema.",
+    "id": "C059"
+  },
+  {
+    "title": "R5.1/DP-15 metrics missing or label-mismatched (object_seconds, admit_bandwidth_bytes_per_s, read_permits, control_lock_hot, publish_queue_len)",
+    "severity": "medium",
+    "category": "implementation-vs-design",
+    "area": "metrics definitions/emission paths",
+    "claim": "Metrics defined/accepted in the table are never emitted in real paths: object_seconds has no observation, admit_bandwidth_bytes_per_s and read_permits are never set (engine emits read_permits_in_use/read_permits_cwnd), and design-mandated kind labels/control_lock_hot/publish_queue_len are absent.",
+    "evidence": "python/kvs3/metrics.py:37 object_seconds, 77 admit_bandwidth_bytes_per_s (no kind label), 78 read_permits (no labels/never set), 443-448 only Emitter sample series; no grep observation/set in python or engine; vllm_tier.py:955-958,1196-1198 only request/queue/service_seconds; crates/kvs3-engine/src/lib.rs:2585-2586 read_permits_in_use/read_permits_cwnd; design R5_DEV_PLAN.md:575, tier-policy.md:1268/1336, data-plane.md:1706.",
+    "source_findings": [
+      "R05-F8"
+    ],
+    "source_claim_ids": [
+      "B2-C10"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Dashboards/acceptance checks for these series have no data; read_permits contract split across non-standard names; object/control-plane latency unmeasurable; DP-15 lock/queue diagnostics absent.",
+    "recommended_fix": "Emit object_seconds from GET/PUT execution (or finish Ring/Emitter), set admit_bandwidth_bytes_per_s{kind} from probe/grant/offer, expose read_permits{kind=granted|in_use|cwnd} under designed name (or update design/docs/tests), add control_lock_hot/publish_queue_len if DP-15 claimed closed.",
+    "verification": "Drive real engine GET/PUT and probe then assert designed Prometheus series/labels exist; test every R5_DEV_PLAN tier metric has emission path and matching label set.",
+    "id": "C060"
+  }
+]

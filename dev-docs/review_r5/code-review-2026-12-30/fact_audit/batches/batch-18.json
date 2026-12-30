@@ -1,0 +1,289 @@
+[
+  {
+    "title": "EN-24 acceptance unmet in-tree: dead_code exemptions, oversized files, allowlists, no unwrap lint",
+    "severity": "high",
+    "category": "Implementation-vs-design",
+    "area": "ci/en24",
+    "claim": "Crate roots still allow dead_code; four source files exceed 2500 lines under allowlist; unused-pub allowlist has 20 entries; no unwrap lint configured, while handoff claims EN-24 implemented.",
+    "evidence": "crates/kvs3-engine/src/lib.rs:1, kvcat/src/lib.rs:1, kvcat/src/main.rs:1, mocks3/src/main.rs:1; engine/lib.rs 6928 lines; kvcat/state.rs 4083; common/s3/http1.rs 2930; mocks3/api.rs 2569; ci/file-size-allowlist.toml; ci/unused-pub-allowlist.toml; docs/handoff-r5.md:13.",
+    "source_findings": [
+      "R19-F2"
+    ],
+    "source_claim_ids": [
+      "B5b-C20"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Dead code and monoliths remain hidden; the handoff status is factually wrong for a P2 item.",
+    "recommended_fix": "Complete splits/removals and delete allowlists, or disclose open EN-24 items in handoff; enable unwrap_used lint.",
+    "verification": "grep allow(dead_code) roots; wc -l four files; grep unwrap_used/expect_used returns no matches.",
+    "id": "C256"
+  },
+  {
+    "title": "Handoff claims kvs3-sim and EN-20/29/33 implemented; no crate or runners exist",
+    "severity": "high",
+    "category": "Docs/claims overstatement",
+    "area": "docs/handoff",
+    "claim": "Handoff claims a kvs3-sim dry-run harness and EN-20/29/33 implemented, but no kvs3-sim crate, soak runner/plan, or tamper runners exist; only placeholder stats and not-run tests.",
+    "evidence": "docs/handoff-r5.md:3,13,16; Cargo.toml:3-12 has no kvs3-sim; tests/contract/test_en18_29_handoff.py:91 substring check; tests/support/soak only stats.py; tests/contract/test_en33_conditional.py:16,24,31,37; verification.md:1580,1905,2048.",
+    "source_findings": [
+      "R19-F3"
+    ],
+    "source_claim_ids": [
+      "B5b-C21"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Readers believe KPI-66 simulation, GN-06/GN-07, CH-18 and tamper coverage exist; the contract test gives false confidence via strings.",
+    "recommended_fix": "Correct handoff to mark EN-20/29/33/kvs3-sim unimplemented or implement them; replace substring test with artifact existence.",
+    "verification": "find for *sim* returns nothing; ls tests/soak lacks plan/runner; no nightly-chaos/e2e workflows.",
+    "id": "C257"
+  },
+  {
+    "title": "Chaos Runner never evaluates scenario checks and no workflow runs chaos",
+    "severity": "high",
+    "category": "Test-quality/false-green",
+    "area": "tests/support/chaos",
+    "claim": "Runner.run records events but never reads scenario.checks; without load_fn results=[] and it returns normally, tests only dry_run and assert checks non-empty, and no workflow runs chaos.",
+    "evidence": "tests/support/chaos/runner.py:35-98; scenarios.py:29-35; test_en18_29_handoff.py:16-31; test_en18_chaos.py:75-107; .github/workflows has no chaos job.",
+    "source_findings": [
+      "R19-F4"
+    ],
+    "source_claim_ids": [
+      "B5b-C22"
+    ],
+    "merge_reason": "singleton",
+    "impact": "EN-18/EN-29 chaos can be green with zero request/fault assertions; CH-01..CH-19 cannot fail a gate despite handoff claim.",
+    "recommended_fix": "Evaluate scn.checks with pass/fail verdicts and non-zero exit on failure; add nightly-chaos workflow or remove claim.",
+    "verification": "Run Runner without load_fn; results==[] with no failure; grep .checks only in test assert.",
+    "id": "C258"
+  },
+  {
+    "title": "EN-21 e2e matrix never executed and NIXL stub only substring-checked",
+    "severity": "high",
+    "category": "Implementation-vs-design",
+    "area": "tests/e2e",
+    "claim": "Pairwise matrix exists only as JSON validated against its generator; no e2e test consumes cases.json, mocks3 has no rdma_sim/x-rustfs-nixl, and NIXL stub symbols are only string-searched.",
+    "evidence": "deploy/e2e/matrix/README.md:8-10; tests/contract/test_en21_matrix.py:14-28; ci/test-manifest/e2e-smoke.txt:1-6; tests/conftest.py:61; tests/contract/test_en18_29_handoff.py:81-85; verification.md:1664-1765.",
+    "source_findings": [
+      "R19-F5"
+    ],
+    "source_claim_ids": [
+      "B5b-C23"
+    ],
+    "merge_reason": "singleton",
+    "impact": "RC-44 unaddressed: production-size e2e matrix and real NIXL RDMA FFI paths never exercised; tests/real/nixl_stub README stale.",
+    "recommended_fix": "Add matrix/long runners, mocks3 RDMA simulator, PR subset via e2e-smoke, and integration test building libnixl_capi.so.",
+    "verification": "grep cases.json finds only contract test; grep x-rustfs-nixl empty; ls mocks3 src lacks rdma_sim.",
+    "id": "C259"
+  },
+  {
+    "title": "EN-19 symbol snapshot drift undetected; snapshot contains extra OffloadingConnectorStats symbol",
+    "severity": "medium",
+    "category": "Claims/evidence mismatch",
+    "area": "tests/vllm_contract",
+    "claim": "README claims nightly/main-lane compare exports, but nightly only runs pytest; main-lane swallows --compare failure via || echo SYMBOL_DIFF; snapshot has 21 symbols vs 20 in used.toml.",
+    "evidence": "tests/vllm_contract/symbols/README.md:7-15; .github/workflows/nightly-contract.yml:36-46,129-141; ci/vllm_symbols.py:209-221; extra snapshot symbol; test checks only used subset snapshot.",
+    "source_findings": [
+      "R19-F8"
+    ],
+    "source_claim_ids": [
+      "B5b-C25"
+    ],
+    "merge_reason": "singleton",
+    "impact": "EN-19 drift detection is not enforced; snapshot cannot be regenerated from current used.toml and main-lane diff never fails.",
+    "recommended_fix": "Run export/compare in nightly and fail on diff; consume diff output; regenerate snapshot or remove stale symbol.",
+    "verification": "grep main-diff for consumers; compare snapshot symbols with used.toml; run export_snapshot and diff.",
+    "id": "C260"
+  },
+  {
+    "title": "EN-23 monitoring gate whitelists unexported metrics and kvcat --describe advertises them",
+    "severity": "medium",
+    "category": "False-green test",
+    "area": "ci/monitoring",
+    "claim": "SLO/alerts PromQL references kvcat metrics absent from tree; check_monitoring accepts them via pending-metrics.toml without expiry, so KPI-69 '6 SLOs computable' is false; --describe lists them.",
+    "evidence": "deploy/monitoring/pending-metrics.toml:1-10+; ci/check_monitoring.py:141-147; deploy/monitoring/slo.toml:75,89,96,187; tests/contract/test_monitoring.py:14-15; crates/kvs3-kvcat/src/main.rs:103-110.",
+    "source_findings": [
+      "R19-F9"
+    ],
+    "source_claim_ids": [
+      "B5b-C26"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Production alerts for pending names silently have no series; SLO computability requirement unmet; describe misreports available metrics.",
+    "recommended_fix": "Export missing metrics or fail check_monitoring (require expiry); derive --describe from actual registration and test.",
+    "verification": "Grep pending metrics in kvs3-kvcat/src returns absent; run check_monitoring.py exits 0.",
+    "id": "C261"
+  },
+  {
+    "title": "Contract tests assert absence of future proof/rollout/GA evidence, causing future false-red",
+    "severity": "medium",
+    "category": "Test-quality/future false-red",
+    "area": "tests/contract",
+    "claim": "Tests assert no status=proven, no proof/ga DECISION.md, no proof/conditional ROLL.json, and not-built status, so they pass only while evidence is absent.",
+    "evidence": "tests/contract/test_en18_29_handoff.py:93-95; test_en33_conditional.py:16,24,31,37; test_en31_rollback_drills.py:77-80; docs/handoff-r5.md:19-24.",
+    "source_findings": [
+      "R19-F11"
+    ],
+    "source_claim_ids": [
+      "B5b-C28"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Publishing legitimate GA or rollout evidence turns py-integration CI red; tests reward missing evidence and validate nothing.",
+    "recommended_fix": "Replace absence assertions with conditional schema/content validation when artifacts exist, else pending check.",
+    "verification": "Create temp proof/ga DECISION.md or set a claim proven; observe listed tests fail.",
+    "id": "C262"
+  },
+  {
+    "title": "R5 P1-P3 default feature flips absent; default deployment runs pre-R5 paths",
+    "severity": "high",
+    "category": "completeness/defaults",
+    "area": "features/config/deploy",
+    "claim": "Python and kvcat feature registries still default to pre-R5 values (read_exec=v1, read_stop=false, admission_bw=v1, endpoint_health=observe, get_retries=0, write_partial_grant=false, hot_ready=false; snapshot_mode=exact, filter_bf16=false, state_format=v1, delete_mode=legacy, lease=off, instance_tokens=off), and deploy/vllm/*.json lack a features block, so §3.6 default flips are inactive.",
+    "evidence": "python/kvs3/features.py:103-123; crates/kvs3-kvcat/src/features.rs:81-244; crates/kvs3-engine/src/config.rs:404-428; deploy/vllm/*.json has no features key.",
+    "source_findings": [
+      "R20-F1"
+    ],
+    "source_claim_ids": [
+      "B5c-C01"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Default deployments use v1 GET/admission/retry/endpoint/partial-write, legacy kvcat state/delete/lease and no instance-token auth; P1-P3 exit criteria and KPIs unmet despite handoff claiming implementation.",
+    "recommended_fix": "Apply §3.6 default flips on both sides with rollback-safe feature containers; update deploy templates; add contract test asserting default resolved Feat/kvcat features match §3.6.",
+    "verification": "Load default deploy template into EngineConfig and kvcat Config; assert resolved defaults; grep deploy templates for features.",
+    "id": "C263"
+  },
+  {
+    "title": "kvcat rebuild false success; restore/rotate-token and rollback/none_hash routes missing",
+    "severity": "high",
+    "category": "operational-completeness/false-success",
+    "area": "kvcat CLI/API/drills",
+    "claim": "`kvcat rebuild` validates only --bucket and prints {\"ok\":true} returning 0 without rebuilding; restore/rotate-token return 78 not-available; api.rs lacks /v1/admin/ns/{ns}/rollback and /v1/admin/none_hash/reset; drill scripts pass unsupported args (restore --generation, export-v1 --out).",
+    "evidence": "crates/kvs3-kvcat/src/main.rs:850-871; crates/kvs3-kvcat/src/api.rs:26-46; scripts/drills/manifest_restore.sh:41; scripts/drills/export_v1.sh:44; design fleet.md:1414-1476.",
+    "source_findings": [
+      "R20-F9"
+    ],
+    "source_claim_ids": [
+      "B5c-C09"
+    ],
+    "merge_reason": "singleton",
+    "impact": "KPI-28/GR-04 disaster recovery and AV-12 substitutes report success or are unavailable; drills can falsely pass while nothing was rebuilt; documented rollback/none_hash reset APIs return 404.",
+    "recommended_fix": "Implement documented commands/routes or return nonzero not-implemented (never ok:true); align drill scripts; add CLI/HTTP integration tests asserting effects.",
+    "verification": "Run `kvcat rebuild --bucket X` on bucket with kv objects and assert no change; request rollback route; run drill scripts without --dry-run.",
+    "id": "C264"
+  },
+  {
+    "title": "CP-09 compact kernel not integrated; live directory uses legacy String kernel",
+    "severity": "high",
+    "category": "scale/memory",
+    "area": "kvcat state/kernel",
+    "claim": "kernel.rs documents the live directory still uses the legacy String kernel with KeyId/Slab/time-wheel types unused in production; NsState keeps HashMap<String, Obj>, String-keyed BTreeSets and string key tables.",
+    "evidence": "crates/kvs3-kvcat/src/kernel.rs:1-4; no non-test kernel::/Kernel refs; crates/kvs3-kvcat/src/state.rs:207-277.",
+    "source_findings": [
+      "R20-F12"
+    ],
+    "source_claim_ids": [
+      "B5c-C12"
+    ],
+    "merge_reason": "singleton",
+    "impact": "RC-33/KPI-26 (<=200 B/object, 10M objects <=2.5GB RSS) cannot be met; state remains multi-GB with high String churn/persistence size, blocking P2 exit criteria.",
+    "recommended_fix": "Migrate NsState/persistence to compact KeyId/Slab kernel (serialization v2) or explicitly mark CP-09 target unimplemented; add RSS/object memory test.",
+    "verification": "Run 1M/10M object memory benchmark; inspect NsState layout/serialized size; check whether KeyId/Slab is used by state.rs.",
+    "id": "C265"
+  },
+  {
+    "title": "Real _native.Completion lacks merged field required by §3.3/CS-08",
+    "severity": "medium",
+    "category": "protocol/API",
+    "area": "engine FFI/Python tier",
+    "claim": "CompletionData/Completion in Rust has no merged field or getter and Python never reads c.merged; §3.3 requires merged: bool default false and 0 bytes reported for merged segment writes, while tests only construct mock Completion with merged=True.",
+    "evidence": "crates/kvs3-engine/src/lib.rs:472-485,5297-5318; python/kvs3/vllm_tier.py:939-985,1170-1197; tests/mock_vllm/vllm/v1/kv_offload/tiering/base.py:83,104.",
+    "source_findings": [
+      "R20-F14"
+    ],
+    "source_claim_ids": [
+      "B5c-C14"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Segment/merged store completions report nonzero transfer bytes/time to vLLM backpressure (double counting); FFI contract test is false-green, never inspecting real native Completion.",
+    "recommended_fix": "Add merged to CompletionData/Completion with PyO3 getter, set for merged/segment jobs, use in _record_store_result to report 0 bytes, test real _native object.",
+    "verification": "Instantiate real _native.Completion and assert hasattr(c,'merged'); submit coalesced store and assert JobResult transfer bytes/backpressure behavior.",
+    "id": "C266"
+  },
+  {
+    "title": "Fencing degraded mode only metric/log; HA/v2 not blocked when conditional writes fail",
+    "severity": "high",
+    "category": "compatibility/data-integrity",
+    "area": "kvcat fencing/boot",
+    "claim": "When probe_fencing returns Degraded/Unknown, main only stores fencing_mode and logs; no gate restricts to single instance + flock or forbids ha/state_format=v2, and `ha` is never read, so ADR-12 degradation contract is not enforced on RustFS 1.0.7. ALSO: main records fencing_mode on Degraded/Unknown and proceeds to acquire lease without flock fallback or exit 4; fencing_mode is never read by write paths. Unsupported loops in acquire_once as Standby forever, and probe cleanup bypasses timeout and deleter.",
+    "evidence": "crates/kvs3-kvcat/src/main.rs:253-276,679-698; fencing_mode only metric reads; crates/kvs3-kvcat/src/features.rs:218-224; crates/kvs3-kvcat/src/config.rs validate. | main.rs:253-289,351-355; lease.rs:380-383,529-540; no fencing_mode reads; design AV-02/AV-03.",
+    "source_findings": [
+      "R20-F17",
+      "R11-F18"
+    ],
+    "source_claim_ids": [
+      "B5c-C17",
+      "B3b-C35"
+    ],
+    "merge_reason": "Same fencing degraded/unknown probe verdicts not gating writes/HA/v2.",
+    "impact": "On RustFS 1.0.7 two kvcat writers and/or v2 state can run without fencing even after self-check reports degraded, risking silent catalog overwrite/split-brain; 1.0.7 compatibility promise unmet. | Stores without conditional writes can never become Active or become Active with unverified fencing; probe cleanup can block startup past 2 s and leak objects.",
+    "recommended_fix": "After fencing probe enforce degraded mode: require acquired flock for single-instance serving, refuse state_format=v2/HA/lease standby, validate configuration; add degraded-store test. | Handle verdicts: retry Unknown blocking writes, Degraded flock-only or exit 4, Unsupported fail clearly; gate writes/readyz on fencing_mode; put cleanup under timeout and sanitized deleter.",
+    "verification": "Inject Unsupported/501 conditional-write store with state_format=v2 and ha=true; assert startup/readyz refuses; check two-instance behavior on degraded mock. | Mock store ignoring If-Match yields no Active writes; probe cleanup respects timeout.",
+    "id": "C267"
+  },
+  {
+    "title": "Capability advertisement omits bf16/seg2_read and advertises unimplemented mac_v2",
+    "severity": "medium",
+    "category": "protocol/completeness",
+    "area": "engine registration/capabilities",
+    "claim": "Register sends snap_fuzzy/timeline/permits/publish_replay and heartbeat adds mac_v2; bf16 and seg2_read are never advertised even if configured, mac_v2 is advertised despite no engine MAC v2 implementation, and the engine never requests ?filter=bf16, leaving CP-05 server-side bf16 dead code.",
+    "evidence": "crates/kvs3-engine/src/lib.rs:3085-3090,4240-4247; python/kvs3/features.py:118-123; design §3.4/§3.6.",
+    "source_findings": [
+      "R20-F19"
+    ],
+    "source_claim_ids": [
+      "B5c-C19"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Capability negotiation wrong both ways: kvcat cannot gate seg2/bf16 on real capability, peers may assume nonexistent MAC v2 support; enabling filter_bf16 has no usable client path.",
+    "recommended_fix": "Derive caps from resolved features and actual implementation; advertise only implemented capabilities; implement bf16 snapshot client decode/request if CP-05 claimed; add contract test.",
+    "verification": "Inspect RegisterRequest/HeartbeatRequest caps per feature; request snapshot?filter=bf16 and verify engine decodes it.",
+    "id": "C268"
+  },
+  {
+    "title": "drain_jobs flushes stores then cancels queued PUTs; drain ignores flush_ms/publish queue",
+    "severity": "medium",
+    "category": "data-loss/lifecycle",
+    "area": "Python tier/engine drain",
+    "claim": "Python drain_jobs flushes all _pending_stores via _flush_bucket (submitting PUTs) then calls eng.drain(cancel_queued=True); engine drain immediately fail_queued_puts with FAIL_CANCELLED before waiting, ignores flush_ms and never flushes pending_publishes.",
+    "evidence": "python/kvs3/vllm_tier.py:1271-1275; crates/kvs3-engine/src/lib.rs:6629-6644,4814-4866; design RC-74/§3.3.",
+    "source_findings": [
+      "R20-F20"
+    ],
+    "source_claim_ids": [
+      "B5c-C20"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Rows in the Python segment/merge buffer at reset_prefix_cache/weight-switch can be cancelled before upload, and publishes completed just before drain may stay unpublished, recreating RC-74 partial write loss.",
+    "recommended_fix": "Don't cancel freshly flushed writes: flush publishes then drain with cancel_queued, or make drain wait for pending_publishes and honor flush_ms; test buffered rows survive drain.",
+    "verification": "Submit single-chunk stores, call drain_jobs immediately, poll completions asserting upload/publish occurred; verify flush_ms waits for pending publishes.",
+    "id": "C269"
+  },
+  {
+    "title": "Duplicate claim reaper/verify loops in production",
+    "severity": "low",
+    "category": "lifecycle/performance",
+    "area": "kvcat background loops",
+    "claim": "main.rs spawns 500ms claim_reaper and verify_interval_ms loops while also spawning kvs3_kvcat::runtime::run, which every 500ms calls claim_reaper_tick and verify_pending_tombstones again; verify_interval_ms is ignored by the runtime loop.",
+    "evidence": "crates/kvs3-kvcat/src/main.rs:463-507,728-735; crates/kvs3-kvcat/src/runtime.rs:22-47.",
+    "source_findings": [
+      "R20-F21"
+    ],
+    "source_claim_ids": [
+      "B5c-C21"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Claim revocation and tombstone HEAD verification run at double cadence with possible concurrency above verify_concurrency, wasting S3 HEAD traffic and duplicating loop age metrics.",
+    "recommended_fix": "Pick one owner: keep main loops and restrict runtime::run to simulation Env, or remove duplicate main loops; respect verify_interval_ms.",
+    "verification": "Instrument claim_reaper/verify counters per second under production config; compare to configured intervals; count duplicate calls.",
+    "id": "C270"
+  }
+]

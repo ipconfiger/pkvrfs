@@ -1,0 +1,289 @@
+[
+  {
+    "title": "on_request_keys appends unaligned VMain keys to PrefixChain, desyncing indices",
+    "severity": "medium",
+    "category": "compatibility/EN-27/data-integrity",
+    "area": "python/kvs3/vllm_tier.py",
+    "claim": "on_request_keys uses positions only for truncation, then extends chain with all keys; extend ignores positions and accepts boundary/unaligned/gapped keys while compat.prefix_keys filters aligned keys, so chain and prefix indices diverge. Submit paths infer pos/parent from chain index.",
+    "evidence": "vllm_tier.py:786-813 filters p%tpc only for truncation and extends at :807; request_state.py:115-134 extend ignores positions; compat.py:76-93 filters unaligned; vllm_tier.py:865-874,1031-1035 infer pos/parent. List positions skips truncation; exceptions leave partial state.",
+    "source_findings": [
+      "R12-F5"
+    ],
+    "source_claim_ids": [
+      "B4a-C05"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Boundary/non-contiguous main key reports shift chain indices; v2 admission probes start wrong and run FFI sends wrong positions/parents; changed keys may skip truncation.",
+    "recommended_fix": "Validate p>0, p%tpc==0, expected offset; filter unaligned keys; rebuild/truncate on gaps/changes using positions; support dict/sequence and clear chain_synced on errors.",
+    "verification": "MainReqContext on_request_keys {k1:4,k3:6,k2:8}: assert chain [k1,k2], index_of(k2)==1, v2 lookup(k2) HIT.",
+    "id": "C151"
+  },
+  {
+    "title": "VMain job.positions never used; load/store/cut rely on ctx getter",
+    "severity": "medium",
+    "category": "compatibility/API/EN-27",
+    "area": "python/kvs3/compat.py",
+    "claim": "compat.VMain.job_position reads job.positions but has no callers; _submit_load, _submit_store fallback planning and _on_load_failed use ctx.get_offload_key_position, so main jobs carrying positions only on job lose them or default 0.",
+    "evidence": "compat.py:294-300 job_position unused; vllm_tier.py:832,838-848 ctx getter for first_pos/positions; :1254,:1264 cut/invalidating; policies.py:303-304 generic plan; EN-27 says main jobs carry positions. Missing getter yields pos 0.",
+    "source_findings": [
+      "R12-F6"
+    ],
+    "source_claim_ids": [
+      "B4a-C06"
+    ],
+    "merge_reason": "singleton",
+    "impact": "On main jobs without private ctx getter, load/store positions and parents are wrong; first failed load sets cut=0, disabling later cold reads.",
+    "recommended_fix": "Route lookup through compat job_position with ctx fallback in submit_load/_submit_store/_on_load_failed; build parents from job.positions/chain.",
+    "verification": "MainReqContext without getter and job positions {k1:64,k2:128}: submit_load sends [64,128]/parent [b'',k1]; failed k1 yields cut 64.",
+    "id": "C152"
+  },
+  {
+    "title": "ReadPolicy treats rows==0 as admissible with min_load_tokens=0 in throughput mode",
+    "severity": "medium",
+    "category": "correctness/policy",
+    "area": "python/kvs3/policies.py",
+    "claim": "decide() only rejects L<min_load_tokens; with min_load_tokens=0 and throughput mode, rows=0 returns Verdict(True,'eta'). _replan then records admission/hit and first_hit_at for a missing key and bypasses tentative handling. ReadPolicy.admit has same zero-row gap.",
+    "evidence": "policies.py:107-119 returns eta<=budget when L<min is false; vllm_tier.py:617-637 records admission/hit and skips tentative when run==0; policies.py:154-171 admit; config-reference allows min_load_tokens>=0; contract driver.py:119-128 uses throughput,min_load_tokens=0.",
+    "source_findings": [
+      "R12-F7"
+    ],
+    "source_claim_ids": [
+      "B4a-C07"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Missing/tentative rows are reported as admitted/hit in metrics and first_hit_at SLO; DP-10 wait/frontier branch bypassed; best_rows discovery can mark disc_ok.",
+    "recommended_fix": "Return Verdict(False,'absent') when rows==0 before min check; reject n==0 in admit; guard total_rows==0 discovery; add min_load=0 tests.",
+    "verification": "v2 test throughput,min_load_tokens=0 with missing key: assert no admission/hit counter, no first_hit_at.",
+    "id": "C153"
+  },
+  {
+    "title": "Stored KV events omit exists/skipped-present rows in non-coalesced path",
+    "severity": "medium",
+    "category": "events/protocol/DP-01",
+    "area": "python/kvs3/vllm_tier.py",
+    "claim": "Non-coalesced store events are built from codes==FAIL_OK rather than c.ok; exists/skipped rows have ok=true/failures=7 so are excluded, while coalesced path uses c_ok and emits them, violating D3 (events by ok flags).",
+    "evidence": "vllm_tier.py:1213-1221 ok from codes==FAIL_OK; :946-947 appends event only for ok; coalesced :1202-1210 uses c_ok; engine put.rs:1520-1525,1600-1607 sets exists ok=true failures=7; design D3:134.",
+    "source_findings": [
+      "R12-F8"
+    ],
+    "source_claim_ids": [
+      "B4a-C08"
+    ],
+    "merge_reason": "singleton",
+    "impact": "With enable_kv_events, already-present rows are absent from event stream, behavior differs by coalescing, downstream consumers miss presence.",
+    "recommended_fix": "Build event keys from c_ok (completion.ok) regardless of failure codes; keep failures for result classification; add skipped/exists event test.",
+    "verification": "Test enable_kv_events=True with ok=[True], failures=(7,), outcome='skipped'; assert one stored_event for key.",
+    "id": "C154"
+  },
+  {
+    "title": "Coalesced store parts over-report transfer_bytes for exists/skipped rows",
+    "severity": "medium",
+    "category": "metrics/backpressure/data-integrity",
+    "area": "python/kvs3/vllm_tier.py",
+    "claim": "store_parts computes transfer_bytes as len(part_ok)*row_bytes from completion.ok; exists rows have ok=true/failures=7 but transfer 0 bytes, so coalesced stores report row_bytes per skip to JobResult/bytes_total.",
+    "evidence": "vllm_tier.py:1202-1210 passes len(part_ok)*row_bytes; put.rs:1520-1525,1600-1607 exists ok=true failures=7 and :1909 notes 0 bytes; _record_store_result :948-958 accounts bytes; coalesce test covers ok=true+failures=0 not failures=7.",
+    "source_findings": [
+      "R12-F9"
+    ],
+    "source_claim_ids": [
+      "B4a-C09"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Coalesced exists/skipped rows report false transferred bytes to vLLM and bytes_total, contrary DP-01-2 zero-byte skip semantics (separate from RC-16 latency duplication).",
+    "recommended_fix": "Compute transfer bytes from actually written rows (FAIL_OK/written count) or report 0 per coalesced part; add exists-row coalesced test asserting 0 bytes.",
+    "verification": "test_segment_coalesce with ok=[True,True], failures=(0,7), bytes=row_bytes, outcome='partial': exists part transfer_bytes 0, bytes_total row_bytes.",
+    "id": "C155"
+  },
+  {
+    "title": "WritePolicy.plan emits duplicate keys/slots; test hides via set assertion",
+    "severity": "medium",
+    "category": "write-admission/data-integrity/test-quality",
+    "area": "python/kvs3/policies.py",
+    "claim": "L4 dedup checks only present.get(key,False), not keys already added to out/reserved, so duplicate job keys append duplicate Plan keys/chunk_ids/pos. The intended duplicate-key test asserts only set(plan.keys).",
+    "evidence": "policies.py:331-362 L4 lacks reserved-key dedup; test_packed_hints_security.py:74-80 asserts set(plan.keys)=={k2,extra}. Verified job [k2,extra,k2] yields keys [9,2,2].",
+    "source_findings": [
+      "R12-F10"
+    ],
+    "source_claim_ids": [
+      "B4a-C10"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Duplicate keys in a job reach engine PUT twice, risking duplicate claims/writes/bytes accounting and confusing completion mapping; tests miss it.",
+    "recommended_fix": "Skip keys already in out_key/reserved set; replace set assertion with exact length/order; add plan_fast/generic duplicate equivalence test.",
+    "verification": "make_job([k2,extra,k2]) should yield len(plan.keys)==2; verify engine duplicate handling.",
+    "id": "C156"
+  },
+  {
+    "title": "lookup_decisions_total hit suppressed by admission decision dedup",
+    "severity": "low",
+    "category": "metrics",
+    "area": "python/kvs3/vllm_tier.py",
+    "claim": "_count_admission returns early when last_admit/last_reason unchanged, before incrementing both read_admission_total and lookup_decisions_total hit; design only specifies dedup for read_admission_total. Multi-step admissions with same reason only record the first interval.",
+    "evidence": "vllm_tier.py:466-477 early return precedes hit increment; design tier-policy.md:1005; :613-615 admitted-interval branch never calls _count_admission.",
+    "source_findings": [
+      "R12-F11"
+    ],
+    "source_claim_ids": [
+      "B4a-C11"
+    ],
+    "merge_reason": "singleton",
+    "impact": "lookup hit metrics underreport cold-tier hits admitted across multiple intervals, skewing hit-rate KPIs.",
+    "recommended_fix": "Deduplicate only read_admission_total; increment lookup hit by newly admitted rows per admission; test two admissions with same reason.",
+    "verification": "max_load_tokens=8, 3 keys, v2: admit 2 then next rows; assert hit total equals admitted rows.",
+    "id": "C157"
+  },
+  {
+    "title": "PrefixChain.single_group never returns True after clear/rebuild",
+    "severity": "low",
+    "category": "lifecycle/performance",
+    "area": "python/kvs3/request_state.py",
+    "claim": "single_group is set False on any group mismatch but only __init__ sets it True; _clear() and successful _rebuild/extend never restore it, so fallback/discover mode persists after transient multi-group state.",
+    "evidence": "request_state.py:97 initializes True; :126-128,:198-200 set False; _clear :99-103 and _rebuild success :206-215 do not reset; consumers :289 and compat.py:291.",
+    "source_findings": [
+      "R12-F12"
+    ],
+    "source_claim_ids": [
+      "B4a-C12"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Requests returning to single chain permanently lose chain fast path/index_of and stay on VMain discover path.",
+    "recommended_fix": "Reset single_group=True in _clear and when _rebuild validates a single group; add multi->single test.",
+    "verification": "sync({g0:4,g1:4}) then sync({g0:4}); assert single_group True and index_of 0.",
+    "id": "C158"
+  },
+  {
+    "title": "DP-17 prefetch removal incomplete and its test is vacuous",
+    "severity": "low",
+    "category": "implementation-vs-design/test-quality",
+    "area": "python/kvs3/features.py",
+    "claim": "handoff claims DP-17 done, but Python still registers/docs prefetch_unsafe while engine retains PrefetchCache/submit_prefetch/clear_prefetch/prefetch_fail; test_w8_python uses `or True` on FakeEngine so cannot fail. ALSO: The match scrutinee holds the global prefetch MutexGuard through the Ready arm's dst.copy_from_slice of a full row, blocking all GETs that consult prefetch. submit_prefetch and cache also remain despite DP-17 removal and Python rejecting nonzero prefetch_window, leaving a latent budget-bypassing path.",
+    "evidence": "handoff-r5.md:11; features.py:98 registers prefetch_unsafe, :180-188; config-reference.md:213; ci/features.toml:29; Rust lib.rs:1053,5648,6385,6420 and get.rs:140; test_w8_python.py:29 tautology on FakeEngine. | get.rs:439-456; lib.rs:5644-5701,6383-6425; python/kvs3/config.py:522-526; tier-policy.md:1703-1706; R5_ISSUES.md:277-281 RC-21.",
+    "source_findings": [
+      "R12-F13",
+      "R02-F11"
+    ],
+    "source_claim_ids": [
+      "B4a-C13",
+      "B1a-C28"
+    ],
+    "merge_reason": "Same unfinished DP-17 prefetch removal retains dead prefetch path and tests.",
+    "impact": "Claimed deletion false: dead prefetch paths remain in engine registry/docs and test cannot detect presence/regressions. | A prefetch hit can block every engine GET on the prefetch mutex during a full-row copy, serializing throughput; dead FFI prefetch path can still be invoked directly.",
+    "recommended_fix": "Complete DP-17 deletion or correct status; make test assert absence on real _native.Engine without `or True`. | Drop the MutexGuard before copying by extracting the Arc<Vec<u8>>, or delete the scratch prefetch path and FFI submit_prefetch per DP-17.",
+    "verification": "grep symbols in engine/features; real _native.Engine hasattr assertions in test_w8. | Inspect temporary lifetime or add explicit drop before copy; add timing/concurrency test asserting lock release before memcpy.",
+    "id": "C159"
+  },
+  {
+    "title": "Vacuous assertions and reduced coverage in tier unit tests",
+    "severity": "low",
+    "category": "test-quality/false-green",
+    "area": "tests/unit/test_vllm_tier.py",
+    "claim": "Focus tests contain tautological assertions hiding defects: metric checks `or True`, `lookup==HIT or hi==0` passing on RETRY, `frontier is not None or cut==1<<30`, set-only key test; DP16-4 runs 500 not 100000 iterations and lacks multi-group/frontier-missing cases.",
+    "evidence": "test_vllm_tier.py:243,:344 `or True`; test_r51_tier.py:198 lookup/hi fallback, :209 frontier/cut fallback, :354-405 500 iterations; test_scan.py:114-121 RETRY-after-HIT has no unit test.",
+    "source_findings": [
+      "R12-F14"
+    ],
+    "source_claim_ids": [
+      "B4a-C14"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Regressions in metrics, tentative/frontier semantics, duplicate keys and DP16 equivalence can pass green; contract and unit expectations diverge.",
+    "recommended_fix": "Replace fallbacks/tautologies with exact assertions, add HIT->tentative and RETRY->present cases, exact key lists, expand random coverage or align design.",
+    "verification": "Run focused tests; break each corresponding code path and confirm test failure.",
+    "id": "C160"
+  },
+  {
+    "title": "Generated schema validator accepts configs TierConfig.parse rejects",
+    "severity": "high",
+    "category": "schema/validation-parity",
+    "area": "python/kvs3/_schema_gen.py",
+    "claim": "_schema_gen.validate accepts null object sections (io/write_policy/breaker/prefill_cost), partial/empty prefill_cost, and zero for fields parser requires >0, so schema validation is not a faithful gate for TierConfig.parse.",
+    "evidence": "_schema_gen.py:155-196 null->{} and absent children default; schema/config.json:568-595 prefill_cost lacks required, :217-220,447-460,503-506,531-534 min:0; config.py:391-399,494-495,504-519,528-536 enforce >0/both keys.",
+    "source_findings": [
+      "R13-F1"
+    ],
+    "source_claim_ids": [
+      "B4a-C15"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Validation can accept configs that fail parse (prefill_cost={}, io=null, high_water_s=0), breaking EN-26 parity and misleading lint/doctor callers.",
+    "recommended_fix": "Reject null unless nullable, require prefill_cost subkeys/remove default, encode strict bounds in schema, have parse consume validated object, add differential tests.",
+    "verification": "Mutate base config for prefill_cost={}, io=None, write_policy=None, breaker=None, high_water_s=0 etc.; validate succeeds while parse raises.",
+    "id": "C161"
+  },
+  {
+    "title": "Python accepts https catalog URLs with control_tls=off while engine rejects",
+    "severity": "high",
+    "category": "config-parity/security",
+    "area": "python/kvs3/config.py",
+    "claim": "TierConfig.parse accepts https:// catalog_url/catalog_urls when control_tls is off/omitted, but Rust EngineConfig::parse rejects https catalogues unless control_tls=on; configure validation only checks endpoints for https.",
+    "evidence": "config.py:418-421 catalog_url regex allows https and 736-759 scheme check only when control_tls==on; configure.py:1096-1101 only endpoints; config.rs:548-584 allowed_url rejects https with tls off; tests/read_exec.rs:1273-1280 expects Err.",
+    "source_findings": [
+      "R13-F2"
+    ],
+    "source_claim_ids": [
+      "B4a-C16"
+    ],
+    "merge_reason": "singleton",
+    "impact": "lint/configure accept/emit https+control_tls=off that fails engine startup; Python CA requirement also diverges (config.rs:586-590 accepts absent/empty CA).",
+    "recommended_fix": "Reject https catalog_url/catalog_urls unless control_tls==on in Python and align CA semantics; add bidirectional parity tests.",
+    "verification": "catalog_url='https://cat:7070' with no features: Python parses and to_json sets control_tls off; EngineConfig::parse fails; same for catalog_urls.",
+    "id": "C162"
+  },
+  {
+    "title": "CS-04 durability_by_class default diverges across schema/Python, Rust, templates and docs",
+    "severity": "high",
+    "category": "config-defaults/data-integrity",
+    "area": "crates/kvs3-engine/src/config.rs",
+    "claim": "Schema/Python default durability_by_class to all durable, but Rust config.rs defaults auto/session to temp and its tests assert temp; deploy templates omit durability_by_class despite CS-04 requiring explicit all-durable, and docs still show temp.",
+    "evidence": "schema/config.json:711-717 and config.py:55 all durable; config.rs:104-112 temp for auto/session; tests/config.rs:42-50 assert temp; deploy/vllm/llama31-70b.json:72-80 and session-pool.json:70-78 omit it; design tier-policy.md:1404-1408,1461; config-reference.md:170,389.",
+    "source_findings": [
+      "R13-F3"
+    ],
+    "source_claim_ids": [
+      "B4a-C17"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Mixed-version/rolling deployments and direct engine construction use temp durability (short TTL, behavior CS-04 meant to remove) while generated configs use durable; templates/docs contradict.",
+    "recommended_fix": "Set Rust default all durable or generate from schema, update tests, add explicit durability_by_class to all five templates, update docs, add parity test.",
+    "verification": "grep durability_by_class deploy/vllm/*.json empty; compare schema:713-717 vs config.rs:106-110; cargo config tests.",
+    "id": "C163"
+  },
+  {
+    "title": "gen_config freshness gate false-green for missing Rust/docs artifacts",
+    "severity": "high",
+    "category": "ci/generated-artifacts",
+    "area": "ci/gen_config.py",
+    "claim": "ci/gen_config.py calls generator with only --check and returns 0 if tool missing; gen_config --check treats non-existent rust/docs outputs as fresh, render_rust is a stub, and config-reference has no CONFIG SCHEMA marker, so missing/stale EN-26 artifacts pass CI.",
+    "evidence": "ci/gen_config.py:23-31; tools/gen_config.py:338-353 skips non-existent paths, :284-298 stub, :301-321 docs render overwrites whole file; config-reference.md:208 only BEGIN FEATURES; config_gen.rs absent; ci.yml:98-102 only wrapper.",
+    "source_findings": [
+      "R13-F4"
+    ],
+    "source_claim_ids": [
+      "B4a-C18"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Required Rust config_gen.rs and generated docs table are neither generated nor freshness-checked; schema drift stays green and docs-out would clobber reference.",
+    "recommended_fix": "Pass explicit repo outputs, treat missing as stale, implement Rust generation and marker-spliced docs, fail when generator absent, add EN26 tests.",
+    "verification": "ci/gen_config.py --check exits 0 with config_gen.rs absent; --check --rust-out /tmp/no-such --docs-out /tmp/no-such returns 0.",
+    "id": "C164"
+  },
+  {
+    "title": "Rust engine hand-parses config; validate_config accepts configs Python rejects",
+    "severity": "medium",
+    "category": "schema-parity/test-gap",
+    "area": "crates/kvs3-engine/src/config.rs",
+    "claim": "_native.validate_config delegates to handwritten EngineConfig::parse using serde(default) without deny_unknown_fields, accepts prefetch_window>0, missing/empty endpoints, and silently normalizes zeros unlike Python; no tests call validate_config and the >=200-case differential suite is missing.",
+    "evidence": "config.rs:438-465 no deny_unknown_fields, 466-495, 633-640 zero replacement, 334/350 prefetch_window unrejected; lib.rs:6881-6887 delegates; design tier-policy.md:2210,2234,2264,2272; config.py has 27 _get_int; test_r52_tier.py:24-73 tests only _schema_gen/TierConfig; no validate_config call.",
+    "source_findings": [
+      "R13-F5"
+    ],
+    "source_claim_ids": [
+      "B4a-C19"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Validation route used by tests/doctor/differential checks accepts configs Python rejects; EN-26 cross-language parity and zero-handwritten-defaults gate unmet.",
+    "recommended_fix": "Generate config_gen.rs or add deny_unknown_fields/generated checks, remove zero-replacement branches, normalize segment_max_bytes=0 in Python, add differential suite and use validate_config in lint/configure/doctor.",
+    "verification": "Call validate_config on endpoints=[], threads=0, prefetch_window=5 (returns Ok) vs TierConfig.parse rejects; grep _get_int (27) and serde(default = (5).",
+    "id": "C165"
+  }
+]

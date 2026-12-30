@@ -1,0 +1,101 @@
+[
+  {
+    "title": "finish acquires control lock per successful key instead of one batch",
+    "severity": "low",
+    "category": "performance/locking (DP-03)",
+    "area": "v2 completion access reporting",
+    "claim": "finish loops over FAIL_OK rows and calls queue_access_raw per key, acquiring EngineInner.control for each key. DP-03 specifies one batch report_access(j.ok_keys()) lock for the whole job, so large jobs contend heavily with heartbeat/control before completion publication.",
+    "evidence": "read_exec.rs:779-786; lib.rs:1866-1890; data-plane.md:387.",
+    "source_findings": [
+      "R01-F16"
+    ],
+    "source_claim_ids": [
+      "B1a-C16"
+    ],
+    "merge_reason": "singleton",
+    "impact": "A 2048-row job performs about 2047 control-lock acquisitions immediately before push_completion, contending with control operations and delaying completion publication, inflating tail latency.",
+    "recommended_fix": "Collect successful PresKeys in a reusable vector and enqueue them under one control lock, respecting REPORT_ACCESS_CAP with one dropped count update.",
+    "verification": "Instrument control-lock acquisitions in a 2048-row test: current is O(rows); expected one plus completion push.",
+    "id": "C016"
+  },
+  {
+    "title": "Heartbeat get_permits_cap reports local max_inflight_reads, ignoring congestion window",
+    "severity": "low",
+    "category": "fleet permit interaction (DP-07/DP-06)",
+    "area": "engine heartbeat extension",
+    "claim": "heartbeat_ext reports get_permits_cap as local max_inflight_reads, but fleet design requires min(local cap, DP-06 congestion window w) so kvcat knows the maximum the instance can currently use. ReadWindow is internal to ReadExec and not exposed to the heartbeat.",
+    "evidence": "lib.rs:4257-4271; fleet.md:253,1624; read_exec.rs:522-551.",
+    "source_findings": [
+      "R01-F17"
+    ],
+    "source_claim_ids": [
+      "B1a-C17"
+    ],
+    "merge_reason": "singleton",
+    "impact": "When ReadWindow shrinks after 503/429 overload, kvcat still allocates full local permits that the engine gate will not use, reducing permits for other readers and delaying permit rebalancing.",
+    "recommended_fix": "Expose the current ReadWindow floor and report get_permits_cap=min(local_get,cwnd_floor), keeping get_permits_held as in_use; do not report fleet-grant-limited gate.limit.",
+    "verification": "Shrink window to 5 with max_inflight_reads=32: assert heartbeat ext get_permits_cap==5; current is 32.",
+    "id": "C017"
+  },
+  {
+    "title": "Stale pooled-connection retry reissues RDMA GET into same slot while prior native transfer may be pending",
+    "severity": "high",
+    "category": "concurrency/data-integrity",
+    "area": "common http1 RDMA request retry",
+    "claim": "request_into_parts_rdma transparently retries the request on a pooled connection after any HttpError::Io or ShortBody{got:0}, even when RDMA headers were attached and the first request may have triggered a native write into dst. A second RDMA GET can target the same slot concurrently. ALSO: HttpClient::request_parts_inner retries once on fresh connection when pooled attempt returns HttpError::Io or ShortBody{got:0}; write path writes entire head/body before reading with no phase tracking, so PUT/POST whose bytes were written and response read failed is re-sent, contradicting DP-06 #7.",
+    "evidence": "http1.rs:414-445,417-428,564-566; data-plane.md:685 explicitly names this defect. | crates/kvs3-common/src/s3/http1.rs:320-351 retry loop after write_request+read_response, 324-333 write then read in one future, 564-566 retryable_stale_error matches any Io, 609-618 write_all_timeout returns Io; design data-plane.md:964 DP-06 #7.",
+    "source_findings": [
+      "R02-F1",
+      "R06-F8"
+    ],
+    "source_claim_ids": [
+      "B1a-C18",
+      "B2-C22"
+    ],
+    "merge_reason": "Same pooled-connection retry re-sends after request bytes or RDMA transfer may have started.",
+    "impact": "A reset or EOF after sending an RDMA request causes a second request to the same dst while the first may still write, risking concurrent native writes, slot corruption, and hiding uncertainty from deferred release. | Conditional create/increment and multipart control requests can execute twice: put_if_absent retry after applied PUT returns 412 Conflict, If-Match retry conflicts with caller's own write, create_multipart can duplicate uploads, complete/delete POST duplicated; harmless for same-byte kv PUTs but generic rule applied to all.",
+    "recommended_fix": "Never transparently retry rdma_requested after the request may have been sent; return uncertain or retry only pre-send failures. Restrict plain stale retry to before any response bytes. | Track whether any request bytes written; auto-retry stale pooled connections only for idempotent GET/HEAD (and pre-write PUT/POST failures), leaving post-write uncertainty to callers or gate by method/phase.",
+    "verification": "Pooled server reads RDMA GET, writes into advertised slot, closes without reply: assert one request only or uncertain with release token; current sends a second GET. | Stub server first pooled connection reads full PUT then closes without response; second counts requests: current re-sends (2), per design should surface uncertainty after 1.",
+    "id": "C018"
+  },
+  {
+    "title": "RDMA pre-send connect failures marked uncertain, blocking endpoint failover and quarantining slots",
+    "severity": "high",
+    "category": "error-classification/availability",
+    "area": "common http1 RDMA outcome classification / engine failover",
+    "claim": "classify_rdma_outcome marks every error with RDMA headers attached uncertain, including TCP connect refusal or timeout before request headers were sent. get_into_rdma returns immediately without trying other endpoints, and the engine adds an RDMA release token, quarantining the slot for T+margin. ALSO: classify_rdma_outcome sets uncertain=true for any RDMA-attempted error except VerifyHeader/LengthMismatch; a TCP connect failure/timeout from HttpClient::acquire maps to StoreError::Http('connect failed: ...') and is reported uncertain even though no request bytes were sent, blocking multi-endpoint failover in get_into_rdma when rdma is Some.",
+    "evidence": "http1.rs:1502-1515,2057-2076,235-246; get.rs:698-712,743-753,1646-1650,1768-1772; protocol.md:17; tests/mod.rs:3125-3142 locks in opposite. | crates/kvs3-common/src/s3/http1.rs:1487-1516 classify_rdma_outcome, 2057-2077 get_into_rdma returns uncertain immediately, acquire/connect mapping; crates/kvs3-common/src/s3/mod.rs:144-158 GetIntoOutcome uncertain doc; http_err_to_store maps HttpError::Connect to StoreError::Http; design data-plane.md:2145+ DP-20 NotSent=>Done.",
+    "source_findings": [
+      "R02-F2",
+      "R06-F13"
+    ],
+    "source_claim_ids": [
+      "B1a-C19",
+      "B2-C27"
+    ],
+    "merge_reason": "Same RDMA classifier marks pre-send connect failures uncertain, blocking failover.",
+    "impact": "A dead first endpoint blocks failover to a healthy second endpoint and fails the key; a never-sent request quarantines slots and keys for transfer_timeout plus margin (about 65 s) and inflates rdma_uncertain. | With RDMA enabled and chosen endpoint refusing TCP/connect timeout, engine fetch_one treats slot as uncertain and applies deferred slot isolation/uncertain metrics instead of failing over immediately; slots withheld longer and healthy endpoint not tried until next retry.",
+    "recommended_fix": "Track whether the request was actually sent or classify connect failures as certain; pre-send failures must fail over without a release token, reserving uncertain for post-send failures. | Distinguish pre-send Connect errors from post-send in StoreError/classification, return uncertain=false (NotSent/Done) for connect failures, allow failover for NotSent.",
+    "verification": "Two endpoints where first refuses and second serves: expect success on second with release_token==0; single unreachable endpoint should yield uncertain==0 and no token. | get_into_rdma with rdma=Some to refused port: current uncertain==true and no second endpoint attempt; after fix uncertain==false and failover/isolation matches design.",
+    "id": "C019"
+  },
+  {
+    "title": "Plain S3 501 or error decline without x-amz-rdma-reply is uncertain with no plain-HTTP retry",
+    "severity": "medium",
+    "category": "protocol/RDMA-fallback",
+    "area": "common http1 RDMA decline and engine fallback",
+    "claim": "rdma_declined is set only when a non-200 response includes an x-amz-rdma-reply header. An HTTP 501 or S3 error decline to an RDMA-headed GET without that header becomes uncertain (status>=500) and is not retried once over plain HTTP, contrary to protocol and deploy docs.",
+    "evidence": "http1.rs:864-875,1492-1499,2072-2076; get.rs:597-605; protocol.md:16; install-deploy.md:364.",
+    "source_findings": [
+      "R02-F3"
+    ],
+    "source_claim_ids": [
+      "B1a-C20"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Servers or proxies rejecting unknown RDMA headers with generic 501 fail transient, issue a release token, and count an uncertain RDMA outcome despite no transfer occurring, without documented fallback.",
+    "recommended_fix": "Treat explicit decline responses such as 501/NotImplemented/S3 decline codes as rdma_declined and retry once plain HTTP without uncertainty; map status/code explicitly.",
+    "verification": "RDMA GET receives 501 S3 XML then valid plain GET: expect two requests, FAIL_OK, no release token; current sends one and fails uncertain.",
+    "id": "C020"
+  }
+]

@@ -1,0 +1,147 @@
+{
+  "batch": "F12",
+  "verdicts": [
+    {
+      "claim_id": "C166",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "No workflow, gate.toml, gate.py or script invokes ci/check_features.py; the only reference is tests/unit/test_r50_features.py. That test checks registry/lifecycle against the real ci/features.toml but check_docs only against a tmp_path/docs.md generated from features.markdown(); main() is called with --docs pointing at the tampered tmp file. No test reads docs/config-reference.md for the feature table.",
+      "corrected_claim": "ci/check_features.py is dead in CI and the only test exercises check_docs against a synthetic tmp docs.md, so feature-table drift in docs/config-reference.md is never detected.",
+      "evidence": ".github/workflows/ci.yml:77-104 (no check_features step); grep check_features over *.yml/*.toml/*.sh/scripts -> only tests/unit/test_r50_features.py:245 and ci/check_features.py:195; tests/unit/test_r50_features.py:253-258,277",
+      "notes": "grep -rn check_features .github ci/gate.toml ci/gate.py scripts -> empty; python ci/check_features.py currently exits 0 (no present drift), so the gap is latent."
+    },
+    {
+      "claim_id": "C167",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "config-reference.md:150 documents prefetch_window '>= 0' and :152 lists prefetch_requests/hits/drops as gauges; architecture.md:63-74 repeats both. config.py:522-527 raises ConfigError for prefetch_window != 0; metrics.py:325-327 skips those keys (test_metrics_defs.py:31-36 asserts absence). Docs :162 say prefix_closed is active and :170/:329-333/:389 default durability_by_class to auto/session=temp, while schema/config.json:644-650 marks prefix_closed consumer none and :711-717 / config.py:55 default all-durable.",
+      "corrected_claim": "Docs still describe removed prefetch_window/metrics and stale prefix_closed/durability_by_class defaults that contradict TierConfig, schema and metrics at HEAD.",
+      "evidence": "docs/config-reference.md:150,152,162,170,173,329-333,389; docs/architecture.md:63-74; python/kvs3/config.py:55,522-527,593; schema/config.json:558-565,644-650,711-717; python/kvs3/metrics.py:325-327; crates/kvs3-engine/src/lib.rs:2393-2404",
+      "notes": "Verified by sed/grep at HEAD. Only nits: schema file is schema/config.json (not config.schema.json) and architecture.md lines are 63-74, not 73-75; engine config.rs:121 still stores prefix_closed with no consumer."
+    },
+    {
+      "claim_id": "C168",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "_CRED_KEYS = {access_key_id, secret_access_key, session_token, aws_access_key_id, aws_secret_access_key}; _find_credential_keys does exact-key matching (no prefix match), so access_key, secret_key, aws_secret_key, aws_access_key are never flagged. docs/config-reference.md:435 promises lint scans 'access_key_id/secret_key/aws_*'; install-deploy.md:146 promises rejection of plaintext AK/SK.",
+      "corrected_claim": "kvs3-lint's credential scan misses access_key/secret_key and any aws_* names other than the two exact aws_access_key_id/aws_secret_access_key keys, contradicting the documented promise.",
+      "evidence": "python/kvs3/tools/lint.py:12,15-26,65-66; docs/config-reference.md:435; docs/install-deploy.md:146",
+      "notes": "Ran _find_credential_keys({'a':{'access_key','secret_key','aws_secret_key','aws_access_key','access_key_id','aws_access_key_id'}}) -> only ['a.access_key_id','a.aws_access_key_id']. Severity lowered to low: vllm-config has no documented access_key/secret_key fields, so this is defense-in-depth."
+    },
+    {
+      "claim_id": "C169",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "configure.py wraps compute_fingerprint in `except fingerprint.FingerprintError` at both sites and main() catches only ConfigureError. fingerprint._shard_record/_fallback_record call os.path.getsize/os.open and _file_sha opens files without catching OSError; _content_digest re-raises worker exceptions unchanged. Docs promise exit 2 for input/IO errors.",
+      "corrected_claim": "An unreadable/disappearing weight shard raises PermissionError/OSError that escapes configure.main as a traceback with exit 1 instead of the documented exit 2.",
+      "evidence": "python/kvs3/tools/configure.py:986-992,1285-1290,1447-1459; python/kvs3/tools/fingerprint.py:46-51,156-162,189-191,255-261; docs/model-adaptation.md:45; docs/config-reference.md:507",
+      "notes": "Repro: chmod 000 model.safetensors then compute_fingerprint -> PermissionError [Errno 13]; chmod 644 -> succeeds. Doc line refs are 45/507 not 54/508. Severity low: exit-code/UX mismatch, not data loss."
+    },
+    {
+      "claim_id": "C170",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "cmd_generate computes model_fp from _fp_extras_from_ns(ns) and apply_plan_to_config writes features.fp_extras (configure.py:1025-1028). cmd_check never reads features.fp_extras; it recomputes expected_fp from CLI defaults (1285-1288), so a config generated with non-default --hf-overrides fails check unless the same flags are repeated. --full-hash is accepted (1376) but compute_fingerprint does `del revision, full_hash` and returns only model_fp.",
+      "corrected_claim": "configure check ignores stored features.fp_extras and --full-hash is a no-op flag that never produces full hashes.",
+      "evidence": "python/kvs3/tools/configure.py:137-157,973,1025-1028,1285-1288,1376; python/kvs3/tools/fingerprint.py:324-333",
+      "notes": "Repro: generate --hf-overrides '{\"x\":1}' rc 0 and writes fp_extras; check without flags -> E_MODEL_FP_MISMATCH rc 1; check with same --hf-overrides -> rc 0."
+    },
+    {
+      "claim_id": "C171",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "_check_output_paths(ns.out, ns.report) only guards out vs report. kvcat_text is written afterwards with atomic_write_text(ns.kvcat_out) with no existence/--force check and no collision check against out, report or '-'. Confirmed: --out X --kvcat-out X leaves TOML with rc 0; --out - --kvcat-out - prints JSON then TOML; existing kvcat-out overwritten without --force; --report R --kvcat-out R silently collides (report JSON wins as it is written last).",
+      "corrected_claim": "configure generate does not validate --kvcat-out against --out/--report/'-' and overwrites an existing kvcat-out without --force.",
+      "evidence": "python/kvs3/tools/configure.py:1171-1175,1191,1220-1234; argparse :1428-1433",
+      "notes": "Reproduced all four cases via `python -m kvs3.tools.configure generate` on a temp base config; rc 0 in each."
+    },
+    {
+      "claim_id": "C172",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "_BUCKET_RE/_CATALOG_RE/_HEX16_RE use ^...$ with re.match; Python's $ matches before a trailing newline, so 'kv-tier1\\n', 'http://127.0.0.1:7070\\n' and '<16hex>\\n' all pass TierConfig.parse. _schema_gen.py applies the same patterns via re.match. Engine config.rs only checks catalog_url scheme/emptiness; no bucket/model_fp regex exists.",
+      "corrected_claim": "Regex validation in config.py and the schema generator accepts a trailing newline in bucket, catalog_url and model_fp; the engine has no equivalent re-check.",
+      "evidence": "python/kvs3/config.py:16-20,410,419,432,440; python/kvs3/_schema_gen.py:92,121; crates/kvs3-engine/src/config.rs:545-568",
+      "notes": "Ran TierConfig.parse with each value + '\\n' -> all ACCEPTED. Line refs in _schema_gen.py are 92/121 not 121-133."
+    },
+    {
+      "claim_id": "C173",
+      "verdict": "PARTIAL",
+      "severity_assessment": "low",
+      "fact_check": "plugin._accept_client_hints (plugin.py:34-50) does verify_hint(raw, key, now=now) without req_id/replay and rewrite (78-103) honors class/persist/max_offload_tokens and re-signs with a fresh rid/nonce/ts; a replayed signed hint is honored when calling plugin.rewrite directly (repro: class never, persist True). However the only production caller, examples/gateway/server.py, calls sanitize_body() first (server.py:56-61,74), which removes kv_transfer_params before plugin.rewrite, so the shipped gateway path ignores client hints (repro: class auto). test_packed_hints_security.py:219-227 asserts the plugin-level acceptance as intended.",
+      "corrected_claim": "plugin.rewrite itself accepts any validly signed hint for the tenant without rid/replay/digest binding and re-signs it, but the example gateway strips kv_transfer_params before calling it, so the shipped server is not exploitable; the gap only affects integrators calling plugin.rewrite on unsanitized bodies.",
+      "evidence": "python/kvs3/gateway/plugin.py:34-50,63-64,78-103; examples/gateway/server.py:56-61,71-82; python/kvs3/hints.py:160-200; tests/unit/test_packed_hints_security.py:219-227",
+      "notes": "Repro: plugin.rewrite(body with captured signed hint) -> class never/persist True; srv.rewrite_request(same body) -> class auto. No other caller of plugin.rewrite outside tests."
+    },
+    {
+      "claim_id": "C174",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "load_tenants uses str(item.get('api_key','')) and sha256 of it with no empty/non-string check and no name/key uniqueness validation (duplicate api_key entries silently collapse). authenticate accepts 'Bearer ' because token.strip()=='' matches sha256(b''). Missing salt_key becomes b'' so cache_salt = HMAC(b'', 'kvs3/v1') is shared/predictable; missing hmac_key becomes b'' -> `or None` disables signing. No tests cover load_tenants/authenticate.",
+      "corrected_claim": "The example gateway's tenant loader accepts empty/missing api_key and salt_key without validation, so an empty Bearer token authenticates and tenants share a predictable cache salt.",
+      "evidence": "examples/gateway/server.py:32-53,78-79; examples/gateway/tenants.example.toml",
+      "notes": "Repro: tenants.toml with api_key omitted -> load_tenants ok, authenticate('Bearer ') returns that tenant; 3 entries incl. duplicate api_key -> 2 tenants. Severity medium: server.py:3 declares the example NOT production-ready and the issue requires a misconfigured tenants.toml."
+    },
+    {
+      "claim_id": "C175",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "_write_ack writes 'boot': os.environ.get('KVS3_BOOT_ID',''); grep of the whole repo (py/sh/service/env/toml/yml/md, excluding target and review docs) finds KVS3_BOOT_ID only at weights.py:322, so it is never set. vllm_tier computes self._boot_id = identity.boot_id() (vllm_tier.py:198) but constructs WeightsVerifier (302-312) without it. weights_version.begin records ack boot (101) and commit compares (136); both '' -> never differs -> restart check never fires.",
+      "corrected_claim": "Ack payloads always carry boot='' because KVS3_BOOT_ID is never set or passed, so weights_version commit's boot-change detection is dead code.",
+      "evidence": "python/kvs3/weights.py:313-329 (322); python/kvs3/vllm_tier.py:198,302-312; python/kvs3/tools/weights_version.py:96-106,132-141",
+      "notes": "grep -rn BOOT_ID across repo -> only weights.py:322 and identity.py internals. Severity medium rather than high: a restarted instance still re-verifies its own fingerprint at startup (initial_init), so this is a lost safety net rather than the sole guard."
+    },
+    {
+      "claim_id": "C176",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "In _run_new, when a new pair arrives _pending_pair/_pending_dn/_pending_fn are set and _start_proc is called. If _resolve_dir() is None or Popen raises OSError, _proc stays None; _finish_proc returns immediately on _proc None, and on nonzero exit/invalid JSON it returns before clearing _pending_pair. fp_request keeps returning the same pair and the (dn,fn) != _pending_pair guard skips restart, so nothing ever retries until the pair changes.",
+      "corrected_claim": "A transient fingerprint failure (missing dir, spawn error, nonzero exit, bad JSON) leaves _pending_pair set with no process, permanently wedging the verifier for that pair.",
+      "evidence": "python/kvs3/weights.py:366-389 (_start_proc),333-350 (_finish_proc),399-428 (_run_new)",
+      "notes": "Simulated with a fake engine: fake fingerprint printing non-JSON -> start calls stayed 1, _pending_pair (1,1) kept, zero submits even after the fake was fixed; _resolve_dir=None case also never retried after the dir appeared."
+    },
+    {
+      "claim_id": "C177",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "_start_proc assigns self._proc = Popen(...) without terminating a previous process; nothing in weights.py calls terminate/kill (grep empty), and pair None (loading) only skips work. _finish_proc computes sig = _fp_signature() after the old process exits and submits/caches that fp under the new sig (_last_fp_sig). _run_new refreshes sig only every 1.0 s, so fp_request can be bound to a signature up to 1 s old. Design tier-policy.md:2078 requires terminating the subprocess on loading or a new pair.",
+      "corrected_claim": "WeightsVerifier never terminates an in-flight fingerprint subprocess when the pair changes or loading occurs, and submits the old result under a signature computed at finish time.",
+      "evidence": "python/kvs3/weights.py:351-358,366-389,387-389,399-408; dev-docs/review_r5/design/tier-policy.md:2069,2078",
+      "notes": "Simulation: pair A then B -> two processes alive concurrently, _proc is the newer; pair=None afterwards -> newer process still running. grep -n 'terminate\\|kill' weights.py -> none."
+    },
+    {
+      "claim_id": "C178",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "Both _compute (192-195) and _start_proc (375-378) derive pkg_root with three dirname() calls from python/kvs3/weights.py, which yields the repo root; os.path.isdir(<root>/kvs3) is False in this layout, so PYTHONPATH is never prepended. The child `python -m kvs3.tools.fingerprint` then only works if kvs3 is installed, PYTHONPATH is already exported, or cwd happens to be python/.",
+      "corrected_claim": "The PYTHONPATH guard in weights.py points one directory too high (repo root instead of python/), so source-tree runs without an installed kvs3 cannot spawn the fingerprint subprocess.",
+      "evidence": "python/kvs3/weights.py:192-195,375-378",
+      "notes": "Computed: 3x dirname -> /home/alex/Projects/KVS3 (isdir .../kvs3 False); 2x -> .../python (True). `cd /tmp/opencode && env -u PYTHONPATH python3 -m kvs3.tools.fingerprint` -> ModuleNotFoundError."
+    },
+    {
+      "claim_id": "C179",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "SecretFile._read (identity.py:156-160) opens with encoding='utf-8' inside a try that catches only OSError; TokenFile.reload and HintKeys._poll_once (hints.py:241-246) do the same. A non-UTF-8 key file raises UnicodeDecodeError: in constructors it propagates (identity.py:129, hints.py:224) and in the poll threads it kills the thread (identity.py:202, hints.py:264), leaving stale keys with no further rotation.",
+      "corrected_claim": "Non-UTF-8 key/token files raise uncaught UnicodeDecodeError, crashing startup or silently killing the hot-reload thread.",
+      "evidence": "python/kvs3/identity.py:145-160,129,202; python/kvs3/hints.py:241-246,225,264",
+      "notes": "Repro: 0600 file with b'\\xff\\xfe\\x00bad' -> SecretFile/TokenFile/HintKeys constructors raise UnicodeDecodeError; valid file then rewritten to b'\\xff\\xfe' -> both poll threads dead after 2.5 s. Ran with tests/mock_vllm on sys.path."
+    },
+    {
+      "claim_id": "C180",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "HintKeys.__init__ strips the env key (env.strip().encode()) while plugin._resolve_hmac_key (plugin.py:28-30) and request_state._load_hmac_key (request_state.py:35-37) use raw env bytes; vllm_tier passes HintKeys to ReqState.parse (vllm_tier.py:293,394). Repro: env key 'secret with trailing newline\\n' -> gateway-signed hint verifies as bad_sig via HintKeys.current(). _poll_once has no S_ISREG/0600/euid checks (unlike SecretFile identity.py:152-155) and takes lines[:2] instead of rejecting >2 lines (repro: 0644 file with 3 lines loaded as 2 keys).",
+      "corrected_claim": "HintKeys normalizes the env HMAC key differently from the gateway and legacy loader, skips file permission/owner validation, and silently truncates key files to two lines.",
+      "evidence": "python/kvs3/hints.py:217-220,228-253; python/kvs3/gateway/plugin.py:25-31; python/kvs3/request_state.py:34-37; python/kvs3/vllm_tier.py:293,394; python/kvs3/identity.py:152-155,162",
+      "notes": "Repro output: HintKeys env key b'secret with trailing newline'; verify_hint -> (False,'bad_sig'); 0644 3-line file -> (b'key1', b'key2')."
+    }
+  ],
+  "notes": [
+    "All 15 claims verified at HEAD c207e92 (git rev-parse matches; repo left unmodified, git status shows only the pre-existing untracked review dir).",
+    "Reproductions used ad-hoc scripts in /tmp/opencode (deleted afterwards) with tests/mock_vllm on sys.path because system python3 has no pytest/vllm; no full test suite was run.",
+    "C173 downgraded to PARTIAL: plugin-level acceptance is real, but examples/gateway/server.py strips kv_transfer_params via sanitize_body before plugin.rewrite, so the shipped gateway path ignores client hints.",
+    "C168/C169 severity lowered to low (defense-in-depth scan gap; exit-code mismatch), C174/C175 kept at medium because the affected component is an explicitly non-production example and the restart check is a secondary safety net.",
+    "Line-number nits: docs/model-adaptation.md exit codes are at :45 (not 54), config-reference.md :507 (not 508), architecture.md prefetch text at 63-74 (not 73-75), schema file is schema/config.json, _schema_gen.py re.match at :92/:121."
+  ]
+}

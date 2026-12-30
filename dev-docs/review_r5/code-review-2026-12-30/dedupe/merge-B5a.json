@@ -1,0 +1,420 @@
+{
+  "batch": "B5a",
+  "total_input_findings": 32,
+  "merged_claims": [
+    {
+      "title": "Shipped token/credential ownership (root:root 0600) incompatible with non-root runtime users",
+      "severity": "high",
+      "category": "credential-handling/deploy",
+      "area": "B5a (Deploy/CI)",
+      "claim": "Shipped kvcat service/template and Docker/install docs instruct creating auth tokens and creds as root:root 0600, but kvcat.service runs as User=kvs3-kvcat and the image runs as UID 2000:0, so the service/image cannot read tokens or write generated config.",
+      "evidence": "deploy/kvcat/kvcat.service:8-9 User=kvs3-kvcat; deploy/kvcat/kvcat.toml:7-14 root:root 0600 openssl commands; docs/install-deploy.md:161-166,320-321; deploy/docker/Dockerfile:96 USER 2000:0; deploy/docker/README.md:50-58,171-176.",
+      "source_findings": [
+        "R16-F1",
+        "R16-F4"
+      ],
+      "impact": "Following shipped instructions gives EACCES reading token/cred files and writing /etc/kvs3/vllm-config.json; kvcat exits 2 and restarts forever, and configure generate/vLLM startup fail.",
+      "recommended_fix": "Create token/cred files owned by runtime user (kvs3-kvcat or 2000:0) mode 0600, kvcat.toml 0640 root:kvs3-kvcat, fix README/install-deploy ownership, and add non-root read smoke tests.",
+      "verification": "Run kvcat --check-config as kvs3-kvcat with root-owned 0600 token, or docker run --user 2000:0 cat creds; expect Permission denied."
+    },
+    {
+      "title": "vLLM watchdog and stop scripts invoke host kvs3 against container-private state; drain/port args broken",
+      "severity": "high",
+      "category": "systemd/lifecycle",
+      "area": "B5a (Deploy/CI)",
+      "claim": "kvs3-vllm-live@.service and vllm-stop.sh run host /usr/local/bin/kvs3 against container-private state under --tmpfs /run/kvs3-serve; the host CLI/state are absent and Python kvs3 drain also requires --port, which vllm-stop.sh omits.",
+      "evidence": "deploy/vllm/kvs3-vllm-live@.service:7 host probe then docker kill; kvs3-vllm@.service:15 --tmpfs /run/kvs3-serve; vllm-stop.sh:9-10 timeout 60 kvs3 drain; deploy/docker/Dockerfile:44 image-only CLI; rootfs kvs3:171-198; python/kvs3/tools/serve.py:228-236 requires --port.",
+      "source_findings": [
+        "R16-F2"
+      ],
+      "impact": "Wedged vLLM instances are never killed/restarted, and stop never drains requests or clears readiness before docker stop/SIGTERM.",
+      "recommended_fix": "Run probe and drain inside the container via docker exec (or share state dir), make vllm-stop.sh handle missing container, align drain argparse, and test with fake docker.",
+      "verification": "Run vllm-stop.sh with stub docker and no host kvs3; observe no drain; run drain without --port; exits 2."
+    },
+    {
+      "title": "Template smart_log meter fails permanently; write gate blocks all claims after ~30s",
+      "severity": "high",
+      "category": "deploy-config/data-integrity",
+      "area": "B5a (Deploy/CI)",
+      "claim": "deploy/kvcat/kvcat.toml enables smart_log write meter but no [features] smart_devices; dwpd device_for_volume returns major:minor strings that block_stat_path cannot stat, so every meter read errors and the write gate blocks claims.",
+      "evidence": "deploy/kvcat/kvcat.toml:21-25; dwpd.rs:302-312 major:minor, :281-291 block_stat_path stats /dev/<name>/literal dev; :331-350 errors; state.rs:3409-3434,3641 sets WRITE_GATE_METER_WRITE; api.rs:548-550 returns busy; kvcat.service:27 PrivateDevices=yes.",
+      "source_findings": [
+        "R16-F3"
+      ],
+      "impact": "Shipped deployment marks meter Failed; after ~30s all put claims and heartbeat write grants are rejected while reads continue (/v1/readyz degraded).",
+      "recommended_fix": "Configure explicit smart_devices and allow devices in unit (or sysfs lookup), make block_stat_path accept major:minor, and add template config/meter tests.",
+      "verification": "Confirm metadata('/dev/259:0') and read_sysfs_write_bytes fail; run template kvcat and observe claims busy after 30s."
+    },
+    {
+      "title": "iam-init --rotate leaves old access-key users active",
+      "severity": "high",
+      "category": "iam/credential-rotation",
+      "area": "B5a (Deploy/CI)",
+      "claim": "iam-init.sh --rotate generates new INSTANCE_AK/KVCAT_AK keys, writes new creds, and creates/policies only new users; it never disables or deletes the previous access-key users.",
+      "evidence": "deploy/rustfs/iam-init.sh:49 rotation usage; :279-284 reads old creds only when ROTATE=0; :286-296 new keys and overwrite creds; :364-371 add-user/set-user-or-group-policy for new keys only; no delete-user/disabled call.",
+      "source_findings": [
+        "R16-F5"
+      ],
+      "impact": "Retired or compromised access keys remain enabled with full least-privilege platform access after rotation.",
+      "recommended_fix": "Rotate secret on same accessKey or disable/delete old users after new account/policy succeeds; test old key 403, new key 200 on RustFS 1.1.0.",
+      "verification": "Run iam-init.sh --rotate against RustFS fixture and request with old keys; current script still authorizes."
+    },
+    {
+      "title": "Engine probes unauthorized legacy snapshot key; LP tap/LP-07 masks the 403",
+      "severity": "medium",
+      "category": "iam-call-coverage/test-quality",
+      "area": "B5a (Deploy/CI)",
+      "claim": "Engine fetch_snapshot includes fallback key kvcat-meta/{ns}/snap-latest denied by instance policy, while s3_tap treats any meta-snap-v1 403 as allowed and LP-07 requires that legacy key, masking a permanent unauthorized call.",
+      "evidence": "crates/kvs3-engine/src/lib.rs:2836-2839 legacy fallback; deploy/iam/instance-policy.json:5-12 new key only; tests/support/iam_eval.py policy_allows False; tests/real/least_privilege/s3_tap.py:697-705 allowed 403; test_least_privilege.py:730-743 requires both; keyspace.py:135-138.",
+      "source_findings": [
+        "R16-F6"
+      ],
+      "impact": "S3 fallback always makes a denied legacy-key request; the harness cannot distinguish policy-denied 403 from allowed-missing-snapshot 403, hiding grant regressions.",
+      "recommended_fix": "Remove legacy fallback (or explicitly authorize/migrate), classify 403 via actual policy/iam_eval, restrict allowed-403 to new key, and have LP-07 assert legacy key denied.",
+      "verification": "Assert policy_allows(...legacy key) is False and no allowed_403 matches legacy pattern; current LP-07 requires it."
+    },
+    {
+      "title": "iam-init writes new credentials before admin API calls succeed, with no rollback",
+      "severity": "medium",
+      "category": "rollout/rollback",
+      "area": "B5a (Deploy/CI)",
+      "claim": "iam-init.sh writes new /etc/kvs3/creds.json and kvcat.env before RustFS admin user/policy calls succeed, with no backup or rollback on failure.",
+      "evidence": "deploy/rustfs/iam-init.sh:286-296 write creds before :298-371 admin requests; :331-339 exits 78/nonzero on errors; no restore or backup of prior files.",
+      "source_findings": [
+        "R16-F7"
+      ],
+      "impact": "A failed or partial admin call leaves services using keys unknown to RustFS while old keys remain active, requiring manual recovery.",
+      "recommended_fix": "Stage credentials to temp files, complete and verify admin calls, then atomically move with backups and restore on failure.",
+      "verification": "Stub admin endpoint to return 404 after creds exist; current script overwrites /etc/kvs3/creds.json despite failure."
+    },
+    {
+      "title": "keyspace registry and Python key mirror diverge; LP-10 under-tests cells and seg2 since is wrong",
+      "severity": "medium",
+      "category": "iam-registry/test-quality",
+      "area": "B5a (Deploy/CI)",
+      "claim": "tests/support/keyspace.py hardcodes a different since table and extra NO_CURRENT_CALLER exemptions than authoritative ci/keyspace.toml; LP-10 uses the Python mirror, exempting allowed cells and marking seg2/v1 since R5.1 instead of R5.5.",
+      "evidence": "ci/keyspace.toml:83-135,144,153; tests/support/keyspace.py:92-115,120-129; test_lp:866-869; test_keyspace.py:52-63; delivery.md:380,401; R5_DEV_PLAN.md:340-341.",
+      "source_findings": [
+        "R16-F8"
+      ],
+      "impact": "LP-10 misses regressions for lease/rules/meta-probe/v1-frozen/meta-v2 cells; extra exemptions hide allowed cells; future releases may grant segments earlier than R5.5.",
+      "recommended_fix": "Load ci/keyspace.toml in keyspace.py, align since values/exemptions with design, and add contract test comparing toml/Python/policies per release.",
+      "verification": "Compare families_for_release('R5.0') in Python vs gen_iam output; multiple policy families are currently absent from expected cells."
+    },
+    {
+      "title": "kvcat template does not enable admin_listen; port 7071 unbound and admin stays on 7070",
+      "severity": "medium",
+      "category": "deploy/systemd/security",
+      "area": "B5a (Deploy/CI)",
+      "claim": "kvcat.toml template has no [features] admin_listen setting; main.rs binds the separate admin listener only when admin_listen_set is true, so documented kvcat_admin port 7071 is unbound and /v1/admin/* remains on data port 7070.",
+      "evidence": "ci/keyspace.toml:155-158 ports; deploy/kvcat/kvcat.toml no [features]/admin_listen; crates/kvs3-kvcat/src/main.rs:741-765; features.rs:326,331 default 127.0.0.1:7071 but admin_listen_set=false; api.rs:40-46; design fleet.md:1581-1583.",
+      "source_findings": [
+        "R16-F9"
+      ],
+      "impact": "Shipped deployment leaves 7071 unbound and exposes admin endpoints on data/control port 7070, breaking documented admin access and port separation.",
+      "recommended_fix": "Add [features] admin_listen='127.0.0.1:7071' to template (explicit '' for merged mode), honor default in main.rs, return 404 on data-port admin routes, and test bindings.",
+      "verification": "Start kvcat with template and inspect sockets/log; 7071 absent and /v1/admin on 7070 returns auth not 404."
+    },
+    {
+      "title": "Dockerfile defaults to hold and lacks HEALTHCHECK despite EN-28 serve/probe design",
+      "severity": "low",
+      "category": "container/design-gap",
+      "area": "B5a (Deploy/CI)",
+      "claim": "Dockerfile still defaults CMD to hold, entrypoint defaults to hold with no args, and image has no HEALTHCHECK despite EN-28 design requiring serve default plus probe-live HEALTHCHECK.",
+      "evidence": "deploy/docker/Dockerfile:96-98 CMD [\"hold\"], no HEALTHCHECK; deploy/docker/rootfs/usr/local/bin/kvs3-entrypoint:3-4; design delivery.md:1291,1296,1302,1310.",
+      "source_findings": [
+        "R16-F10"
+      ],
+      "impact": "Bare docker run starts an idle hold container instead of serving, and orchestrators get no liveness healthcheck.",
+      "recommended_fix": "Set CMD to serve, add HEALTHCHECK using probe-live wrapper, keep hold explicit, and update docs/contract tests.",
+      "verification": "Inspect built image Config.Cmd/Healthcheck; currently Cmd=hold and Healthcheck=null."
+    },
+    {
+      "title": "migrate-owner.sh masks RustFS restart failure and aborts with service stopped",
+      "severity": "low",
+      "category": "ops-script/rollback",
+      "area": "B5a (Deploy/CI)",
+      "claim": "migrate-owner.sh runs `systemctl start rustfs.service || true` and always echoes done/exit 0, masking restart failure; exceeding MAX_SECONDS exits 1 with rustfs still stopped.",
+      "evidence": "deploy/rustfs/migrate-owner.sh:25-27 stop, :46-50 budget abort before start, :62 start || true, :64 unconditional done; deploy/README.md:55.",
+      "source_findings": [
+        "R16-F11"
+      ],
+      "impact": "Operator sees success while RustFS is down, or aborted migration leaves storage offline after chowning.",
+      "recommended_fix": "Make start failure fatal with status/journal hint; start rustfs or clearly report manual restart on budget abort; test with failing systemctl stub.",
+      "verification": "Use fake systemctl failing start with DRY_RUN=0 on temp disk list; script currently echoes done and exits 0."
+    },
+    {
+      "title": "Release attestation omits SBOM/image-digest evidence and verify-release checks are shallow",
+      "severity": "medium",
+      "category": "release-verification/test-quality",
+      "area": "B5a (Deploy/CI)",
+      "claim": "attest generates SBOMs only for kvs3-kvcat and kvs3-mocks3 (no wheel), signs only SHA256SUMS (not image digest), MANIFEST lacks image digest/epoch; verify-release.sh checks only build_id presence/existence, not subject digests, and EN30-4 mocks cosign.",
+      "evidence": ".github/workflows/release.yml:156-182; :117-135 no digest; deploy/docker/scripts/build-artifacts.sh:127-133; deploy/verify-release.sh:42-50; tests/contract/test_en30_release.py:157-174; design delivery.md:487,1404,1408-1410.",
+      "source_findings": [
+        "R16-F12",
+        "R17-F5"
+      ],
+      "impact": "Incomplete release evidence passes verification; KPI-67/EN-30 acceptance cannot be satisfied and broken cosign identity handling is untested.",
+      "recommended_fix": "Generate wheel SBOM, capture and sign image digest, add digest/epoch to MANIFEST, validate all SBOM/provenance subject digests in verify-release, and test cosign args/identity.",
+      "verification": "Alter subject hash or remove wheel SBOM keeping build_id; current verify succeeds; audit manifest keys against delivery.md:1409."
+    },
+    {
+      "title": "Build/nightly tooling unpinned: maturin lacks hash lock, actions float, nightly-rustfs lacks permissions/locked builds",
+      "severity": "medium",
+      "category": "build-reproducibility/workflow-security",
+      "area": "B5a (Deploy/CI)",
+      "claim": "Artifact build scripts install maturin by version only without hash constraints, and nightly-rustfs uses floating action tags, unpinned maturin/pytest, cargo build without --locked, default checkout credentials, and no permissions block.",
+      "evidence": "deploy/docker/scripts/build-artifacts.sh:70-73; ci/build_artifacts.sh:90-92; .github/workflows/nightly-rustfs.yml:1-34 (:15 @v4, :16 @stable, :24 maturin>=1,<2, :25-26 no --locked, no permissions); design delivery.md:1375; verification.md:148.",
+      "source_findings": [
+        "R16-F13",
+        "R17-F13"
+      ],
+      "impact": "Builder and nightly tooling can change without repo change, undermining byte-for-byte reproducibility and supply-chain/least-privilege workflow guarantees.",
+      "recommended_fix": "Add hash-locked maturin requirements with --require-hashes, pin actions by SHA, set permissions, use persist-credentials:false and --locked builds.",
+      "verification": "Inspect pip/action/cargo commands; no hash or commit pinning, and grep shows nightly-rustfs missing permissions."
+    },
+    {
+      "title": "bucket-init silently skips durability/etag configuration on non-JSON HTTP 200",
+      "severity": "low",
+      "category": "rustfs-compat/false-green",
+      "area": "B5a (Deploy/CI)",
+      "claim": "bucket-init.sh treats HTTP 200 non-JSON durability response as unsupported RustFS, warns, skips durability/etag config for all buckets, and exits 0 despite 1.1.0 requiring admin steps succeed.",
+      "evidence": "deploy/rustfs/bucket-init.sh:165-173 json_valid_file fallback, :207-212 skip configure; deploy/README.md:40; docs/migration-r3.md:51-55.",
+      "source_findings": [
+        "R16-F14"
+      ],
+      "impact": "A proxy/HTML response or broken admin route silently leaves buckets on default durability/etag while the script reports success.",
+      "recommended_fix": "Only skip on explicit 404/405/501 or 1.0.x detection; fail on 200 non-JSON unless compat env set; add curl-stub test.",
+      "verification": "Stub curl returning 200 text/html for durability route; bucket-init exits 0 with WARN and no admin PUT/GET."
+    },
+    {
+      "title": "Release publish job has no checkout step and calls missing deploy/verify-release.sh",
+      "severity": "high",
+      "category": "release-correctness",
+      "area": "B5a (Deploy/CI)",
+      "claim": "release.yml publish job has no actions/checkout but runs deploy/verify-release.sh release; the downloaded release-signed artifact contains only release/ tree and not the script.",
+      "evidence": ".github/workflows/release.yml:189-204 (download-artifact :196, script :204, no checkout); :183-187 uploads only release; deploy/docker/scripts/build-artifacts.sh:107-108.",
+      "source_findings": [
+        "R17-F1"
+      ],
+      "impact": "Publish always fails before upload with No such file or directory; no tag release can ever be published.",
+      "recommended_fix": "Add pinned actions/checkout with persist-credentials:false in publish (or ship script in signed artifact) before verify.",
+      "verification": "Inspect publish steps or simulate ls deploy/verify-release.sh after download-artifact; script absent."
+    },
+    {
+      "title": "cosign is never installed in release attest/publish jobs",
+      "severity": "high",
+      "category": "release-correctness",
+      "area": "B5a (Deploy/CI)",
+      "claim": "attest and publish steps abort if `command -v cosign` fails, but no workflow installs cosign and the ubuntu-24.04 runner image does not include it.",
+      "evidence": ".github/workflows/release.yml:177-182,200-204; deploy/verify-release.sh:12-16; no cosign install step found; runner-image tools omit cosign.",
+      "source_findings": [
+        "R17-F2"
+      ],
+      "impact": "Release signing and verification fail on standard hosted runners, blocking every release.",
+      "recommended_fix": "Install pinned hash-verified cosign or pinned sigstore/cosign-installer in attest and publish; document tool setup.",
+      "verification": "Check command -v cosign on ubuntu-24.04 image or dry-run release workflow; attest fails at signing."
+    },
+    {
+      "title": "Release artifacts uploaded via upload-artifact lose executable bits",
+      "severity": "high",
+      "category": "artifact-integrity",
+      "area": "B5a (Deploy/CI)",
+      "claim": "release.yml uploads out-a/out-b trees with upload-artifact default archive mode, which strips executable bits (0644), but downstream build-image.sh and verify-release.sh require and execute bin/kvcat and bin/mocks3.",
+      "evidence": ".github/workflows/release.yml:67-71,86-90 uploads; :125-135,:152-155 downloads; deploy/docker/build-image.sh:157-158 -x checks, :229-234 execute; deploy/verify-release.sh:53 ./bin/kvcat; upload-artifact Permission Loss docs.",
+      "source_findings": [
+        "R17-F3"
+      ],
+      "impact": "Image job fails executable checks after download, and release verification cannot execute kvcat even if the image built.",
+      "recommended_fix": "Upload tar with archive:false/bundle preserving modes and extract, or chmod +x expected binaries after download; add roundtrip CI check.",
+      "verification": "Upload/download two 0755 files and inspect modes; run build-image.sh --prebuilt on downloaded tree; expect -x failure."
+    },
+    {
+      "title": "Publish glob skips nested release assets and publishes without draft/readback verification",
+      "severity": "high",
+      "category": "release-governance",
+      "area": "B5a (Deploy/CI)",
+      "claim": "publish runs `gh release create \"$TAG\" release/*`, expanding to top-level directories bin/wheel/config/sbom rather than nested files; readback skips non-regular entries; release is created immediately instead of draft-then-verify.",
+      "evidence": ".github/workflows/release.yml:205-216 (:211 glob, :213-214 [ -f ] || continue); release/sbom/*.json :159-164; design delivery.md:1406.",
+      "source_findings": [
+        "R17-F4"
+      ],
+      "impact": "Release fails on directory arguments or publishes incomplete assets without all-asset hash readback, potentially leaving failed public releases.",
+      "recommended_fix": "Enumerate regular files recursively or upload explicitly; create draft, upload, read back/compare every hash, then publish; align notes.",
+      "verification": "Dry-run publish on temp release tree; nested files absent from asset list and readback incomplete."
+    },
+    {
+      "title": "fetch_artifacts --baseline does not bind artifact to requested commit and fails open on hash file",
+      "severity": "high",
+      "category": "artifact-integrity",
+      "area": "B5a (Deploy/CI)",
+      "claim": "fetch_artifacts.sh --baseline leaves BUILD_ID empty and sets it from MANIFEST after extraction, so expected_build never matches requested baseline commit; ARTIFACTS.toml is optional and its hash checked only when wanted keys exist.",
+      "evidence": "ci/fetch_artifacts.sh:51-58 optional ARTIFACTS.toml; :78-93 conditional hash check; :103-121 sets BUILD_ID from MANIFEST when empty; :165-166 logs baseline build_id.",
+      "source_findings": [
+        "R17-F6"
+      ],
+      "impact": "Baseline artifacts from wrong/stale commits or with missing/tampered ARTIFACTS.toml are accepted; ABBA/red comparisons can run against wrong baseline.",
+      "recommended_fix": "Require ARTIFACTS.toml and matching tarball_sha256; require MANIFEST build_id match requested baseline commit before use; fail closed if absent.",
+      "verification": "Create baseline asset with mismatched MANIFEST build_id or missing ARTIFACTS.toml and run fetch_artifacts.sh --baseline; current code accepts."
+    },
+    {
+      "title": "Nightly contract/RustFS suites lack gate.py manifests and invocation",
+      "severity": "high",
+      "category": "gate-coverage",
+      "area": "B5a (Deploy/CI)",
+      "claim": "nightly-contract.yml and nightly-rustfs.yml never run ci/gate.py --suite despite design requiring same gate verdict; ci/test-manifest has no gn01-gn05 manifests, so check_suite would fail.",
+      "evidence": ".github/workflows/nightly-contract.yml:36-56; nightly-rustfs.yml:35-63; ci/gate.py:292-300 manifest requirement; ci/test-manifest only e2e-smoke/py-integration/py-unit/rust-test; design verification.md:101-104.",
+      "source_findings": [
+        "R17-F7"
+      ],
+      "impact": "Nightly suites can drop/skip tests or carry unregistered xfails without gate manifest enforcement; GN-01/GN-02 lack promised same-verdict semantics.",
+      "recommended_fix": "Add gn01/gn02 (and gn03-05 when implemented) manifests, always upload JUnit, invoke gate.py --suite, use gate result in report, validate manifests in check_config.",
+      "verification": "Run `python3 ci/gate.py --suite gn01 --results <empty-dir>`; missing manifest error; grep workflows for gate.py --suite finds none."
+    },
+    {
+      "title": "EN-01 gate protection files CODEOWNERS and ci/ruleset-main.json absent",
+      "severity": "high",
+      "category": "workflow-security",
+      "area": "B5a (Deploy/CI)",
+      "claim": "Repository tracks no CODEOWNERS and no ci/ruleset-main.json, although EN-01 requires protecting ci/, .github/, and proof/red/ plus a checked-in code-owner ruleset; PR-checked-out gate.py/manifests can be edited by any PR.",
+      "evidence": "design verification.md:326,360,384; git ls-files finds no CODEOWNERS/ruleset-main.json; .github has no CODEOWNERS; ci/gate.py no check.",
+      "source_findings": [
+        "R17-F8"
+      ],
+      "impact": "Unless external branch rules exist, contributor PRs can alter gate code/manifests/skip-allowlist/red index and obtain a green gate, bypassing EN-01.",
+      "recommended_fix": "Add CODEOWNERS for ci/, .github/, proof/red/ and checked-in ci/ruleset-main.json (or enforce equivalent rulesets); add existence lint check.",
+      "verification": "Run git ls-files grep codeowners|ruleset-main (empty) and inspect gh rulesets for equivalent protection."
+    },
+    {
+      "title": "check_claims whole-file exemption hides design-cited performance claims in docs/config-reference.md",
+      "severity": "medium",
+      "category": "claims-coverage",
+      "area": "B5a (Deploy/CI)",
+      "claim": "check_claims.py exempts entire docs/config-reference.md path, skipping cited performance claims at :148 and :394 that design EN-10 flags as unregistered.",
+      "evidence": "ci/check_claims.py:24-27 EXEMPT_PATHS, :232-233 skip; docs/config-reference.md:148,394; design verification.md:978; proof/claims.toml lacks entries.",
+      "source_findings": [
+        "R17-F9"
+      ],
+      "impact": "check_claims reports ok while user-facing performance numbers remain unregistered and untraceable, defeating KPI-63/GP-11 for that page.",
+      "recommended_fix": "Narrow exemption to generated blocks, register claims/markers or remove numbers, and verify check_claims detects the cited lines.",
+      "verification": "Inspect check_claims.py exemption and run check_claims.py; docs/config-reference.md:148,394 are skipped and unregistered."
+    },
+    {
+      "title": "EN-24 coverage and GP-04 feature-registry checks exist but are not wired into CI",
+      "severity": "medium",
+      "category": "gate-coverage",
+      "area": "B5a (Deploy/CI)",
+      "claim": "check_features.py (GP-04) and check_coverage.py (EN-24 ratchet) exist but no workflow invokes them; rust-test runs no llvm-cov/report and py-unit emits coverage.xml without threshold; check_coverage returns 0 when --report absent.",
+      "evidence": ".github/workflows/ci.yml:61-106 lint omissions, :120-150 nextest only, :242-248 coverage.xml; no workflow grep matches; ci/check_coverage.py:131-133 returns 0 without report; design tier-policy.md:266; verification.md:1775-1780.",
+      "source_findings": [
+        "R17-F10"
+      ],
+      "impact": "GP-04 feature consistency and the EN-24 coverage ratchet are never enforced in CI, and naive wiring would be false-green.",
+      "recommended_fix": "Invoke check_features.py and check_coverage.py in CI, generate/merge coverage reports, make missing --report fail, and wire rust llvm-cov.",
+      "verification": "Grep .github for check_features/check_coverage/llvm-cov (none); run check_coverage without --report exits 0."
+    },
+    {
+      "title": "EN-10 perf gate, nightly freshness and GP-09 hot-icount are not wired; hot.rs absent",
+      "severity": "medium",
+      "category": "gate-coverage",
+      "area": "B5a (Deploy/CI)",
+      "claim": "No workflow invokes perf_guard.py --changed-files/--statuses, nightly_freshness.py, or hot_icount.py; gate.py has no perf/patch-id logic; crates/kvs3-bench/src/bin/hot.rs is absent and nightly_perf.py --run returns 78.",
+      "evidence": "grep .github only --test at ci.yml:84/nightly-perf.yml:41; ci/nightly_freshness.py and hot_icount.py no callers; ci/gate.py no perf logic; crates/kvs3-bench/src/bin lacks hot.rs; ci/nightly_perf.py:70-78; design verification.md:1052,1058-1063,1071.",
+      "source_findings": [
+        "R17-F11"
+      ],
+      "impact": "EN-10 performance-path PR gate, nightly freshness, and GP-09 hot icount are unenforced; nightly perf cannot run.",
+      "recommended_fix": "Wire perf_guard changed-files/statuses and nightly freshness into CI, implement hot.rs and nightly_perf run, and add gate perf enforcement.",
+      "verification": "Grep workflows for scripts (only --test), list bench bin (no hot.rs), and nightly_perf.py --run returns 78."
+    },
+    {
+      "title": "Nightly-contract main-lane never fetches artifacts and ignores wheel install failure",
+      "severity": "medium",
+      "category": "gate-coverage",
+      "area": "B5a (Deploy/CI)",
+      "claim": "nightly-contract.yml main-lane job has no fetch_artifacts step, mounts repo only, ignores pip install failure with `|| true`, sets no KVS3_BIN_DIR/KVS3_ARTIFACTS_DIR, while tests/vllm_contract need built extension/binaries.",
+      "evidence": ".github/workflows/nightly-contract.yml:117-143 (pip install ... || true :142, no fetch/env); compare contract job :24-46; tests/vllm_contract/conftest.py:65-75.",
+      "source_findings": [
+        "R17-F12"
+      ],
+      "impact": "Main-lane tests run without required wheel/binaries/dist and may silently use wrong environment or fail; vLLM 0.35.0 contract unvalidated.",
+      "recommended_fix": "Fetch artifacts and set KVS3_BIN_DIR/KVS3_ARTIFACTS_DIR in main-lane, remove `|| true`, and assert wheel install succeeds.",
+      "verification": "Inspect nightly-contract main-lane steps; no fetch/env and pip failure masked."
+    },
+    {
+      "title": "Red-proof registry trusted without archive/build-id/assertion validation",
+      "severity": "medium",
+      "category": "test-quality/gate-integrity",
+      "area": "B5a (Deploy/CI)",
+      "claim": "ci/red.py archive never verifies build_id equals HEAD, always writes valid=true, accepts passed=true/nonnumeric actuals and exits 0; gate.py trusts any red entry without checking archive existence/assertion consistency.",
+      "evidence": "ci/red.py:97,113-115,121-159; ci/gate.py:112-138,242,273-274; proof/red/index.toml no archive validation; design verification.md:89,594.",
+      "source_findings": [
+        "R17-F14"
+      ],
+      "impact": "Red-proof xfail authorizations can be invalid or unverified, allowing tests to remain permanently excused from the gate.",
+      "recommended_fix": "Enforce build_id=HEAD and failed assertion in red.py, fail on invalid inputs, validate archive existence/contents in gate.py, and add tests.",
+      "verification": "Run red.py archive with non-HEAD build-id or passed=true; current code records valid and exit 0."
+    },
+    {
+      "title": "Version/dependency pinning parity and pip-audit coverage gaps",
+      "severity": "medium",
+      "category": "build-reproducibility",
+      "area": "B5a (Deploy/CI)",
+      "claim": "gate.py --check-config parity omits KVS3_NIGHTLY_VERSION and KVS3_CARGO_FUZZ_VERSION; dependency-gate hardcodes tool versions and pip-audit audits only contract/bench requirements, while ci.yml installs versions.env tools without hashes; pytest versions disagree.",
+      "evidence": "ci/gate.py:405-421 mapping; ci/versions.env:15-16; ci/tool-versions.toml:16-17; .github/workflows/dependency-gate.yml:43,58,62-65; ci.yml:42,225,233; ci/requirements-contract.txt pins pytest 9.1.1 vs versions.env 9.2.0.",
+      "source_findings": [
+        "R17-F15"
+      ],
+      "impact": "Version drift and unaudited/hashless CI tools go undetected, weakening pinning parity and dependency-gate coverage.",
+      "recommended_fix": "Include all versions in parity check, reference tool-versions from dependency-gate, audit all installed requirement sets, and align pytest versions.",
+      "verification": "Compare gate.py mapping to versions files; inspect dependency-gate pip-audit scope and pytest pins; mismatches present."
+    },
+    {
+      "title": "fuzz/Cargo.lock is stale; fuzz builds and --locked metadata checks fail or run unlocked",
+      "severity": "medium",
+      "category": "build-reproducibility",
+      "area": "B5a (Deploy/CI)",
+      "claim": "fuzz/Cargo.lock is stale: cargo metadata --locked --manifest-path fuzz/Cargo.toml exits 101, and lock lists omit current kvs3-common/kvs3-kvcat root dependencies; fuzz CI/nightly commands run without --locked.",
+      "evidence": "cargo metadata --locked fuzz/Cargo.toml exit 101; fuzz/Cargo.lock:487-536 missing futures/crc32fast/hmac/http-body-util/sha2/tower; fuzz/Cargo.toml:10-15; ci.yml:396-397 and nightly-robust.yml:94-95 no --locked.",
+      "source_findings": [
+        "R17-F16"
+      ],
+      "impact": "Locked fuzz builds fail or use an uncommitted/outdated lockfile, making fuzz builds non-reproducible.",
+      "recommended_fix": "Regenerate and commit fuzz/Cargo.lock, add --locked to fuzz builds in CI/nightly, and verify metadata --locked.",
+      "verification": "Run cargo metadata --locked --manifest-path fuzz/Cargo.toml; currently exits 101."
+    },
+    {
+      "title": "Self-test checks are vacuous/false-green (perf_guard --test, loom planted defect)",
+      "severity": "low",
+      "category": "test-quality/false-green",
+      "area": "B5a (Deploy/CI)",
+      "claim": "perf_guard.py --test prints check result but unconditionally returns 0, so its CI validation cannot fail; nightly-robust planted-defect accepts any nonzero cargo test exit and normal loom has no test-count assertion.",
+      "evidence": "ci/perf_guard.py:119-121; ci.yml:84; .github/workflows/nightly-robust.yml:17-25 (only rc nonzero), compare :42/:64 test result grep; design verification.md:965-966.",
+      "source_findings": [
+        "R17-F17"
+      ],
+      "impact": "Self-tests are vacuous/false-green; perf_guard regressions, compile errors, or zero-test runs pass as successful validation.",
+      "recommended_fix": "Return nonzero when perf_guard checks fail; assert expected planted-defect output/test count and nonzero actual test count in loom/miri style.",
+      "verification": "Run perf_guard.py --test with failing check; exits 0; inspect planted-defect check only tests rc."
+    },
+    {
+      "title": "check_prebuilt does not validate MANIFEST files map and accepts empty SHA256SUMS",
+      "severity": "low",
+      "category": "release-verification",
+      "area": "B5a (Deploy/CI)",
+      "claim": "check_prebuilt.py verifies SHA256SUMS and manifest build_id/version but never checks MANIFEST files map; empty SHA256SUMS skips required-file membership and missing version is allowed.",
+      "evidence": "ci/check_prebuilt.py:27-34 manifest fields; :35-51 hashes only SHA256SUMS entries; :59-61 `if entries and rel not in entries`; deploy/docker/build-image.sh:149; design delivery.md EN-30 §7.",
+      "source_findings": [
+        "R17-F18"
+      ],
+      "impact": "Prebuilt image builds can accept bundles with missing required files or empty SHA256SUMS and missing manifest version, contrary to EN-30 rejection requirements.",
+      "recommended_fix": "Validate MANIFEST files map and require non-empty SHA256SUMS covering all required files and an explicit version; add negative tests.",
+      "verification": "Run check_prebuilt.py on prebuilt dir with empty SHA256SUMS or missing manifest version; current code passes."
+    }
+  ],
+  "notes": [
+    "Merged same-root-cause pairs: R16-F1+R16-F4 (root:root credential ownership vs non-root runtime), R16-F12+R17-F5 (incomplete release attestation/SBOM evidence and shallow verify-release validation), R16-F13+R17-F13 (unpinned maturin/actions/build tooling incl. nightly-rustfs hardening).",
+    "All 32 raw findings (14 R16, 18 R17) preserved exactly once across 29 merged claims.",
+    "Distinct release/CI defects kept separate even where adjacent (e.g., missing checkout vs missing cosign vs upload-artifact modes; iam-init rotation vs credential rollback; admin_listen vs smart_log meter)."
+  ]
+}

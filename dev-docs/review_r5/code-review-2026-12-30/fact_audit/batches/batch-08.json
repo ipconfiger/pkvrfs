@@ -1,0 +1,293 @@
+[
+  {
+    "title": "export-v1 CLI lacks lease/confirm/target/readback safety and shadow demotion",
+    "severity": "high",
+    "category": "cli/rollback",
+    "area": "kvcat/cli",
+    "claim": "export-v1 does not verify LEASE release; --force skips bucket confirmation instead of requiring matching --confirm-bucket; --target is unparsed; no 64MiB head limit, readback verification, MANIFEST demotion to shadow, or dry-run; writes v1 state unconditionally.",
+    "evidence": "main.rs:44-92,910-999 (911,971-979); runtime.rs:841-896.",
+    "source_findings": [
+      "R09-F11"
+    ],
+    "source_claim_ids": [
+      "B3a-C29"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Can corrupt online namespace while writer holds lease or with mismatched bucket; after export MANIFEST stays primary so v2 boot ignores exported v1; >64MiB head state; stale v1 WAL.",
+    "recommended_fix": "Implement CP-11 §10: enforce LEASE/confirm-bucket, parse --target, size/readback checks, set MANIFEST role=shadow, honor --dry-run, clean v1 WAL.",
+    "verification": "CLI tests: --target exit 2 currently; --force wrong confirm must refuse; active lease must refuse; MANIFEST role changes on success.",
+    "id": "C106"
+  },
+  {
+    "title": "verify-shadow --all is a no-op and never compares digests",
+    "severity": "medium",
+    "category": "test-quality/cli",
+    "area": "kvcat/cli",
+    "claim": "verify-shadow --all sets namespaces=vec![] so loop does nothing and exits 0; named ns only calls recover_v2 printing ok/damaged_wal, never loads v1 or compares shard digests, never exits 70 on mismatch, and exits 0 on damaged WAL.",
+    "evidence": "main.rs:872-908 (873-875,881-907,898); runtime.rs:814-832 diff_shards no production caller.",
+    "source_findings": [
+      "R09-F12"
+    ],
+    "source_claim_ids": [
+      "B3a-C30"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Shadow verification reports success while checking nothing or while damaged/diverged; CP-11 shadow-digest gate has no working verifier.",
+    "recommended_fix": "Implement --all paginated namespace listing; load v1 and v2 at fixed seq, compute/compare 256 digests, print mismatches, exit 70 on mismatch/damage.",
+    "verification": "verify-shadow --all populated bucket currently no output exit 0; corrupt WAL prints damaged_wal true but exit 0.",
+    "id": "C107"
+  },
+  {
+    "title": "v2 boot marks transient errors Failed and skips seq rotation/truncation handling",
+    "severity": "high",
+    "category": "boot-gating",
+    "area": "kvcat/boot",
+    "claim": "v2 boot maps every recover_v2 error except 'no v2 MANIFEST' to BootLoadErr::Failed, including single-attempt transient GET/LIST failures; on success it returns before v1-path seq rotation, reset_log, snapshot clearing and truncated handling.",
+    "evidence": "snapshot.rs:1869-1891,1977-1985; runtime.rs:568; format.rs:294-302; io.rs:396-410; boot.rs:262-305.",
+    "source_findings": [
+      "R09-F13"
+    ],
+    "source_claim_ids": [
+      "B3a-C31"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Transient S3 timeout/5xx marks ns permanently Failed until 60s retry instead of Loading backoff; v2 boots unrotated seq/unreset log; loaded_to_ns_state ignores truncated/life/role.",
+    "recommended_fix": "Return structured transient vs corrupt errors; map transient to Loading retries; apply seq rotation/reset on v2 boot; propagate manifest truncated/life/role into NsState gating.",
+    "verification": "Store returning 503 on first manifest GET: current load_ns_boot_once returns Failed; compare v1 vs v2 seq rotation after boot.",
+    "id": "C108"
+  },
+  {
+    "title": "state_format switch/role/life/promotion/v1-freeze guards not implemented",
+    "severity": "high",
+    "category": "migration/compatibility",
+    "area": "kvcat/boot",
+    "claim": "CP-11 §8 matrix absent: boot never checks MANIFEST role/life/truncated; persist_v2_ns unconditionally sets role primary/shadow without digest compare; no v1-frozen freeze/delete; primary manifest under v1/shadow config not Failed; v2-only namespace loads empty under v1.",
+    "evidence": "snapshot.rs:1869-1893,683-691,1919-1934; runtime.rs:1015-1035; no promote_refused/v1-frozen symbols.",
+    "source_findings": [
+      "R09-F14"
+    ],
+    "source_claim_ids": [
+      "B3a-C32"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Stale/unverified shadow can be promoted/served; reverting to v1 serves stale/empty state instead of failing with export-v1 instruction; old binaries can read stale v1 after v2 primary.",
+    "recommended_fix": "Implement CP-11 §8 load/compare/CAS role matrix, digest comparison before promotion, v1 freeze to v1-frozen then delete, fail on role=primary under v1/shadow.",
+    "verification": "Shadow manifest booted as v2 serves Ready without promotion check; v1 config with v2-only loads empty NsState.",
+    "id": "C109"
+  },
+  {
+    "title": "Legacy namespace discovery drops mixed buckets and imports unowned namespaces",
+    "severity": "medium",
+    "category": "migration/data-integrity",
+    "area": "kvcat/boot",
+    "claim": "list_persisted_namespaces_checked scans legacy layout only when new-format out is empty, suppressing legacy namespaces once any new one exists; otherwise it imports all legacy namespaces without the CP-11 §9 HEAD ownership probe.",
+    "evidence": "snapshot.rs:1339-1370 (if out.is_empty()); no ownership probe.",
+    "source_findings": [
+      "R09-F15"
+    ],
+    "source_claim_ids": [
+      "B3a-C33"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Mixed buckets silently drop legacy namespaces; shared meta bucket imports foreign legacy namespaces, causing cross-model contamination (RC-91).",
+    "recommended_fix": "Always list both layouts; run up to 8-key HEAD ownership probe per legacy-only candidate and skip/report unowned; remove out.is_empty gate.",
+    "verification": "Test new+legacy layout returns both; foreign legacy state without matching kv/ objects is skipped/reported.",
+    "id": "C110"
+  },
+  {
+    "title": "Manifest copies unretained/unpaginated; recovery selects stale generation",
+    "severity": "medium",
+    "category": "recovery/resource",
+    "area": "kvcat/persist2",
+    "claim": "write_manifest_copy runs on every commit without retention and ignores copy failure; load_latest_manifest_copy lists max 1000 keys once and reverses ascending order, picking ~generation 1000 when >1000 copies exist.",
+    "evidence": "runtime.rs:341-346,494-535; io.rs:235-245; format.rs:258-264.",
+    "source_findings": [
+      "R09-F16"
+    ],
+    "source_claim_ids": [
+      "B3a-C34"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Manifest copies grow unbounded; after >1000 copies fallback recovery selects an old generation with stale shard pointers/wal_floor, causing major state loss; swallowed failures break recovery guarantee.",
+    "recommended_fix": "Write hourly or prune to newest 4, populate prev, propagate copy errors, paginate listing or query descending latest.",
+    "verification": "1100 copies, delete MANIFEST, load_latest_manifest_copy must select gen 1100 not 1000; count copy puts per commit.",
+    "id": "C111"
+  },
+  {
+    "title": "FENCE record codec disagrees with WAL record layout",
+    "severity": "medium",
+    "category": "protocol/codec",
+    "area": "kvcat/persist2",
+    "claim": "encode_fence_record sets len=32+holder and places holder at offset 36, but WAL record layout uses payload len=16+holder; decode_fence_record rejects real fence_ns records when holder<16 and drops first 16 holder bytes when len>=32; golden test round-trips the mutually wrong pair.",
+    "evidence": "persist2/fence.rs:26-75,119-130; persist2/wal.rs:80-116; tests/persist2_fence.rs:12-21.",
+    "source_findings": [
+      "R09-F17"
+    ],
+    "source_claim_ids": [
+      "B3a-C35"
+    ],
+    "merge_reason": "singleton",
+    "impact": "encode output fails WalRecord::decode; decoding fence_ns WAL records yields BadLength/BadUtf8 or truncated holder, breaking fencing/takeover tooling.",
+    "recommended_fix": "Emit payload len=16+holder and parse via WalRecord layout/offsets; reject UTF-8 truncation; update golden test and add decode_wal_body round-trip.",
+    "verification": "encode_fence_record then WalRecord::decode fails currently; fence_ns record decoded currently BadLength/truncated.",
+    "id": "C112"
+  },
+  {
+    "title": "V2Runtime open/recover mishandles prev_crc/next_wal and WAL LIST errors",
+    "severity": "medium",
+    "category": "concurrency/recovery",
+    "area": "kvcat/persist2",
+    "claim": "open initializes prev_crc=0 despite existing WAL, sets next_wal=max+1 ignoring higher manifest.wal_floor when max_existing exists, and treats LIST error as None; recover_v2 on Damaged sets next_wal=last_good+1 and prev_crc=0, breaking the prev_crc chain.",
+    "evidence": "runtime.rs:80-82,122-137,460-474,620-623; io.rs:272-280,286-294.",
+    "source_findings": [
+      "R09-F18"
+    ],
+    "source_claim_ids": [
+      "B3a-C36"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Reopened namespace appends segments with prev_crc=0 later marked Damaged; transient LIST error picks wal_id=1/floor and collides; damaged recovery cannot resume at max+1.",
+    "recommended_fix": "Derive next_wal=max(wal_floor,max_existing+1), read last segment tail crc, return Err on LIST failure, on Damaged use max_seen+1; add reopen-append-recover tests.",
+    "verification": "Open, append seg1, reopen, append seg2: seg2 must not be Damaged; list error must Err not collide at id1.",
+    "id": "C113"
+  },
+  {
+    "title": "Config validation omits CS-04 temp_grace_s and max_objects bounds; docs stale",
+    "severity": "medium",
+    "category": "config/validation",
+    "area": "kvcat/config",
+    "claim": "Config::validate accepts temp_grace_s<60 and does not enforce max_objects>=10000 (parser min 0); docs/config-reference.md still shows 300/5 defaults and omits grace lower bound while code defaults are 3600/60.",
+    "evidence": "config.rs:24-29,448-596; features.rs:121-126,421-422; tests/config.rs:146-152; docs/config-reference.md:356-357,400.",
+    "source_findings": [
+      "R09-F19"
+    ],
+    "source_claim_ids": [
+      "B3a-C37"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Durability-violating temp grace and below-bound max_objects accepted at startup/--check-config; operators see wrong defaults/validation.",
+    "recommended_fix": "Reject temp_grace_s<60 in validate; enforce max_objects>=10000; update config-reference defaults/validation; test 59/60 and bounds.",
+    "verification": "temp_grace_s=59 validate must Err; max_objects below 10000 rejected; docs match code defaults.",
+    "id": "C114"
+  },
+  {
+    "title": "Non-boot loader skips v2-only namespaces and ignores WAL errors; test loads v1",
+    "severity": "medium",
+    "category": "test-quality/loader",
+    "area": "kvcat/persist2",
+    "claim": "load_all_persisted_checked treats absent state-latest/legacy as success/continue and never recovers v2-only namespaces; replay_wal_for_ns silently treats WAL LIST/GET failures as no WAL. The 'v2 boot/list' test passes only because persist_all also wrote v1 state-latest.",
+    "evidence": "snapshot.rs:1509-1517,1112-1130,1518-1534; tests/persist2_runtime.rs:114-162.",
+    "source_findings": [
+      "R09-F20"
+    ],
+    "source_claim_ids": [
+      "B3a-C38"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Audit/test callers drop v2-only namespaces and silently lose WAL changes on transient errors; test falsely confirms v2 loading.",
+    "recommended_fix": "Delegate loader to state_format-aware boot logic or recover v2 for 404-v1 namespaces; propagate transient WAL errors; rewrite test without v1 state-latest.",
+    "verification": "Write only v2 MANIFEST/checkpoint; load_all_persisted_checked must load ns (currently 0); transient WAL list error must surface.",
+    "id": "C115"
+  },
+  {
+    "title": "takeover_reauthoritative calls persist_state_inner without persist_lock",
+    "severity": "medium",
+    "category": "concurrency/lifecycle",
+    "area": "kvcat/boot",
+    "claim": "takeover_reauthoritative calls persist_state_inner without acquiring state.persist_lock despite the documented precondition; main spawns it async on lease acquisition while background persistence may concurrently run persist_all/persist_incremental_all.",
+    "evidence": "snapshot.rs:578-581,1432-1458; main.rs:295-307,561-604.",
+    "source_findings": [
+      "R09-F21"
+    ],
+    "source_claim_ids": [
+      "B3a-C39"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Concurrent takeover rewrite and periodic persist can interleave state-latest ETag PUTs, inconsistent clean/dirty marking, and WAL cleanup deleting segments in use; takeover may run before boot loads namespaces.",
+    "recommended_fix": "Acquire persist_lock in takeover_reauthoritative or use locked helper; coordinate with boot completion; add lease+persistence concurrency test.",
+    "verification": "Grep callers shows takeover lacks lock; paused persist + takeover test shows overlapping state-key PUT/ETag updates.",
+    "id": "C116"
+  },
+  {
+    "title": "SE-03 admin_listen/tls_cert/tls_key ignored as unknown features",
+    "severity": "high",
+    "category": "config/SE-03",
+    "area": "kvcat API/fleet",
+    "claim": "[features] parser looks up SPECS and skips unknown keys before admin_listen/tls_cert/tls_key parse arms; these keys always warn and are ignored, so admin separation and TLS material never activate.",
+    "evidence": "features.rs:185-265,367-374,451-460; defaults 291-297,326-331; config.rs:478-493; main.rs:741-767; --check-config warns all three.",
+    "source_findings": [
+      "R10-F1"
+    ],
+    "source_claim_ids": [
+      "B3b-C01"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Operators cannot configure admin listener or TLS; control_tls=on always fails validation for empty cert paths; --strict rejects documented keys.",
+    "recommended_fix": "Add SPECS Str entries for the three keys, set admin_listen_set only when configured, and extend specs/parse tests.",
+    "verification": "Run --check-config with all three keys and assert no warning, admin_listen_set=true, TLS paths populated.",
+    "id": "C117"
+  },
+  {
+    "title": "No kvcat TLS listener; control plane serves plaintext HTTP",
+    "severity": "high",
+    "category": "TLS/SE-03",
+    "area": "kvcat API/fleet",
+    "claim": "main.rs always serves a plain TcpListener with axum::serve; Cargo.toml lacks rustls. tls.rs is only a watcher, validate_pair does substring-only PEM checks, and cert_not_after_s is never set.",
+    "evidence": "main.rs:700-727,801; Cargo.toml:15-33; tls.rs:1-3,32-44,47-62; no TlsListener/rustls or TLS metrics.",
+    "source_findings": [
+      "R10-F2"
+    ],
+    "source_claim_ids": [
+      "B3b-C02"
+    ],
+    "merge_reason": "singleton",
+    "impact": "SE-03 wire encryption and hot reload are unimplemented; fixing config parsing would still serve plaintext and accept mismatched certs/keys.",
+    "recommended_fix": "Implement rustls TlsListener with handshake permits, cert/key pair and expiry validation, metrics, and fail closed when unavailable.",
+    "verification": "Test control_tls=on rejects plaintext, bad reload retains old generation, and TLS metrics exist.",
+    "id": "C118"
+  },
+  {
+    "title": "Admin routes remain on data router and admin_router is unreachable",
+    "severity": "high",
+    "category": "auth/admin separation",
+    "area": "kvcat API/fleet",
+    "claim": "The main router still registers /v1/admin/*; the separate admin_router only starts when admin_listen_set is true (always false), and admin bind errors are warnings. admin_router also lacks role_mw/metrics_mw/body-limit middleware. ALSO: Main router always mounts /v1/admin/* routes, while the separate admin listener spawns only if admin_listen_set is true; admin_listen defaults to 127.0.0.1:7071 with set=false and deploy/kvcat/kvcat.toml omits it, contradicting fleet.md:1578-1583 404 safety net. ALSO: kvcat.toml template has no [features] admin_listen setting; main.rs binds the separate admin listener only when admin_listen_set is true, so documented kvcat_admin port 7071 is unbound and /v1/admin/* remains on data port 7070.",
+    "evidence": "api.rs:25-51,54-68,59,585-587; main.rs:737-767 (bind Err only eprintln at 765). | crates/kvs3-kvcat/src/api.rs:25-68 (admin routes 40-46); crates/kvs3-kvcat/src/main.rs:740-744; crates/kvs3-kvcat/src/features.rs:326-331,451-453; deploy/kvcat/kvcat.toml no features. | ci/keyspace.toml:155-158 ports; deploy/kvcat/kvcat.toml no [features]/admin_listen; crates/kvs3-kvcat/src/main.rs:741-765; features.rs:326,331 default 127.0.0.1:7071 but admin_listen_set=false; api.rs:40-46; design fleet.md:1581-1583.",
+    "source_findings": [
+      "R10-F3",
+      "R20-F8",
+      "R16-F9"
+    ],
+    "source_claim_ids": [
+      "B3b-C03",
+      "B5c-C08",
+      "B5a-C08"
+    ],
+    "merge_reason": "Same admin routes stay on public data listener because admin listener is not enabled.",
+    "impact": "Management endpoints stay on the public data listener and fail open if admin bind fails, defeating management/data separation. | Non-loopback-bound kvcat exposes admin endpoints (epoch bump, flags, rules, retire) on the data plane port, and the intended localhost-only admin socket is not started by default. | Shipped deployment leaves 7071 unbound and exposes admin endpoints on data/control port 7070, breaking documented admin access and port separation.",
+    "recommended_fix": "Remove admin routes from data router, default admin_listen to loopback, make bind failure fatal, and add admin auth/role/body-limit middleware. | Remove /v1/admin/* from data router (404); always start admin listener from admin_listen when distinct; update default/template; add route-matrix test. | Add [features] admin_listen='127.0.0.1:7071' to template (explicit '' for merged mode), honor default in main.rs, return 404 on data-port admin routes, and test bindings.",
+    "verification": "Assert data-port admin returns 404, admin port 200 with admin token, and bind conflict aborts startup. | Default config: GET /v1/admin/instances on listen returns 404; on admin_listen returns 200/401 as appropriate. | Start kvcat with template and inspect sockets/log; 7071 absent and /v1/admin on 7070 returns auth not 404.",
+    "id": "C119"
+  },
+  {
+    "title": "Instance-token auth returns no Principal and never enforces identity binding",
+    "severity": "high",
+    "category": "auth/AV-09",
+    "area": "kvcat API/fleet",
+    "claim": "check_auth verifies only the HMAC over X-KVS3-Instance and returns unit; handlers never compare that instance to request identities (heartbeat/register path, owner, report/delta instance), so no 403 identity_mismatch exists. ALSO: check_auth returns Ok for any matching shared auth_token even when instance_tokens=require (unconditional shared_ok return), and a verified X-KVS3-Instance header identity is never compared to the request owner/path/body instance, so one valid token can act as any instance.",
+    "evidence": "api.rs:190-244,428-452,518-562,564-582,600-644,685-749; state.rs:3000-3003; no Principal/identity_mismatch. | crates/kvs3-kvcat/src/api.rs:190-244 (shared_ok lines 236-238); handlers api.rs:551-559,635,713-742.",
+    "source_findings": [
+      "R10-F4",
+      "R20-F2"
+    ],
+    "source_claim_ids": [
+      "B3b-C04",
+      "B5c-C02"
+    ],
+    "merge_reason": "Same instance-token auth never binds verified identity to request identity.",
+    "impact": "A token leaked for instance A can act as, mutate claims of, and report as instance B; AV09-C2 fails. | require mode does not enforce instance tokens while auth_token is set; a compromised engine token can claim/publish/heartbeat/release under another instance id, undermining fleet identity/fencing.",
+    "recommended_fix": "Return Principal from check_auth and reject any mismatched request identity with 403 identity_mismatch across handlers and delta query. | Reject shared tokens in require mode; derive expected instance id from request fields/path and compare to authenticated header identity; add negative auth tests.",
+    "verification": "Contracts: token A with heartbeat/path/owner/delta B must return 401/403, not 200. | With require + auth_token, shared token returns 401; token for instance A on owner/path B returns 401/403.",
+    "id": "C120"
+  }
+]

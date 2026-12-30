@@ -1,0 +1,146 @@
+{
+  "batch": "F11",
+  "verdicts": [
+    {
+      "claim_id": "C151",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "on_request_keys (vllm_tier.py:786-815) uses positions only to truncate, then st.chain.extend(keys) (request_state.py:115-134) appends every same-group 36-byte key regardless of alignment/gaps, while compat.prefix_keys (compat.py:86-92) drops unaligned keys. Verified: keys {k1:4,k3:6,k2:8} give chain [k1,k3,k2], index_of(k2)=2 vs prefix index 1; storing chain-contiguous [k1,k3] emits pos 8 instead of 6.",
+      "corrected_claim": "Chain built by on_request_keys ignores positions (extend), so chain indices diverge from compat.prefix_keys; submit_get_run/plan_fast infer pos/parent from chain index and send wrong values when unaligned/gapped keys precede aligned ones.",
+      "evidence": "python/kvs3/vllm_tier.py:786-815 (extend :807; pos from chain idx :1027-1035; run submit :864-874); python/kvs3/request_state.py:115-134,286-292; python/kvs3/compat.py:76-93",
+      "notes": "Ad-hoc pytest with mock MainReqContext reproduced divergence and wrong pos. Medium: needs unaligned/gapped key before aligned keys (e.g. tokens_per_chunk > block size)."
+    },
+    {
+      "claim_id": "C152",
+      "verdict": "PARTIAL",
+      "severity_assessment": "low",
+      "fact_check": "job_position (compat.py:281,295) has zero callers; load/store/cut paths read ctx.get_offload_key_position (vllm_tier.py:832,838-848,1254; policies.py:301-306) and ignore job.positions. Verified: job.positions {64,128} with ctx {4,8} sends [4,8]; getter returning None gives positions [0,0], parents [b'',b''], failed load sets cut_pos=0. A ctx lacking the getter raises AttributeError at :832 rather than defaulting to 0.",
+      "corrected_claim": "VMain.job_position is dead code; load/store/cut derive positions from the ctx getter and ignore job.positions. A None-returning getter yields pos 0/empty parents/cut 0; a ctx without the getter crashes submit_load/_on_load_failed with AttributeError.",
+      "evidence": "python/kvs3/compat.py:281-300; python/kvs3/vllm_tier.py:832,838-848,1254-1264; python/kvs3/policies.py:301-306",
+      "notes": "grep job_position: definitions only. Ad-hoc pytest reproduced all three outcomes. Low because mock MainReqContext exposes the getter (positions normally agree); real vLLM main ctx shape not verifiable here."
+    },
+    {
+      "claim_id": "C153",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "decide() (policies.py:107-119) only rejects L<min_load_tokens; with min_load_tokens=0 (allowed, config.py:503) rows=0 falls through to the eta check and returns ok in throughput mode. In _replan (vllm_tier.py:604-637) a missing key (run=0) then records read_admission_total{admit,hit}=1 and lookup_decisions_total{hit}=1, sets first_hit_at, and skips the tentative wait; lookup still returns MISS. admit() returns True/'hit' for n=0.",
+      "corrected_claim": "With min_load_tokens=0, decide()/admit() treat zero rows as admissible; _replan records admission/hit metrics and first_hit_at for an absent key and bypasses tentative handling.",
+      "evidence": "python/kvs3/policies.py:107-119,154-191; python/kvs3/vllm_tier.py:466-477,604-637; python/kvs3/config.py:503; tests/vllm_contract/driver.py:119-121",
+      "notes": "Ad-hoc pytest (admission_bw/read_exec=v2, read_stop, throughput, min_load_tokens=0, probe run=0) reproduced counters and first_hit_at."
+    },
+    {
+      "claim_id": "C154",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "Non-coalesced store completions derive event keys from codes==FAIL_OK (vllm_tier.py:1213-1217) and emit only when non-empty (:946-947). Engine marks exists rows ok=true, failures=7 (put.rs:1521-1525,1603-1607), so they are excluded; coalesced path uses c.ok (:1204). Verified: Completion(ok=(True,), failures=(7,)) yields no OffloadingEvent; failures=(0,) yields one. Design D3 (tier-policy.md:134) says events follow ok.",
+      "corrected_claim": "Non-coalesced stored events omit exists/skipped rows (ok=true, failures=7) because they are built from FAIL_OK codes, unlike the coalesced path.",
+      "evidence": "python/kvs3/vllm_tier.py:946-947,1199-1221; crates/kvs3-engine/src/put.rs:1521-1525,1603-1607; dev-docs/review_r5/design/tier-policy.md:134",
+      "notes": "Ad-hoc pytest with _events list populated reproduced missing event for failures=(7,)."
+    },
+    {
+      "claim_id": "C155",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "Coalesced path computes transfer_bytes=len(part_ok)*row_bytes from c.ok (vllm_tier.py:1204-1210); exists rows have ok=true/failures=7 but transfer 0 bytes (put.rs:1908-1909). Verified: coalesced job ok=(True,True), failures=(0,7), bytes=64 gives both JobResults transfer_bytes=64 and bytes_total=128 (expected 64). Existing coalesce test uses ok=[True,False,False] with failures=(0,7,2), never the real exists shape.",
+      "corrected_claim": "Coalesced store parts report row_bytes per exists/skipped row (ok=true, failures=7) to JobResult.transfer_bytes and bytes_total, contrary to engine zero-byte semantics.",
+      "evidence": "python/kvs3/vllm_tier.py:948-958,1199-1211; crates/kvs3-engine/src/put.rs:1521-1525,1908-1909; tests/unit/test_segment_coalesce.py:75-86",
+      "notes": "Ad-hoc pytest (segment_max_chunks=2, rdma.mode=http, segment_v1_unsafe) reproduced 128 vs 64."
+    },
+    {
+      "claim_id": "C156",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "L4 (policies.py:352-360) checks only present.get(key); keys already appended to out/reserved are not skipped, so job [k2,extra,k2] yields plan keys [k2,k2,extra] with duplicate chunk ids/pos. Verified directly. test_packed_hints_security.py:74-80 intends to exercise duplicate dedupe but asserts only set(plan.keys).",
+      "corrected_claim": "WritePolicy.plan does not dedupe keys already admitted within the same job, so duplicate job keys produce duplicate Plan entries; the intended test hides this with a set assertion.",
+      "evidence": "python/kvs3/policies.py:331-363; tests/unit/test_packed_hints_security.py:74-80",
+      "notes": "Ad-hoc pytest reproduced [2,2,7]. Low: vLLM rarely submits duplicate keys in one job; effect is redundant PUT/bytes accounting."
+    },
+    {
+      "claim_id": "C157",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "_count_admission (vllm_tier.py:466-477) returns early when (decision,reason) is unchanged, before incrementing lookup_decisions_total{hit}; design (tier-policy.md:1005) dedups only read_admission_total and accumulates hit by admitted rows. Verified (max_load_tokens=8, 3 present rows): two admissions with reason 'hit' give read_admission=1 but lookup hit=2 instead of 3.",
+      "corrected_claim": "lookup_decisions_total{hit} is suppressed by the read_admission_total dedup, under-counting multi-interval admissions with the same reason.",
+      "evidence": "python/kvs3/vllm_tier.py:466-477,613-637; dev-docs/review_r5/design/tier-policy.md:1005",
+      "notes": "Ad-hoc pytest (admission v2, probe run=3) reproduced. Metrics-only impact."
+    },
+    {
+      "claim_id": "C158",
+      "verdict": "PARTIAL",
+      "severity_assessment": "low",
+      "fact_check": "single_group is set True only in __init__ (request_state.py:97) and False in extend/_rebuild (:127,:199); _clear/_rebuild never restore it. Verified it stays False after multi-group then single-group sync/rebuild, so index_of (:289) ignores the chain and VMain.sync_chain (compat.py:292) returns False. But on_request_keys sets chain_synced=True after any successful extend (vllm_tier.py:807-811), so requests do not remain on the discover path.",
+      "corrected_claim": "PrefixChain.single_group is never restored after a multi-group mismatch, permanently disabling the chain fast path (index_of falls back to prefix_info; VMain.sync_chain returns False), but the next successful on_request_keys re-sets chain_synced so the request leaves the discover path.",
+      "evidence": "python/kvs3/request_state.py:97,99-103,126-128,198-200,206-215,289; python/kvs3/compat.py:291-292; python/kvs3/vllm_tier.py:574-575,807-811",
+      "notes": "Ad-hoc pytest confirmed single_group stays False while extend returns True."
+    },
+    {
+      "claim_id": "C159",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "handoff-r5.md:11 lists DP-17 as implemented, yet features.py:98 still registers prefetch_unsafe (ignored with note :180-185), config-reference.md:213 and ci/features.toml:29 document it, and the engine retains PrefetchCache (lib.rs:1053), submit_prefetch_batch (:5648), submit_prefetch (:6385), clear_prefetch (:6420), prefetch_fail (get.rs:140) and the GET-path consultation (get.rs:439-497) whose MutexGuard temporary lives through dst.copy_from_slice (:456). test_w8_python.py:29 asserts `... or True`.",
+      "corrected_claim": "DP-17 prefetch removal is incomplete (engine PrefetchCache/FFI submit_prefetch/clear_prefetch, prefetch_unsafe registration and docs remain), handoff claims it done, and the removal test is tautological; the dead prefetch-hit path holds the prefetch lock during a full-row copy.",
+      "evidence": "docs/handoff-r5.md:11; python/kvs3/features.py:98,180-185; python/kvs3/config.py:522-527; crates/kvs3-engine/src/lib.rs:1053,5648,6385,6420; crates/kvs3-engine/src/get.rs:140,439-456; tests/unit/test_w8_python.py:29; dev-docs/review_r5/design/tier-policy.md:1685-1706",
+      "notes": "grep confirmed all symbols. Python no longer calls submit_prefetch and rejects prefetch_window!=0, so Ready entries (lock-held copy) are reachable only via direct FFI; low."
+    },
+    {
+      "claim_id": "C160",
+      "verdict": "PARTIAL",
+      "severity_assessment": "low",
+      "fact_check": "Verified tautologies: test_vllm_tier.py:243,:344 (`in counters or True`), test_r51_tier.py:198 (`== HIT or plan.hi == 0`), :209 (`frontier_key is not None or cut == 1<<30`), set-only assertion test_packed_hints_security.py:80. DP16-4 runs 500 iterations (test_r51_tier.py:367) vs design 100,000 (tier-policy.md:1666), single group only, frontier_key always set for auto/second_hit. RETRY-after-HIT exists only as a contract test (tests/vllm_contract/test_scan.py:14-21).",
+      "corrected_claim": "Same claim, except the RETRY-after-HIT case is at tests/vllm_contract/test_scan.py:14-21 (file is 53 lines), not :114-121; it is contract-level, with no unit test.",
+      "evidence": "tests/unit/test_vllm_tier.py:243,344; tests/unit/test_r51_tier.py:198,209,354-405; tests/unit/test_packed_hints_security.py:80; tests/vllm_contract/test_scan.py:14-21",
+      "notes": "grep/sed only. One evidence line ref was wrong; substantive assertions hold."
+    },
+    {
+      "claim_id": "C161",
+      "verdict": "PARTIAL",
+      "severity_assessment": "low",
+      "fact_check": "Verified: _schema_gen.validate accepts prefill_cost=None/{}/partial, io/write_policy/breaker=null, high_water_s=0, breaker.p99_s=0, ttft_budget_s=0, deadline_beta=0, all rejected by TierConfig.parse (_walk maps None→{} at :159-160; schema min:0). But validate() is only invoked as step one of TierConfig.parse (config.py:356); lint (tools/lint.py:86) and configure (tools/configure.py:1312) call TierConfig.parse, so they are not misled.",
+      "corrected_claim": "The generated schema validator is laxer than TierConfig.parse (null sections, partial prefill_cost, zeros for >0 fields) and so is not a faithful gate, but every lint/doctor path runs TierConfig.parse afterwards; the gap affects EN-26 parity goals, not current lint results.",
+      "evidence": "python/kvs3/_schema_gen.py:155-196; python/kvs3/config.py:356,391-393,494-495,504-519,528-536; schema/config.json:217-220,447-450,503-506,531-534,568-595; python/kvs3/tools/lint.py:86",
+      "notes": "Ad-hoc pytest differential (validate vs parse) reproduced 10 accepted-by-validate cases."
+    },
+    {
+      "claim_id": "C162",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "TierConfig.parse accepts https catalog_url/catalog_urls with control_tls off (config.py:418-421; scheme checked only when control_tls=='on' at :748-754) and to_json emits control_tls 'off'. Rust EngineConfig::parse rejects https unless control_tls=on (config.rs:548-579; test src/tests/read_exec.rs:1277-1280). configure.py:1096-1101 flags https only for endpoints. Python also demands a CA when tls=on while Rust accepts absent/empty CA (config.rs:585-591).",
+      "corrected_claim": "Python lint/parse and configure accept https catalog URLs with control_tls off, which the engine rejects at startup; CA requirements also diverge.",
+      "evidence": "python/kvs3/config.py:418-421,736-759; python/kvs3/tools/configure.py:1096-1101; crates/kvs3-engine/src/config.rs:548-591; crates/kvs3-engine/src/tests/read_exec.rs:1273-1280",
+      "notes": "Ad-hoc pytest: https catalog_url and catalog_urls parse OK with control_tls=off. Engine construction (lib.rs:5709) would fail loudly; hence medium."
+    },
+    {
+      "claim_id": "C163",
+      "verdict": "PARTIAL",
+      "severity_assessment": "medium",
+      "fact_check": "Verified divergence: schema/config.json:711-717 and config.py:55 default all durable; Rust default_durability_by_class (config.rs:106-112) maps auto/session→temp and tests/config.rs:44-50 asserts temp; deploy/vllm/*.json omit the key (llama31-70b.json:72-80); config-reference.md:170,389 still show temp. But TierConfig.to_json always emits write_policy.durability_by_class explicitly (verified all-durable) and the only production EngineConfig::parse callers are the Engine ctor and validate_config.",
+      "corrected_claim": "Rust default, its tests, docs and deploy templates diverge from CS-04's all-durable default, but because Python to_json always sends an explicit all-durable map, the engine's temp default applies only to direct EngineConfig construction/validate_config, not to tier-driven or rolling deployments.",
+      "evidence": "crates/kvs3-engine/src/config.rs:100-112; crates/kvs3-engine/src/tests/config.rs:42-50; python/kvs3/config.py:55,313-341; schema/config.json:711-717; deploy/vllm/llama31-70b.json:72-80; docs/config-reference.md:170,389",
+      "notes": "grep + pytest of to_json confirmed explicit map. Medium (parity/CS-04 compliance), not high."
+    },
+    {
+      "claim_id": "C164",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "ci/gen_config.py returns 0 when the tool file is absent (:24-26) and runs it with only --check (:29-30). tools/gen_config.py --check treats non-existent --rust-out/--docs-out as fresh (:343-350), render_rust is a stub (:284-298), render_docs emits a whole file (:301-321) and write mode overwrites (:358-359); docs/config-reference.md has only FEATURES markers (:208,:240); config_gen.rs does not exist; ci.yml:101 calls only the wrapper.",
+      "corrected_claim": "The gen_config freshness gate only checks _schema_gen.py; missing/stale Rust and docs artifacts pass CI.",
+      "evidence": "ci/gen_config.py:23-31; python/kvs3/tools/gen_config.py:284-321,338-359; docs/config-reference.md:208,240; .github/workflows/ci.yml:98-102",
+      "notes": "Ran `python ci/gen_config.py --check` → rc 0; `--check --rust-out /tmp/opencode/no-such.rs --docs-out /tmp/opencode/no-such.md` → rc 0."
+    },
+    {
+      "claim_id": "C165",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "EngineConfig derives serde(default) without deny_unknown_fields (config.rs:433-461); parse replaces zeros with defaults (:466-495,633-641) and never rejects prefetch_window>0 (:334,:350). _native.validate_config delegates to it (lib.rs:6881-6887). Verified via the prebuilt extension: validate_config accepts endpoints=[], io.threads=0, prefetch_window=5, unknown key, p99_s=0, ttft_budget_s=0, all rejected by TierConfig.parse. No test calls the FFI; EN26-1 (≥200 cases) is absent; config.py has 27 _get_int(, config.rs 5 serde(default =.",
+      "corrected_claim": "validate_config/EngineConfig::parse is handwritten and laxer than TierConfig.parse (unknown keys, zeros, prefetch_window, empty endpoints) and is untested by any differential suite.",
+      "evidence": "crates/kvs3-engine/src/config.rs:334,350,433-495,633-641; crates/kvs3-engine/src/lib.rs:6881-6887; python/kvs3/config.py (27 _get_int(); tests/unit/test_r52_tier.py:24-73; dev-docs/review_r5/design/tier-policy.md:2264",
+      "notes": "Ad-hoc pytest through _native.validate_config (built 2026-12-29, consistent with HEAD source). grep: no test calls _native.validate_config."
+    }
+  ],
+  "notes": [
+    "Verified at HEAD c207e92; no repo files modified (git status unchanged). Ad-hoc verification scripts live in /tmp/opencode/f11 and ran with /tmp/opencode/kvs3-venv against the repo's mock vLLM.",
+    "Reproduced dynamically: C151, C152, C153, C154, C155, C156, C157, C158, C161, C162, C163 (to_json), C164 (exit codes), C165 (prebuilt _native.validate_config).",
+    "Evidence corrections: C160 test_scan.py ref should be tests/vllm_contract/test_scan.py:14-21 (53-line file); C162/C165 Rust test file is crates/kvs3-engine/src/tests/read_exec.rs.",
+    "Impact corrections: C158 discover path is exited by the next on_request_keys; C161 all lint/doctor paths run TierConfig.parse after validate; C163 Python to_json always pins all-durable so the Rust temp default is unreachable via the tier."
+  ]
+}
