@@ -41,7 +41,7 @@ crc32fast = "1"
 rand = "0.8"
 libc = "0.2"
 toml = "0.8"
-quick-xml = { version = "0.37", features = ["serialize"] }
+quick-xml = { version = "0.43", features = ["serialize"] }
 pyo3 = { version = "0.23", features = ["abi3-py312"] }
 futures = "0.3"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
