@@ -17,6 +17,7 @@ ARG MATURIN_VERSION=1.17.1
 ARG NEXTEST_VERSION=0.9.154
 ARG ACTIONLINT_VERSION=1.7.7
 ARG SHELLCHECK_VERSION=0.10.0
+ARG LLVM_COV_VERSION=0.9.4
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -37,6 +38,12 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-ini
        --default-toolchain "${RUST_VERSION}" --component rustfmt --component clippy \
     && rm -f /tmp/rustup-init.sh \
     && rustc --version && cargo --version && cargo fmt --version && cargo clippy --version
+
+# Pinned cargo-llvm-cov + llvm-tools for the EN-24 coverage ratchet.
+RUN rustup component add llvm-tools-preview --toolchain "${RUST_VERSION}" \
+    && curl -fsSL "https://github.com/taiki-e/cargo-llvm-cov/releases/download/v${LLVM_COV_VERSION}/cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz" \
+       | tar -xz -C /usr/local/bin cargo-llvm-cov \
+    && cargo llvm-cov --version
 
 # Pinned Python test/lint tools in an isolated venv.
 RUN python3 -m venv /opt/venv \

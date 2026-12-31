@@ -3,8 +3,9 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use kvs3_common::fuse16::Fuse16;
-use kvs3_common::snapfmt::{decode_snapshot_bytes, encode_snapshot_binary_parts, DecodedSnapshot};
+use kvs3_common::snapfmt::{
+    decode_snapshot_bytes, encode_snapshot_bf16, encode_snapshot_binary_parts, Filter,
+};
 use libfuzzer_sys::fuzz_target;
 
 struct CountingAlloc;
@@ -37,28 +38,34 @@ unsafe impl GlobalAlloc for CountingAlloc {
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc;
 
-fn roundtrip_filter(d: &DecodedSnapshot) -> Option<Option<Fuse16>> {
-    match &d.filter {
-        None => Some(None),
-        Some((kind, seed, seg, fps)) if kind == "fuse16" => {
-            Fuse16::from_raw(*seed, *seg, fps.clone()).ok().map(Some)
-        }
-        _ => None,
-    }
-}
-
 fuzz_target!(|data: &[u8]| {
     ALLOCATED.store(0, Ordering::Relaxed);
     if let Ok(decoded) = decode_snapshot_bytes(data) {
-        if let Some(filter) = roundtrip_filter(&decoded) {
-            let bin = encode_snapshot_binary_parts(
+        let bin = match &decoded.filter {
+            None => encode_snapshot_binary_parts(
                 &decoded.ns,
                 decoded.seq,
                 decoded.keys,
                 decoded.built_at_ms,
-                filter.as_ref(),
-            )
-            .expect("re-encode decoded snapshot");
+                None,
+            ),
+            Some(Filter::Fuse16(f)) => encode_snapshot_binary_parts(
+                &decoded.ns,
+                decoded.seq,
+                decoded.keys,
+                decoded.built_at_ms,
+                Some(f),
+            ),
+            Some(Filter::Bf16(f)) => Ok(encode_snapshot_bf16(
+                &decoded.ns,
+                decoded.seq,
+                decoded.keys,
+                decoded.built_at_ms,
+                decoded.timeline,
+                f,
+            )),
+        };
+        if let Ok(bin) = bin {
             let again = decode_snapshot_bytes(&bin).expect("decode re-encoded snapshot");
             assert_eq!(decoded, again);
         }

@@ -102,6 +102,7 @@ fuzz_target!(|data: &[u8]| {
                 adds,
                 removes,
                 tentative: Vec::new(),
+                timeline: 0,
             });
         }
         let wal = PersistedWal {
