@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sys
 import threading
 import time
 from pathlib import Path
@@ -474,4 +475,66 @@ def test_en30_legal_and_pyproject():
     assert "version" not in proj and proj["dynamic"] == ["version"]
     assert "Apache-2.0" in str(proj.get("license"))
     assert any("Apache" in c for c in proj.get("classifiers", []))
+
+
+
+def test_c203_hold_marker_compat_and_entrypoint_default(tmp_path, capsys, monkeypatch):
+    shm = tmp_path / "shm"
+    shm.mkdir()
+    stale = shm / "vllm_offload_old.mmap"
+    stale.write_bytes(b"x")
+    marker = tmp_path / "hold"
+    marker.write_text("1", encoding="utf-8")
+    # Invalid/absent engine id with hold marker: warn, random valid id, no cleanup.
+    for env in ({"KVS3_ENGINE_ID": "bad id!"}, {}):
+        code, argv = serve.prepare_serve(
+            ["--port", "8001"], env=env, shm=str(shm),
+            state_dir=str(tmp_path / "st"), hold_marker=str(marker))
+        err = capsys.readouterr().err
+        assert code == 0 and argv
+        assert "hold compatibility" in err
+        state = probe.read_state(str(tmp_path / "st"))
+        assert serve.ENGINE_ID_RE.match(state["engine_id"])
+        assert stale.exists()  # cleanup skipped in hold compatibility mode
+    # Without the marker an invalid id still returns 78.
+    code2, argv2 = serve.prepare_serve(
+        [], env={"KVS3_ENGINE_ID": "bad id!"}, shm=str(shm),
+        state_dir=str(tmp_path / "st2"), hold_marker=str(tmp_path / "nohold"))
+    assert code2 == 78 and argv2 is None
+    # Default command in the rootfs entrypoint is serve, not hold.
+    root = Path(__file__).resolve().parents[2]
+    entry = (root / "deploy" / "docker" / "rootfs" / "usr" / "local" / "bin"
+             / "kvs3-entrypoint").read_text(encoding="utf-8")
+    assert "set -- serve" in entry and "set -- hold" not in entry
+
+
+def test_c203_rootfs_kvs3_hold_writes_and_removes_marker(tmp_path):
+    import signal
+    import subprocess
+    import time
+    root = Path(__file__).resolve().parents[2]
+    kvs3 = str(root / "deploy" / "docker" / "rootfs" / "usr" / "local" / "bin" / "kvs3")
+    state_dir = tmp_path / "run"
+    env = dict(os.environ, KVS3_SERVE_STATE_DIR=str(state_dir))
+    # A sibling process that is not a descendant of "kvs3 hold" must survive
+    # termination: a host-side hold must never broadcast SIGTERM to unrelated
+    # processes (incident 2026-12-30 killed the whole desktop session).
+    sentinel = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    proc = subprocess.Popen([sys.executable, kvs3, "hold"], env=env)
+    marker = state_dir / "hold"
+    try:
+        deadline = time.time() + 3.0
+        while not marker.exists() and time.time() < deadline:
+            time.sleep(0.02)
+        assert marker.exists()
+    finally:
+        proc.send_signal(signal.SIGTERM)
+        rc = proc.wait(timeout=5.0)
+    try:
+        assert rc == 0
+        assert not marker.exists()
+        assert sentinel.poll() is None, "hold signalled unrelated sibling process"
+    finally:
+        sentinel.terminate()
+        sentinel.wait(timeout=5.0)
 

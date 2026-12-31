@@ -135,7 +135,22 @@ def _cmd_check(rest):
     return rc
 
 
+def _hold_marker_path():
+    state_file = os.environ.get("KVS3_SERVE_STATE_FILE")
+    if state_file:
+        return os.path.join(os.path.dirname(os.path.abspath(state_file)), "hold")
+    state_dir = os.environ.get("KVS3_SERVE_STATE_DIR", "/run/kvs3-serve")
+    return os.path.join(state_dir, "hold")
+
+
 def _cmd_hold():
+    marker = _hold_marker_path()
+    try:
+        os.makedirs(os.path.dirname(marker), exist_ok=True)
+        with open(marker, "w", encoding="utf-8") as fh:
+            fh.write(f"{os.getpid()}\n")
+    except OSError:
+        pass
     stop = {"flag": False}
 
     def _handle(_signum, _frame):
@@ -151,13 +166,33 @@ def _cmd_hold():
                 time.sleep(0.2)
         except ChildProcessError:
             time.sleep(0.2)
-    # Propagate termination to any vLLM/background process in this container.
-    for name in os.listdir("/proc"):
-        if not name.isdigit():
-            continue
-        pid = int(name)
-        if pid == me:
-            continue
+    # Propagate termination to vLLM/background processes.
+    # PID 1 inside the container: sweep the container PID namespace only.
+    # Otherwise (e.g. a host-side test subprocess): terminate only our own
+    # descendants, never unrelated processes such as the desktop session.
+    targets = []
+    if me == 1:
+        for name in os.listdir("/proc"):
+            if name.isdigit() and int(name) != me:
+                targets.append(int(name))
+    else:
+        children = {}
+        for name in os.listdir("/proc"):
+            if not name.isdigit():
+                continue
+            try:
+                with open(f"/proc/{name}/stat", "rb") as fh:
+                    raw = fh.read().decode("utf-8", "replace")
+                ppid = int(raw.rsplit(")", 1)[1].split()[1])
+            except (OSError, ValueError, IndexError):
+                continue
+            children.setdefault(ppid, []).append(int(name))
+        stack = list(children.get(me, []))
+        while stack:
+            pid = stack.pop()
+            targets.append(pid)
+            stack.extend(children.get(pid, []))
+    for pid in targets:
         try:
             os.kill(pid, signal.SIGTERM)
         except OSError:
@@ -170,6 +205,10 @@ def _cmd_hold():
                 time.sleep(0.1)
         except ChildProcessError:
             break
+    try:
+        os.unlink(marker)
+    except OSError:
+        pass
     return 0
 
 

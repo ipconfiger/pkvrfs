@@ -44,32 +44,36 @@
 
 ### 3.1 Rust 测试与二进制
 
+**本地开发禁止在宿主机直接运行 cargo/pytest/e2e**：统一用 `scripts/dev-container.sh` 在容器内执行（容器有独立 PID namespace，避免 `kvs3 hold` 的 /proc 终止传播影响桌面会话；事故记录见 `dev-docs/事故报告-2026-12-30-OpenCode自动恢复导致会话被杀.md`）。
+
 ~~~bash
 cd /path/to/kvs3
-cargo fmt --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+# 首次/需要代理时构建开发镜像
+KVS3_BUILD_PROXY=http://proxy.example:7890 scripts/dev-container.sh build
 
-# 需要部署的二进制（产物在 target/release/）
-cargo build --release -p kvs3-kvcat -p kvs3-mocks3
-# 产物：target/release/kvcat、target/release/mocks3
+scripts/dev-container.sh test-rust        # cargo test --workspace
+scripts/dev-container.sh exec cargo fmt --all -- --check
+scripts/dev-container.sh exec cargo clippy --workspace --all-targets --locked -- -D warnings
+
+# 需要部署的二进制（在容器内构建到 /cache/target/release，随后可从 volume 取出或直接使用镜像）
+scripts/dev-container.sh exec cargo build --release -p kvs3-kvcat -p kvs3-mocks3
+# 产物：/cache/target/release/kvcat、/cache/target/release/mocks3（容器内）
 ~~~
 
 ### 3.2 Python wheel（含 native engine）
 
 ~~~bash
 cd /path/to/kvs3
-rm -rf dist && mkdir -p dist
-python3 -m venv .venv && . .venv/bin/activate
-pip install maturin
-maturin build --release --manifest-path crates/kvs3-engine/Cargo.toml --out dist
-# 产物示例：dist/kvs3-<版本>-cp312-abi3-manylinux_2_34_x86_64.whl
+# 在开发容器内构建（maturin 已在 /opt/venv；target/wheels 使用持久 volume）
+scripts/dev-container.sh prepare
+# 产物示例（容器内）：/cache/wheels/kvs3-<版本>-cp312-abi3-manylinux_2_34_x86_64.whl
 # 建议：release wheel 使用 RUSTFLAGS="-C target-cpu=x86-64-v3"（构建机 Ultra5 235 与部署机 Xeon 8380
 # 不同，不要用 -C target-cpu=native）；若目标机不支持 v3 则退回 x86-64-v2/不指定。
 # 可选：crates/kvs3-engine 的 jemalloc feature 默认 off（--features jemalloc 编译/测试路径已记录，证据登记见 proof/claims.toml）；
-# 启用后必须重建并重新部署 wheel：
-#   RUSTFLAGS="-C target-cpu=x86-64-v3" maturin build --release --features jemalloc,extension-module \
-#     --manifest-path crates/kvs3-engine/Cargo.toml --out dist
+# 启用后必须重建并重新部署 wheel（同样在容器内执行）：
+#   scripts/dev-container.sh exec env RUSTFLAGS="-C target-cpu=x86-64-v3" maturin build --release \
+#     --features jemalloc,extension-module --manifest-path crates/kvs3-engine/Cargo.toml \
+#     --out /cache/wheels
 #   （jemalloc feature 同时启用 disable_initial_exec_tls，避免 Python dlopen 扩展时静态 TLS 分配失败。）
 # GET 热路径已包含锁合并（q_max/fit 与 ReadGuard 结算）与分配优化（栈格式化 key、PresKey 紧凑访问报告）。
 ~~~
@@ -82,16 +86,13 @@ python3 -c 'import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall("/opt/kv
 # 启动 vLLM 前设置：export PYTHONPATH=/opt/kvs3/site
 ~~~
 
-本地开发/测试也可用：
+本地开发/测试统一在容器内执行（脚本会构建 wheel 并以已安装包模式运行 pytest，不再使用宿主机 .so/venv）：
 
 ~~~bash
-maturin develop --manifest-path crates/kvs3-engine/Cargo.toml
-# 如果只替换了 wheel 而本地直接跑 pytest，请同步 python/kvs3/_native.abi3.so 或重新 maturin develop
-PYTHONPATH=tests/mock_vllm pytest tests/unit --cov=kvs3 --cov-branch --cov-report=term
-pytest tests/contract tests/engine tests/e2e
+scripts/dev-container.sh test-python        # pytest tests/unit
+scripts/dev-container.sh test-integration   # pytest tests/contract tests/engine tests/mocks3
+scripts/dev-container.sh test-e2e           # pytest tests/e2e
 ~~~
-
-注意：python/kvs3/_native.abi3.so 是本地测试/打包产物的一部分。修改 Rust engine 后若只更新 /opt/kvs3/site 而未更新本地 .so，本地集成测试仍会运行旧 native；请同步更新或执行 maturin develop。
 
 ### 3.3 Docker 镜像打包（vLLM 0.35.0 + kvs3）
 

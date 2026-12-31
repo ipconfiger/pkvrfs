@@ -30,16 +30,21 @@ dev-docs/vLLM-KV-FINAL_PLAN.md.
 
 ## Build & test
 
-~~~bash
-cargo fmt --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+**All local builds, tests, CI checks and e2e runs must execute in the dev container; do not run project code or tests on the host desktop session** (see `dev-docs/事故报告-2026-12-30-OpenCode自动恢复导致会话被杀.md`). The container has a private PID namespace, the pinned Rust/Python toolchains and `/proc`-sweep isolation for `kvs3 hold`.
 
-python3 -m venv .venv && . .venv/bin/activate && pip install pytest pytest-cov maturin
-maturin develop --manifest-path crates/kvs3-engine/Cargo.toml
-PYTHONPATH=tests/mock_vllm pytest tests/unit --cov=kvs3 --cov-branch --cov-report=term-missing
-pytest tests/contract tests/engine tests/e2e
+~~~bash
+# Build/refresh the dev image once (optional if KVS3_BUILD_PROXY is needed)
+KVS3_BUILD_PROXY=http://proxy.example:7890 scripts/dev-container.sh build
+
+scripts/dev-container.sh test-rust      # cargo test --workspace
+scripts/dev-container.sh test-python    # pytest tests/unit against built wheel
+scripts/dev-container.sh test-integration # contract + engine + mocks3
+scripts/dev-container.sh test-e2e       # tests/e2e
+scripts/dev-container.sh gate           # lint/static checks + clippy + fmt
+scripts/dev-container.sh exec <command...>
 ~~~
+
+The wrapper mounts the repository at `/work` and keeps cargo/target/wheel caches in Docker volumes; it never invokes project tools on the host.
 
 vLLM is mocked by tests/mock_vllm (v0.35.0 shape) for unit/contract/CI tests; both
 real vLLM 0.35.0 e2e (Qwen1.5B on RTX 4090) and RustFS deployment paths are documented
