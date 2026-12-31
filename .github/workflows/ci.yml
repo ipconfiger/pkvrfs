@@ -150,7 +150,7 @@ jobs:
           fi
       - name: Upload lint gate metadata
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: result-lint
           path: |
@@ -198,7 +198,7 @@ jobs:
         run: cargo test --workspace --doc --locked
       - name: Upload Rust reports
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: result-rust-test
           path: out
@@ -247,7 +247,7 @@ jobs:
           KVS3_BUILD_ID: "${{ github.sha }}"
         run: ci/build_artifacts.sh . dist/kvs3-artifacts.tar
       - name: Upload shared artifact bundle
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: kvs3-artifacts
           path: dist/kvs3-artifacts.tar
@@ -332,7 +332,7 @@ jobs:
           python3 ci/check_coverage.py --python-report out/coverage.xml
       - name: Upload unit reports
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: result-py-unit
           path: out
@@ -393,7 +393,7 @@ jobs:
             --junitxml=out/py-integration.xml
       - name: Upload integration report
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: result-py-integration
           path: out
@@ -451,7 +451,7 @@ jobs:
             --junitxml=out/e2e-smoke.xml
       - name: Upload e2e report
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: result-e2e-smoke
           path: out
