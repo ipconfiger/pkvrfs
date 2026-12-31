@@ -21,3 +21,9 @@ node = "kvs3-engine::config::tests::transport_mode_env_child_invalid_helper"
 reason = "child-process helper invoked by parent test with --ignored"
 owner = "EN-01"
 expires = "2028-06-30"
+
+[[allow]]
+node = "tests.mocks3.test_recorded_fixtures::test_recorded_rustfs_fixtures_match_mocks3"
+reason = "requires recorded real RustFS 1.0.7/1.1.0 fixtures (recorder fails closed 78 without endpoint); covered by GN-02 nightly RustFS semantics"
+owner = "verification"
+expires = "2027-06-30"
