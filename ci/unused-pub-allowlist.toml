@@ -121,3 +121,27 @@ function = "should_retry_credentials"
 reason = "new common helper pending caller merge (common-rust unowned handoff)"
 owner = "common-rust"
 expires = "2027-03-31"
+
+[[allow]]
+function = "credential_generation"
+reason = "Pass 2 public helper used by tests/fuzz; rust-core cleanup tracked"
+owner = "common-rust"
+expires = "2027-03-31"
+
+[[allow]]
+function = "log_level_name"
+reason = "Pass 2 public helper used for structured log levels; rust-core cleanup tracked"
+owner = "common-rust"
+expires = "2027-03-31"
+
+[[allow]]
+function = "to_kid"
+reason = "Pass 2 public MAC key id helper; rust-core cleanup tracked"
+owner = "common-rust"
+expires = "2027-03-31"
+
+[[allow]]
+function = "verify_presigned_query"
+reason = "Pass 2 public SigV4 presigned-query helper used by tests; rust-core cleanup tracked"
+owner = "common-rust"
+expires = "2027-03-31"

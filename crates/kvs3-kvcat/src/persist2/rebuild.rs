@@ -123,10 +123,13 @@ pub async fn rebuild_ns(
                     state: STATE_PRESENT,
                     class,
                     durability,
-                    flags: 0,
+                    flags: if meta.seg.is_empty() { 0 } else { 1 << 1 },
                     tomb_at_s: 0,
                     seg_ref: 0,
-                    seg_row: 0,
+                    seg_row: meta.seg_off.min(u16::MAX as u32) as u16,
+                    ext_seg: meta.seg.clone(),
+                    ext_seg_off: meta.seg_off,
+                    ext_mac: meta.mac.clone(),
                 })
             }
         })

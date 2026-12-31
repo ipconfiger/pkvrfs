@@ -127,7 +127,8 @@ pub async fn fence_ns(
         at_ms,
         payload,
     };
-    rt.append_wal(&[rec], at_ms).await?;
+    // Update the epoch/timeline/history before appending so the FENCE segment
+    // header carries the new writer_epoch, then CAS the MANIFEST.
     rt.manifest.writer_epoch = new_epoch;
     rt.manifest.timeline = new_epoch;
     if !rt.manifest.history.iter().any(|h| h.t == new_epoch) {
@@ -141,5 +142,6 @@ pub async fn fence_ns(
         }
     }
     rt.commit_manifest(at_ms).await?;
+    rt.append_wal(&[rec], at_ms).await?;
     Ok(new_epoch)
 }

@@ -109,8 +109,10 @@ class ReadPolicy:
         L = rows * tpc
         c = max(0, start) * tpc
         rp = self.cfg.read_policy
+        if rows <= 0:
+            return Verdict(False, "absent")
         if L < rp.min_load_tokens:
-            return Verdict(False, "small" if rows else "absent")
+            return Verdict(False, "small")
         if bw <= 0.0:
             return Verdict(False, "no_bandwidth")
         s = rows * self.cfg.row_bytes
@@ -161,6 +163,11 @@ class ReadPolicy:
         n = int(packed.contiguous_present_blob(self.engine, blob, offsets, idx))
         tpc = self.cfg.tokens_per_chunk
         L = n * tpc
+        if n <= 0:
+            st.admitted = False
+            st.admit_reason = "absent"
+            self.last_reason = "absent"
+            return False
         if L < self.cfg.read_policy.min_load_tokens:
             st.admitted = False
             st.admit_reason = "small"

@@ -61,6 +61,9 @@ pub struct EngineMetrics {
     pub register_rejected: Mutex<HashMap<String, u64>>,
     pub publish_replayed: AtomicU64,
     pub presence_hold_us_max: AtomicU64,
+    pub claim_retries: AtomicU64,
+    pub put_rate_bytes_per_s: AtomicU64,
+    pub control_lock_hot: AtomicU64,
 }
 
 impl EngineMetrics {
@@ -349,6 +352,19 @@ impl EngineMetrics {
         *m.entry(reason.to_string()).or_insert(0) += 1;
     }
 
+    pub fn inc_claim_retries(&self) {
+        self.claim_retries.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn set_put_rate(&self, bytes_per_s: f64) {
+        let v = if bytes_per_s.is_finite() && bytes_per_s > 0.0 {
+            bytes_per_s.min(u64::MAX as f64) as u64
+        } else {
+            0
+        };
+        self.put_rate_bytes_per_s.store(v, Ordering::Relaxed);
+    }
+
     pub fn register_rejected_snapshot(&self) -> HashMap<String, u64> {
         self.register_rejected
             .lock()
@@ -357,6 +373,57 @@ impl EngineMetrics {
                 e.into_inner()
             })
             .clone()
+    }
+}
+
+/// Fixed per-sample-id rings for EN-14 `drain_samples()` (sids match
+/// `_SAMPLE_SERIES` in python/kvs3/metrics.py). Each `drain` returns at most
+/// 64 samples per id so a slow scrape cannot stall the engine.
+pub struct SampleRings {
+    rings: Mutex<[std::collections::VecDeque<f32>; 15]>,
+}
+
+impl Default for SampleRings {
+    fn default() -> Self {
+        Self {
+            rings: Mutex::new(std::array::from_fn(|_| std::collections::VecDeque::new())),
+        }
+    }
+}
+
+impl SampleRings {
+    const CAP_PER_SID: usize = 2048;
+
+    pub fn push(&self, sid: usize, value: f32) {
+        if sid >= 15 || !value.is_finite() {
+            return;
+        }
+        let mut rings = self.rings.lock().unwrap_or_else(|p| {
+            kvs3_sync::lock::note_poison();
+            p.into_inner()
+        });
+        let q = &mut rings[sid];
+        if q.len() >= Self::CAP_PER_SID {
+            q.pop_front();
+        }
+        q.push_back(value);
+    }
+
+    pub fn drain(&self) -> Vec<(usize, Vec<f32>)> {
+        let mut rings = self.rings.lock().unwrap_or_else(|p| {
+            kvs3_sync::lock::note_poison();
+            p.into_inner()
+        });
+        let mut out = Vec::new();
+        for (sid, q) in rings.iter_mut().enumerate() {
+            if q.is_empty() {
+                continue;
+            }
+            let n = q.len().min(64);
+            let vals: Vec<f32> = q.drain(..n).collect();
+            out.push((sid, vals));
+        }
+        out
     }
 }
 

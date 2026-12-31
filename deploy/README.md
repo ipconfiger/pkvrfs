@@ -19,7 +19,7 @@
 | kvcat/kvcat.service | /etc/systemd/system/kvcat.service | kvcat systemd 单元（User=kvs3-kvcat、沙箱、RestartSec=1、RestartPreventExitStatus=78、StartLimitIntervalSec=0）；EnvironmentFile=/etc/kvs3/kvcat.env（必需，缺文件启动失败） |
 | kvcat/kvcat.toml | /etc/kvs3/kvcat.toml | kvcat 配置模板（默认 127.0.0.1:7070、双 token 文件、20 盘 statvfs + smart_log；单机/测试环境按第 6 节检查） |
 | iam/instance-policy.json | S3/IAM 策略 | vLLM 实例账号：kv/* GET/PUT，_ns/* GET/PUT，数据桶无条件 ListBucket，meta 桶仅 snap-latest GET |
-| iam/kvcat-policy.json | S3/IAM 策略 | kvcat 账号：kv/* GET/Delete，_ns/* GET，数据桶与 meta 桶无条件 ListBucket，_epoch/* GET/PUT，kvcat-meta/kvcat-meta/kv-*/* GET/PUT/Delete，显式 Deny 删除 LEASE/RULES；不授权 seg/seg2 |
+| iam/kvcat-policy.json | S3/IAM 策略 | kvcat 账号：kv/* GET/Delete，_ns/* GET，数据桶与 meta 桶无条件 ListBucket，_epoch/* GET/PUT，kvcat-meta/kvcat-meta/kv-*/* GET/PUT/Delete，显式 Deny 删除 LEASE/RULES；不授权 kvcat 访问 seg/seg2（instance 策略含可选 seg/* Put/Delete） |
 | iam/archive/*-7cf9893e36.json | 旧策略归档 | 收紧后 403 回滚用：iam-init.sh --policy-dir deploy/iam/archive |
 | iam/README.md | IAM 模板说明 | §3.1 矩阵、参数化、Deny 说明与迁移/回滚（无 ListBucket prefix 条件） |
 | vllm/llama31-8b.json | vLLM --kv-transfer-config | 8B 模板（bucket kv-llama31-8b，block_size 128） |

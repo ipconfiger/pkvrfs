@@ -437,6 +437,7 @@ def test_se05_golden_bind_replay_and_hintkeys(tmp_path):
     # HintKeys caches keys without per-request file I/O and supports rotation.
     kf = tmp_path / "gw.key"
     kf.write_text("key-one\nkey-prev\n")
+    os.chmod(kf, 0o600)
     hk = hints.HintKeys(str(kf))
     assert hk.current() == (b"key-one", b"key-prev")
     calls = {"open": 0, "stat": 0}

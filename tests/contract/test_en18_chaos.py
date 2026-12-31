@@ -107,6 +107,43 @@ def test_en18_scenarios_and_dry_run_cleanup(tmp_path):
     assert len(world.cleanup_commands) >= 2
 
 
+def test_c258_chaos_runner_cli_evaluates_checks_and_workflow_present(tmp_path):
+    import os
+    import subprocess
+    wf = (ROOT / ".github" / "workflows" / "nightly-chaos.yml").read_text(encoding="utf-8")
+    assert "support.chaos.run --dry-run" in wf
+    assert "--set ejects=2" in wf
+    assert "actions/upload-artifact" in wf
+    handoff = (ROOT / "docs" / "handoff-r5.md").read_text(encoding="utf-8")
+    open_section = handoff.split("## Open / not implemented in this tree", 1)[1].split("## ", 1)[0]
+    assert "nightly-chaos.yml" in open_section
+    assert "no nightly-chaos workflow exists" not in open_section
+    env = {**os.environ, "PYTHONPATH": str(ROOT / "tests")}
+    out = tmp_path / "chaos"
+    env["PYTHONPATH"] = str(ROOT / "tests")
+    res = subprocess.run(
+        [sys.executable, "-m", "support.chaos.run", "--dry-run",
+         "--run-dir", str(out), "--json-out", str(tmp_path / "summary.json")],
+        cwd=str(ROOT), env=env, capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+    summary = json.loads((tmp_path / "summary.json").read_text(encoding="utf-8"))
+    assert len(summary["scenarios"]) == len(scenarios.SCENARIOS)
+    assert all(s["ok"] and s["verdict"] == "pass" and s["checks"]
+               for s in summary["scenarios"])
+    # Injected telemetry that violates a declared check must fail non-zero.
+    res = subprocess.run(
+        [sys.executable, "-m", "support.chaos.run", "--dry-run",
+         "--scenario", "CH-01", "--set", "ejects=2"],
+        cwd=str(ROOT), env=env, capture_output=True, text=True)
+    assert res.returncode != 0 and "ejects" in res.stderr
+    # Live mode without a load_fn fails closed (no fabricated green).
+    res = subprocess.run(
+        [sys.executable, "-m", "support.chaos.run", "--mode", "live",
+         "--scenario", "CH-01"],
+        cwd=str(ROOT), env=env, capture_output=True, text=True)
+    assert res.returncode != 0
+
+
 def test_en29_soak_stats_and_accelerated_plan():
     xs = [float(i) for i in range(20)]
     ys = [1000.0 + 10.0 * x + (5.0 if x % 3 == 0 else 0.0) for x in xs]

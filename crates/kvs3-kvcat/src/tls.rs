@@ -321,7 +321,10 @@ impl axum::serve::Listener for TlsListener {
             let (stream, addr) = match self.listener.accept().await {
                 Ok(v) => v,
                 Err(e) => {
-                    eprintln!("kvs3-kvcat warning: tcp accept failed: {e}");
+                    crate::logging::emit_auto(
+                        "error",
+                        format!("kvs3-kvcat warning: tcp accept failed: {e}"),
+                    );
                     tokio::time::sleep(Duration::from_millis(20)).await;
                     continue;
                 }
@@ -334,7 +337,10 @@ impl axum::serve::Listener for TlsListener {
                         .metrics
                         .tls_handshake_failures_total
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    eprintln!("tls_handshake_rejected addr={addr} reason=busy");
+                    crate::logging::emit_auto(
+                        "error",
+                        format!("tls_handshake_rejected addr={addr} reason=busy"),
+                    );
                     continue;
                 }
             };
@@ -353,7 +359,10 @@ impl axum::serve::Listener for TlsListener {
                         .metrics
                         .tls_handshake_failures_total
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    eprintln!("tls_handshake_failed addr={addr} detail={e}");
+                    crate::logging::emit_auto(
+                        "error",
+                        format!("tls_handshake_failed addr={addr} detail={e}"),
+                    );
                 }
                 Err(_) => {
                     self.shared
@@ -361,7 +370,10 @@ impl axum::serve::Listener for TlsListener {
                         .metrics
                         .tls_handshake_failures_total
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    eprintln!("tls_handshake_failed addr={addr} detail=timeout");
+                    crate::logging::emit_auto(
+                        "error",
+                        format!("tls_handshake_failed addr={addr} detail=timeout"),
+                    );
                 }
             }
         }

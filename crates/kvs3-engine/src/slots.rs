@@ -357,7 +357,7 @@ pub fn spawn_prefault(
     r: Arc<SlotRegion>,
     stop: Arc<AtomicBool>,
     stats: Arc<PrefaultStats>,
-) -> std::thread::JoinHandle<()> {
+) -> Result<std::thread::JoinHandle<()>, String> {
     std::thread::Builder::new()
         .name("kvs3-prefault".into())
         .spawn(move || {
@@ -367,7 +367,7 @@ pub fn spawn_prefault(
             }
             r.prefault(&stop, &stats);
         })
-        .expect("spawn prefault thread")
+        .map_err(|e| format!("spawn prefault thread: {e}"))
 }
 
 #[cfg(test)]

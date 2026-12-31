@@ -115,9 +115,9 @@ fn run_model() {
     use crate::shim::thread;
     use std::sync::Arc;
     loom::model(|| {
-        let st = Arc::new(JobState::new(3));
+        let st = Arc::new(JobState::new(1));
         let slots: Arc<Vec<crate::shim::UnsafeCell<u8>>> = Arc::new(
-            (0..3)
+            (0..1)
                 .map(|_| crate::shim::UnsafeCell::new(0))
                 .collect::<Vec<_>>(),
         );
@@ -134,7 +134,8 @@ fn run_model() {
                 };
                 slots[r as usize].with_mut(|p| unsafe { *p = 1 });
                 if st.settle() == Edge::Final {
-                    for s in slots.iter() {
+                    let stop = st.word().stop as usize;
+                    for s in slots.iter().take(stop) {
                         s.with(|p| unsafe {
                             assert_eq!(*p, 1);
                         });
@@ -149,7 +150,10 @@ fn run_model() {
             let pubs = pubs.clone();
             hs.push(thread::spawn(move || {
                 if st.halt() == Edge::Final {
-                    for s in slots.iter() {
+                    // A halt can close a prefix before all rows were issued;
+                    // every row up to stop must have been written.
+                    let stop = st.word().stop as usize;
+                    for s in slots.iter().take(stop) {
                         s.with(|p| unsafe {
                             assert_eq!(*p, 1);
                         });

@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -76,7 +76,6 @@ struct ParsedResponse {
 /// Internal fast response for PUT/DeleteObjects/List.
 struct FastResponse {
     status: u16,
-    etag: Option<String>,
     body: Vec<u8>,
 }
 
@@ -1045,6 +1044,15 @@ async fn perform_into<S: AsyncRead + Unpin>(
                     }
                 }
             }
+            // Treat explicit RDMA declines even without x-amz-rdma-reply:
+            // 501 / S3 NotImplemented (and 405) are server refusals of the
+            // RDMA request, not uncertain in-flight transfers.
+            let code_text = String::from_utf8_lossy(&error_body);
+            let declined_by_code = rdma_requested
+                && (status == 501
+                    || status == 405
+                    || code_text.contains("<Code>NotImplemented</Code>")
+                    || code_text.contains("<Code>XNotImplemented</Code>"));
             let resp = IntoResponse {
                 status,
                 headers,
@@ -1053,7 +1061,7 @@ async fn perform_into<S: AsyncRead + Unpin>(
                 xxh3: String::new(),
                 rdma: false,
                 rdma_fallback: false,
-                rdma_declined,
+                rdma_declined: rdma_declined || declined_by_code,
             };
             Ok((resp, false))
         }
@@ -1422,20 +1430,30 @@ async fn read_response<S: AsyncRead + Unpin>(
     let Some(expected) = content_length else {
         return Err(HttpError::MissingContentLength);
     };
-    if expected > max_body {
+    let success_status = (200..300).contains(&status);
+    // apply the max_body cap only to successful bodies. Error responses keep
+    // their status reachable with a bounded body prefix (e.g. S3 404 XML > 64
+    // bytes for recovery probes); oversized error connections are not pooled.
+    if success_status && expected > max_body {
         return Err(HttpError::TooLarge(expected));
     }
+    let read_len = if expected > max_body {
+        max_body
+    } else {
+        expected
+    };
+    let reusable = reusable && expected <= max_body;
     let body_start = header_len;
     let have = buf.len().saturating_sub(body_start);
-    body = Vec::with_capacity(expected);
-    if have >= expected {
-        body.extend_from_slice(&buf[body_start..body_start + expected]);
+    body = Vec::with_capacity(read_len);
+    if have >= read_len {
+        body.extend_from_slice(&buf[body_start..body_start + read_len]);
     } else {
         body.extend_from_slice(&buf[body_start..]);
         let filled = body.len();
-        body.resize(expected, 0);
+        body.resize(read_len, 0);
         let mut got = filled;
-        while got < expected {
+        while got < read_len {
             let n = read_timeout(stream, &mut body[got..], timeout).await?;
             if n == 0 {
                 return Err(HttpError::ShortBody { expected, got });
@@ -1577,7 +1595,17 @@ fn classify_rdma_outcome(
         Err(store) => {
             // A completed RDMA reply that failed metadata/xxh3/length checks is
             // a corrupt object, not an uncertain in-flight native transfer.
+            // Pre-send connect failures (refused/timeout connecting) never sent
+            // the request bytes, so they are certain and may fail over.
+            let pre_send_connect = match &store {
+                StoreError::Http(m) => {
+                    let lm = m.to_ascii_lowercase();
+                    lm.contains("connect") || lm.contains("refused") || lm.contains("unreachable")
+                }
+                _ => false,
+            };
             let uncertain = rdma_attempted
+                && !pre_send_connect
                 && !matches!(
                     store,
                     StoreError::VerifyHeader(_) | StoreError::LengthMismatch { .. }
@@ -1700,11 +1728,13 @@ pub struct S3Store {
     pub(crate) client: Arc<HttpClient>,
     pub(crate) endpoints: Vec<String>,
     region: String,
-    creds: Credentials,
+    /// Mutable credential state: credential rotation updates this in place so
+    /// the HTTP pool and EndpointSet ejection state survive reloads (DP-06 E7).
+    creds: std::sync::RwLock<Credentials>,
+    cred_gen: AtomicU64,
     rr: AtomicUsize,
     pub(crate) request_timeout: Option<Duration>,
-    /// Cached SigV4 signing key for the current amz date (credentials are
-    /// immutable per S3Store instance; credential reload builds a new store).
+    /// Cached SigV4 signing key for the current amz date.
     sign_key_cache: std::sync::Mutex<Option<(String, [u8; 32])>>,
     endpoint_set: std::sync::Mutex<Option<Arc<EndpointSet>>>,
     probe_target: std::sync::Mutex<Option<(String, String)>>,
@@ -1733,7 +1763,8 @@ impl S3Store {
             client: Arc::new(HttpClient::with_config(config)),
             endpoints,
             region: region.into(),
-            creds,
+            creds: std::sync::RwLock::new(creds),
+            cred_gen: AtomicU64::new(1),
             rr: AtomicUsize::new(0),
             request_timeout,
             sign_key_cache: std::sync::Mutex::new(None),
@@ -1907,17 +1938,34 @@ impl S3Store {
         }
     }
 
-    fn cached_sign_key(&self, date: &str, service: &str) -> [u8; 32] {
-        let mut cache = self.sign_key_cache.lock().unwrap();
+    fn cached_sign_key(&self, date: &str, service: &str, secret: &str) -> [u8; 32] {
+        let mut cache = self
+            .sign_key_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         if let Some((cached_date, key)) = cache.as_ref() {
             if cached_date == date {
                 return *key;
             }
         }
-        let key =
-            sigv4::signing_key_array(&self.creds.secret_access_key, date, &self.region, service);
+        let key = sigv4::signing_key_array(secret, date, &self.region, service);
         *cache = Some((date.to_string(), key));
         key
+    }
+
+    /// Rotate credentials in place, preserving the HTTP connection pool and
+    /// endpoint health/ejection state. Returns the new credential generation.
+    pub fn set_credentials(&self, creds: Credentials) -> u64 {
+        *self.creds.write().unwrap_or_else(|p| p.into_inner()) = creds;
+        *self
+            .sign_key_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
+        self.cred_gen.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub fn credential_generation(&self) -> u64 {
+        self.cred_gen.load(Ordering::Acquire)
     }
 
     pub fn http_config(&self) -> &HttpConfig {
@@ -1937,14 +1985,15 @@ impl S3Store {
             headers.insert("host".to_string(), authority.to_string());
         }
         let amz = sigv4::amz_date_now();
-        let key = self.cached_sign_key(&amz[..8], "s3");
+        let creds = self.creds.read().unwrap_or_else(|p| p.into_inner());
+        let key = self.cached_sign_key(&amz[..8], "s3", &creds.secret_access_key);
         sigv4::sign_request_with_key(
             method,
             raw_path,
             query,
             &mut headers,
             "UNSIGNED-PAYLOAD",
-            &self.creds,
+            &creds,
             &self.region,
             "s3",
             &amz,
@@ -2016,6 +2065,7 @@ impl S3Store {
     ) -> Result<ParsedResponse, StoreError> {
         let encoded = sigv4::canonical_uri(raw_path);
         let mut last_err = None;
+        let mut last_resp: Option<ParsedResponse> = None;
         let attempts = self.endpoints.len();
         let mut avoid: Option<usize> = None;
         let idempotent = retry_safe_method(method);
@@ -2047,7 +2097,16 @@ impl S3Store {
             }
             drop(lease);
             match res {
-                Ok(resp) => return Ok(resp),
+                Ok(resp) => {
+                    // DP-06 #7: GET/HEAD/LIST may switch endpoints after any
+                    // failure status too (not only transport errors).
+                    if idempotent && !(200..300).contains(&resp.status) {
+                        last_resp = Some(resp);
+                        avoid = Some(idx);
+                        continue;
+                    }
+                    return Ok(resp);
+                }
                 Err(e) => {
                     // Non-idempotent requests may only fail over when the
                     // failure happened before request bytes were written
@@ -2067,6 +2126,9 @@ impl S3Store {
                     avoid = Some(idx);
                 }
             }
+        }
+        if let Some(resp) = last_resp {
+            return Ok(resp);
         }
         Err(last_err.unwrap_or_else(|| StoreError::Http("no endpoint".into())))
     }
@@ -2091,26 +2153,6 @@ impl S3Store {
         })
     }
 
-    async fn call_fast(
-        &self,
-        method: &str,
-        bucket: &str,
-        key: &str,
-        query: &str,
-        extra: BTreeMap<String, String>,
-        body: Option<&[u8]>,
-    ) -> Result<FastResponse, StoreError> {
-        let raw_path = format!("/{bucket}/{key}");
-        let parsed = self
-            .send_raw(method, &raw_path, query, extra, body, false)
-            .await?;
-        Ok(FastResponse {
-            status: parsed.status,
-            etag: parsed.etag,
-            body: parsed.body,
-        })
-    }
-
     async fn call_bucket_fast(
         &self,
         method: &str,
@@ -2125,7 +2167,6 @@ impl S3Store {
             .await?;
         Ok(FastResponse {
             status: parsed.status,
-            etag: parsed.etag,
             body: parsed.body,
         })
     }
@@ -2157,12 +2198,50 @@ impl S3Store {
         dst: &mut [u8],
         rdma: Option<&RdmaHeaders>,
     ) -> GetIntoOutcome {
+        self.get_into_rdma_deadline(bucket, key, spec, dst, rdma, None)
+            .await
+    }
+
+    /// Like `get_into_rdma`, with an optional hard deadline enforced inside
+    /// the endpoint failover loop. Per-attempt timeout is split across the
+    /// remaining endpoints so a blackholed first endpoint leaves budget for
+    /// the next one before the object deadline (DP-06 #7 / DP-05).
+    pub async fn get_into_rdma_deadline(
+        &self,
+        bucket: &str,
+        key: &str,
+        spec: &GetSpec<'_>,
+        dst: &mut [u8],
+        rdma: Option<&RdmaHeaders>,
+        deadline: Option<std::time::Instant>,
+    ) -> GetIntoOutcome {
         let raw_path = format!("/{bucket}/{key}");
         let encoded = sigv4::canonical_uri(&raw_path);
         let mut last_outcome: Option<GetIntoOutcome> = None;
         let attempts = self.endpoints.len();
         let mut avoid: Option<usize> = None;
-        for _ in 0..attempts {
+        for attempt_idx in 0..attempts {
+            let remaining_eps = (attempts - attempt_idx).max(1) as u32;
+            let mut timeout = self
+                .request_timeout
+                .map(|t| t / remaining_eps)
+                .unwrap_or(Duration::from_secs(3600));
+            if let Some(dl) = deadline {
+                let rem = dl.saturating_duration_since(std::time::Instant::now());
+                if rem.is_zero() {
+                    return last_outcome.unwrap_or_else(|| GetIntoOutcome {
+                        result: Err(StoreError::Timeout("get_into deadline".into())),
+                        uncertain: rdma.is_some(),
+                        rdma_attempted: rdma.is_some(),
+                        rdma_fallback: false,
+                    });
+                }
+                let slice = rem / remaining_eps;
+                timeout = timeout.min(if slice.is_zero() { rem } else { slice });
+            }
+            if timeout.is_zero() {
+                timeout = Duration::from_millis(1);
+            }
             let Some((idx, endpoint, lease)) = self.pick_endpoint(avoid) else {
                 break;
             };
@@ -2186,7 +2265,7 @@ impl S3Store {
                 dst,
                 rdma.is_some(),
             );
-            let res = await_http(self.request_timeout, fut).await;
+            let res = await_http(Some(timeout), fut).await;
             match &res {
                 Ok(r) => {
                     if let Some(lease) = &lease {
@@ -2207,8 +2286,10 @@ impl S3Store {
                 // another endpoint and overwrite a racing slot.
                 return outcome;
             }
-            if outcome.result.is_ok() {
-                return outcome;
+            if let Ok(resp) = &outcome.result {
+                if (200..300).contains(&resp.status) {
+                    return outcome;
+                }
             }
             last_outcome = Some(outcome);
             avoid = Some(idx);
@@ -2730,26 +2811,24 @@ impl ObjectStore for S3Store {
         meta: &BTreeMap<String, String>,
         if_match: Option<&str>,
     ) -> Result<PutObjectResult, StoreError> {
-        let mut extra = BTreeMap::new();
-        for (k, v) in meta {
-            let name = if k.starts_with("x-amz-meta-") {
-                k.to_ascii_lowercase()
-            } else {
-                format!("x-amz-meta-{}", k.to_ascii_lowercase())
-            };
-            extra.insert(name, v.clone());
+        let opts = super::CallOpts::default();
+        match self
+            .cond_put(bucket, key, body, meta, if_match, false, &opts)
+            .await?
+        {
+            super::CondPut::Written { etag } => Ok(PutObjectResult {
+                status: 200,
+                etag: Some(etag),
+            }),
+            super::CondPut::Conflict => Ok(PutObjectResult {
+                status: 412,
+                etag: None,
+            }),
+            super::CondPut::Missing => Ok(PutObjectResult {
+                status: 404,
+                etag: None,
+            }),
         }
-        extra.insert("content-type".into(), "application/octet-stream".into());
-        if let Some(etag) = if_match {
-            extra.insert("if-match".into(), etag.to_string());
-        }
-        let resp = self
-            .call_fast("PUT", bucket, key, "", extra, Some(body))
-            .await?;
-        Ok(PutObjectResult {
-            status: resp.status,
-            etag: resp.etag,
-        })
     }
 
     async fn put_if_match(
@@ -2813,6 +2892,83 @@ impl ObjectStore for S3Store {
         let resp = self
             .call_bucket_fast("POST", bucket, &query, extra, Some(&body))
             .await?;
+        let mut deleted = Vec::new();
+        let mut errors = Vec::new();
+        if resp.status == 200 {
+            parse_delete_result(&resp.body, &mut deleted, &mut errors);
+        }
+        Ok(DeleteResult {
+            status: resp.status,
+            deleted,
+            errors,
+        })
+    }
+
+    async fn delete_objects_opts(
+        &self,
+        bucket: &str,
+        keys: &[String],
+        opts: &super::CallOpts,
+    ) -> Result<DeleteResult, StoreError> {
+        let Some((signed_at, valid_s)) = opts.sign_window else {
+            return self.delete_objects(bucket, keys).await;
+        };
+        let now = sigv4::epoch_now();
+        if now > signed_at.saturating_add(valid_s as u64) {
+            return Ok(DeleteResult {
+                status: 403,
+                deleted: vec![],
+                errors: vec![],
+            });
+        }
+        let mut xml = String::from("<Delete>");
+        for k in keys {
+            xml.push_str("<Object><Key>");
+            xml.push_str(&xml_escape(k));
+            xml.push_str("</Key></Object>");
+        }
+        xml.push_str("</Delete>");
+        let body = xml.into_bytes();
+        let digest = Md5::digest(&body);
+        let mut headers = BTreeMap::new();
+        headers.insert("content-type".into(), "application/xml".into());
+        headers.insert(
+            "content-md5".into(),
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, digest),
+        );
+        let raw_path = format!("/{bucket}");
+        let encoded = sigv4::canonical_uri(&raw_path);
+        let Some((_idx, endpoint, _lease)) = self.pick_endpoint(None) else {
+            return Err(StoreError::Http("no endpoint".into()));
+        };
+        let authority = endpoint.strip_prefix("http://").unwrap_or(&endpoint);
+        headers.insert("host".into(), authority.to_string());
+        let query = {
+            let creds = self.creds.read().unwrap_or_else(|p| p.into_inner());
+            sigv4::presign_query(
+                "POST",
+                &raw_path,
+                "delete=",
+                authority,
+                &creds,
+                &self.region,
+                "s3",
+                signed_at,
+                valid_s,
+            )
+            .map_err(|e| StoreError::Http(e.to_string()))?
+        };
+        let fut = self.client.request_parts_inner(
+            "POST",
+            authority,
+            &encoded,
+            &query,
+            &headers,
+            Some(&body),
+            true,
+            opts.max_body,
+        );
+        let resp = await_http(opts.timeout.or(self.request_timeout), fut).await?;
         let mut deleted = Vec::new();
         let mut errors = Vec::new();
         if resp.status == 200 {

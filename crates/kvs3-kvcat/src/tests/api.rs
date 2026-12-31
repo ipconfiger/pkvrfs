@@ -7,6 +7,17 @@ use tower::ServiceExt;
 
 use crate::config::Config;
 
+fn k(name: &str) -> String {
+    let mut h = [0u8; 32];
+    for (i, b) in name.bytes().enumerate() {
+        h[i % 32] = h[i % 32]
+            .wrapping_add(b)
+            .wrapping_add((i as u8).wrapping_mul(17));
+    }
+    h[0] = h[0].wrapping_add(name.len() as u8);
+    kvs3_common::key::key_id(&h, 0).unwrap()
+}
+
 fn app(token: Option<&str>) -> (Router, Arc<KvcatState>) {
     let mut cfg = Config {
         s3_endpoint: "http://127.0.0.1:9100".into(),
@@ -16,6 +27,7 @@ fn app(token: Option<&str>) -> (Router, Arc<KvcatState>) {
         ..Default::default()
     };
     cfg.parsed_features.segment_v1_unsafe = true;
+    cfg.parsed_features.lease = "off".into();
     let state = Arc::new(KvcatState::new(cfg, None));
     (
         router(Arc::new(AppState {
@@ -108,12 +120,12 @@ async fn full_http_flow() {
         "POST",
         "/v1/ns/ns1/claim",
         None,
-        Some(json!({"owner":"i1","keys":["k1","k2"]})),
+        Some(json!({"owner":"i1","keys":[k("k1"),k("k2")]})),
     )
     .await;
     assert_eq!(s, 200);
     assert_eq!(v["results"], json!(["granted", "granted"]));
-    let objs = json!([{"key":"k1","len":4,"pos":128,"parent":"-","class":"auto","xxh3":"aa"}]);
+    let objs = json!([{"key":k("k1"),"len":4,"pos":128,"parent":"-","class":"auto","xxh3":"aa"}]);
     let (s, v) = send(
         &app,
         "POST",
@@ -151,7 +163,7 @@ async fn full_http_flow() {
     assert_eq!(v["keys"], 1);
     assert_eq!(v["filter"]["kind"], "fuse16");
     // Report frontier and absent.
-    let rep = json!({"instance":"i1","applied_seq":seq,"access":["k1"],"absent":[],"corrupt":[],"frontier":[{"key":"f","req":"r1"}]});
+    let rep = json!({"instance":"i1","applied_seq":seq,"access":[k("k1")],"absent":[],"corrupt":[],"frontier":[{"key":"f","req":"r1"}]});
     let (s, v) = send(&app, "POST", "/v1/ns/ns1/report", None, Some(rep)).await;
     assert_eq!(s, 200);
     assert_eq!(v["frontier_counts"][0]["count"], 1);
@@ -203,9 +215,9 @@ async fn full_http_flow() {
 async fn segmap_returns_only_present_segment_entries_in_request_order() {
     let (app, state) = app(None);
     let objs = json!([
-        {"key":"k1","len":4,"pos":1,"parent":"-","class":"auto","xxh3":"aa","durability":"temp","seg":"seg/ns1/aa/bb/100-inst-job-0.seg","seg_off":0,"mac":"m1"},
-        {"key":"k2","len":4,"pos":1,"parent":"-","class":"auto","xxh3":"bb"},
-        {"key":"k4","len":8,"pos":1,"parent":"-","class":"auto","xxh3":"cc","seg":"seg/ns1/aa/bb/100-inst-job-0.seg","seg_off":128,"mac":"m4"}
+        {"key":k("k1"),"len":4,"pos":1,"parent":"-","class":"auto","xxh3":"aa","durability":"temp","seg":"seg/ns1/aa/bb/100-inst-job-0.seg","seg_off":0,"mac":"m1"},
+        {"key":k("k2"),"len":4,"pos":1,"parent":"-","class":"auto","xxh3":"bb"},
+        {"key":k("k4"),"len":8,"pos":1,"parent":"-","class":"auto","xxh3":"cc","seg":"seg/ns1/aa/bb/100-inst-job-0.seg","seg_off":128,"mac":"m4"}
     ]);
     let (s, _) = send(
         &app,
@@ -221,48 +233,49 @@ async fn segmap_returns_only_present_segment_entries_in_request_order() {
         "POST",
         "/v1/ns/ns1/segmap",
         None,
-        Some(json!({"keys":["k1","missing","k2","k4"]})),
+        Some(json!({"keys":[k("k1"),k("missing"),k("k2"),k("k4")]})),
     )
     .await;
     assert_eq!(s, 200);
     let entries = v["entries"].as_array().unwrap();
     assert_eq!(entries.len(), 2);
-    assert_eq!(entries[0]["key"], "k1");
+    assert_eq!(entries[0]["key"], k("k1"));
     assert_eq!(entries[0]["seg"], "seg/ns1/aa/bb/100-inst-job-0.seg");
     assert_eq!(entries[0]["seg_off"], 0);
     assert_eq!(entries[0]["mac"], "m1");
     assert_eq!(entries[0]["durability"], "temp");
-    assert_eq!(entries[1]["key"], "k4");
+    assert_eq!(entries[1]["key"], k("k4"));
     assert_eq!(entries[1]["seg_off"], 128);
     // Durable entry serializes empty durability (empty => durable).
     assert_eq!(entries[1]["durability"], "");
     // Tombstoned chunk is no longer returned.
+    let k1 = k("k1");
     state
         .namespaces
         .write()
         .unwrap()
         .get_mut("ns1")
         .unwrap()
-        .tombstone("k1", 1000);
+        .tombstone(&k1, 1000);
     let (s, v) = send(
         &app,
         "POST",
         "/v1/ns/ns1/segmap",
         None,
-        Some(json!({"keys":["k1","k4"]})),
+        Some(json!({"keys":[k("k1"),k("k4")]})),
     )
     .await;
     assert_eq!(s, 200);
     let entries = v["entries"].as_array().unwrap();
     assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0]["key"], "k4");
+    assert_eq!(entries[0]["key"], k("k4"));
     // Unknown namespace returns an empty entries array.
     let (s, v) = send(
         &app,
         "POST",
         "/v1/ns/nope/segmap",
         None,
-        Some(json!({"keys":["k1"]})),
+        Some(json!({"keys":[k("k1")]})),
     )
     .await;
     assert_eq!(s, 200);
@@ -274,7 +287,7 @@ async fn segmap_returns_only_present_segment_entries_in_request_order() {
         "POST",
         "/v1/ns/ns1/segmap",
         None,
-        Some(json!({"keys":["k1"]})),
+        Some(json!({"keys":[k("k1")]})),
     )
     .await;
     assert_eq!(s, 401);
@@ -283,7 +296,7 @@ async fn segmap_returns_only_present_segment_entries_in_request_order() {
         "POST",
         "/v1/ns/ns1/segmap",
         Some("secret"),
-        Some(json!({"keys":["k1"]})),
+        Some(json!({"keys":[k("k1")]})),
     )
     .await;
     assert_eq!(s, 200);
@@ -447,11 +460,11 @@ async fn snapshot_binary_default_json_compat_and_cache() {
         "POST",
         "/v1/ns/ns1/claim",
         None,
-        Some(json!({"owner":"i","keys":["k1"]})),
+        Some(json!({"owner":"i","keys":[k("k1")]})),
     )
     .await;
     assert_eq!(s, 200);
-    let objs = json!([{"key":"k1","len":4,"pos":1,"parent":"-","class":"auto","xxh3":"aa"}]);
+    let objs = json!([{"key":k("k1"),"len":4,"pos":1,"parent":"-","class":"auto","xxh3":"aa"}]);
     let (s, _) = send(
         &app,
         "POST",
@@ -484,7 +497,7 @@ async fn snapshot_binary_default_json_compat_and_cache() {
             "POST",
             "/v1/ns/ns1/publish",
             None,
-            Some(json!({"owner":"i","objs":[{"key":"k2","len":4,"pos":1,"parent":"-","class":"auto","xxh3":"bb"}]})),
+            Some(json!({"owner":"i","objs":[{"key":k("k2"),"len":4,"pos":1,"parent":"-","class":"auto","xxh3":"bb"}]})),
         )
         .await;
     assert_eq!(s, 200);
@@ -519,7 +532,7 @@ async fn dp07_dp11_wire_fields_and_long_poll() {
         "POST",
         "/v1/ns/ns1/claim",
         None,
-        Some(json!({"owner":"i1","boot_id":"b1","ttl_s":9999,"est_ms":5000,"keys":["aa-g0","bb-g0"]})),
+        Some(json!({"owner":"i1","boot_id":"b1","ttl_s":9999,"est_ms":5000,"keys":[k("aa"),k("bb")]})),
     )
     .await;
     assert_eq!(s, 200);
@@ -538,7 +551,7 @@ async fn dp07_dp11_wire_fields_and_long_poll() {
     assert!(v["timeline"].is_u64());
     let tent = v["tentative"].as_array().unwrap();
     assert_eq!(tent.len(), 1);
-    assert_eq!(tent[0]["key"], "aa-g0");
+    assert_eq!(tent[0]["key"], k("aa"));
     assert_eq!(tent[0]["rows"], 2);
     assert_eq!(tent[0]["owner16"].as_str().unwrap().len(), 16);
     assert!(tent[0]["eta_ms"].as_u64().unwrap() > 0);
@@ -561,7 +574,7 @@ async fn dp07_dp11_wire_fields_and_long_poll() {
         "POST",
         "/v1/ns/ns1/publish",
         None,
-        Some(json!({"owner":"i1","objs":[{"key":"aa-g0","len":4,"pos":1,"parent":"-","class":"auto","xxh3":"aa"}]})),
+        Some(json!({"owner":"i1","objs":[{"key":k("aa"),"len":4,"pos":1,"parent":"-","class":"auto","xxh3":"aa"}]})),
     )
     .await;
     assert_eq!(s, 200);
@@ -701,7 +714,7 @@ async fn c120_instance_token_identity_binding_and_require_mode() {
         "POST",
         "/v1/ns/ns1/claim",
         &h,
-        Some(json!({"owner":"instB","keys":["k1"]})),
+        Some(json!({"owner":"instB","keys":[k("k1")]})),
     )
     .await;
     assert_eq!(s, 403);
@@ -712,7 +725,7 @@ async fn c120_instance_token_identity_binding_and_require_mode() {
         "POST",
         "/v1/ns/ns1/claim",
         &h,
-        Some(json!({"owner":"instA","keys":["k1"]})),
+        Some(json!({"owner":"instA","keys":[k("k1")]})),
     )
     .await;
     assert_eq!(s, 200);
@@ -723,7 +736,7 @@ async fn c120_instance_token_identity_binding_and_require_mode() {
         "POST",
         "/v1/ns/ns1/claim",
         &[("authorization", shared)],
-        Some(json!({"owner":"instA","keys":["k1"]})),
+        Some(json!({"owner":"instA","keys":[k("k1")]})),
     )
     .await;
     assert_eq!(s, 401);
@@ -929,4 +942,309 @@ async fn c264_admin_routes_exist_with_honest_behavior() {
     .await;
     assert_eq!(s, 503);
     assert!(v.get("error").is_some());
+}
+
+async fn get_raw(app: &Router, uri: &str) -> (u16, axum::http::HeaderMap, Vec<u8>) {
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(uri)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status().as_u16();
+    let headers = resp.headers().clone();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, headers, bytes.to_vec())
+}
+
+#[tokio::test]
+async fn c073_bf16_filter_api_is_negotiated_and_cached() {
+    let mut cfg = Config {
+        s3_endpoint: "http://127.0.0.1:9100".into(),
+        s3_bucket: "kv".into(),
+        kvcat_meta_bucket: "meta".into(),
+        ..Default::default()
+    };
+    cfg.parsed_features.segment_v1_unsafe = true;
+    cfg.parsed_features.filter_bf16 = true;
+    let state = Arc::new(KvcatState::new(cfg, None));
+    let h = vec![9u8; 32];
+    let kid = kvs3_common::key::key_id(&h, 0).unwrap();
+    let meta = kvs3_common::proto::ObjMeta {
+        key: kid,
+        len: 4,
+        pos: 0,
+        parent: "-".into(),
+        class: "auto".into(),
+        xxh3: "aa".into(),
+        durability: String::new(),
+        seg: String::new(),
+        seg_off: 0,
+        mac: String::new(),
+    };
+    state.publish("n", "i", std::slice::from_ref(&meta), 100);
+    let app_bf16 = router(Arc::new(AppState {
+        state: state.clone(),
+    }));
+    let (s, _, b1) = get_raw(&app_bf16, "/v1/ns/n/snapshot?filter=bf16").await;
+    assert_eq!(s, 200);
+    assert_eq!(&b1[..8], b"KVS3SNP2");
+    assert_eq!(b1[8], 0b11, "bf16 format flags");
+    let crc = u32::from_le_bytes(b1[b1.len() - 4..].try_into().unwrap());
+    assert_eq!(crc, crc32fast::hash(&b1[..b1.len() - 4]));
+    let (s, _, b2) = get_raw(&app_bf16, "/v1/ns/n/snapshot?filter=bf16").await;
+    assert_eq!(s, 200);
+    assert_eq!(b1, b2);
+    // Without the filter the legacy fuse16 response is unchanged.
+    let (s, _, legacy) = get_raw(&app_bf16, "/v1/ns/n/snapshot").await;
+    assert_eq!(s, 200);
+    assert_eq!(legacy[8], 1);
+    let decoded = kvs3_common::snapfmt::decode_snapshot_bytes(&legacy).unwrap();
+    assert_eq!(decoded.filter.as_ref().unwrap().kind(), "fuse16");
+}
+
+#[tokio::test]
+async fn c097_strict_ns_all_routes_and_read_no_create_and_cap() {
+    let mut cfg = Config {
+        s3_endpoint: "http://127.0.0.1:9100".into(),
+        s3_bucket: "kv".into(),
+        kvcat_meta_bucket: "meta".into(),
+        ..Default::default()
+    };
+    cfg.parsed_features.strict_ns = true;
+    let state = Arc::new(KvcatState::new(cfg, None));
+    let app_strict = router(Arc::new(AppState {
+        state: state.clone(),
+    }));
+    for (method, uri, body) in [
+        ("GET", "/v1/ns/unknown/snapshot?format=json", None),
+        ("GET", "/v1/ns/unknown/delta?since=0", None),
+        (
+            "POST",
+            "/v1/ns/unknown/claim",
+            Some(json!({"owner":"i","keys":["k"]})),
+        ),
+        (
+            "POST",
+            "/v1/ns/unknown/claim/release",
+            Some(json!({"owner":"i","keys":["k"]})),
+        ),
+        (
+            "POST",
+            "/v1/ns/unknown/publish",
+            Some(json!({"owner":"i","objs":[]})),
+        ),
+        (
+            "POST",
+            "/v1/ns/unknown/report",
+            Some(json!({"instance":"i"})),
+        ),
+        ("POST", "/v1/ns/unknown/segmap", Some(json!({"keys":[]}))),
+    ] {
+        let (s, v) = send(&app_strict, method, uri, None, body).await;
+        assert_eq!(s, 404, "{method} {uri}: {v}");
+        assert_eq!(v["error"], "unknown_ns");
+    }
+    assert!(state.namespaces.read().unwrap().is_empty());
+
+    // strict_ns=false: read routes still never create namespaces.
+    let (app2, state2) = app(None);
+    for i in 0..300 {
+        let (s, _) = send(
+            &app2,
+            "GET",
+            &format!("/v1/ns/read{i}/snapshot?format=json"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(s, 200);
+        let (s, _) = send(
+            &app2,
+            "GET",
+            &format!("/v1/ns/read{i}/delta?since=0"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(s, 200);
+    }
+    assert_eq!(state2.namespaces.read().unwrap().len(), 0);
+    // Write routes create unknown namespaces but the 256 cap holds (409).
+    for i in 0..260 {
+        let (s, v) = send(
+            &app2,
+            "POST",
+            &format!("/v1/ns/write{i}/publish"),
+            None,
+            Some(json!({"owner":"i","objs":[]})),
+        )
+        .await;
+        if i < 256 {
+            assert_eq!(s, 200, "i={i}: {v}");
+        } else {
+            assert_eq!(s, 409, "i={i}: {v}");
+            assert_eq!(v["error"], "ns_limit");
+        }
+    }
+    assert_eq!(state2.namespaces.read().unwrap().len(), 256);
+}
+
+#[tokio::test]
+async fn c074_canonical_key_and_meta_validation_both_modes() {
+    let build = |strict: bool| {
+        let mut cfg = Config {
+            s3_endpoint: "http://127.0.0.1:9100".into(),
+            s3_bucket: "kv".into(),
+            kvcat_meta_bucket: "meta".into(),
+            ..Default::default()
+        };
+        cfg.parsed_features.strict_parse = strict;
+        cfg.parsed_features.lease = "off".into();
+        let state = Arc::new(KvcatState::new(cfg, None));
+        let app = router(Arc::new(AppState {
+            state: state.clone(),
+        }));
+        (app, state)
+    };
+    let short = "ab-g1".to_string();
+    let upper = format!("{}-g1", "AB".repeat(32));
+    let lead = format!("{}-g01", "ab".repeat(32));
+    let canonical = k("valid");
+
+    // Non-strict: malformed keys and invalid metadata elements are skipped
+    // and counted, and never enter the directory.
+    let (app, state) = build(false);
+    let objs = json!([
+        {"key":"foo","len":4294967295u32,"pos":0,"parent":"-","class":"auto","xxh3":"aa"},
+        {"key":short,"len":4,"pos":0,"parent":"-","class":"auto","xxh3":"aa"},
+        {"key":upper,"len":4,"pos":0,"parent":"-","class":"auto","xxh3":"aa"},
+        {"key":lead,"len":4,"pos":0,"parent":"-","class":"auto","xxh3":"aa"},
+        {"key":canonical,"len":4,"pos":0,"parent":"-","class":"bogus","xxh3":"aa"},
+        {"key":canonical,"len":4,"pos":0,"parent":"-","class":"auto","durability":"weird","xxh3":"aa"},
+        {"key":canonical,"len":4,"pos":0,"parent":"-","class":"auto","xxh3":"aa","seg":"seg/x","seg_off":0,"mac":"m"}
+    ]);
+    let (s, v) = send(
+        &app,
+        "POST",
+        "/v1/ns/ns1/publish",
+        None,
+        Some(json!({"owner":"i","objs":objs})),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["published"], 0);
+    assert_eq!(v["skipped"], 7);
+    {
+        let map = state.namespaces.read().unwrap();
+        assert_eq!(map["ns1"].present_count(), 0);
+        assert!(map["ns1"].objs.is_empty());
+    }
+    assert!(
+        state
+            .metrics
+            .strict_would_reject_counts
+            .lock()
+            .unwrap()
+            .get("/v1/ns/{ns}/publish")
+            .copied()
+            .unwrap_or(0)
+            >= 7
+    );
+    let (s, v) = send(
+        &app,
+        "POST",
+        "/v1/ns/ns1/claim",
+        None,
+        Some(json!({"owner":"i","keys":["foo", short.clone(), upper.clone(), lead.clone()]})),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(
+        v["results"],
+        json!(["skipped", "skipped", "skipped", "skipped"])
+    );
+    assert!(
+        state
+            .metrics
+            .strict_would_reject_counts
+            .lock()
+            .unwrap()
+            .get("/v1/ns/{ns}/claim")
+            .copied()
+            .unwrap_or(0)
+            >= 4
+    );
+    // Canonical key accepted; row_bytes enforced once registered.
+    let desc = json!({"ns_id":"ns1","fmt":1,"created_by":"i","created_at":"t","fields":{"model_fp":"aa","hash_algo":"sha256_cbor"}});
+    let (s, _) = send(
+        &app,
+        "POST",
+        "/v1/ns/ns1/register",
+        None,
+        Some(json!({"instance":"i","descriptor":desc,"row_bytes":64})),
+    )
+    .await;
+    assert_eq!(s, 200);
+    let (s, v) = send(
+        &app,
+        "POST",
+        "/v1/ns/ns1/publish",
+        None,
+        Some(json!({"owner":"i","objs":[{"key":k("rb"),"len":4,"pos":0,"parent":"-","class":"auto","xxh3":"aa"}]})),
+    )
+    .await;
+    assert_eq!(s, 200);
+    assert_eq!(v["skipped"], 1, "len must match row_bytes");
+    let (s, v) = send(
+        &app,
+        "POST",
+        "/v1/ns/ns1/publish",
+        None,
+        Some(json!({"owner":"i","objs":[{"key":k("rb"),"len":64,"pos":0,"parent":"-","class":"auto","xxh3":"aa"}]})),
+    )
+    .await;
+    assert_eq!(s, 200);
+    assert_eq!(v["published"], 1);
+
+    // Strict: any invalid element returns 400 and leaves state unchanged.
+    let (app_s, state_s) = build(true);
+    let before_metrics = state_s
+        .metrics
+        .strict_would_reject_counts
+        .lock()
+        .unwrap()
+        .clone();
+    for key in [&short, &upper, &lead] {
+        let (s, v) = send(
+            &app_s,
+            "POST",
+            "/v1/ns/ns1/claim",
+            None,
+            Some(json!({"owner":"i","keys":[key]})),
+        )
+        .await;
+        assert_eq!(s, 400, "{v}");
+        assert_eq!(v["error"], "invalid_request");
+    }
+    let (s, _) = send(
+        &app_s,
+        "POST",
+        "/v1/ns/ns1/publish",
+        None,
+        Some(json!({"owner":"i","objs":[{"key":"foo","len":4294967295u32,"pos":0,"parent":"-","class":"bogus","xxh3":"aa"}]})),
+    )
+    .await;
+    assert_eq!(s, 400);
+    assert!(state_s.namespaces.read().unwrap().is_empty());
+    assert_eq!(
+        *state_s.metrics.strict_would_reject_counts.lock().unwrap(),
+        before_metrics,
+        "metric only counts non-strict would-reject requests"
+    );
 }

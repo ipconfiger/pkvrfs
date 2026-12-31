@@ -57,6 +57,70 @@ impl LogRecord {
     }
 }
 
+/// Structured logging helper for converted production sites. Derives a stable
+/// event key from the first token of the message and promotes key=value tokens
+/// into structured kv fields, while keeping the full message in `msg`.
+pub fn emit_auto(level: &str, msg: String) {
+    let mut toks = msg.split_whitespace();
+    let mut first = toks
+        .next()
+        .unwrap_or("kvcat")
+        .trim_matches(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'));
+    if first == "kvs3-kvcat" {
+        if let Some(next) = toks.next() {
+            let n =
+                next.trim_matches(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'));
+            if n == "warning" || n == "warn" {
+                first = "kvcat_warning";
+            } else if n.is_empty() {
+                first = "kvcat";
+            } else {
+                first = n;
+            }
+        } else {
+            first = "kvcat";
+        }
+    } else if first.is_empty() || first == "warning" || first == "error" {
+        first = "kvcat";
+    }
+    let event: String = first
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(64)
+        .collect();
+    let event = if event.is_empty() {
+        "kvcat".to_string()
+    } else {
+        event
+    };
+    let mut kv_pairs: Vec<(String, String)> = Vec::new();
+    for tok in msg.split_whitespace() {
+        if let Some((k, v)) = tok.split_once('=') {
+            let kk: String = k
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                .collect();
+            if !kk.is_empty() && kv_pairs.len() < 12 {
+                let vv = v.trim_matches(|c: char| c == '{' || c == '}' || c == ',' || c == '"');
+                if !vv.is_empty() {
+                    kv_pairs.push((kk, vv.to_string()));
+                }
+            }
+        }
+    }
+    let kv_refs: Vec<(&str, &str)> = kv_pairs
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    kvs3_common::obs::log_event(
+        &event,
+        level,
+        &kvs3_common::obs::LogCtx::default(),
+        &msg,
+        &kv_refs,
+    );
+}
+
 #[derive(Debug, Default)]
 pub struct Logger {
     rate: Mutex<std::collections::HashMap<(String, String), (u64, u32)>>,

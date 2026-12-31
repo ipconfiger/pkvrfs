@@ -33,6 +33,8 @@ pub const GC_RETRY_MAX_FAILURES: u32 = 10;
 /// configured delta resync limit is unlimited; larger claim sets truncate
 /// deterministically after sorting by key.
 pub const TENTATIVE_MAX_KEYS: usize = 100_000;
+/// Hard cap on namespaces per bucket (SE-02 §4).
+pub const MAX_NAMESPACES: usize = 256;
 
 /// Deterministic exponential backoff delay for the nth failed delete.
 pub fn gc_retry_delay_ms(failures: u32) -> u64 {
@@ -46,6 +48,7 @@ pub fn gc_retry_delay_ms(failures: u32) -> u64 {
 pub struct GcRetryState {
     pub failures: u32,
     pub next_at_ms: u64,
+    pub first_at_ms: u64,
 }
 
 fn d_true() -> bool {
@@ -171,6 +174,9 @@ pub struct Obj {
     /// intent persisted and must not be overwritten by a publish until settled.
     #[serde(default)]
     pub deleting: bool,
+    /// Tombstone reason (SE-02/CP-12): lru, ttl, absent, corrupt, orphan, admin.
+    #[serde(default)]
+    pub tomb_reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -193,6 +199,13 @@ pub struct SnapshotCache {
     /// Lazy decoded JSON view: built only when the legacy ?format=json
     /// endpoint needs it; binary is the canonical cached form.
     pub snapshot: Option<Arc<Snapshot>>,
+    pub binary: Bytes,
+}
+
+#[derive(Debug, Clone)]
+pub struct Bf16SnapshotCache {
+    pub seq: u64,
+    pub built_ms: u64,
     pub binary: Bytes,
 }
 
@@ -282,6 +295,18 @@ pub struct NsState {
     pub tomb_bytes: u64,
     #[serde(skip)]
     pub log_capacity: usize,
+    /// CP-04 key-change window: when `log_use_changes` is set (snapshot_mode
+    /// auto), trim by key changes instead of entry count.
+    #[serde(skip)]
+    pub log_max_changes: u64,
+    #[serde(skip)]
+    pub log_use_changes: bool,
+    #[serde(skip)]
+    pub log_key_changes: u64,
+    /// CP-12: recently purged keys (key -> purge wall time) for the 20 s
+    /// needs-claim window on late publishes (derived, not persisted).
+    #[serde(skip)]
+    pub cleared: HashMap<String, u64>,
     #[serde(default)]
     pub last_active_ms: u64,
     /// Per-key GC delete failure counters / next retry time (derived, not persisted).
@@ -329,6 +354,10 @@ impl Default for NsState {
             present_bytes: 0,
             tomb_bytes: 0,
             log_capacity: 8000,
+            log_max_changes: 0,
+            log_use_changes: false,
+            log_key_changes: 0,
+            cleared: HashMap::new(),
             last_active_ms: 0,
             gc_retry: HashMap::new(),
             gc_retry_due: BTreeSet::new(),
@@ -346,8 +375,35 @@ impl NsState {
 
     pub fn set_log_capacity(&mut self, cap: usize) {
         self.log_capacity = cap.max(1);
-        while self.log.len() > self.log_capacity {
-            self.log.pop_front();
+        self.trim_log();
+    }
+
+    pub fn set_log_limits(&mut self, cap: usize, max_changes: u64, use_changes: bool) {
+        self.log_capacity = cap.max(1);
+        self.log_max_changes = max_changes;
+        self.log_use_changes = use_changes;
+        self.log_key_changes = self
+            .log
+            .iter()
+            .map(|d| (d.adds.len() + d.removes.len()) as u64)
+            .sum();
+        self.trim_log();
+    }
+
+    fn trim_log(&mut self) {
+        while self.log.len() > 1 {
+            let over_entries = self.log.len() > self.log_capacity;
+            let over_changes = self.log_use_changes
+                && self.log_max_changes > 0
+                && self.log_key_changes > self.log_max_changes;
+            if !over_entries && !over_changes {
+                break;
+            }
+            if let Some(old) = self.log.pop_front() {
+                self.log_floor = self.log_floor.max(old.seq);
+                let n = (old.adds.len() + old.removes.len()) as u64;
+                self.log_key_changes = self.log_key_changes.saturating_sub(n);
+            }
         }
     }
 
@@ -519,18 +575,17 @@ impl NsState {
         self.seq += 1;
         let seq = self.seq;
         let added = adds.len() as u64;
+        self.log_key_changes = self
+            .log_key_changes
+            .saturating_add(added.saturating_add(removes.len() as u64));
         self.log.push_back(Delta {
             seq,
             adds,
             removes,
             tentative: Vec::new(),
+            timeline: 0,
         });
-        let cap = self.log_capacity.max(1);
-        while self.log.len() > cap {
-            if let Some(old) = self.log.pop_front() {
-                self.log_floor = self.log_floor.max(old.seq);
-            }
-        }
+        self.trim_log();
         self.last_snapshot_adds = self.last_snapshot_adds.saturating_add(added);
     }
 
@@ -539,6 +594,7 @@ impl NsState {
     pub fn reset_log(&mut self, seq: u64) {
         self.log.clear();
         self.log_floor = seq;
+        self.log_key_changes = 0;
         self.last_snapshot_adds = 0;
     }
 
@@ -634,6 +690,10 @@ impl NsState {
     /// ObjState::Tomb.at_ms), or isolated after GC_RETRY_MAX_FAILURES.
     /// Returns true when the key has just been poisoned/isolated.
     pub fn gc_record_delete_failure(&mut self, key: &str, now_ms: u64) -> bool {
+        self.gc_record_delete_failure_kind(key, now_ms, true)
+    }
+
+    pub fn gc_record_delete_failure_kind(&mut self, key: &str, now_ms: u64, denied: bool) -> bool {
         let Some((ObjState::Tomb { at_ms: old_at }, dur)) =
             self.objs.get(key).map(|o| (o.state.clone(), o.durability))
         else {
@@ -647,20 +707,18 @@ impl NsState {
                 self.gc_retry_due.remove(&(p.next_at_ms, key.to_string()));
             }
         }
-        if failures >= GC_RETRY_MAX_FAILURES {
-            // Isolate: remove from all indexes but keep the tombstone and
-            // its failure count so republish/purge can recover it.
-            self.due_remove_for(key, old_at, dur);
-            self.gc_retry.insert(
-                key.to_string(),
-                GcRetryState {
-                    failures,
-                    next_at_ms: 0,
-                },
-            );
-            return true;
-        }
-        let new_at = now_ms.saturating_add(gc_retry_delay_ms(failures));
+        // CP-12: never permanently isolate; Denied backs off 5->300 s,
+        // Unknown 1->30 s, and retries continue indefinitely.
+        let delay = if denied {
+            crate::delete::denied_backoff_ms(failures)
+        } else {
+            crate::delete::unknown_backoff_ms(failures)
+        };
+        let new_at = now_ms.saturating_add(delay);
+        let first_at_ms = prev
+            .map(|r| r.first_at_ms)
+            .filter(|t| *t > 0)
+            .unwrap_or(now_ms.max(1));
         self.due_remove_for(key, old_at, dur);
         if let Some(o) = self.objs.get_mut(key) {
             if let ObjState::Tomb { at_ms } = &mut o.state {
@@ -674,6 +732,7 @@ impl NsState {
             GcRetryState {
                 failures,
                 next_at_ms: new_at,
+                first_at_ms,
             },
         );
         false
@@ -685,7 +744,7 @@ impl NsState {
         let Some(prev) = self.gc_retry.get(key).copied() else {
             return;
         };
-        if prev.failures >= GC_RETRY_MAX_FAILURES || prev.next_at_ms != old_at {
+        if prev.next_at_ms != old_at {
             return;
         }
         self.gc_retry_due.remove(&(old_at, key.to_string()));
@@ -697,6 +756,10 @@ impl NsState {
 
     /// Apply a tombstone without emitting a delta; returns the object length.
     pub fn apply_tombstone(&mut self, key: &str, now_ms: u64) -> Option<u32> {
+        self.apply_tombstone_reason(key, now_ms, "admin")
+    }
+
+    pub fn apply_tombstone_reason(&mut self, key: &str, now_ms: u64, reason: &str) -> Option<u32> {
         self.gc_clear_retry(key);
         let (parent, len, durability, t_store, seg) = {
             let obj = self.objs.get(key)?;
@@ -719,6 +782,7 @@ impl NsState {
         if let Some(obj) = self.objs.get_mut(key) {
             obj.state = ObjState::Tomb { at_ms: now_ms };
             obj.deleting = false;
+            obj.tomb_reason = reason.to_string();
         }
         self.present_count = self.present_count.saturating_sub(1);
         self.present_bytes = self.present_bytes.saturating_sub(len as u64);
@@ -732,12 +796,70 @@ impl NsState {
     }
 
     pub fn tombstone(&mut self, key: &str, now_ms: u64) -> bool {
-        if self.apply_tombstone(key, now_ms).is_some() {
+        self.tombstone_reason(key, now_ms, "admin")
+    }
+
+    pub fn tombstone_reason(&mut self, key: &str, now_ms: u64, reason: &str) -> bool {
+        if self.apply_tombstone_reason(key, now_ms, reason).is_some() {
             self.append_delta(vec![], vec![key.to_string()]);
             true
         } else {
             false
         }
+    }
+
+    /// CP-12/SE-02: revive a Tomb(LRU/TTL) reclaimable by a claim without
+    /// changing object identity semantics (gen stays, t_store/t_access reset).
+    pub fn revive_tomb(&mut self, key: &str, now_ms: u64) -> bool {
+        let Some(obj) = self.objs.get(key) else {
+            return false;
+        };
+        if !matches!(obj.state, ObjState::Tomb { .. }) || obj.deleting {
+            return false;
+        }
+        let (len, dur, old_at, parent, class) = match &obj.state {
+            ObjState::Tomb { at_ms } => (
+                obj.len,
+                obj.durability,
+                *at_ms,
+                obj.parent.clone(),
+                obj.class,
+            ),
+            _ => return false,
+        };
+        self.gc_clear_retry(key);
+        self.due_remove_for(key, old_at, dur);
+        self.tomb_count = self.tomb_count.saturating_sub(1);
+        self.tomb_bytes = self.tomb_bytes.saturating_sub(len as u64);
+        let seg = self
+            .objs
+            .get(key)
+            .map(|o| o.seg.clone())
+            .unwrap_or_default();
+        if let Some(o) = self.objs.get_mut(key) {
+            o.state = ObjState::Present;
+            o.t_store = now_ms;
+            o.t_access = now_ms;
+            o.tomb_reason.clear();
+        }
+        self.present_count += 1;
+        self.present_bytes = self.present_bytes.saturating_add(len as u64);
+        self.present_keys.insert(key.to_string());
+        if dur == Durability::Temp {
+            self.temp_index_add(key, now_ms);
+        }
+        self.seg_ref_inc(&seg);
+        let _ = parent;
+        if self.child_count.get(key).copied().unwrap_or(0) == 0 {
+            self.leaf_index
+                .insert((class.order(), now_ms, key.to_string()));
+        }
+        let meta = self.objs.get(key).map(|o| Self::add_obj_meta(o, key));
+        self.touch(now_ms);
+        if let Some(m) = meta {
+            self.append_delta(vec![m], vec![]);
+        }
+        true
     }
 
     /// Tombstone a batch and emit a single delta with all removals.
@@ -755,6 +877,10 @@ impl NsState {
     }
 
     pub fn purge(&mut self, key: &str) -> bool {
+        self.purge_at(key, real_now_ms())
+    }
+
+    pub fn purge_at(&mut self, key: &str, now_ms: u64) -> bool {
         self.gc_clear_retry(key);
         let Some(obj) = self.objs.remove(key) else {
             return false;
@@ -783,6 +909,7 @@ impl NsState {
             self.child_count.remove(key);
         }
         self.claims.remove(key);
+        self.cleared.insert(key.to_string(), now_ms);
         // Deliberately no delta append: tombstone already broadcast the remove.
         true
     }
@@ -816,6 +943,7 @@ impl NsState {
                 mac: String::new(),
                 gen: 1,
                 deleting: false,
+                tomb_reason: "orphan".into(),
             },
         );
         self.tomb_count += 1;
@@ -842,6 +970,19 @@ impl NsState {
         self.insert_present_impl(key, meta, now_ms, t_store, true, quarantine)
     }
 
+    /// Publish insert that defers delta emission so one publish batch emits a
+    /// single seq/delta (CP-04/SE-02).
+    pub fn publish_insert_no_delta(
+        &mut self,
+        key: &str,
+        meta: &ObjMeta,
+        now_ms: u64,
+        t_store: u64,
+        quarantine: bool,
+    ) -> bool {
+        self.insert_present_impl(key, meta, now_ms, t_store, false, quarantine)
+    }
+
     /// Replay a WAL add without emitting a delta or advancing `seq`.
     pub fn replay_add_present(&mut self, meta: &ObjMeta, now_ms: u64) -> bool {
         self.insert_present_impl(&meta.key, meta, now_ms, now_ms, false, true)
@@ -856,13 +997,11 @@ impl NsState {
     /// resync) without changing `seq`; the caller sets `seq` from the delta.
     pub fn replay_log_delta(&mut self, delta: Delta) {
         let added = delta.adds.len() as u64;
+        self.log_key_changes = self
+            .log_key_changes
+            .saturating_add(added.saturating_add(delta.removes.len() as u64));
         self.log.push_back(delta);
-        let cap = self.log_capacity.max(1);
-        while self.log.len() > cap {
-            if let Some(old) = self.log.pop_front() {
-                self.log_floor = self.log_floor.max(old.seq);
-            }
-        }
+        self.trim_log();
         self.last_snapshot_adds = self.last_snapshot_adds.saturating_add(added);
     }
 
@@ -914,6 +1053,7 @@ impl NsState {
             mac: meta.mac.clone(),
             gen,
             deleting: false,
+            tomb_reason: String::new(),
         };
         match existing {
             Some(old) => {
@@ -926,12 +1066,20 @@ impl NsState {
                         // Same object re-published: update durability and
                         // segment placement metadata without emitting a delta,
                         // keeping segment reference counts consistent.
+                        // SE-02: durable->temp is ignored (would make another
+                        // producer's durable row TTL-expire and delete from
+                        // the wrong bucket). temp->durable updates in place.
+                        if old.durability == Durability::Durable
+                            && new_obj.durability == Durability::Temp
+                        {
+                            return false;
+                        }
                         if old.durability != new_obj.durability {
                             if old.durability == Durability::Temp {
                                 self.temp_index_remove(key, old.t_store);
                             }
                             if new_obj.durability == Durability::Temp {
-                                self.temp_index_add(key, old.t_store);
+                                self.temp_index_add(key, new_obj.t_store);
                             }
                         }
                         if old.seg != new_obj.seg {
@@ -1129,6 +1277,12 @@ pub struct Metrics {
     pub gc_delete_errors_total: AtomicU64,
     pub gc_purged_total: AtomicU64,
     pub gc_poisoned_total: AtomicU64,
+    pub gc_deletes_counts: Mutex<BTreeMap<String, u64>>,
+    pub gc_parked_keys: AtomicU64,
+    pub delete_audit_mismatch_total: AtomicU64,
+    pub snapshot_requests_counts: Mutex<BTreeMap<(String, String), u64>>,
+    pub wal_flush_seconds: Histogram,
+    pub config_clamped_total: AtomicU64,
     pub meter_failures_total: AtomicU64,
     pub secret_generation: Mutex<BTreeMap<String, u32>>,
     pub tls_handshake_failures_total: AtomicU64,
@@ -1139,6 +1293,8 @@ pub struct Metrics {
     pub config_unknown_total: AtomicU64,
     pub delete_key_rejected_total: AtomicU64,
     pub publish_rejected_segment_v1_total: AtomicU64,
+    pub publish_rejected_counts: Mutex<BTreeMap<String, u64>>,
+    pub strict_would_reject_counts: Mutex<BTreeMap<String, u64>>,
     pub http: HttpStats,
     pub persist_counts: Mutex<BTreeMap<(String, String), u64>>,
     pub register_rejected_counts: Mutex<BTreeMap<String, u64>>,
@@ -1179,6 +1335,12 @@ impl Default for Metrics {
             gc_delete_errors_total: AtomicU64::new(0),
             gc_purged_total: AtomicU64::new(0),
             gc_poisoned_total: AtomicU64::new(0),
+            gc_deletes_counts: Mutex::new(BTreeMap::new()),
+            gc_parked_keys: AtomicU64::new(0),
+            delete_audit_mismatch_total: AtomicU64::new(0),
+            snapshot_requests_counts: Mutex::new(BTreeMap::new()),
+            wal_flush_seconds: Histogram::new(),
+            config_clamped_total: AtomicU64::new(0),
             meter_failures_total: AtomicU64::new(0),
             secret_generation: Mutex::new(BTreeMap::new()),
             tls_handshake_failures_total: AtomicU64::new(0),
@@ -1189,6 +1351,8 @@ impl Default for Metrics {
             config_unknown_total: AtomicU64::new(0),
             delete_key_rejected_total: AtomicU64::new(0),
             publish_rejected_segment_v1_total: AtomicU64::new(0),
+            publish_rejected_counts: Mutex::new(BTreeMap::new()),
+            strict_would_reject_counts: Mutex::new(BTreeMap::new()),
             http: HttpStats::new(),
             persist_counts: Mutex::new(BTreeMap::new()),
             register_rejected_counts: Mutex::new(BTreeMap::new()),
@@ -1197,6 +1361,47 @@ impl Default for Metrics {
 }
 
 impl Metrics {
+    pub fn publish_rejected(&self, reason: &str) {
+        if reason == "segment_v1" {
+            self.publish_rejected_segment_v1_total
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        *self
+            .publish_rejected_counts
+            .lock()
+            .unwrap()
+            .entry(reason.to_string())
+            .or_insert(0) += 1;
+    }
+
+    pub fn strict_would_reject(&self, route: &str) {
+        *self
+            .strict_would_reject_counts
+            .lock()
+            .unwrap()
+            .entry(route.to_string())
+            .or_insert(0) += 1;
+    }
+
+    pub fn gc_delete_result(&self, result: &str) {
+        *self
+            .gc_deletes_counts
+            .lock()
+            .unwrap()
+            .entry(result.to_string())
+            .or_insert(0) += 1;
+    }
+
+    pub fn snapshot_request(&self, ns: &str, outcome: &str) {
+        *self
+            .snapshot_requests_counts
+            .lock()
+            .unwrap()
+            .entry((ns.to_string(), outcome.to_string()))
+            .or_insert(0) += 1;
+    }
+
     pub fn register_rejected(&self, reason: &str) {
         *self
             .register_rejected_counts
@@ -1401,6 +1606,47 @@ impl Metrics {
             "counter",
             self.gc_poisoned_total.load(Ordering::Relaxed) as f64,
         );
+        out.push_str(
+            "# TYPE kvs3_kvcat_gc_deletes_total counter
+",
+        );
+        for (result, count) in self.gc_deletes_counts.lock().unwrap().iter() {
+            out.push_str(&format!(
+                "kvs3_kvcat_gc_deletes_total{{result=\"{result}\"}} {count}\n"
+            ));
+        }
+        add(
+            &mut out,
+            "gc_parked_keys",
+            "gauge",
+            self.gc_parked_keys.load(Ordering::Relaxed) as f64,
+        );
+        add(
+            &mut out,
+            "delete_audit_mismatch_total",
+            "counter",
+            self.delete_audit_mismatch_total.load(Ordering::Relaxed) as f64,
+        );
+        out.push_str("# TYPE kvs3_kvcat_snapshot_requests_total counter\n");
+        for ((ns, outcome), count) in self.snapshot_requests_counts.lock().unwrap().iter() {
+            out.push_str(&format!(
+                "kvs3_kvcat_snapshot_requests_total{{ns=\"{ns}\",outcome=\"{outcome}\"}} {count}\n"
+            ));
+        }
+        self.wal_flush_seconds
+            .render(&mut out, "kvs3_kvcat_wal_flush_seconds", "");
+        add(
+            &mut out,
+            "config_clamped_total",
+            "counter",
+            self.config_clamped_total.load(Ordering::Relaxed) as f64,
+        );
+        add(
+            &mut out,
+            "log_dropped_total",
+            "counter",
+            kvs3_common::obs::log_dropped_total() as f64,
+        );
         add(
             &mut out,
             "config_unknown_total",
@@ -1419,6 +1665,17 @@ impl Metrics {
             self.publish_rejected_segment_v1_total
                 .load(Ordering::Relaxed)
         ));
+        for (reason, count) in self.publish_rejected_counts.lock().unwrap().iter() {
+            out.push_str(&format!(
+                "kvs3_kvcat_publish_rejected_total{{reason=\"{reason}\"}} {count}\n"
+            ));
+        }
+        out.push_str("# TYPE kvs3_kvcat_strict_would_reject_total counter\n");
+        for (route, count) in self.strict_would_reject_counts.lock().unwrap().iter() {
+            out.push_str(&format!(
+                "kvs3_kvcat_strict_would_reject_total{{route=\"{route}\"}} {count}\n"
+            ));
+        }
         add(
             &mut out,
             "meter_failures_total",
@@ -1489,21 +1746,19 @@ impl Metrics {
             option_env!("KVS3_BUILD_ID").unwrap_or(""),
             env!("CARGO_PKG_VERSION")
         ));
-        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
-            if let Some(line) = status.lines().find(|l| l.starts_with("VmRSS:")) {
-                if let Some(kb) = line
-                    .split_whitespace()
-                    .nth(1)
+        let rss_bytes = std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|status| {
+                status
+                    .lines()
+                    .find(|l| l.starts_with("VmRSS:"))
+                    .and_then(|line| line.split_whitespace().nth(1))
                     .and_then(|v| v.parse::<u64>().ok())
-                {
-                    out.push_str("# TYPE kvs3_kvcat_process_resident_bytes gauge\n");
-                    out.push_str(&format!(
-                        "kvs3_kvcat_process_resident_bytes {}\n",
-                        kb * 1024
-                    ));
-                }
-            }
-        }
+                    .map(|kb| kb * 1024)
+            })
+            .unwrap_or(0);
+        out.push_str("# TYPE kvs3_kvcat_process_resident_bytes gauge\n");
+        out.push_str(&format!("kvs3_kvcat_process_resident_bytes {rss_bytes}\n"));
         out
     }
 }
@@ -1517,6 +1772,8 @@ pub struct PendingVerify {
     pub instance: String,
     pub at_ms: u64,
     pub attempts: u32,
+    /// Object incarnation generation captured at enqueue (CS-03 §3).
+    pub gen: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1694,6 +1951,15 @@ pub struct KvcatState {
     pub mock_write_override: Mutex<Option<u64>>,
     pub failed_namespaces: Mutex<HashMap<String, String>>,
     pub snapshot_caches: Mutex<HashMap<String, SnapshotCache>>,
+    /// CP-05 bf16 snapshots built off the request path and cached like fuse16.
+    pub bf16_caches: Mutex<HashMap<String, Bf16SnapshotCache>>,
+    /// v2 shard content hashes from the last successful checkpoint rewrite
+    /// (per ns, 256 entries) to skip unchanged shards on idle cycles.
+    pub v2_shard_hashes: Mutex<HashMap<String, Vec<u64>>>,
+    /// CP-10 group-commit journal: unflushed WAL records per namespace,
+    /// populated by state mutations under v2/shadow and flushed within 1 s.
+    pub v2_journal: Mutex<HashMap<String, crate::persist2::runtime::Journal>>,
+
     /// Per-namespace async build lock (single-flight snapshot builds).
     pub snapshot_build_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub snapshot_notify: tokio::sync::Notify,
@@ -1752,6 +2018,7 @@ pub fn real_now_ms() -> u64 {
 
 impl KvcatState {
     pub fn new(cfg: Config, store: Option<Arc<dyn ObjectStore>>) -> Self {
+        kvs3_common::obs::set_log_level(&cfg.parsed_features.log_level);
         let now = real_now_ms();
         let bucket = TokenBucket::new(cfg.w_avg(), cfg.write_burst_bytes as f64, now);
         let gen = format!(
@@ -1817,6 +2084,14 @@ impl KvcatState {
                     .insert(sf.path.clone(), sf.generation);
             }
         }
+        let clamped = cfg
+            .feature_warnings
+            .iter()
+            .filter(|w| !w.starts_with("config_unknown_feature"))
+            .count() as u64;
+        metrics
+            .config_clamped_total
+            .fetch_add(clamped, Ordering::Relaxed);
         let usage_tracker = crate::dwpd::UsageTracker::new(&cfg.usage_volumes());
         let arb = Arbiter::new(ArbCfg {
             link: cfg.link_bytes_per_s as f64,
@@ -1847,6 +2122,9 @@ impl KvcatState {
             mock_write_override: Mutex::new(None),
             failed_namespaces: Mutex::new(HashMap::new()),
             snapshot_caches: Mutex::new(HashMap::new()),
+            bf16_caches: Mutex::new(HashMap::new()),
+            v2_shard_hashes: Mutex::new(HashMap::new()),
+            v2_journal: Mutex::new(HashMap::new()),
             snapshot_build_locks: Mutex::new(HashMap::new()),
             snapshot_notify: tokio::sync::Notify::new(),
             gc_evicting: std::sync::atomic::AtomicBool::new(false),
@@ -1920,7 +2198,10 @@ impl KvcatState {
                 }
                 Ok(false) => {}
                 Err(e) => {
-                    eprintln!("secret_reload_rejected file={} detail={e}", sf.path);
+                    crate::logging::emit_auto(
+                        "error",
+                        format!("secret_reload_rejected file={} detail={e}", sf.path),
+                    );
                     if first_err.is_none() {
                         first_err = Some(e);
                     }
@@ -2211,24 +2492,45 @@ impl KvcatState {
         self.namespaces.read().unwrap().contains_key(ns)
     }
 
+    pub fn configure_log(&self, st: &mut NsState) {
+        let use_changes = self.cfg.parsed_features.snapshot_mode == "auto";
+        let max_changes = self.cfg.parsed_features.delta_log_max_changes;
+        let cap = if use_changes {
+            max_changes.max(self.cfg.delta_log_capacity as u64) as usize
+        } else {
+            self.cfg.delta_log_capacity
+        };
+        st.set_log_limits(cap, max_changes, use_changes);
+    }
+
     pub fn ensure_ns(&self, ns: &str) {
+        let _ = self.try_ensure_ns(ns);
+    }
+
+    /// Create a namespace if absent, enforcing the 256-namespace cap.
+    /// Returns false when the cap would be exceeded.
+    pub fn try_ensure_ns(&self, ns: &str) -> bool {
         if self.namespaces.read().unwrap().contains_key(ns) {
             let _ = self.ns_stat(ns);
-            return;
+            return true;
         }
         let mut map = self.namespaces.write().unwrap();
-        let cap = self.cfg.delta_log_capacity.max(1);
-        map.entry(ns.to_string()).or_insert_with(|| {
-            let mut st = NsState::default();
-            st.set_log_capacity(cap);
-            st
-        });
+        if map.contains_key(ns) {
+            return true;
+        }
+        if map.len() >= MAX_NAMESPACES {
+            return false;
+        }
+        let mut st = NsState::default();
+        self.configure_log(&mut st);
+        map.insert(ns.to_string(), st);
         self.metrics
             .namespaces
             .store(map.len() as u64, Ordering::Relaxed);
         drop(map);
         self.ensure_ns_meta(ns, real_now_ms());
         let _ = self.ns_stat(ns);
+        true
     }
 
     pub fn ensure_ns_meta(&self, ns: &str, now_ms: u64) -> Arc<NsMeta> {
@@ -2244,15 +2546,23 @@ impl KvcatState {
     /// Create a namespace if absent, starting its seq at `now_ms * 1000`
     /// (API-created namespaces must not reuse ids used by a removed one).
     pub fn ensure_ns_rotated(&self, ns: &str, now_ms: u64) {
+        let _ = self.try_ensure_ns_rotated(ns, now_ms);
+    }
+
+    /// Create an API namespace if absent, enforcing the 256 cap. Returns
+    /// false when the cap would be exceeded.
+    pub fn try_ensure_ns_rotated(&self, ns: &str, now_ms: u64) -> bool {
         if self.namespaces.read().unwrap().contains_key(ns) {
             let _ = self.ns_stat(ns);
-            return;
+            return true;
         }
         let mut map = self.namespaces.write().unwrap();
         if !map.contains_key(ns) {
-            let cap = self.cfg.delta_log_capacity.max(1);
+            if map.len() >= MAX_NAMESPACES {
+                return false;
+            }
             let mut st = NsState::default();
-            st.set_log_capacity(cap);
+            self.configure_log(&mut st);
             let seq = now_ms.saturating_mul(1000);
             st.seq = seq;
             st.log_floor = seq;
@@ -2265,6 +2575,7 @@ impl KvcatState {
         drop(map);
         self.ensure_ns_meta(ns, now_ms);
         let _ = self.ns_stat(ns);
+        true
     }
 
     pub fn ns_stat(&self, ns: &str) -> Arc<NsStats> {
@@ -2384,7 +2695,7 @@ impl KvcatState {
             }
             shown.push(("other".to_string(), other));
         }
-        if !shown.is_empty() {
+        {
             out.push_str("# TYPE kvs3_kvcat_ns_objects gauge\n");
             for (ns, s) in &shown {
                 out.push_str(&format!(
@@ -2428,15 +2739,60 @@ impl KvcatState {
         }
         {
             let ov = self.overload_rejected.lock().unwrap();
-            if !ov.is_empty() {
-                out.push_str("# TYPE kvs3_kvcat_overload_rejected_total counter\n");
-                for (lane, v) in ov.iter() {
-                    out.push_str(&format!(
-                        "kvs3_kvcat_overload_rejected_total{{lane=\"{lane}\"}} {v}\n"
-                    ));
-                }
+            out.push_str("# TYPE kvs3_kvcat_overload_rejected_total counter\n");
+            for (lane, v) in ov.iter() {
+                out.push_str(&format!(
+                    "kvs3_kvcat_overload_rejected_total{{lane=\"{lane}\"}} {v}\n"
+                ));
             }
         }
+        // Scalar state-level gauges with live sources (AV-03/AV-05/CP-12/DP-07).
+        let add = |out: &mut String, name: &str, kind: &str, val: f64| {
+            out.push_str(&format!("# TYPE kvs3_kvcat_{name} {kind}\n"));
+            out.push_str(&format!("kvs3_kvcat_{name} {val}\n"));
+        };
+        add(
+            &mut out,
+            "writer_epoch",
+            "gauge",
+            self.writer_epoch.load(Ordering::Relaxed) as f64,
+        );
+        add(
+            &mut out,
+            "lease_state",
+            "gauge",
+            self.lease_state.role_code() as f64,
+        );
+        add(
+            &mut out,
+            "fencing_mode",
+            "gauge",
+            self.fencing_mode.load(Ordering::Relaxed) as f64,
+        );
+        add(
+            &mut out,
+            "write_gate",
+            "gauge",
+            self.write_gate_bits() as f64,
+        );
+        add(
+            &mut out,
+            "rules_rev",
+            "gauge",
+            self.rules_snapshot().rev as f64,
+        );
+        add(
+            &mut out,
+            "get_permits_total",
+            "gauge",
+            self.cfg.parsed_features.get_permits_total as f64,
+        );
+        add(
+            &mut out,
+            "put_permits_total",
+            "gauge",
+            self.cfg.parsed_features.put_permits_total as f64,
+        );
         self.loops.render(&mut out, now);
         crate::metrics::render_lock_hists(&mut out);
         out
@@ -2754,23 +3110,98 @@ impl KvcatState {
         Ok(self.build_snapshot_cached(ns, now_ms).await?.seq)
     }
 
+    fn bf16_cache_hit(&self, ns: &str) -> Option<Bf16SnapshotCache> {
+        let (seq, floor) = {
+            let map = self.namespaces.read().unwrap();
+            let st = map.get(ns)?;
+            (st.seq, st.log_floor)
+        };
+        let caches = self.bf16_caches.lock().unwrap();
+        let c = caches.get(ns)?;
+        if c.seq == seq {
+            return Some(c.clone());
+        }
+        if self.fuzzy_snapshot_mode(ns) && c.seq >= floor && c.seq <= seq {
+            Some(c.clone())
+        } else {
+            None
+        }
+    }
+
+    /// CP-05: serve bf16 snapshots from the cached pipeline (single-flight,
+    /// off the request path) instead of rebuilding on every HTTP request.
     pub async fn snapshot_binary_bf16(&self, ns: &str, now_ms: u64) -> Result<Bytes, String> {
-        self.ensure_ns(ns);
-        let (seq, keys) = self.gather_present_keys_fuzzy(ns).await?;
-        let ids: Vec<[u8; 36]> = keys
-            .iter()
-            .filter_map(|k| crate::bf16::key_to_id(std::str::from_utf8(k).ok()?))
-            .collect();
-        let filter = crate::bf16::Bf16::build(&ids)?;
-        let bytes = crate::bf16::encode_snapshot_bf16(
-            ns,
-            seq,
-            ids.len() as u64,
-            now_ms,
-            self.timeline.load(Ordering::Relaxed),
-            &filter,
-        );
-        Ok(Bytes::from(bytes))
+        if !self.try_ensure_ns(ns) {
+            return Err("namespace limit reached".into());
+        }
+        let build_lock = {
+            let mut locks = self.snapshot_build_locks.lock().unwrap();
+            locks
+                .entry(ns.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        let _build_guard = build_lock.lock().await;
+        if let Some(c) = self.bf16_cache_hit(ns) {
+            return Ok(c.binary);
+        }
+        let fuzzy = self.fuzzy_snapshot_mode(ns);
+        for _ in 0..4 {
+            let (seq, keys) = if fuzzy {
+                match self.gather_present_keys_fuzzy(ns).await {
+                    Ok((s, k)) => (s, k),
+                    Err(e) if e == "changed" => continue,
+                    Err(e) => return Err(e),
+                }
+            } else {
+                let seq = {
+                    let map = self.namespaces.read().unwrap();
+                    let st = map.get(ns).ok_or_else(|| format!("unknown ns {ns}"))?;
+                    st.seq
+                };
+                let keys = match self.gather_present_keys(ns, seq).await {
+                    Ok(k) => k,
+                    Err(e) if e == "changed" => continue,
+                    Err(e) => return Err(e),
+                };
+                (seq, keys)
+            };
+            let ids: Vec<[u8; 36]> = keys
+                .iter()
+                .filter_map(|k| crate::bf16::key_to_id(std::str::from_utf8(k).ok()?))
+                .collect();
+            let filter = crate::bf16::Bf16::build(&ids)?;
+            let bytes = Bytes::from(crate::bf16::encode_snapshot_bf16(
+                ns,
+                seq,
+                ids.len() as u64,
+                now_ms,
+                self.timeline.load(Ordering::Relaxed),
+                &filter,
+            ));
+            let current_seq = {
+                let map = self.namespaces.read().unwrap();
+                map.get(ns).map(|st| st.seq)
+            };
+            if !fuzzy && current_seq != Some(seq) {
+                continue;
+            }
+            {
+                let mut caches = self.bf16_caches.lock().unwrap();
+                caches.insert(
+                    ns.to_string(),
+                    Bf16SnapshotCache {
+                        seq,
+                        built_ms: now_ms,
+                        binary: bytes.clone(),
+                    },
+                );
+            }
+            return Ok(bytes);
+        }
+        Err(format!(
+            "bf16 snapshot build for {ns} kept racing with writes"
+        ))
     }
 
     pub async fn snapshot_binary(&self, ns: &str, now_ms: u64) -> Result<Bytes, String> {
@@ -2803,15 +3234,27 @@ impl KvcatState {
         }
         let d = decode_snapshot_bytes(&cache.binary)?;
         let filter = match d.filter {
-            Some((kind, seed, segment_length, fps)) => {
-                let mut raw = Vec::with_capacity(fps.len() * 2);
-                for v in &fps {
+            Some(kvs3_common::snapfmt::Filter::Fuse16(f)) => {
+                let mut raw = Vec::with_capacity(f.fingerprints.len() * 2);
+                for v in &f.fingerprints {
                     raw.extend_from_slice(&v.to_le_bytes());
                 }
                 Some(FilterSnapshot {
-                    kind,
-                    seed,
-                    segment_length,
+                    kind: "fuse16".to_string(),
+                    seed: f.seed,
+                    segment_length: f.segment_length,
+                    fingerprints: base64::engine::general_purpose::STANDARD.encode(raw),
+                })
+            }
+            Some(kvs3_common::snapfmt::Filter::Bf16(f)) => {
+                let mut raw = Vec::with_capacity(f.fps.len() * 2);
+                for v in &f.fps {
+                    raw.extend_from_slice(&v.to_le_bytes());
+                }
+                Some(FilterSnapshot {
+                    kind: "bf16".to_string(),
+                    seed: f.seed,
+                    segment_length: f.segment_length,
                     fingerprints: base64::engine::general_purpose::STANDARD.encode(raw),
                 })
             }
@@ -2929,6 +3372,8 @@ impl KvcatState {
     /// Drop persisted seq bookkeeping when a namespace is reclaimed.
     pub fn forget_namespace_runtime(&self, ns: &str) {
         self.snapshot_caches.lock().unwrap().remove(ns);
+        self.bf16_caches.lock().unwrap().remove(ns);
+        self.v2_shard_hashes.lock().unwrap().remove(ns);
         self.snapshot_build_locks.lock().unwrap().remove(ns);
         self.persisted_state_seq.lock().unwrap().remove(ns);
         self.persisted_state_dirty_gen.lock().unwrap().remove(ns);
@@ -2958,8 +3403,10 @@ impl KvcatState {
                 .map(|t| TentativeKey {
                     key: t.key,
                     ttl_ms: t.ttl_ms,
+                    ..Default::default()
                 })
                 .collect(),
+            timeline: d.timeline,
         })
     }
 
@@ -2971,9 +3418,30 @@ impl KvcatState {
         instance: Option<&str>,
         now_ms: u64,
     ) -> Result<DeltaWire, TooFarBehind> {
-        self.ensure_ns(ns);
+        // SE-02 §4: read routes never create namespaces. Unknown ns returns
+        // an empty delta (seq=0) for since=0 and 410 for since>0.
+        if !self.knows_ns(ns) {
+            if since == 0 {
+                return Ok(DeltaWire {
+                    timeline: self.timeline.load(Ordering::Relaxed),
+                    seq: 0,
+                    adds: Vec::new(),
+                    removes: Vec::new(),
+                    tentative: Vec::new(),
+                });
+            }
+            return Err(TooFarBehind {
+                error: "too_far_behind".to_string(),
+                oldest_seq: 0,
+            });
+        }
         let map = self.namespaces.read().unwrap();
-        let st = map.get(ns).unwrap();
+        let Some(st) = map.get(ns) else {
+            return Err(TooFarBehind {
+                error: "too_far_behind".to_string(),
+                oldest_seq: 0,
+            });
+        };
         let oldest = st
             .log
             .front()
@@ -3096,31 +3564,68 @@ impl KvcatState {
         keys: &[String],
         now_ms: u64,
     ) -> Vec<String> {
-        self.ensure_ns(ns);
+        if !self.try_ensure_ns(ns) {
+            return vec!["busy".to_string(); keys.len()];
+        }
         let mut map = self.namespaces.write().unwrap();
-        let st = map.get_mut(ns).unwrap();
+        let Some(st) = map.get_mut(ns) else {
+            return vec!["busy".to_string(); keys.len()];
+        };
         st.touch(now_ms);
-        let objs = &st.objs;
         let quarantined = self.in_takeover_quarantine(now_ms);
         let (_, rule_w, _) = self.eval_rules(owner, &self.cfg.s3_bucket, ns, now_ms);
         if !rule_w {
             return vec!["busy".to_string(); keys.len()];
         }
-        let results: Vec<&'static str> = st.claim_table.grant_full(
-            owner,
-            boot_id,
-            keys,
-            ttl_s,
-            est_ms,
-            |key| {
-                objs.get(key).map(|o| match o.state {
-                    ObjState::Present => "exists",
-                    ObjState::Tomb { .. } if quarantined || o.deleting => "busy",
-                    ObjState::Tomb { .. } => "tombstoned",
-                })
-            },
-            now_ms,
-        );
+        let cp12_on = self.cfg.parsed_features.delete_mode == "on";
+        let revivable: HashSet<String> = st
+            .objs
+            .iter()
+            .filter(|(_, o)| {
+                cp12_on
+                    && !o.deleting
+                    && matches!(o.state, ObjState::Tomb { .. })
+                    && matches!(o.tomb_reason.as_str(), "lru" | "ttl")
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        let results: Vec<&'static str> = {
+            let objs = &st.objs;
+            st.claim_table.grant_full(
+                owner,
+                boot_id,
+                keys,
+                ttl_s,
+                est_ms,
+                |key| {
+                    let o = objs.get(key)?;
+                    match o.state {
+                        ObjState::Present => Some("exists"),
+                        ObjState::Tomb { .. } if quarantined || o.deleting => Some("busy"),
+                        ObjState::Tomb { .. } if !cp12_on => Some("tombstoned"),
+                        ObjState::Tomb { .. } if revivable.contains(key) => Some("exists"),
+                        // X-7: absent/corrupt/orphan tombstones answer
+                        // "granted" and must create a real claim entry so the
+                        // following publish sees an active claim.
+                        ObjState::Tomb { .. }
+                            if matches!(
+                                o.tomb_reason.as_str(),
+                                "absent" | "corrupt" | "orphan"
+                            ) =>
+                        {
+                            None
+                        }
+                        ObjState::Tomb { .. } => Some("tombstoned"),
+                    }
+                },
+                now_ms,
+            )
+        };
+        for (key, res) in keys.iter().zip(results.iter()) {
+            if *res == "exists" && revivable.contains(key) {
+                st.revive_tomb(key, now_ms);
+            }
+        }
         let out: Vec<String> = results.iter().map(|s| s.to_string()).collect();
         let conflicts = results.iter().filter(|s| **s == "busy").count() as u64;
         if conflicts > 0 {
@@ -3151,34 +3656,115 @@ impl KvcatState {
         objs: &[ObjMeta],
         now_ms: u64,
     ) -> (u64, u64, u64) {
-        self.ensure_ns(ns);
+        if !self.try_ensure_ns(ns) {
+            return (0, objs.len() as u64, 0);
+        }
         let seg_v1_unsafe = self.cfg.parsed_features.segment_v1_unsafe;
+        let emit_wal = self.cfg.parsed_features.state_format != "v1";
         let quarantine = self.in_takeover_quarantine(now_ms);
+        let mut rejects: Vec<&'static str> = Vec::new();
+        let mut wal_recs: Vec<crate::persist2::wal::WalRecord> = Vec::new();
         let (published, skipped, present, seq, gone) = {
             let mut map = self.namespaces.write().unwrap();
-            let st = map.get_mut(ns).unwrap();
+            let Some(st) = map.get_mut(ns) else {
+                return (0, objs.len() as u64, 0);
+            };
             let mut published = 0u64;
             let mut skipped = 0u64;
+            let mut added: Vec<ObjMeta> = Vec::new();
             for meta in objs {
                 if !meta.seg.is_empty() && !seg_v1_unsafe {
-                    self.metrics
-                        .publish_rejected_segment_v1_total
-                        .fetch_add(1, Ordering::Relaxed);
+                    rejects.push("segment_v1");
                     skipped += 1;
                     continue;
                 }
                 if st.claim_table.conflict_owner(&meta.key, owner, now_ms) {
+                    rejects.push("conflict");
                     skipped += 1;
                     continue;
+                }
+                let has_claim = st.claim_table.active_claim(&meta.key, now_ms);
+                let class = Class::parse(&meta.class);
+                let parent = if meta.parent.is_empty() {
+                    "-"
+                } else {
+                    meta.parent.as_str()
+                };
+                match st.objs.get(&meta.key) {
+                    Some(old) if matches!(old.state, ObjState::Present) => {
+                        let same = old.xxh3 == meta.xxh3
+                            && old.len == meta.len
+                            && old.class == class
+                            && old.parent == parent;
+                        if !same {
+                            rejects.push("conflict");
+                            skipped += 1;
+                            continue;
+                        }
+                    }
+                    Some(old) if matches!(old.state, ObjState::Tomb { .. }) => {
+                        if old.deleting && !quarantine {
+                            rejects.push("deleting");
+                            skipped += 1;
+                            continue;
+                        }
+                        if !has_claim
+                            && !quarantine
+                            && matches!(old.tomb_reason.as_str(), "absent" | "corrupt" | "orphan")
+                        {
+                            rejects.push("needs_claim");
+                            skipped += 1;
+                            continue;
+                        }
+                    }
+                    None if !has_claim
+                        && !quarantine
+                        && st
+                            .cleared
+                            .get(&meta.key)
+                            .map(|at| now_ms.saturating_sub(*at) < 20_000)
+                            .unwrap_or(false) =>
+                    {
+                        rejects.push("needs_claim");
+                        skipped += 1;
+                        continue;
+                    }
+                    None => {}
+                    _ => {}
                 }
                 st.claim_table.on_published(&meta.key);
                 st.claims.remove(&meta.key);
                 let inserted =
-                    st.insert_present_publish(&meta.key, meta, now_ms, now_ms, quarantine);
+                    st.publish_insert_no_delta(&meta.key, meta, now_ms, now_ms, quarantine);
                 if inserted {
+                    if let Some(o) = st.objs.get(&meta.key) {
+                        added.push(NsState::add_obj_meta(o, &meta.key));
+                    }
                     published += 1;
                 } else {
                     skipped += 1;
+                }
+            }
+            if !added.is_empty() {
+                let published_keys: Vec<String> = added.iter().map(|m| m.key.clone()).collect();
+                st.append_delta(added, vec![]);
+                if emit_wal {
+                    let mod_seq = st.seq;
+                    for key in published_keys {
+                        if let Some(o) = st.objs.get(&key) {
+                            if let Some(rec) =
+                                crate::persist2::runtime::obj_to_rec(&key, o, mod_seq)
+                            {
+                                wal_recs.push(crate::persist2::wal::WalRecord {
+                                    kind: crate::persist2::wal::REC_PUT,
+                                    flags: 0,
+                                    seq: mod_seq,
+                                    at_ms: now_ms,
+                                    payload: rec.encode().to_vec(),
+                                });
+                            }
+                        }
+                    }
                 }
             }
             st.touch(now_ms);
@@ -3190,6 +3776,16 @@ impl KvcatState {
                 st.claim_table.gone_ver,
             )
         };
+        if !wal_recs.is_empty() {
+            let mut journals = self.v2_journal.lock().unwrap();
+            let j = journals.entry(ns.to_string()).or_default();
+            for r in wal_recs {
+                j.push(r);
+            }
+        }
+        for reason in rejects {
+            self.metrics.publish_rejected(reason);
+        }
         let tl = self.timeline.load(Ordering::Relaxed);
         if published > 0 {
             self.mark_dirty(ns, now_ms);
@@ -3311,23 +3907,27 @@ impl KvcatState {
                 frontier_counts: counts,
             };
         }
-        self.ensure_ns(ns);
+        if !self.try_ensure_ns(ns) {
+            return ReportResponse {
+                frontier_counts: counts,
+            };
+        }
         let verify = self.cfg.verify_enabled && self.store.is_some();
-        let mut to_verify: Vec<(String, bool, String)> = Vec::new();
+        let mut to_verify: Vec<(String, bool, String, u32)> = Vec::new();
         let (seq_changed, present, seq) = {
             let mut map = self.namespaces.write().unwrap();
-            let st = map.get_mut(ns).unwrap();
+            let Some(st) = map.get_mut(ns) else {
+                return ReportResponse {
+                    frontier_counts: counts,
+                };
+            };
             let seq_before = st.seq;
             let grace_ms = self.cfg.grace_s.saturating_mul(1000);
             let temp_grace_ms = self.cfg.temp_grace_s.saturating_mul(1000);
             for key in &req.access {
                 let mut old_leaf: Option<LeafKey> = None;
                 let mut tomb_update: Option<(u64, u64, Durability)> = None;
-                let poisoned = st
-                    .gc_retry
-                    .get(key)
-                    .map(|r| r.failures >= GC_RETRY_MAX_FAILURES)
-                    .unwrap_or(false);
+                let poisoned = false;
                 if let Some(o) = st.objs.get_mut(key) {
                     if matches!(o.state, ObjState::Present) {
                         old_leaf = Some((o.class.order(), o.t_access, key.clone()));
@@ -3362,7 +3962,7 @@ impl KvcatState {
                     st.gc_sync_retry_at(key, old_at, new_at);
                 }
             }
-            let mut to_remove: Vec<String> = Vec::new();
+            let mut to_remove: Vec<(String, String)> = Vec::new();
             let reporter_isolated =
                 !req.instance.is_empty() && self.reporter_isolated(&req.instance, now_ms);
             for (list, corrupt) in [(&req.absent, false), (&req.corrupt, true)] {
@@ -3373,16 +3973,21 @@ impl KvcatState {
                     if let Some(o) = st.objs.get(&a.key) {
                         if matches!(o.state, ObjState::Present) {
                             if verify {
-                                to_verify.push((a.key.clone(), corrupt, a.reason.clone()));
+                                to_verify.push((a.key.clone(), corrupt, a.reason.clone(), o.gen));
                             } else {
-                                to_remove.push(a.key.clone());
+                                to_remove.push((a.key.clone(), a.reason.clone()));
                             }
                         }
                     }
                 }
             }
-            for k in to_remove {
-                st.tombstone(&k, now_ms);
+            for (k, reason) in to_remove {
+                let why = match reason.as_str() {
+                    "404" => "absent",
+                    "len" | "ns" | "key" | "xxh3" => "corrupt",
+                    _ => "corrupt",
+                };
+                st.tombstone_reason(&k, now_ms, why);
             }
             st.touch(now_ms);
             (st.seq != seq_before, st.present_count, st.seq)
@@ -3410,7 +4015,7 @@ impl KvcatState {
         );
         if verify && !to_verify.is_empty() {
             let mut q = self.pending_verify.lock().unwrap();
-            for (key, corrupt, reason) in to_verify {
+            for (key, corrupt, reason, gen) in to_verify {
                 let id = (ns.to_string(), key.clone());
                 if !q.contains_key(&id) && q.len() >= self.cfg.verify_max_queue {
                     self.metrics
@@ -3426,6 +4031,7 @@ impl KvcatState {
                     instance: req.instance.clone(),
                     at_ms: now_ms,
                     attempts: 0,
+                    gen,
                 });
             }
         }
@@ -3495,9 +4101,12 @@ impl KvcatState {
                 _ => "descriptor",
             };
             self.metrics.register_rejected(reason);
-            eprintln!(
-                "register_rejected ns={ns} fields=[{f}] want_bucket={} got_bucket={:?}",
-                self.cfg.s3_bucket, descriptor.bucket
+            crate::logging::emit_auto(
+                "error",
+                format!(
+                    "register_rejected ns={ns} fields=[{f}] want_bucket={} got_bucket={:?}",
+                    self.cfg.s3_bucket, descriptor.bucket
+                ),
             );
             RegisterResponse {
                 status: "mismatch".into(),
@@ -3524,10 +4133,10 @@ impl KvcatState {
                 .unwrap_or("")
         };
         if !declared.is_empty() && !self.allowed_bucket(declared) {
-            eprintln!(
+            crate::logging::emit_auto("error", format!(
                 "kvs3-kvcat warning: register_rejected ns={ns} fields=[bucket] want_bucket={} got_bucket={declared}",
                 self.cfg.s3_bucket
-            );
+            ));
             return reject("bucket");
         }
         if !self.knows_ns(ns) && self.namespaces.read().unwrap().len() >= 256 {
@@ -3564,9 +4173,9 @@ impl KvcatState {
                 }
                 if !diff.is_empty() {
                     if diff.iter().any(|f| f == "none_hash_fp") {
-                        eprintln!(
+                        crate::logging::emit_auto("error", format!(
                             "kvs3-kvcat warning: none_hash_fp mismatch for ns {ns} (instance {_instance}); rejecting registration and marking unexpected miss_only"
-                        );
+                        ));
                     }
                     self.metrics.register_rejected("descriptor");
                     ("mismatch", diff)
@@ -3647,9 +4256,12 @@ impl KvcatState {
             if let Some(existing) = map.get(&req.instance) {
                 if !existing.boot_id.is_empty() && existing.boot_id != req.boot_id {
                     if now.saturating_sub(existing.last_heartbeat_ms) < 5_000 {
-                        eprintln!(
-                            "instance_duplicate{{instance={},old_boot={},new_boot={}}}",
-                            req.instance, existing.boot_id, req.boot_id
+                        crate::logging::emit_auto(
+                            "warn",
+                            format!(
+                                "instance_duplicate{{instance={},old_boot={},new_boot={}}}",
+                                req.instance, existing.boot_id, req.boot_id
+                            ),
                         );
                         self.metrics.register_rejected("duplicate_instance");
                         return Err(());
@@ -3658,11 +4270,13 @@ impl KvcatState {
                 }
             }
         }
-        if req.row_bytes > 0 {
+        let mut resp = self.register_timeline(ns, &req.instance, descriptor, req.timeline);
+        if req.row_bytes > 0 && resp.status == "ok" {
             let meta = self.ensure_ns_meta(ns, now);
             meta.row_bytes.store(req.row_bytes, Ordering::Relaxed);
+            // Authority in the response must reflect the row_bytes just stored.
+            resp.authority = Some(self.authority_for_ns(ns));
         }
-        let mut resp = self.register_timeline(ns, &req.instance, descriptor, req.timeline);
         let ns_fp = self
             .namespaces
             .read()
@@ -3693,9 +4307,12 @@ impl KvcatState {
                 }
             }
             if let Some(old_boot) = &replaced_old {
-                eprintln!(
-                    "instance_replaced{{instance={},old_boot={},new_boot={}}}",
-                    req.instance, old_boot, req.boot_id
+                crate::logging::emit_auto(
+                    "warn",
+                    format!(
+                        "instance_replaced{{instance={},old_boot={},new_boot={}}}",
+                        req.instance, old_boot, req.boot_id
+                    ),
                 );
             }
         }
@@ -3736,7 +4353,14 @@ impl KvcatState {
     }
 
     pub fn write_gate_bits(&self) -> u32 {
-        self.write_gate.load(Ordering::Relaxed)
+        let mut bits = self.write_gate.load(Ordering::Relaxed);
+        let requires_fencing = self.cfg.parsed_features.ha
+            || self.cfg.parsed_features.state_format != "v1"
+            || LeaseMode::parse(&self.cfg.parsed_features.lease) != LeaseMode::Off;
+        if requires_fencing && self.fencing_mode.load(Ordering::Relaxed) != 1 {
+            bits |= WRITE_GATE_LEASE;
+        }
+        bits
     }
 
     pub fn set_write_gate_bit(&self, bit: u32, on: bool) {
@@ -3825,7 +4449,10 @@ impl KvcatState {
                 self.metrics
                     .meter_failures_total
                     .fetch_add(1, Ordering::Relaxed);
-                eprintln!("meter_failed{{source=\"smart_log\"}} detail={e}");
+                crate::logging::emit_auto(
+                    "error",
+                    format!("meter_failed{{source=\"smart_log\"}} detail={e}"),
+                );
                 let mut since = self.meter_write_since.lock().unwrap();
                 let stale = match *since {
                     Some(t) => now_ms.saturating_sub(t),
@@ -3868,6 +4495,14 @@ impl KvcatState {
                 generation: String::new(),
                 read_link_bytes_per_s: 0.0,
                 read_active_instances: 0,
+                weights_version: None,
+                read_offer_bytes_per_s: None,
+                read_readers: None,
+                get_permits: None,
+                put_permits: None,
+                timeline: self.timeline.load(Ordering::Relaxed),
+                durable_seq: ns_seq,
+                leader: None,
             },
             read_offer_bytes_per_s: Some(0.0),
             read_readers: Some(0),
@@ -3898,9 +4533,12 @@ impl KvcatState {
                     && existing.boot_id != ext.boot_id
                     && now_ms.saturating_sub(existing.last_heartbeat_ms) < 5_000
                 {
-                    eprintln!(
-                        "instance_duplicate{{instance={id},old_boot={},new_boot={}}}",
-                        existing.boot_id, ext.boot_id
+                    crate::logging::emit_auto(
+                        "warn",
+                        format!(
+                            "instance_duplicate{{instance={id},old_boot={},new_boot={}}}",
+                            existing.boot_id, ext.boot_id
+                        ),
                     );
                     return None;
                 }
@@ -3914,10 +4552,9 @@ impl KvcatState {
         // Create an unknown namespace only when the directory lock is free;
         // a heartbeat must never block on a long-held directory write lock.
         if let Some(mut map) = self.namespaces.try_write() {
-            if !map.contains_key(&ns) {
-                let cap = self.cfg.delta_log_capacity.max(1);
+            if !map.contains_key(&ns) && map.len() < MAX_NAMESPACES {
                 let mut st = NsState::default();
-                st.set_log_capacity(cap);
+                self.configure_log(&mut st);
                 st.seq = now_ms.saturating_mul(1000);
                 st.log_floor = st.seq;
                 st.last_active_ms = now_ms;
@@ -4109,6 +4746,14 @@ impl KvcatState {
             generation,
             read_link_bytes_per_s: link,
             read_active_instances: active_readers,
+            weights_version: None,
+            read_offer_bytes_per_s: Some(arb.read_offer),
+            read_readers: Some(arb.read_readers),
+            get_permits: arb.get_permits,
+            put_permits: arb.put_permits,
+            timeline: self.timeline.load(Ordering::Relaxed),
+            durable_seq: ns_seq,
+            leader: None,
         };
         Some(HeartbeatReply {
             base,
@@ -4151,7 +4796,9 @@ impl KvcatState {
     }
 
     pub fn release_claims(&self, ns: &str, owner: &str, keys: &[String]) -> u64 {
-        self.ensure_ns(ns);
+        if !self.try_ensure_ns(ns) {
+            return 0;
+        }
         let mut map = self.namespaces.write().unwrap();
         let Some(st) = map.get_mut(ns) else {
             return 0;
@@ -4251,7 +4898,7 @@ impl KvcatState {
             } else if legacy.status == 404 {
                 (legacy, false)
             } else if legacy.status == 403 {
-                eprintln!("epoch_legacy_denied: legacy _epoch.json returned 403; treating epoch as absent");
+                crate::logging::emit_auto("error", "epoch_legacy_denied: legacy _epoch.json returned 403; treating epoch as absent".to_string());
                 return Ok((None, None, false));
             } else {
                 return Err(format!("epoch load status {}", legacy.status));

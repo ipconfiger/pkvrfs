@@ -72,6 +72,7 @@ fn delta(seq: u64, key: &str) -> Delta {
         adds: vec![meta(key)],
         removes: vec![],
         tentative: vec![],
+        timeline: 0,
     }
 }
 
@@ -110,7 +111,7 @@ async fn persist_and_load_roundtrip() {
             .into_filter()
             .unwrap()
             .unwrap();
-        assert!(f.contains(b"k1"));
+        assert!(f.contains_kid_bytes(b"k1"));
     }
     // List persisted namespaces filters unrelated keys.
     store.put_sync(
@@ -332,8 +333,19 @@ async fn legacy_state_key_fallback() {
     let store = Arc::new(MemoryStore::new());
     let state = Arc::new(KvcatState::new(cfg(), Some(store.clone())));
     state.ensure_ns("old");
-    state.claim("old", "i", 60, &["k1".into()], 0);
-    state.publish("old", "i", &[meta("k1")], 100);
+    let h = vec![7u8; 32];
+    let kid = kvs3_common::key::key_id(&h, 0).unwrap();
+    let obj_key = kvs3_common::key::object_key("old", &h, 0).unwrap();
+    // V7/CP-11 §9: legacy import requires at least one owned object in the
+    // data bucket (HEAD probe).
+    store.put_sync(
+        "kv",
+        &obj_key,
+        b"data".to_vec(),
+        std::collections::BTreeMap::new(),
+    );
+    state.claim("old", "i", 60, std::slice::from_ref(&kid), 0);
+    state.publish("old", "i", &[meta(&kid)], 100);
     // Write state under legacy key only.
     let ns_state = {
         let map = state.namespaces.read().unwrap();
@@ -856,6 +868,7 @@ async fn invalid_wal_is_ignored() {
             adds: vec![meta("ghost")],
             removes: vec![],
             tentative: vec![],
+            timeline: 0,
         }],
     };
     store.put_sync(
@@ -900,6 +913,7 @@ async fn invalid_wal_is_ignored() {
             adds: vec![meta("ghost")],
             removes: vec![],
             tentative: vec![],
+            timeline: 0,
         }],
     };
     store.put_sync(
@@ -926,6 +940,7 @@ async fn invalid_wal_is_ignored() {
             adds: vec![meta("ghost")],
             removes: vec![],
             tentative: vec![],
+            timeline: 0,
         }],
     };
     store.put_sync(
@@ -1928,4 +1943,71 @@ async fn bytes_metrics_count_only_successful_puts() {
             .load(Ordering::Relaxed),
         snap_bytes
     );
+}
+
+#[tokio::test]
+async fn c110_mixed_buckets_discovery_and_unowned_legacy_skip() {
+    let store = Arc::new(MemoryStore::new());
+    let h = vec![7u8; 32];
+    let kid = kvs3_common::key::key_id(&h, 0).unwrap();
+    let write_legacy = |ns: &str, kid: &str| {
+        let state = KvcatState::new(cfg(), Some(store.clone()));
+        state.ensure_ns(ns);
+        state.publish(ns, "i", &[meta(kid)], 100);
+        let st = state.namespaces.read().unwrap().get(ns).unwrap().clone();
+        let raw = serde_json::to_vec(&st).unwrap();
+        let compressed = zstd::stream::encode_all(raw.as_slice(), 3).unwrap();
+        store.put_sync(
+            "meta",
+            &legacy_state_key(ns),
+            compressed,
+            Default::default(),
+        );
+    };
+    // New-layout namespace.
+    store.put_sync(
+        "meta",
+        &state_key("kv", "new"),
+        b"state-bytes".to_vec(),
+        Default::default(),
+    );
+    // Legacy namespace with an owned object in this bucket: imported.
+    let owned = "owned";
+    write_legacy(owned, &kid);
+    let obj = kvs3_common::key::object_key(owned, &h, 0).unwrap();
+    store.put_sync("kv", &obj, b"data".to_vec(), Default::default());
+    // Legacy namespace whose objects belong to another bucket: skipped.
+    write_legacy("unowned", &kid);
+    let store_dyn: Arc<dyn ObjectStore> = store.clone();
+    let list = list_persisted_namespaces(&store_dyn, "meta", "kv").await;
+    assert!(list.contains(&"new".to_string()), "{list:?}");
+    assert!(list.contains(&owned.to_string()), "{list:?}");
+    assert!(!list.contains(&"unowned".to_string()), "{list:?}");
+}
+
+#[tokio::test]
+async fn c116_takeover_waits_for_persist_lock() {
+    let store = Arc::new(MemoryStore::new());
+    let state0 = Arc::new(KvcatState::new(cfg(), Some(store.clone())));
+    state0.ensure_ns("ns");
+    let kid = kvs3_common::key::key_id(&[8u8; 32], 0).unwrap();
+    state0.publish("ns", "i", &[meta(&kid)], 100);
+    assert!(persist_all(&state0, 200).await.is_empty());
+    let loader = Arc::new(KvcatState::new(cfg(), Some(store.clone())));
+    assert_eq!(load_all_persisted_checked(&loader).await.unwrap(), 1);
+    let before = store.write_count();
+    let guard = loader.persist_lock.lock().await;
+    let st2 = loader.clone();
+    let handle =
+        tokio::spawn(async move { crate::snapshot::takeover_reauthoritative(&st2, 1_000).await });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(
+        store.write_count(),
+        before,
+        "takeover must not write state while another persistence holds the lock"
+    );
+    drop(guard);
+    let errors = handle.await.unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(store.write_count() > before);
 }

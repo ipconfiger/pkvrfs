@@ -9,11 +9,13 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
 import secrets
 import tomllib
 from typing import Any, Optional
 
 from kvs3.gateway import plugin
+from kvs3.gateway.classify import _session_header
 
 WHITELIST = {
     ("POST", "/v1/chat/completions"),
@@ -29,28 +31,54 @@ SKIP_HEADERS = DENY_HEADERS | {
 }
 
 
+def _required_secret(item: dict[str, Any], field: str, idx: int) -> str:
+    value = item.get(field)
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"tenants[{idx}].{field}: non-empty string required")
+    return value
+
+
 def load_tenants(path: str) -> dict[str, dict[str, Any]]:
     with open(path, "rb") as fh:
         data = tomllib.load(fh)
+    items = data.get("tenants")
+    if not isinstance(items, list) or not items:
+        raise ValueError("tenants: expected a non-empty list")
     out: dict[str, dict[str, Any]] = {}
-    for item in data.get("tenants", []):
-        name = str(item["name"])
-        key = str(item.get("api_key", ""))
-        salt = str(item.get("salt_key", ""))
-        out[hashlib.sha256(key.encode("utf-8")).hexdigest()] = {
+    names: set[str] = set()
+    for idx, item in enumerate(items):
+        if not isinstance(item, dict):
+            raise ValueError(f"tenants[{idx}]: expected table")
+        name = _required_secret(item, "name", idx)
+        if name in names:
+            raise ValueError(f"tenants[{idx}].name: duplicate tenant name {name!r}")
+        names.add(name)
+        key = _required_secret(item, "api_key", idx)
+        salt = _required_secret(item, "salt_key", idx)
+        hmac_key = _required_secret(item, "hmac_key", idx)
+        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+        if digest in out:
+            raise ValueError(f"tenants[{idx}].api_key: duplicate API key")
+        out[digest] = {
             "name": name,
             "salt_key": salt.encode("utf-8"),
-            "hmac_key": str(item.get("hmac_key", "")).encode("utf-8"),
+            "hmac_key": hmac_key.encode("utf-8"),
         }
     return out
 
 
 def authenticate(auth_header: str, tenants: dict[str, dict[str, Any]]) -> Optional[dict[str, Any]]:
-    if not auth_header.startswith("Bearer "):
+    if not isinstance(auth_header, str) or not auth_header.startswith("Bearer "):
         return None
     token = auth_header[7:].strip()
-    digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
-    return tenants.get(digest)
+    if not token:
+        return None
+    digest = hashlib.sha256(token.encode("utf-8")).hexdigest().encode("ascii")
+    found: Optional[dict[str, Any]] = None
+    for stored, tenant in tenants.items():
+        if hmac.compare_digest(stored.encode("ascii"), digest):
+            found = tenant
+    return found
 
 
 def sanitize_body(body: dict[str, Any]) -> dict[str, Any]:
@@ -87,7 +115,7 @@ def rewrite_request(body: dict[str, Any], tenant: dict[str, Any], path: str,
 
 def pick_upstream(instances: list[str], body: dict[str, Any], headers: dict[str, str],
                   loads: Optional[dict[str, int]] = None) -> str:
-    session_id = headers.get("X-Session-Id") or headers.get("x-session-id")
+    session_id = _session_header(headers)
     text = str(body.get("prompt") or "")
     if not text and isinstance(body.get("messages"), list):
         text = "".join(str(m.get("content", "")) for m in body["messages"]

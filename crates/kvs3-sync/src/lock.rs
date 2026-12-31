@@ -4,15 +4,30 @@
 //! types: a poisoned mutex returns its inner value instead of cascading a
 //! panic, and the recovery is counted so the engine can enter FAILED.
 
-use crate::shim::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 /// Number of times a poisoned lock was recovered (process-wide diagnostic).
+/// Kept on the std atomic even under `--cfg loom` so the static is const-init.
 pub static POISONED_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+type PoisonHook = Box<dyn Fn() + Send + Sync>;
+static POISON_HOOK: OnceLock<PoisonHook> = OnceLock::new();
+
+/// Install a process-wide callback invoked after any poisoned lock recovery
+/// (AV-06: the engine uses it to enter FAILED immediately).
+pub fn set_poison_hook(hook: impl Fn() + Send + Sync + 'static) {
+    let _ = POISON_HOOK.set(Box::new(hook));
+}
 
 /// Record one poisoned-lock recovery by engine/kvcat raw `unwrap_or_else`
 /// sites so the diagnostic counter includes them (AV-06).
 pub fn note_poison() -> u64 {
-    POISONED_TOTAL.fetch_add(1, Ordering::Relaxed) + 1
+    let n = POISONED_TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
+    if let Some(hook) = POISON_HOOK.get() {
+        hook();
+    }
+    n
 }
 
 /// Free helper for locks that have not been migrated to `Lock` yet.
@@ -40,14 +55,20 @@ impl<T> Lock<T> {
     }
 
     pub fn get_mut(&mut self) -> &mut T {
-        self.0.get_mut().unwrap_or_else(|p| p.into_inner())
+        match self.0.get_mut() {
+            Ok(v) => v,
+            Err(p) => {
+                note_poison();
+                p.into_inner()
+            }
+        }
     }
 
     pub fn into_inner(self) -> T {
         match self.0.into_inner() {
             Ok(v) => v,
             Err(p) => {
-                POISONED_TOTAL.fetch_add(1, Ordering::Relaxed);
+                note_poison();
                 p.into_inner()
             }
         }
@@ -81,7 +102,7 @@ impl<T> RwLk<T> {
         match self.0.read() {
             Ok(g) => g,
             Err(p) => {
-                POISONED_TOTAL.fetch_add(1, Ordering::Relaxed);
+                note_poison();
                 p.into_inner()
             }
         }
@@ -91,7 +112,7 @@ impl<T> RwLk<T> {
         match self.0.write() {
             Ok(g) => g,
             Err(p) => {
-                POISONED_TOTAL.fetch_add(1, Ordering::Relaxed);
+                note_poison();
                 p.into_inner()
             }
         }

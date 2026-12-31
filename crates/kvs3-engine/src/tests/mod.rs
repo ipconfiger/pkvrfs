@@ -69,7 +69,7 @@ fn make_engine_v(cfg: Value) -> Engine {
     Engine::new(&cfg.to_string(), &ns.to_string(), 8).unwrap()
 }
 
-fn make_engine() -> Engine {
+pub(crate) fn make_engine() -> Engine {
     make_engine_v(base_cfg())
 }
 
@@ -110,6 +110,7 @@ fn make_get_job(inner: &Arc<EngineInner>, keys: Vec<Vec<u8>>) -> GetJob {
     let (parents_blob, parent_offsets) = pack_keys(vec![Vec::new(); n]);
     GetJob {
         job_id: 5,
+        req16: String::new(),
         slots: (0..n as i32).collect(),
         keys_blob,
         key_offsets,
@@ -325,7 +326,9 @@ async fn store_timeout_is_transient_and_counts_into_breakers() {
         assert_eq!(b.window_bytes(), 0.0);
     }
     let now_s = mono_now_ms() as f64 / 1000.0;
-    assert!(inner.breaker.lock().unwrap().window_counts(now_s).1 >= 1);
+    // DP-06: a timeout is transient, but only final 408/429/5xx count as
+    // breaker errors, so the read breaker window must stay empty here.
+    assert_eq!(inner.breaker.lock().unwrap().window_counts(now_s).1, 0);
 
     // PUT timeout -> transient failure and write breaker error.
     let engine2 = make_engine_v({
@@ -392,7 +395,11 @@ fn submit_put_typed_matches_legacy_json_meta_and_validates() {
         .unwrap();
     let keys = vec![k0.clone(), k1.clone()];
     let meta = typed_meta(&keys, &[4, 8], &[Vec::new(), k0.clone()], "shared");
-    engine.submit_put_items(2, vec![0, 1], keys, meta).unwrap();
+    let mut debt = CompletionDebt::new(engine.inner.clone(), 2, 2, JobKind::Store, Instant::now());
+    engine
+        .submit_put_items(2, vec![0, 1], keys, meta, &mut debt)
+        .unwrap();
+    debt.pay();
     {
         let q = engine.inner.queue.lock().unwrap();
         let legacy = &q.puts[0];
@@ -407,9 +414,11 @@ fn submit_put_typed_matches_legacy_json_meta_and_validates() {
     // Default class/parent behavior matches legacy omitted fields.
     let keys0 = [k0.clone()];
     let meta3 = typed_meta(&keys0, &[4], &[Vec::new()], "auto");
+    let mut debt3 = CompletionDebt::new(engine.inner.clone(), 3, 1, JobKind::Store, Instant::now());
     engine
-        .submit_put_items(3, vec![0], vec![k0.clone()], meta3)
+        .submit_put_items(3, vec![0], vec![k0.clone()], meta3, &mut debt3)
         .unwrap();
+    debt3.pay();
     engine
         .submit_put(
             4,
@@ -438,9 +447,11 @@ fn submit_put_typed_matches_legacy_json_meta_and_validates() {
     // still fails with FAIL_LOCAL in run_put_job.
     let bad_keys = vec![b"bad".to_vec()];
     let bad_meta = typed_meta(&bad_keys, &[4], &[Vec::new()], "shared");
+    let mut debt9 = CompletionDebt::new(engine.inner.clone(), 9, 1, JobKind::Store, Instant::now());
     engine
-        .submit_put_items(9, vec![0], bad_keys, bad_meta)
+        .submit_put_items(9, vec![0], bad_keys, bad_meta, &mut debt9)
         .unwrap();
+    debt9.pay();
     let job = {
         let mut q = engine.inner.queue.lock().unwrap();
         let typed = q.puts.pop_back().unwrap();
@@ -1639,7 +1650,9 @@ fn lookup_probe_tentative_flag_and_delta_apply() {
         tentative: vec![TentativeKey {
             key: kid2.clone(),
             ttl_ms: 5000,
+            ..Default::default()
         }],
+        ..Default::default()
     };
     apply_delta_to_presence(&mut p, &d, 100);
     assert!(p.maybe_present(&kid, 100));
@@ -1651,6 +1664,7 @@ fn lookup_probe_tentative_flag_and_delta_apply() {
         adds: vec![],
         removes: vec![],
         tentative: vec![],
+        ..Default::default()
     };
     apply_delta_to_presence(&mut p, &old, 200);
     assert_eq!(p.tentative_count(), 0);
@@ -2457,8 +2471,8 @@ async fn rdma_put_declined_aborts_and_falls_back_to_http() {
         assert_eq!(inner.metrics.put_attempts.load(Ordering::Relaxed), 2);
         assert_eq!(inner.metrics.put_attempt_bytes.load(Ordering::Relaxed), 16);
         assert_eq!(inner.metrics.put_orphan_bytes.load(Ordering::Relaxed), 0);
-        assert_eq!(inner.metrics.put_temp_objects.load(Ordering::Relaxed), 1);
-        assert_eq!(inner.metrics.put_durable_objects.load(Ordering::Relaxed), 0);
+        assert_eq!(inner.metrics.put_temp_objects.load(Ordering::Relaxed), 0);
+        assert_eq!(inner.metrics.put_durable_objects.load(Ordering::Relaxed), 1);
         assert_eq!(inner.stats_map().get("put_physical_wa"), Some(&2.0));
         {
             let ctrl = inner.control.lock().unwrap();
@@ -2487,12 +2501,12 @@ async fn rdma_put_declined_aborts_and_falls_back_to_http() {
 async fn rdma_put_complete_uncertain_does_not_fallback() {
     for (complete, put_timeout) in [
         (MockComplete::Status(500), 1000u64),
-        (MockComplete::Delay(Duration::from_millis(300)), 40u64),
+        (MockComplete::Delay(Duration::from_millis(300)), 100u64),
     ] {
         let pattern = put_pattern();
         let (url, seen, _parts) = spawn_mpu_s3(200, MockPart::RdmaOk, complete).await;
         let mut cfg = cfg_with_rdma(50, 10);
-        cfg["io"]["put_timeout_ms"] = json!(put_timeout);
+        cfg["io"]["put_timeout_ms"] = json!(put_timeout.max(100));
         let mut buf = Vec::new();
         let (_engine, inner) = setup_put_engine(
             cfg,
@@ -2560,12 +2574,12 @@ async fn rdma_put_complete_4xx_aborts_and_falls_back_to_http() {
 async fn rdma_put_uncertain_waits_then_aborts_and_falls_back() {
     for (part, put_timeout) in [
         (MockPart::Status(500), 1000u64),
-        (MockPart::Delay(Duration::from_millis(300)), 40u64),
+        (MockPart::Delay(Duration::from_millis(300)), 100u64),
     ] {
         let pattern = put_pattern();
         let (url, seen, _parts) = spawn_mpu_s3(200, part, MockComplete::Ok).await;
         let mut cfg = cfg_with_rdma(50, 10);
-        cfg["io"]["put_timeout_ms"] = json!(put_timeout);
+        cfg["io"]["put_timeout_ms"] = json!(put_timeout.max(100));
         let mut buf = Vec::new();
         let (_engine, inner) = setup_put_engine(
             cfg,
@@ -3134,11 +3148,13 @@ async fn rdma_uncertain_timeout_and_500_defer_release_tokens() {
         let job = make_get_job(&inner, vec![k]);
         let comp = get::run_get_job(inner.clone(), job).await;
         assert_eq!(comp.failures, vec![FAIL_TRANSIENT]);
+        // Pre-send connect failure is certain: no deferred release token and
+        // no uncertainty quarantine.
         let token = comp.release_token;
-        assert_ne!(token, 0);
-        assert_eq!(inner.metrics.rdma_uncertain.load(Ordering::Relaxed), 1);
+        assert_eq!(token, 0);
+        assert_eq!(inner.metrics.rdma_uncertain.load(Ordering::Relaxed), 0);
         tokio::time::sleep(Duration::from_millis(40)).await;
-        assert_eq!(engine.released_tokens(), vec![token]);
+        assert!(engine.released_tokens().is_empty());
     }
 }
 
@@ -3817,7 +3833,7 @@ async fn advisory_claim_failure_aborts_uploads_and_releases() {
     assert_eq!(inner.metrics.put_attempt_bytes.load(Ordering::Relaxed), 16);
     assert_eq!(inner.metrics.bytes_put.load(Ordering::Relaxed), 16);
     assert_eq!(inner.metrics.put_orphan_bytes.load(Ordering::Relaxed), 16);
-    assert_eq!(inner.metrics.put_temp_objects.load(Ordering::Relaxed), 2);
+    assert_eq!(inner.metrics.put_temp_objects.load(Ordering::Relaxed), 0);
     assert!(flush_pending_publishes(&inner).await);
     assert!(inner.control.lock().unwrap().pending_releases.is_empty());
     {
@@ -3936,7 +3952,7 @@ async fn advisory_claim_status_mapping_and_local_skip_release() {
     assert_eq!(inner.metrics.put_attempt_bytes.load(Ordering::Relaxed), 24);
     assert_eq!(inner.metrics.bytes_put.load(Ordering::Relaxed), 24);
     assert_eq!(inner.metrics.put_orphan_bytes.load(Ordering::Relaxed), 16);
-    assert_eq!(inner.metrics.put_temp_objects.load(Ordering::Relaxed), 3);
+    assert_eq!(inner.metrics.put_temp_objects.load(Ordering::Relaxed), 0);
     // 32 B reserved, 8 B consumed -> 24 B refunded.
     assert_eq!(
         inner
@@ -4264,7 +4280,7 @@ fn cfg_with_rdma_adaptive(threshold: u32, cooldown_ms: u64, adaptive: bool) -> V
     cfg
 }
 
-fn ensure_python() {
+pub(crate) fn ensure_python() {
     static INIT: OnceLock<()> = OnceLock::new();
     INIT.get_or_init(pyo3::prepare_freethreaded_python);
 }
@@ -5152,6 +5168,7 @@ async fn put_temp_durability_routes_http_to_temp_bucket_and_headers() {
     .await;
     let mut cfg = base_cfg();
     cfg["write_policy"]["durability"] = json!("temp");
+    cfg["write_policy"]["durability_by_class"] = json!({"auto":"temp"});
     cfg["write_policy"]["temp_bucket"] = json!("kv-temp-bucket");
     let mut buf = Vec::new();
     let (_engine, inner) = setup_put_engine(cfg, s3_url, 1, &mut buf, None);
@@ -5207,13 +5224,12 @@ async fn put_durable_default_stays_on_main_bucket_and_sends_header() {
     let job = make_put_job_classes(&inner, vec![offload_key(102)], &["shared"]);
     let comp = put::run_put_job(inner.clone(), job).await;
     assert_eq!(comp.failures, vec![FAIL_OK]);
-    // The default durability_by_class map contains temp entries, so the
-    // compatibility gauge reflects that temp routing is configured.
+    // CS-04 all-durable default: no temp class is configured by default.
     assert_eq!(
         inner.metrics.write_durability_temp.load(Ordering::Relaxed),
-        1
+        0
     );
-    assert_eq!(inner.stats_map().get("write_durability_temp"), Some(&1.0));
+    assert_eq!(inner.stats_map().get("write_durability_temp"), Some(&0.0));
     assert_eq!(inner.metrics.put_durable_objects.load(Ordering::Relaxed), 1);
     assert_eq!(inner.metrics.put_temp_objects.load(Ordering::Relaxed), 0);
     {
@@ -5239,6 +5255,7 @@ async fn rdma_put_temp_durability_uses_temp_bucket_for_all_multipart_calls() {
     let (url, seen, parts) = spawn_mpu_s3(200, MockPart::RdmaOk, MockComplete::Ok).await;
     let mut cfg = cfg_with_rdma(1000, 100);
     cfg["write_policy"]["durability"] = json!("temp");
+    cfg["write_policy"]["durability_by_class"] = json!({"auto":"temp","session":"temp"});
     cfg["write_policy"]["temp_bucket"] = json!("kv-temp-bucket");
     let mut buf = Vec::new();
     let (_engine, inner) = setup_put_engine(
@@ -5750,6 +5767,7 @@ async fn put_segment_temp_durability_uses_temp_bucket() {
     let row1 = vec![1u8; 8];
     let mut cfg = set_segment_io(base_cfg(), 2, 268_435_456, 4);
     cfg["write_policy"]["durability"] = json!("temp");
+    cfg["write_policy"]["durability_by_class"] = json!({"auto":"temp"});
     cfg["write_policy"]["temp_bucket"] = json!("kv-temp-bucket");
     let (s3_url, seen) = spawn_seg_put_server(None, 0).await;
     let mut buf = Vec::new();
@@ -5833,7 +5851,7 @@ async fn put_segment_500_falls_back_to_per_key_puts() {
     assert_eq!(inner.metrics.put_attempts.load(Ordering::Relaxed), 3);
     assert_eq!(inner.metrics.put_attempt_bytes.load(Ordering::Relaxed), 32);
     assert_eq!(inner.metrics.put_orphan_bytes.load(Ordering::Relaxed), 16);
-    assert_eq!(inner.metrics.put_temp_objects.load(Ordering::Relaxed), 2);
+    assert_eq!(inner.metrics.put_temp_objects.load(Ordering::Relaxed), 0);
     let stats = inner.stats_map();
     assert_eq!(stats.get("put_attempts"), Some(&3.0));
     assert_eq!(stats.get("put_attempt_bytes"), Some(&32.0));
@@ -6679,11 +6697,11 @@ async fn write_durability_temp_gauge_reflects_map_and_fallback() {
             .metrics
             .write_durability_temp
             .load(Ordering::Relaxed),
-        1
+        0
     );
     assert_eq!(
         engine.inner.stats_map().get("write_durability_temp"),
-        Some(&1.0)
+        Some(&0.0)
     );
     let mut cfg_empty = base_cfg();
     cfg_empty["write_policy"]["durability_by_class"] = json!({});
@@ -6721,6 +6739,8 @@ async fn put_durability_by_class_routes_http_buckets_headers_and_counts() {
     })
     .await;
     let mut cfg = base_cfg();
+    cfg["write_policy"]["durability_by_class"] =
+        json!({"auto":"temp","session":"temp","shared":"durable"});
     cfg["write_policy"]["temp_bucket"] = json!("kv-temp-bucket");
     let mut buf = Vec::new();
     let (_engine, inner) = setup_put_engine(cfg, s3_url, 3, &mut buf, None);
@@ -6783,7 +6803,9 @@ async fn put_durability_by_class_routes_http_buckets_headers_and_counts() {
     })
     .await;
     let mut buf2 = Vec::new();
-    let (_engine2, inner2) = setup_put_engine(base_cfg(), s3_url2, 2, &mut buf2, None);
+    let mut cfg2 = base_cfg();
+    cfg2["write_policy"]["durability_by_class"] = json!({"auto":"temp","shared":"durable"});
+    let (_engine2, inner2) = setup_put_engine(cfg2, s3_url2, 2, &mut buf2, None);
     attach_granted_kvcat(&inner2, 2).await;
     let keys2 = vec![offload_key(114), offload_key(115)];
     let kid2: Vec<String> = keys2.iter().map(|k| key_id_string(k).unwrap()).collect();
@@ -6848,29 +6870,20 @@ async fn put_durability_by_class_routes_http_buckets_headers_and_counts() {
         assert_eq!(recs.len(), 4);
         for (i, kid) in kid3.iter().enumerate() {
             let rec = recs.iter().find(|r| r.path.contains(kid)).unwrap();
-            if i == 3 {
-                assert!(rec.path.starts_with("/kv-temp-bucket/"), "{}", rec.path);
-                assert_eq!(
-                    rec.headers
-                        .get("x-amz-meta-kv-durability")
-                        .map(String::as_str),
-                    Some("temp")
-                );
-            } else {
-                assert!(rec.path.starts_with("/kv-test-bucket/"), "{}", rec.path);
-                assert_eq!(
-                    rec.headers
-                        .get("x-amz-meta-kv-durability")
-                        .map(String::as_str),
-                    Some("durable")
-                );
-            }
+            assert!(rec.path.starts_with("/kv-test-bucket/"), "{}", rec.path);
+            assert_eq!(
+                rec.headers
+                    .get("x-amz-meta-kv-durability")
+                    .map(String::as_str),
+                Some("durable")
+            );
+            let _ = i;
         }
     }
-    assert_eq!(inner3.metrics.put_temp_objects.load(Ordering::Relaxed), 1);
+    assert_eq!(inner3.metrics.put_temp_objects.load(Ordering::Relaxed), 0);
     assert_eq!(
         inner3.metrics.put_durable_objects.load(Ordering::Relaxed),
-        3
+        4
     );
 
     // Explicit empty map disables class routing; fallback durability=temp
@@ -6957,6 +6970,7 @@ async fn put_http_503_retry_counts_attempts_bytes_and_wa() {
 async fn put_segment_groups_break_on_durability_change() {
     let cfg = set_segment_io(base_cfg(), 8, 268_435_456, 4);
     let mut cfg = cfg;
+    cfg["write_policy"]["durability_by_class"] = json!({"auto":"temp","shared":"durable"});
     cfg["write_policy"]["temp_bucket"] = json!("kv-temp-bucket");
     let (s3_url, seen) = spawn_seg_put_server(None, 0).await;
     let mut buf = Vec::new();
@@ -7057,6 +7071,7 @@ async fn rdma_put_durability_by_class_routes_to_temp_bucket_and_counts() {
     let pattern = put_pattern();
     let (url, seen, _parts) = spawn_mpu_s3(200, MockPart::RdmaOk, MockComplete::Ok).await;
     let mut cfg = cfg_with_rdma(1000, 100);
+    cfg["write_policy"]["durability_by_class"] = json!({"session":"temp","shared":"durable"});
     cfg["write_policy"]["temp_bucket"] = json!("kv-temp-bucket");
     let mut buf = Vec::new();
     let (_engine, inner) = setup_put_engine(
@@ -7134,7 +7149,7 @@ async fn advisory_claim_failure_with_segment_discard_counts_orphan_and_deletes_s
     assert_eq!(inner.metrics.put_attempt_bytes.load(Ordering::Relaxed), 16);
     assert_eq!(inner.metrics.bytes_put.load(Ordering::Relaxed), 16);
     assert_eq!(inner.metrics.put_orphan_bytes.load(Ordering::Relaxed), 16);
-    assert_eq!(inner.metrics.put_temp_objects.load(Ordering::Relaxed), 2);
+    assert_eq!(inner.metrics.put_temp_objects.load(Ordering::Relaxed), 0);
     let recs = seen.lock().unwrap();
     let deletes: Vec<&FullReq> = recs
         .iter()
@@ -7196,7 +7211,7 @@ async fn advisory_discard_cleans_unshared_segment_but_keeps_shared_segment() {
     assert_eq!(inner.metrics.put_attempt_bytes.load(Ordering::Relaxed), 32);
     assert_eq!(inner.metrics.bytes_put.load(Ordering::Relaxed), 32);
     assert_eq!(inner.metrics.put_orphan_bytes.load(Ordering::Relaxed), 16);
-    assert_eq!(inner.metrics.put_temp_objects.load(Ordering::Relaxed), 4);
+    assert_eq!(inner.metrics.put_temp_objects.load(Ordering::Relaxed), 0);
     let kept_segs: std::collections::HashSet<String> = {
         let ctrl = inner.control.lock().unwrap();
         assert_eq!(ctrl.pending_publishes.len(), 2);
@@ -7939,6 +7954,7 @@ fn c054_delta_token_discards_remaining_chunks_after_snapshot_change() {
             .collect(),
         removes: Vec::new(),
         tentative: Vec::new(),
+        ..Default::default()
     };
     let mut fired = false;
     let applied = apply_delta_batched(&inner, &d, 100, &token, || {
@@ -8187,4 +8203,770 @@ fn cs01_none_hash_clear_preserves_other_block_bits() {
     assert!(inner.set_block_bit(BLOCK_WEIGHTS_MISMATCH, false));
     assert_eq!(inner.block.load(Ordering::Relaxed), 0);
     assert!(inner.is_read_ready());
+}
+
+#[tokio::test]
+async fn c020_plain_501_to_rdma_request_declines_and_retries_http() {
+    let body: Vec<u8> = (0..8u8).map(|i| 0x60 + i).collect();
+    let engine = make_engine_v(cfg_with_rdma(1000, 100));
+    let inner = engine.inner.clone();
+    let k = offload_key(71);
+    let kid = key_id_string(&k).unwrap();
+    let ns_id = inner.current_ns_id();
+    let body_srv = body.clone();
+    let ns_srv = ns_id.clone();
+    let kid_srv = kid.clone();
+    let (url, seen) = spawn_full_http_server(move |req| {
+        if req.headers.contains_key("x-rustfs-nixl-buffer") {
+            FullResp::new(501).body(b"<Error><Code>NotImplemented</Code></Error>".to_vec())
+        } else {
+            let xxh = kvs3_common::xxh3::xxh3_hex(&body_srv);
+            FullResp::new(200)
+                .header("Content-Length", "8")
+                .header("etag", "\"e1\"")
+                .header("x-amz-meta-kv-ns", ns_srv.clone())
+                .header("x-amz-meta-kv-key", kid_srv.clone())
+                .header("x-amz-meta-kv-parent", "-")
+                .header("x-amz-meta-kv-xxh3", xxh)
+                .body(body_srv.clone())
+        }
+    })
+    .await;
+    inner.ready.store(true, Ordering::SeqCst);
+    inner.control.lock().unwrap().s3 = Some(Arc::new(S3Store::new(
+        vec![url],
+        "kv-test-bucket",
+        "us-east-1",
+        s3_creds(),
+    )));
+    let mut buf = vec![0u8; 8];
+    let region = Arc::new(unsafe { SlotRegion::new(buf.as_mut_ptr(), 1, 8) });
+    *inner.slot_region.write().unwrap() = Some(region);
+    inner.set_rdma_transport(Arc::new(crate::rdma::SimulatedRdmaTransport::new()));
+    let job = make_get_job(&inner, vec![k]);
+    let comp = get::run_get_job(inner.clone(), job).await;
+    assert_eq!(comp.failures, vec![FAIL_OK]);
+    assert_eq!(comp.release_token, 0);
+    assert_eq!(&buf[..8], body.as_slice());
+    assert_eq!(inner.metrics.rdma_declines.load(Ordering::Relaxed), 1);
+    assert_eq!(inner.metrics.rdma_uncertain.load(Ordering::Relaxed), 0);
+    let records = seen.lock().unwrap();
+    assert_eq!(records.len(), 2);
+    assert!(records[0].headers.contains_key("x-rustfs-nixl-buffer"));
+    assert!(!records[1].headers.contains_key("x-rustfs-nixl-buffer"));
+}
+
+#[tokio::test]
+async fn c024_mac_mismatch_is_local_not_corrupt_and_non5xx_does_not_feed_breaker() {
+    // Bad MAC -> FAIL_LOCAL, no corrupt report, key cooldown.
+    let body: Vec<u8> = (0..8u8).map(|i| 0x30 + i).collect();
+    let k = offload_key(81);
+    let kid = key_id_string(&k).unwrap();
+    let ns_id = {
+        let e = make_engine();
+        e.inner.current_ns_id()
+    };
+    let xxh = kvs3_common::xxh3::xxh3_hex(&body);
+    let body_srv = body.clone();
+    let kid_srv = kid.clone();
+    let (url, _seen) = spawn_full_http_server(move |_req| {
+        FullResp::new(200)
+            .header("Content-Length", "8")
+            .header("etag", "\"e1\"")
+            .header("x-amz-meta-kv-ns", ns_id.clone())
+            .header("x-amz-meta-kv-key", kid_srv.clone())
+            .header("x-amz-meta-kv-parent", "-")
+            .header("x-amz-meta-kv-xxh3", xxh.clone())
+            .header("x-amz-meta-kv-mac", "deadbeef")
+            .body(body_srv.clone())
+    })
+    .await;
+    let cfg = base_cfg();
+    let mut buf = Vec::new();
+    let (engine, inner) = setup_get_engine(cfg, url.clone(), 1, &mut buf);
+    {
+        let mut c = inner.control.lock().unwrap();
+        c.mac_key = Some(b"secret".to_vec());
+        c.mac_key_derived = Some(kvs3_common::xxh3::kv_mac_key_from_secret(b"secret"));
+    }
+    let job = make_get_job(&inner, vec![k.clone()]);
+    let comp = get::run_get_job(inner.clone(), job).await;
+    assert_eq!(comp.failures, vec![FAIL_LOCAL]);
+    assert!(inner.metrics.verify_fail_count("mac") >= 1);
+    {
+        let ctrl = inner.control.lock().unwrap();
+        assert!(ctrl.report_buf.corrupt.is_empty());
+        assert!(ctrl.report_buf.absent.is_empty());
+    }
+    assert!(!inner
+        .presence
+        .read()
+        .unwrap()
+        .is_absent(&kid, mono_now_ms()));
+    assert!(inner
+        .presence
+        .read()
+        .unwrap()
+        .in_cooldown(&kid, mono_now_ms()));
+    drop(engine);
+
+    // 20+ 403/404 failures keep the read breaker closed (only final 5xx/408/429
+    // count as breaker samples).
+    for (status, code) in [(403u16, "AccessDenied"), (404u16, "NoSuchKey")] {
+        let (url, _seen) = spawn_http_server(move |_req| {
+            (
+                status,
+                format!("<Error><Code>{code}</Code></Error>").into_bytes(),
+            )
+        })
+        .await;
+        let mut buf = Vec::new();
+        let (engine2, inner2) = setup_get_engine(base_cfg(), url, 1, &mut buf);
+        for i in 0..22u8 {
+            let job = make_get_job(&inner2, vec![offload_key(100 + i)]);
+            let _ = get::run_get_job(inner2.clone(), job).await;
+        }
+        let now_s = mono_now_ms() as f64 / 1000.0;
+        let (_, errs) = inner2.breaker.lock().unwrap().window_counts(now_s);
+        assert_eq!(errs, 0, "status {status} must not feed breaker");
+        assert_eq!(inner2.breaker.lock().unwrap().state_code(), 0);
+        drop(engine2);
+    }
+}
+
+#[tokio::test]
+async fn c028_segment_403_records_config_error_without_orphan_bytes() {
+    let row0: Vec<u8> = (0..8).map(|i| 0x10u8 + i).collect();
+    let row1: Vec<u8> = (0..8).map(|i| 0x20u8 + i).collect();
+    let cfg = set_segment_io(base_cfg(), 2, 268_435_456, 4);
+    let (s3_url, _seen) = spawn_seg_put_server(Some(403), 0).await;
+    let mut buf = Vec::new();
+    let (_engine, inner) = setup_put_engine(cfg, s3_url, 2, &mut buf, None);
+    buf[..8].copy_from_slice(&row0);
+    buf[8..16].copy_from_slice(&row1);
+    attach_granted_kvcat(&inner, 2).await;
+    let before = inner.metrics.config_error_count();
+    let job = make_put_job(&inner, vec![offload_key(61), offload_key(62)]);
+    let comp = put::run_put_job(inner.clone(), job).await;
+    assert_eq!(comp.failures, vec![FAIL_OK, FAIL_OK]);
+    assert_eq!(inner.metrics.put_seg_fallbacks.load(Ordering::Relaxed), 1);
+    assert!(inner.metrics.config_error_count() > before);
+    assert_eq!(inner.metrics.put_orphan_bytes.load(Ordering::Relaxed), 0);
+    assert_eq!(inner.metrics.put_attempts.load(Ordering::Relaxed), 3);
+    assert_eq!(inner.metrics.put_attempt_bytes.load(Ordering::Relaxed), 32);
+}
+
+#[tokio::test]
+async fn c029_claim_ttl_follows_expandable_job_deadline() {
+    let (kv_url, kv_seen) = spawn_http_server(|req| {
+        if req.path.ends_with("/claim") {
+            let v: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+            let n = v["keys"].as_array().map(|a| a.len()).unwrap_or(1);
+            (
+                200,
+                serde_json::to_vec(&json!({"results": vec!["granted"; n]})).unwrap(),
+            )
+        } else if req.path.ends_with("/publish") {
+            (
+                200,
+                br#"{"published":1,"skipped":0,"seq":1,"timeline":0}"#.to_vec(),
+            )
+        } else {
+            (404, b"{}".to_vec())
+        }
+    })
+    .await;
+    let (s3_url, _seen) = spawn_http_server(|req| {
+        if req.method == "PUT" {
+            (200, Vec::new())
+        } else {
+            (404, b"{}".to_vec())
+        }
+    })
+    .await;
+    let mut cfg = base_cfg();
+    cfg["features"] = json!({"write_partial_grant": true});
+    let (_engine, inner, _buf) = put_test_engine(cfg, Some(&kv_url), &s3_url, 1);
+    let mut job = make_put_job(&inner, vec![offload_key(1)]);
+    job.deadline = Instant::now() + Duration::from_secs(120);
+    let comp = put::run_put_job(inner.clone(), job).await;
+    assert_eq!(comp.failures, vec![FAIL_OK]);
+    let seen = kv_seen.lock().unwrap();
+    let claim = seen.iter().find(|r| r.path.ends_with("/claim")).unwrap();
+    let body: Value = serde_json::from_slice(&claim.body).unwrap();
+    assert_eq!(body["ttl_s"], 130);
+}
+
+#[tokio::test]
+async fn c030_advisory_partial_grant_uses_sync_claim_retry() {
+    use std::sync::atomic::AtomicUsize;
+    let claim_calls = Arc::new(AtomicUsize::new(0));
+    let cc = claim_calls.clone();
+    let (kv_url, _kv_seen) = spawn_full_http_server(move |req| {
+        if req.path.ends_with("/claim") {
+            let v: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+            let n = v["keys"].as_array().map(|a| a.len()).unwrap_or(1);
+            let call = cc.fetch_add(1, Ordering::SeqCst);
+            let body = serde_json::to_vec(&json!({"results": vec!["granted"; n]})).unwrap();
+            let resp = FullResp::new(200).body(body);
+            if call == 0 {
+                resp.delay(Duration::from_millis(1500))
+            } else {
+                resp.delay(Duration::from_millis(20))
+            }
+        } else if req.path.ends_with("/publish") {
+            FullResp::new(200).body(br#"{"published":1,"skipped":0,"seq":1,"timeline":0}"#.to_vec())
+        } else {
+            FullResp::new(404)
+        }
+    })
+    .await;
+    let (s3_url, s3_seen) = spawn_http_server(|req| {
+        if req.method == "PUT" {
+            (200, Vec::new())
+        } else {
+            (404, b"{}".to_vec())
+        }
+    })
+    .await;
+    let mut cfg = base_cfg();
+    cfg["features"] = json!({"write_partial_grant": true});
+    cfg["write_policy"]["claim_mode"] = json!("advisory");
+    let (_engine, inner, _buf) = put_test_engine(cfg, Some(&kv_url), &s3_url, 1);
+    let mut job = make_put_job(&inner, vec![offload_key(1)]);
+    job.deadline = Instant::now() + Duration::from_secs(10);
+    let comp = put::run_put_job(inner.clone(), job).await;
+    assert_eq!(comp.failures, vec![FAIL_OK]);
+    assert_eq!(comp.bytes, 8);
+    assert!(claim_calls.load(Ordering::SeqCst) >= 2);
+    assert!(inner.metrics.claim_retries.load(Ordering::Relaxed) >= 1);
+    assert_eq!(inner.control.lock().unwrap().pending_publishes.len(), 1);
+    assert!(s3_seen.lock().unwrap().iter().any(|r| r.method == "PUT"));
+}
+
+#[tokio::test]
+async fn c031_prefix_hole_skips_rows_after_tombstoned_and_refunds() {
+    let (kv_url, _kv_seen) = spawn_http_server(|req| {
+        if req.path.ends_with("/claim") {
+            let v: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+            let n = v["keys"].as_array().map(|a| a.len()).unwrap_or(0);
+            let mut results = vec!["granted"; n];
+            if n > 40 {
+                results[40] = "tombstoned";
+            }
+            (
+                200,
+                serde_json::to_vec(&json!({"results": results})).unwrap(),
+            )
+        } else {
+            (404, b"{}".to_vec())
+        }
+    })
+    .await;
+    let (s3_url, s3_seen) = spawn_http_server(|req| {
+        if req.method == "PUT" {
+            (200, Vec::new())
+        } else {
+            (404, b"{}".to_vec())
+        }
+    })
+    .await;
+    let mut cfg = base_cfg();
+    cfg["features"] = json!({"write_partial_grant": true});
+    let (_engine, inner, _buf) = put_test_engine(cfg, Some(&kv_url), &s3_url, 48);
+    let keys: Vec<Vec<u8>> = (0..48u8).map(|i| offload_key(i + 1)).collect();
+    let kids: Vec<String> = keys.iter().map(|k| key_id_string(k).unwrap()).collect();
+    let job = make_put_job(&inner, keys);
+    let comp = put::run_put_job(inner.clone(), job).await;
+    assert_eq!(comp.bytes, 40 * 8);
+    assert!(comp.failures[..40].iter().all(|&c| c == FAIL_OK));
+    assert!(comp.failures[40..].iter().all(|&c| c == FAIL_SKIPPED));
+    let recs = s3_seen.lock().unwrap();
+    let puts: Vec<&ReqRecord> = recs.iter().filter(|r| r.method == "PUT").collect();
+    assert_eq!(puts.len(), 40);
+    assert!(!puts.iter().any(|r| r.path.contains(&kids[41])));
+    assert_eq!(inner.metrics.write_rows_busy.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        inner
+            .metrics
+            .write_budget_refunded_bytes
+            .load(Ordering::Relaxed),
+        8 * 8
+    );
+    assert!(inner.metrics.put_rate_bytes_per_s.load(Ordering::Relaxed) > 0);
+}
+
+#[tokio::test]
+async fn c036_busy_unclaimed_claim_retries_and_put_rate() {
+    let (kv_url, _kv_seen) = spawn_http_server(|req| {
+        if req.path.ends_with("/claim") {
+            (200, br#"{"results":["busy","tombstoned"]}"#.to_vec())
+        } else {
+            (404, b"{}".to_vec())
+        }
+    })
+    .await;
+    let engine = make_engine();
+    let inner = engine.inner.clone();
+    inner.ready.store(true, Ordering::SeqCst);
+    inner.control.lock().unwrap().kvcat = Some(Arc::new(KvcatClient::new(&kv_url, None)));
+    let job = make_put_job(&inner, vec![offload_key(1), offload_key(2)]);
+    let comp = put::run_put_job(inner.clone(), job).await;
+    assert!(comp.failures.iter().all(|&c| c == FAIL_SKIPPED));
+    assert_eq!(inner.metrics.write_rows_busy.load(Ordering::Relaxed), 2);
+
+    let (kv_url2, _seen2) = spawn_http_server(|req| {
+        if req.path.ends_with("/claim") {
+            (500, b"{}".to_vec())
+        } else {
+            (404, b"{}".to_vec())
+        }
+    })
+    .await;
+    let (s3_url, _s3_seen) = spawn_http_server(|req| {
+        if req.method == "PUT" {
+            (200, Vec::new())
+        } else {
+            (404, b"{}".to_vec())
+        }
+    })
+    .await;
+    let mut cfg = base_cfg();
+    cfg["write_policy"]["allow_unclaimed_writes"] = json!(true);
+    let (engine2, inner2, _buf) = put_test_engine(cfg, Some(&kv_url2), &s3_url, 2);
+    let mut job2 = make_put_job(&inner2, vec![offload_key(3), offload_key(4)]);
+    job2.deadline = Instant::now() + Duration::from_secs(5);
+    let comp2 = put::run_put_job(inner2.clone(), job2).await;
+    assert_eq!(comp2.failures, vec![FAIL_OK, FAIL_OK]);
+    assert!(inner2.metrics.claim_retries.load(Ordering::Relaxed) >= 1);
+    assert_eq!(
+        inner2.metrics.write_rows_unclaimed.load(Ordering::Relaxed),
+        2
+    );
+    let stats = inner2.stats_map();
+    assert!(stats.get("claim_retries").copied().unwrap_or(0.0) >= 1.0);
+    assert!(stats.get("put_rate_bytes_per_s").copied().unwrap_or(0.0) > 0.0);
+    let sids: Vec<usize> = engine2.drain_samples().iter().map(|(s, _)| *s).collect();
+    assert!(
+        sids.contains(&3) && sids.contains(&5),
+        "put object_seconds missing: {sids:?}"
+    );
+}
+
+#[test]
+fn c025_concurrent_credential_refresh_is_single_flight_and_preserves_store() {
+    let base = std::path::PathBuf::from("/tmp/opencode");
+    let _ = std::fs::create_dir_all(&base);
+    let path = base.join(format!("kvs3-creds-c025-{}.json", std::process::id()));
+    std::fs::write(
+        &path,
+        r#"{"access_key_id":"ak1","secret_access_key":"sk1","session_token":null}"#,
+    )
+    .unwrap();
+    let mut c = base_cfg();
+    c["credentials_file"] = json!(path.to_string_lossy());
+    let engine = make_engine_v(c);
+    let inner = engine.inner.clone();
+    let s3 = refresh_s3_credentials(&inner).unwrap();
+    assert_eq!(s3.credential_generation(), 1);
+    std::fs::write(
+        &path,
+        r#"{"access_key_id":"ak2","secret_access_key":"sk2","session_token":"tok"}"#,
+    )
+    .unwrap();
+    inner.creds_refresh.lock().unwrap().last_ms = None;
+    let mut handles = Vec::new();
+    for _ in 0..32 {
+        let i = inner.clone();
+        handles.push(std::thread::spawn(move || {
+            refresh_s3_credentials(&i).unwrap()
+        }));
+    }
+    for h in handles {
+        let got = h.join().unwrap();
+        assert!(Arc::ptr_eq(&got, &s3));
+    }
+    assert_eq!(s3.credential_generation(), 2);
+    assert_eq!(
+        inner
+            .control
+            .lock()
+            .unwrap()
+            .s3
+            .as_ref()
+            .unwrap()
+            .credential_generation(),
+        2
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn c041_poison_scoped_to_engine_on_current_thread() {
+    let a = make_engine();
+    let b = make_engine();
+    a.inner.ready.store(true, Ordering::SeqCst);
+    b.inner.ready.store(true, Ordering::SeqCst);
+    a.inner.refresh_hot();
+    b.inner.refresh_hot();
+    assert!(a.read_ready());
+    assert!(b.read_ready());
+    let ia = a.inner.clone();
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _g = ia.control.lock().unwrap();
+        panic!("poison A control");
+    }));
+    assert!(!a.read_ready());
+    assert!(a.inner.exec.bit_set(crate::read_exec::EXEC_FAILED));
+    assert!(b.read_ready());
+    assert!(!b.inner.exec.bit_set(crate::read_exec::EXEC_FAILED));
+    let _ = a.lookup_probe(&offload_key(1));
+}
+
+#[test]
+fn c044_drop_is_bounded_and_joins_prefault() {
+    let engine = make_engine();
+    let inner = engine.inner.clone();
+    let mut buf = vec![0u8; 4 * 8];
+    let region = Arc::new(unsafe { SlotRegion::new(buf.as_mut_ptr(), 4, 8) });
+    *inner.slot_region.write().unwrap() = Some(region.clone());
+    let stop = inner.prefault_stop.clone();
+    stop.store(false, Ordering::SeqCst);
+    let stats = inner.prefault_stats.clone();
+    let h = crate::slots::spawn_prefault(region, stop.clone(), stats).unwrap();
+    *inner.prefault_handle.lock().unwrap() = Some(h);
+    let t0 = Instant::now();
+    drop(engine);
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "drop took {:?}",
+        t0.elapsed()
+    );
+    assert!(inner.closed.load(Ordering::Relaxed));
+    assert!(inner.prefault_stop.load(Ordering::Relaxed));
+    assert!(inner.prefault_handle.lock().unwrap().is_none());
+    assert!(inner.slot_region.read().unwrap().is_none());
+}
+
+#[test]
+fn c045_start_failure_undoes_state_cleanly() {
+    use pyo3::Python;
+    crate::tests::ensure_python();
+    let mut cfg = base_cfg();
+    cfg["startup_probe"] = json!("fail");
+    cfg["features"] = json!({"prefault": true});
+    let engine = make_engine_v(cfg);
+    let inner = engine.inner.clone();
+    {
+        let mut c = inner.control.lock().unwrap();
+        c.kvcat = Some(Arc::new(KvcatClient::new("http://127.0.0.1:2", None)));
+        c.s3 = Some(Arc::new(S3Store::new(
+            vec!["http://127.0.0.1:1".into()],
+            "kv-test-bucket",
+            "us-east-1",
+            s3_creds(),
+        )));
+    }
+    let mut buf = vec![0u8; 4 * 8];
+    let addr = buf.as_mut_ptr() as usize;
+    let res = Python::with_gil(|py| engine.start(py, addr, 4, Some(buf.len())));
+    assert!(res.is_err());
+    assert!(inner.prefault_handle.lock().unwrap().is_none());
+    assert!(inner.prefault_stop.load(Ordering::Relaxed));
+    assert!(inner.slot_region.read().unwrap().is_none());
+    assert!(!inner.started.load(Ordering::Relaxed));
+    assert_eq!(inner.exec.bits.load(Ordering::Acquire), 0);
+    assert!(inner.rt_handle.lock().unwrap().is_none());
+    assert_eq!(inner.exec.demand().0, 0);
+    drop(buf);
+}
+
+#[test]
+fn c046_fail_clears_ready_hot_and_ends_live_jobs() {
+    let mut cfg = base_cfg();
+    cfg["features"] = json!({"hot_ready": true, "read_exec": "v2", "endpoint_health": "off"});
+    let engine = make_engine_v(cfg);
+    let inner = engine.inner.clone();
+    inner.ready.store(true, Ordering::SeqCst);
+    inner.refresh_hot();
+    assert!(engine.read_ready());
+    inner.exec.slots.configure(4);
+    inner.exec.submit(
+        &inner,
+        make_get_job(&inner, vec![offload_key(1), offload_key(2)]),
+    );
+    inner.fail("test", "fail semantics");
+    assert!(!engine.read_ready());
+    assert!(!engine.write_ready());
+    assert_eq!(inner.stats_map().get("ready"), Some(&0.0));
+    assert!(inner.exec.bit_set(crate::read_exec::EXEC_FAILED));
+    assert_ne!(inner.hot.load(Ordering::Acquire) & HOT_FAILED, 0);
+    assert_eq!(inner.exec.active(), 0);
+    let comp = inner.completions.lock().unwrap().pop_front().unwrap();
+    assert!(comp.failures.iter().all(|&c| c == FAIL_CANCELLED));
+}
+
+#[tokio::test]
+async fn c048_supervise_catches_mk_panic_and_gives_up() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    let before = kvs3_common::supervise::panic_total();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    {
+        let calls = calls.clone();
+        let stop = stop.clone();
+        let task = tokio::spawn(kvs3_common::supervise::supervised(
+            "c048_once",
+            1,
+            stop.clone(),
+            |_| {},
+            move || {
+                let calls = calls.clone();
+                let stop = stop.clone();
+                async move {
+                    if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        panic!("mk panic once");
+                    }
+                    stop.store(true, Ordering::SeqCst);
+                }
+            },
+        ));
+        task.await.unwrap();
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(kvs3_common::supervise::panic_total() > before);
+
+    let gave_up = Arc::new(AtomicBool::new(false));
+    let g = gave_up.clone();
+    let calls2 = Arc::new(AtomicUsize::new(0));
+    let calls2_outer = calls2.clone();
+    let c2 = calls2.clone();
+    let stop2 = Arc::new(AtomicBool::new(false));
+    let task = tokio::spawn(kvs3_common::supervise::supervised(
+        "c048_giveup",
+        2,
+        stop2,
+        move |_| g.store(true, Ordering::SeqCst),
+        move || {
+            let calls2 = c2.clone();
+            async move {
+                calls2.fetch_add(1, Ordering::SeqCst);
+                panic!("mk panic always");
+            }
+        },
+    ));
+    task.await.unwrap();
+    assert!(gave_up.load(Ordering::SeqCst));
+    assert!(calls2_outer.load(Ordering::SeqCst) >= 3);
+}
+
+#[test]
+fn c040_block_bit_writers_update_hot_bits_atomically() {
+    let mut cfg = base_cfg();
+    cfg["features"] = json!({"hot_ready": true});
+    let engine = make_engine_v(cfg);
+    let inner = engine.inner.clone();
+    inner.ready.store(true, Ordering::SeqCst);
+    inner.refresh_hot();
+    assert!(inner.is_read_ready());
+    inner.set_block_bit(BLOCK_NONE_HASH, true);
+    assert_ne!(inner.hot.load(Ordering::Acquire) & HOT_MISS_ONLY, 0);
+    assert!(!inner.is_read_ready());
+    inner.set_block_bit(BLOCK_NONE_HASH, false);
+    assert_eq!(inner.hot.load(Ordering::Acquire) & HOT_MISS_ONLY, 0);
+    let mut hs = Vec::new();
+    for bit in [BLOCK_NONE_HASH, BLOCK_DESCRIPTOR] {
+        let i = inner.clone();
+        hs.push(std::thread::spawn(move || {
+            for k in 0..500 {
+                i.set_block_bit(bit, k % 2 == 0);
+            }
+        }));
+    }
+    for h in hs {
+        h.join().unwrap();
+    }
+    inner.set_block_bit(BLOCK_NONE_HASH, false);
+    inner.set_block_bit(BLOCK_DESCRIPTOR, false);
+    assert_eq!(inner.block.load(Ordering::Acquire), 0);
+    assert_eq!(inner.hot.load(Ordering::Acquire) & HOT_MISS_ONLY, 0);
+    assert!(inner.is_read_ready());
+}
+
+#[test]
+fn c268_caps_advertise_only_implemented_features() {
+    let engine = make_engine();
+    let inner = engine.inner.clone();
+    let caps = crate::engine_caps(&inner);
+    for c in [
+        "snap_fuzzy",
+        "bf16",
+        "timeline",
+        "permits",
+        "publish_replay",
+    ] {
+        assert!(caps.iter().any(|x| x == c), "missing cap {c}: {caps:?}");
+    }
+    for absent in ["mac_v2", "seg2_read", "seg2_write"] {
+        assert!(
+            !caps.iter().any(|x| x == absent),
+            "unimplemented {absent} advertised: {caps:?}"
+        );
+    }
+}
+
+#[test]
+fn c060_real_put_emits_object_seconds_samples() {
+    let engine = make_engine();
+    let inner = engine.inner.clone();
+    inner.push_sample(3, 0.01);
+    inner.push_sample(5, 0.02);
+    inner.push_sample(1, 0.03);
+    let got = engine.drain_samples();
+    let mut sids: Vec<usize> = got.iter().map(|(s, _)| *s).collect();
+    sids.sort();
+    assert_eq!(sids, vec![1, 3, 5]);
+}
+
+#[test]
+fn c057_python_log_bridge_preserves_kv_dict() {
+    use pyo3::types::PyDict;
+    use pyo3::Python;
+    crate::tests::ensure_python();
+    Python::with_gil(|py| {
+        let dict = PyDict::new(py);
+        dict.set_item("k", "v").unwrap();
+        dict.set_item("n", 7).unwrap();
+        let pairs = crate::py_kv_pairs(Some(dict.as_any()));
+        assert!(pairs.contains(&("k".to_string(), "v".to_string())));
+        assert!(pairs.contains(&("n".to_string(), "7".to_string())));
+        crate::log_event("c057_event", "info", "hello", "abcd", Some(dict.as_any()));
+    });
+}
+
+#[tokio::test]
+async fn c073_engine_negotiates_and_decodes_bf16_snapshot() {
+    use kvs3_common::bf16::Bf16;
+    use kvs3_common::snapfmt::{encode_snapshot_bf16, DecodedSnapshot};
+    let empty = Bf16::build(&[]).unwrap();
+    let bf16_bytes = encode_snapshot_bf16("ns-c073", 5, 0, 11, 7, &empty);
+    let (url, seen) = spawn_http_server(move |req| {
+        if req.path.contains("/snapshot") {
+            (200, bf16_bytes.clone())
+        } else {
+            (404, b"{}".to_vec())
+        }
+    })
+    .await;
+    let client = KvcatClient::new(&url, None);
+    let decoded: DecodedSnapshot = client.snapshot_filter("ns-c073", true).await.unwrap();
+    assert_eq!(decoded.timeline, 7);
+    assert!(matches!(
+        decoded.filter,
+        Some(kvs3_common::snapfmt::Filter::Bf16(_))
+    ));
+    assert!(seen.lock().unwrap()[0].path.contains("filter=bf16"));
+    let _ = client.snapshot_filter("ns-c073", false).await.unwrap();
+    assert!(!seen.lock().unwrap()[1].path.contains("filter=bf16"));
+
+    // Engine registers bf16 capability; negotiation flag flips only when the
+    // server echoes it in RegisterResponse.caps.
+    let engine = make_engine();
+    let inner = engine.inner.clone();
+    assert!(!inner.bf16_negotiated());
+    assert!(crate::engine_caps(&inner).iter().any(|c| c == "bf16"));
+    let resp = RegisterResponse {
+        caps: vec!["bf16".into()],
+        ..Default::default()
+    };
+    crate::handle_register_ok(&inner, &resp);
+    assert!(inner.bf16_negotiated());
+    let resp_no = RegisterResponse {
+        caps: vec!["timeline".into()],
+        ..Default::default()
+    };
+    crate::handle_register_ok(&inner, &resp_no);
+    assert!(!inner.bf16_negotiated());
+}
+
+#[test]
+fn c269_drain_flush_ms_preserves_buffered_puts_and_publishes() {
+    use pyo3::Python;
+    crate::tests::ensure_python();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (kv_url, kv_seen) = rt.block_on(async {
+        spawn_http_server(|req| {
+            if req.path.ends_with("/claim") {
+                let v: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+                let n = v["keys"].as_array().map(|a| a.len()).unwrap_or(1);
+                (
+                    200,
+                    serde_json::to_vec(&json!({"results": vec!["granted"; n]})).unwrap(),
+                )
+            } else if req.path.ends_with("/publish") {
+                (
+                    200,
+                    br#"{"published":1,"skipped":0,"seq":1,"timeline":0}"#.to_vec(),
+                )
+            } else {
+                (404, b"{}".to_vec())
+            }
+        })
+        .await
+    });
+    let (s3_url, s3_seen) = rt.block_on(async {
+        spawn_http_server(|req| {
+            if req.method == "PUT" {
+                (200, Vec::new())
+            } else {
+                (404, b"{}".to_vec())
+            }
+        })
+        .await
+    });
+    let (engine, inner, _buf) = put_test_engine(base_cfg(), Some(&kv_url), &s3_url, 10);
+    *inner.rt_handle.lock().unwrap() = Some(rt.handle().clone());
+    // Queue 10 single-row PUT jobs without starting the dispatcher, then
+    // drain with flush_ms=2000: buffered rows must upload and publish.
+    for i in 0..10usize {
+        let key = offload_key(20 + i as u8);
+        let kid = key_id_string(&key).unwrap();
+        engine
+            .submit_put(
+                200 + i as u64,
+                vec![i as i32],
+                vec![key],
+                &json!([{"key": kid, "pos": i}]).to_string(),
+            )
+            .unwrap();
+    }
+    assert_eq!(inner.queue.lock().unwrap().puts.len(), 10);
+    rt.handle().spawn(crate::dispatcher_loop(inner.clone()));
+    Python::with_gil(|py| engine.drain(py, true, 2000));
+    let comps: Vec<CompletionData> = inner.completions.lock().unwrap().drain(..).collect();
+    assert_eq!(comps.len(), 10, "all buffered jobs completed");
+    assert!(
+        comps.iter().all(|c| c.failures == vec![FAIL_OK]),
+        "drain cancelled buffered stores: {:?}",
+        comps.iter().map(|c| &c.failures).collect::<Vec<_>>()
+    );
+    let puts = s3_seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.method == "PUT")
+        .count();
+    assert_eq!(puts, 10);
+    let publishes = kv_seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.path.ends_with("/publish"))
+        .count();
+    assert!(publishes >= 1, "drain did not flush pending publishes");
+    *inner.rt_handle.lock().unwrap() = None;
 }

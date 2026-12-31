@@ -95,7 +95,7 @@ ENV PATH="/opt/kvs3/bin:${PATH}" \
 EXPOSE 8000
 USER 2000:0
 ENTRYPOINT ["/usr/local/bin/kvs3-entrypoint"]
-CMD ["hold"]
+CMD ["serve"]
 
 # Test-only image: same runtime plus mocks3; tag with -test, never publish.
 FROM runtime AS runtime-test

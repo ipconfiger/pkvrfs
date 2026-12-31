@@ -113,3 +113,31 @@ async fn conditional_put_honors_if_match() {
     assert_eq!(ok.status, 200);
     assert_eq!(s.get_sync("b", "k").unwrap().body, b"2");
 }
+
+#[tokio::test]
+async fn c068_memory_delete_objects_opts_enforces_expiry() {
+    let s = MemoryStore::new();
+    s.put("b", "k", b"v", &BTreeMap::new()).await.unwrap();
+    let now = crate::s3::sigv4::epoch_now();
+    let expired = CallOpts {
+        sign_window: Some((now.saturating_sub(100), 10)),
+        ..Default::default()
+    };
+    let r = s
+        .delete_objects_opts("b", &["k".into()], &expired)
+        .await
+        .unwrap();
+    assert_eq!(r.status, 403);
+    assert!(s.get_sync("b", "k").is_some());
+    let valid = CallOpts {
+        sign_window: Some((now, 10)),
+        ..Default::default()
+    };
+    let r = s
+        .delete_objects_opts("b", &["k".into()], &valid)
+        .await
+        .unwrap();
+    assert_eq!(r.status, 200);
+    assert_eq!(r.deleted, vec!["k".to_string()]);
+    assert!(s.get_sync("b", "k").is_none());
+}

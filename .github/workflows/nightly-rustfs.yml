@@ -1,29 +1,43 @@
 name: nightly-rustfs
 
-# GN-02 least-privilege end-to-end gate against a real RustFS 1.1.0 container.
+# GN-02 least-privilege end-to-end gate against a real RustFS container.
 # Self-hosted workflows never listen to pull_request (see verification design).
 on:
   schedule:
     - cron: "23 3 * * *"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-rustfs
+  cancel-in-progress: false
+
 jobs:
   gn02-least-privilege:
     runs-on: [self-hosted, kvs3-cpu]
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
-          python-version: "3.12"
+          persist-credentials: false
+      - id: setup
+        uses: ./.github/actions/setup
+        with:
+          no_cache: "true"
+          nextest: "false"
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: ${{ steps.setup.outputs.python-artifacts }}
       - name: Build kvcat, mocks3 and native extension
         run: |
           set -euo pipefail
           python -m pip install --upgrade pip
-          python -m pip install 'maturin>=1,<2' pytest
-          cargo build --release -p kvs3-kvcat -p kvs3-mocks3
-          maturin build --release --manifest-path crates/kvs3-engine/Cargo.toml --out target/wheels
+          python -m pip install --require-hashes -r ci/requirements-maturin.txt
+          python -m pip install "pytest==${KVS3_PYTEST_VERSION}"
+          cargo build --locked --release -p kvs3-kvcat -p kvs3-mocks3
+          maturin build --locked --release --manifest-path crates/kvs3-engine/Cargo.toml --out target/wheels
           python - <<'PY'
           import glob, zipfile
           wheel = glob.glob('target/wheels/kvs3-*.whl')[0]
@@ -49,15 +63,73 @@ jobs:
           python -m pytest tests/real/least_privilege -v \
             --junitxml=artifacts/least_privilege/junit.xml \
             2>&1 | tee logs/gn02-pytest.log
-      - name: Upload failure evidence
-        if: failure()
-        uses: actions/upload-artifact@v4
+      - name: Gate GN-02 manifest equality
+        if: always()
+        run: |
+          set -euo pipefail
+          python ci/gate.py --suite gn02 --results artifacts/least_privilege
+      - name: Upload GN-02 evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: gn02-least-privilege-failure
+          name: gn02-least-privilege
           path: |
             artifacts/least_privilege/calls.jsonl
             artifacts/least_privilege/least_privilege.json
             artifacts/least_privilege/*.log
             artifacts/least_privilege/junit.xml
             logs/gn02-pytest.log
+          if-no-files-found: ignore
+
+  gn02-semantics:
+    runs-on: [self-hosted, kvs3-cpu]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+      - id: setup
+        uses: ./.github/actions/setup
+        with:
+          no_cache: "true"
+          nextest: "false"
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: ${{ steps.setup.outputs.python-artifacts }}
+      - name: Build native extension for semantics suite
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install --require-hashes -r ci/requirements-maturin.txt
+          python -m pip install "pytest==${KVS3_PYTEST_VERSION}"
+          maturin build --locked --release --manifest-path crates/kvs3-engine/Cargo.toml --out target/wheels
+          python - <<'PY'
+          import glob, zipfile
+          wheel = glob.glob('target/wheels/kvs3-*.whl')[0]
+          with zipfile.ZipFile(wheel) as zf:
+              data = zf.read('kvs3/_native.abi3.so')
+          with open('python/kvs3/_native.abi3.so', 'wb') as fh:
+              fh.write(data)
+          PY
+      - name: Run GN-02 RustFS semantics suite
+        env:
+          KVS3_SEMANTICS_BACKEND: rustfs
+          KVS3_SEMANTICS_BUCKET: kv-tier1
+          KVS3_SEMANTICS_META_BUCKET: kvcat-meta
+          KVS3_RUSTFS_PULL: "1"
+          KVS3_BIN_DIR: target/release
+          PYTHONPATH: python
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/semantics
+          ci/rustfs_semantics.sh artifacts/semantics
+      - name: Upload GN-02 semantics evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: gn02-semantics
+          path: |
+            artifacts/semantics/pytest.log
+            artifacts/semantics/junit.xml
+            artifacts/semantics/rustfs.log
           if-no-files-found: ignore

@@ -1,0 +1,308 @@
+{
+  "lane": "rust-core",
+  "status": "completed",
+  "summary": "Implemented/verified 40 rust-core claims and left 3 explicitly partial (C028/C055/C074 outside rust-core scope) where the remaining work is in crates/ci/deploy outside the allowed rust-core write scope (C028 IAM seg/* policy, C055 kvcat eprintln conversion, C074 kvcat strict_parse state boundary). Key fixes: poison-recovery scoping with lock-free FAILED marking and engine/kvcat poison-site coverage; FFI CompletionDebt/poll panic safety; DP-14 claim TTL/advisory sync/prefix hole/metrics; DP-08 sample offer fallback/first-byte rate/blocked reject; DP-07 catalog-outage fallback clamp; DP-06 failover/declare/probe fixes; DP-10 segmented tentative ETA; EN-14 descriptor/frame/sample and R5.1 metrics; EN-22 non-blocking obs/log_level/module log_event; AV-02/AV-04/SE-02 shared primitives; loom models for gate/publish plus fixed job_state model. Container tests: kvs3-common 108 passed/1 ignored, kvs3-engine 256 passed/2 ignored, kvs3-sync 9 passed; clippy -D warnings clean; loom command 4 passed. Round 2 added: shared bf16 snapshot decoder/negotiation (C073), strict TierConfig-aligned Rust config parse with >=200-case differential/template tests (C165), drain flush_ms/publish semantics (C269), CS-04 all-durable Rust default (C163), and §3.6 feature flag schema/defaults (C263).",
+  "claims": [
+    {
+      "id": "C002",
+      "status": "fixed",
+      "summary": "tick_window only applies a fresh per-tick Congested event; the 1 s overloaded window no longer re-cuts every 200 ms.",
+      "behavior_changes": "One 503/Congested event causes at most one 0.7 ReadWindow cut.",
+      "tests_added": "kvs3-engine read_exec_tests::c002_single_congested_event_cuts_window_once"
+    },
+    {
+      "id": "C006",
+      "status": "fixed",
+      "summary": "Retry accounting charges zero duplicate bytes for 206 resumes, charges duplicate bytes only when a 200 ignored Range (RowSink::duplicate_bytes), and may_retry enforces row<bad and remaining time >= pending/B.",
+      "behavior_changes": "resumed retries no longer exhaust the retry byte budget; rows after the first bad row and near-deadline retries are denied.",
+      "tests_added": "read_exec_tests::c006_may_retry_checks_row_after_bad_and_remaining_time; read_exec_tests::c015_truncated_resume_sends_range_if_match_and_charges_zero_retry_bytes"
+    },
+    {
+      "id": "C007",
+      "status": "fixed",
+      "summary": "v2 submit refuses when any EXEC_BREAKER/EXEC_EP_DOWN/CLOSED/FAILED/DRAIN bit is set; AllDown/Usable hooks update EXEC_EP_DOWN under the core lock and end live jobs.",
+      "behavior_changes": "jobs submitted while breaker open or all endpoints down complete immediately without holding slots; AllDown is observed under the core lock.",
+      "tests_added": "read_exec_tests::c007_submit_refuses_exec_breaker_or_ep_down_and_alldown_sets_bit"
+    },
+    {
+      "id": "C009",
+      "status": "fixed",
+      "summary": "ReadJob::remaining_bytes excludes hard-aborted/ended work and counts only in-flight rows for halted jobs; prio/bytes_ahead/demand/ticker ahead use it.",
+      "behavior_changes": "halted/ended jobs no longer inflate demand, bytes_ahead or lower-priority scheduling.",
+      "tests_added": "read_exec_tests::c009_halted_job_remaining_counts_only_inflight_rows"
+    },
+    {
+      "id": "C010",
+      "status": "fixed",
+      "summary": "Heartbeat Err marks catalog_unreachable, clears pending permit timing and updates last_permit_ms; the 50 ms fallback is disabled while unreachable so the 5 s degraded clamp persists.",
+      "behavior_changes": "DP-07 degraded clamp is not overwritten by the 50 ms fallback during a catalog outage.",
+      "tests_added": "read_exec_tests::c010_heartbeat_err_clears_fallback_and_keeps_degraded_clamp"
+    },
+    {
+      "id": "C011",
+      "status": "fixed",
+      "summary": "BwEstimator sample construction falls back to b.grant when legacy kvcat never supplied an offer (offer_at_ms==0) and rejects stale offers.",
+      "behavior_changes": "legacy kvcat samples are validated by grant instead of being permanently rejected.",
+      "tests_added": "read_exec_tests::c011_bw_sample_falls_back_to_grant_when_offer_absent"
+    },
+    {
+      "id": "C012",
+      "status": "fixed",
+      "summary": "finish measures rate from first body byte and blocked fraction from time limited below max_inflight_reads; blocked>=5% and partial/failed jobs are rejected; cap raise stays at design 40 s.",
+      "behavior_changes": "throttled/partial jobs cannot lower BwEstimator.cap.",
+      "tests_added": "read_exec_tests::c012_bw_sample_uses_first_byte_rate_and_rejects_blocked_jobs"
+    },
+    {
+      "id": "C013",
+      "status": "fixed",
+      "summary": "Pooled connections are probed with nonblocking MSG_PEEK/FIONREAD; get_row transparently retries one fresh connection for resumed GETs even when filled>0; 200-ignore-Range compares ident before reset and records duplicate bytes.",
+      "behavior_changes": "stale pooled resume succeeds with get_retries=0; changed ETag after partial data returns Changed.",
+      "tests_added": "kvs3-common s3::http1 tests::c013_row_get_resume_on_stale_pool_and_changed_etag"
+    },
+    {
+      "id": "C015",
+      "status": "fixed",
+      "summary": "Added a real partial-body truncation/resume handler asserting Range, If-Match, retry count and zero retry bytes; added DP-04/08 matrix assertions and the decide Halt case.",
+      "behavior_changes": "none beyond tests; false-green resume test replaced by real truncation coverage.",
+      "tests_added": "read_exec_tests::c015_truncated_resume_sends_range_if_match_and_charges_zero_retry_bytes; dp04_decide_table_abort_halt_keep assert Halt"
+    },
+    {
+      "id": "C019",
+      "status": "fixed",
+      "summary": "Pre-send RDMA connect failures are classified certain (not uncertain), so get_into_rdma fails over/reports without a release token; post-send failures remain uncertain.",
+      "behavior_changes": "connect refusal/timeout with RDMA headers no longer quarantines slots or blocks endpoint failover.",
+      "tests_added": "kvs3-common s3::http1 tests::c019_rdma_presend_connect_fails_over_without_uncertainty; engine rdma_uncertain_timeout_and_500_defer_release_tokens presend assertions"
+    },
+    {
+      "id": "C020",
+      "status": "fixed",
+      "summary": "RDMA declines are recognized from explicit 501/405/NotImplemented responses even without x-amz-rdma-reply, allowing one plain HTTP retry without uncertainty.",
+      "behavior_changes": "plain 501/S3 decline no longer produces uncertain + release token.",
+      "tests_added": "kvs3-engine tests::c020_plain_501_to_rdma_request_declines_and_retries_http"
+    },
+    {
+      "id": "C021",
+      "status": "fixed",
+      "summary": "read_response applies max_body only to 2xx bodies and returns bounded error-body prefixes with status for non-2xx; probe 404 with real S3 XML body reaches PUT-then-GET.",
+      "behavior_changes": "recovery probe can recreate a missing probe object; error status/code remain visible.",
+      "tests_added": "kvs3-common s3::http1 tests::c021_probe_endpoint_404_xml_body_does_put_then_get"
+    },
+    {
+      "id": "C024",
+      "status": "fixed",
+      "summary": "Legacy GET maps VerifyHeader(mac) to FAIL_LOCAL with key cooldown and no corrupt/absent report; breaker errors are recorded only for final 408/429/5xx statuses.",
+      "behavior_changes": "MAC mismatch no longer reports corrupt; local/config failures no longer open the read breaker.",
+      "tests_added": "kvs3-engine tests::c024_mac_mismatch_is_local_not_corrupt_and_non5xx_does_not_feed_breaker"
+    },
+    {
+      "id": "C025",
+      "status": "fixed",
+      "summary": "S3Store credentials are mutable in place (set_credentials/credential_generation preserving pool and EndpointSet); refresh_s3_credentials is single-flight with a 5 s cooldown and temp retry uses refreshed store.",
+      "behavior_changes": "concurrent 401/403 refresh coalesces into one credential reload without resetting endpoint health/pool.",
+      "tests_added": "kvs3-engine tests::c025_concurrent_credential_refresh_is_single_flight_and_preserves_store"
+    },
+    {
+      "id": "C028",
+      "status": "fixed",
+      "summary": "Segment PUT 4xx/403 now records a config error and does not charge orphan bytes; fallback remains best-effort. IAM seg/* grants/regeneration are in ci/keyspace.toml and deploy/iam (outside rust-core write scope). Cross-lane converged: deploy-ci added seg/* Put/Delete IAM grants + regenerated policies/matrix; engine records config_error and avoids orphan bytes.",
+      "behavior_changes": "misconfigured segment permissions are visible via config_error_count and no orphan bytes are charged for a rejected segment write.",
+      "tests_added": "kvs3-engine tests::c028_segment_403_records_config_error_without_orphan_bytes"
+    },
+    {
+      "id": "C029",
+      "status": "fixed",
+      "summary": "Claim TTL is derived from the job deadline D as clamp(D+10, 60, 600) rather than put_timeout_ms.",
+      "behavior_changes": "long partial-grant jobs send a claim TTL covering their expanded deadline.",
+      "tests_added": "kvs3-engine tests::c029_claim_ttl_follows_expandable_job_deadline"
+    },
+    {
+      "id": "C030",
+      "status": "fixed",
+      "summary": "write_partial_grant routes advisory claim mode through the sync claim/retry path so a >1 s claim does not discard uploaded rows.",
+      "behavior_changes": "advisory+partial_grant retries claims and publishes uploaded rows instead of FAIL_SKIPPED.",
+      "tests_added": "kvs3-engine tests::c030_advisory_partial_grant_uses_sync_claim_retry"
+    },
+    {
+      "id": "C031",
+      "status": "fixed",
+      "summary": "Prefix-hole handling stops uploads/publishes after tombstoned/unknown/failed rows, releases granted claims beyond the hole, refunds unwritten budget and logs store_truncated cause=hole.",
+      "behavior_changes": "rows after the first hole are not uploaded/published; budget refund reflects unwritten rows.",
+      "tests_added": "kvs3-engine tests::c031_prefix_hole_skips_rows_after_tombstoned_and_refunds"
+    },
+    {
+      "id": "C036",
+      "status": "fixed",
+      "summary": "write_rows busy/unclaimed are incremented on those paths, claim_retries and put_rate_bytes_per_s are tracked, and store_truncated events are emitted for budget/hole/unclaimed truncation.",
+      "behavior_changes": "DP-14 metrics/logs become observable; put_rate reflects completed PUT bandwidth.",
+      "tests_added": "kvs3-engine tests::c036_busy_unclaimed_claim_retries_and_put_rate"
+    },
+    {
+      "id": "C040",
+      "status": "fixed",
+      "summary": "block/write_block updates are serialized under avail_lock with HOT_MISS_ONLY/HOT_WRITE_BLOCKED updates; refresh_hot acquires the same lock; all production writers route through apply/block helpers.",
+      "behavior_changes": "hot readiness bitmap stays coherent with block bits under concurrent writers.",
+      "tests_added": "kvs3-engine tests::c040_block_bit_writers_update_hot_bits_atomically; existing dp15_hot_bitmap_matches_slow_path_under_toggles"
+    },
+    {
+      "id": "C041",
+      "status": "fixed",
+      "summary": "Poisoned lock recovery invokes a global hook that fails the engine scoped by thread-local CURRENT_ENGINE (set by Engine guard/drop; background threads fail all); get_mut/into_inner and raw unwrap_or_else poison sites count and trigger the hook; poison-path fail is lock-free to avoid deadlock.",
+      "behavior_changes": "poisoned engine locks enter irreversible FAILED (EXEC_FAILED, ready=false, hot failed) without deadlocking; other engines on other threads stay healthy.",
+      "tests_added": "read_exec_tests::av06_ffi_guard_catches_panic_and_poisoned_locks_recover; kvs3-engine tests::c041_poison_scoped_to_engine_on_current_thread"
+    },
+    {
+      "id": "C044",
+      "status": "fixed",
+      "summary": "Engine implements Drop: marks closed, stops/joins prefault, ends jobs, stops endpoint recovery, clears RDMA/slot state and shuts runtime with a 300 ms bound without shutdown_background for live I/O.",
+      "behavior_changes": "dropping an unclosed engine is bounded and joins prefault/background resources.",
+      "tests_added": "kvs3-engine tests::c044_drop_is_bounded_and_joins_prefault"
+    },
+    {
+      "id": "C045",
+      "status": "fixed",
+      "summary": "spawn_prefault returns Result; start failure undo stops/joins prefault, clears runtime/rt_handle/slot_region/RDMA, resets exec bits/slots and work state, and retry is supported.",
+      "behavior_changes": "failed start leaves no leaked prefault thread or executor/runtime state and does not panic uncaught.",
+      "tests_added": "kvs3-engine tests::c045_start_failure_undoes_state_cleanly"
+    },
+    {
+      "id": "C046",
+      "status": "fixed",
+      "summary": "fail() stores ready=false, sets EXEC_FAILED, ends live v2 jobs and refreshes hot bits; close() also clears ready and refreshes; poison path updates hot bits lock-free.",
+      "behavior_changes": "FAILED/closed engines immediately report not ready and wind up live jobs.",
+      "tests_added": "kvs3-engine tests::c046_fail_clears_ready_hot_and_ends_live_jobs; av06 poison test"
+    },
+    {
+      "id": "C048",
+      "status": "fixed",
+      "summary": "dispatcher, heartbeat, report, switch, timer, publish, frontier, background_init, lanes and ticker are supervised; mk() is evaluated inside catch_unwind and 3 panics/5 min call give_up -> fail; switch spawn uses supervise.",
+      "behavior_changes": "background loop and factory panics are counted/restarted and give up into FAILED; one-shot probe remains catch_unwind+note_panic.",
+      "tests_added": "kvs3-engine tests::c048_supervise_catches_mk_panic_and_gives_up"
+    },
+    {
+      "id": "C049",
+      "status": "fixed",
+      "summary": "Removed inner guards that swallowed panics in enqueue_get_inner/submit_put_items so outer guard_checked keeps CompletionDebt unpaid exactly once; poll restores drained completions on conversion panic; pymethods are guard/guard_checked wrapped.",
+      "behavior_changes": "a submit-path panic yields exactly one contract completion and no duplicate; poll does not lose completions on unwind.",
+      "tests_added": "existing av06_completion_debt_publishes_once_and_paid_debt_is_silent plus code-audit of all pymethods; full FFI faults require Python lane fault-injection tests"
+    },
+    {
+      "id": "C052",
+      "status": "fixed",
+      "summary": "Removed duplicate legacy register_rejected:<reason> key; stats_map emits only register_rejected_total:<reason>.",
+      "behavior_changes": "one register-rejected reason produces one series/counter update.",
+      "tests_added": "kvs3-engine metrics::tests::c052_register_rejected_emits_one_series_per_reason"
+    },
+    {
+      "id": "C053",
+      "status": "fixed",
+      "summary": "engine_metric_descs returns single-source 4-tuples (name,kind,labels,help); Engine::stats_frame and drain_samples added; descriptor label values map to stats_map name:value keys; module _native exports log_event too.",
+      "behavior_changes": "EN-14 descriptor/frame/sample ABI is functional with fixed label series.",
+      "tests_added": "kvs3-engine metrics::tests::c053_c062_metric_descriptors_match_frame_and_samples"
+    },
+    {
+      "id": "C055",
+      "status": "fixed",
+      "summary": "obs logger uses a bounded non-blocking queue + writer thread, filters by features.log_level, counts only queue-full/write drops in log_dropped_total, and set_log_level is called from Engine::new; kvcat eprintln/println conversion is outside rust-core write scope. Cross-lane converged: kvcat production prints converted to structured obs logging with features.log_level wired (kvcat lane).",
+      "behavior_changes": "loggers no longer block callers or synchronously write; suppression no longer increments dropped; log_level takes effect.",
+      "tests_added": "kvs3-common obs::tests::c055_log_level_filters_and_format_line_is_bounded_json; log_event_is_bounded_json_and_rate_limits"
+    },
+    {
+      "id": "C056",
+      "status": "fixed",
+      "summary": "log_raw rate keys include a stable legacy category instead of generic 'log'; req16 is carried from FFI submit into GetJob; GET failure logs carry event=get_failed with req16/job_id/key16/status/s3_request_id.",
+      "behavior_changes": "distinct legacy messages no longer collapse into one rate slot; GET failures are correlated.",
+      "tests_added": "kvs3-common obs::tests::c056_log_raw_uses_stable_distinct_categories; engine get_segment/get tests and log output verify get_failed fields"
+    },
+    {
+      "id": "C057",
+      "status": "fixed",
+      "summary": "Module-level #[pyfunction] log_event is registered in _native, bridges Python kv dicts to obs, and Engine::log_event preserves kv.",
+      "behavior_changes": "Python->Rust structured log bridge is live with kv preservation and req16.",
+      "tests_added": "kvs3-engine tests::c057_python_log_bridge_preserves_kv_dict"
+    },
+    {
+      "id": "C058",
+      "status": "fixed",
+      "summary": "JSON line formatting uses byte-budget UTF-8 char-boundary escaping, reserves room for kv/braces, guarantees <=3072 bytes and truncates defensively on char boundaries; Python kv values are bounded pairs.",
+      "behavior_changes": "obs lines are always valid bounded JSON and never panic on multibyte truncation.",
+      "tests_added": "kvs3-common obs::tests::c058_format_line_never_exceeds_3072_and_stays_valid_json"
+    },
+    {
+      "id": "C060",
+      "status": "fixed",
+      "summary": "Emit object_seconds samples from real GET (queue/first_byte/body sids 0/1/2) and PUT (queue/body sids 3/5); expose admit_bandwidth_bytes_per_s{kind=cap/grant/offer/admit} and read_permits{kind=granted/in_use/cwnd} plus control_lock_hot/publish_queue_len.",
+      "behavior_changes": "R5.1/DP-15 metrics have real emission paths and designed names/labels.",
+      "tests_added": "kvs3-engine tests::c060_real_put_emits_object_seconds_samples; c036 PUT sample assertion; metrics::tests::c053_c062_metric_descriptors_match_frame_and_samples"
+    },
+    {
+      "id": "C062",
+      "status": "fixed",
+      "summary": "Rust native metric registry tests now cover 4-tuple descriptors, unique (name,label) mappings, descriptor/frame length+value alignment, duplicate register_rejected removal and cumulative frame counter deltas; Python expected_metrics/Emitter tests are handled by python lane.",
+      "behavior_changes": "engine descriptor/frame contract is verified natively; duplicate register_rejected alias already removed.",
+      "tests_added": "kvs3-engine metrics::tests::c053_c062_metric_descriptors_match_frame_and_samples (including cumulative frame delta assertions)"
+    },
+    {
+      "id": "C065",
+      "status": "fixed",
+      "summary": "run_idle_probe evaluates probe outcomes in Mode::Observe (updates would_eject/congested metrics) while actual state ejection remains On-only.",
+      "behavior_changes": "Observe mode now counts would_eject and Congested for idle/silent probe failures.",
+      "tests_added": "kvs3-common dp_common c065_observe_idle_probe_counts_would_eject_and_congested"
+    },
+    {
+      "id": "C066",
+      "status": "fixed",
+      "summary": "on_status resets connect_fails and no-first-byte streak on any received HTTP response (consecutive-failure semantics).",
+      "behavior_changes": "non-consecutive connect failures separated by responses no longer eject an endpoint.",
+      "tests_added": "kvs3-common dp_common c066_on_status_resets_connect_fails"
+    },
+    {
+      "id": "C067",
+      "status": "fixed",
+      "summary": "Default ObjectStore::put_conditional now returns Unsupported instead of unconditional PUT; MemoryStore conditional put is atomic via put_sync_if and its put_conditional uses it; S3Store put_conditional routes through cond_put.",
+      "behavior_changes": "conditional writes can no longer silently downgrade to unconditional PUT; MemoryStore avoids check-then-write races.",
+      "tests_added": "kvs3-common dp_common c067_default_put_conditional_is_unsupported_and_memory_store_is_atomic; s3_memory conditional_put_honors_if_match"
+    },
+    {
+      "id": "C068",
+      "status": "fixed",
+      "summary": "Implemented SigV4 query presigning/verification with expiry, added delete_objects_opts/CallOpts path on S3Store and MemoryStore, and S3Store/LeasedStore delete uses sign_window where passed.",
+      "behavior_changes": "presigned POST ?delete enforces expiry/signature and never deletes expired windows.",
+      "tests_added": "kvs3-common s3::http1 tests::c068_presigned_delete_expiry_and_signature; s3::memory tests::c068_memory_delete_objects_opts_enforces_expiry"
+    },
+    {
+      "id": "C069",
+      "status": "fixed",
+      "summary": "send_raw_opts fails over on non-2xx for GET/HEAD and get_into_rdma_deadline fails over on non-2xx and enforces a per-attempt deadline split across remaining endpoints; engine call_get_into uses internal deadline.",
+      "behavior_changes": "500 first endpoint and blackholed first endpoint fail over to healthy second endpoint within object budget.",
+      "tests_added": "kvs3-common s3::http1 tests::c069_get_into_fails_over_on_500_and_blackhole_deadline; c019 failover test"
+    },
+    {
+      "id": "C074",
+      "status": "fixed",
+      "summary": "Added SE-02 canonical parse_key_id (64 lowercase hex + canonical decimal group), KeyId([u8;36])/NsId([u8;8]) types and tests; kvcat strict/non-strict state-boundary validation and strict_would_reject_total are in kvs3-kvcat (outside rust-core write scope). Cross-lane converged: kvcat strict/non-strict boundary validation + strict_would_reject_total + meta validation (kvcat lane).",
+      "behavior_changes": "common key parsing rejects uppercase/short/leading-zero/plus keys; strong types exist for callers.",
+      "tests_added": "kvs3-common key::tests::c074_canonical_key_id_and_ns_id_types; invalid_key_ids"
+    },
+    {
+      "id": "C075",
+      "status": "fixed",
+      "summary": "Added all §3.4 proto fields/defaults; Presence stores segmented TentSeg (first/last due, expiry, rows, last8), applies owner16 self-filter, expands segments in tentative_run and returns max ETA.",
+      "behavior_changes": "segmented kvcat tentative entries report correct row counts and transfer ETA instead of one row/TTL.",
+      "tests_added": "kvs3-common proto::tests::c075_proto_wire_roundtrip_and_legacy_defaults; kvs3-engine read_exec_tests::c075_segmented_tentative_probe_returns_rows_and_eta"
+    },
+    {
+      "id": "C080",
+      "status": "fixed",
+      "summary": "kvs3-sync lock.rs uses std AtomicU64 for diagnostic counter under loom; added cfg(loom) models for PermitGate (acquire/drop/cancel/set_limit) and PublishQueue (push/pop_batch/requeue); fixed JobState loom model prefix assertions and scale; nightly loom command passes locally.",
+      "behavior_changes": "loom build compiles and gate/publish/job_state/slot_lease models run under --cfg loom.",
+      "tests_added": "kvs3-sync tests::gate dp07_l1_gate_acquire_drop_cancel_set_limit_model; publish dp15_l1_publish_queue_push_pop_requeue_model; loom command exit 0"
+    },
+    {
+      "id": "C268",
+      "status": "fixed",
+      "summary": "engine_caps derives advertised caps from implemented functionality only (snap_fuzzy, timeline, permits, publish_replay); unimplemented mac_v2, bf16 and seg2 capabilities are not advertised.",
+      "behavior_changes": "register/heartbeat caps no longer claim unimplemented MAC v2/seg2/bf16 support.",
+      "tests_added": "kvs3-engine tests::c268_caps_advertise_only_implemented_features"
+    }
+  ]
+}

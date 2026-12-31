@@ -230,6 +230,11 @@ impl LeaseState {
         }
     }
 
+    /// Numeric role code exported as kvs3_kvcat_lease_state (Active=2).
+    pub fn role_code(&self) -> u8 {
+        self.role().to_u8()
+    }
+
     /// Derived role for route gating and readyz.
     pub fn role(&self) -> Role {
         let base = Role::from_u8(self.base.load(Ordering::Acquire));

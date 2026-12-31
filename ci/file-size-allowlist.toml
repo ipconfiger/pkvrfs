@@ -21,6 +21,12 @@ owner = "common-rust"
 expires = "2027-03-31"
 
 [[allow]]
+path = "crates/kvs3-kvcat/src/snapshot.rs"
+reason = "Pass 2 snapshot persistence/fencing growth; split tracked by kvcat-rust"
+owner = "kvcat-rust"
+expires = "2027-03-31"
+
+[[allow]]
 path = "crates/kvs3-mocks3/src/api.rs"
 reason = "EN-12 API additions pushed mocks3 api.rs over 2500; split into multipart/delete modules next"
 owner = "verification"

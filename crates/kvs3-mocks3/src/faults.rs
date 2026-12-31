@@ -48,6 +48,10 @@ pub struct FaultRule {
     pub ignore_conditions: Option<bool>,
     #[serde(default)]
     pub apply_then_error: Option<bool>,
+    /// EN-21 RDMA delivery behavior override for requests with NIXL headers
+    /// (`deliver`, `ignore`, `refuse`, `late_write`, `partial_500`, `short`).
+    #[serde(default)]
+    pub rdma: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -73,6 +77,7 @@ pub struct FaultAction {
     pub unreadable_after_put_ms: Option<u64>,
     pub ignore_conditions: bool,
     pub apply_then_error: bool,
+    pub rdma: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -253,6 +258,7 @@ impl FaultEngine {
                 unreadable_after_put_ms: rule.unreadable_after_put_ms,
                 ignore_conditions: rule.ignore_conditions.unwrap_or(false),
                 apply_then_error: rule.apply_then_error.unwrap_or(false),
+                rdma: rule.rdma.clone(),
             };
             match &mut merged {
                 None => merged = Some(action),
@@ -287,6 +293,9 @@ impl FaultEngine {
                     }
                     m.ignore_conditions |= action.ignore_conditions;
                     m.apply_then_error |= action.apply_then_error;
+                    if m.rdma.is_none() {
+                        m.rdma = action.rdma;
+                    }
                 }
             }
         }

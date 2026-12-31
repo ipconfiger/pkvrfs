@@ -1,0 +1,58 @@
+name: nightly-chaos
+
+# EN-18 / EN-29 chaos scenario runner (mocks3/rustfs data-plane chaos definitions).
+# Runs the deterministic dry-run/short simulation runner in CI so every declared
+# scenario.checks is evaluated; live root/network chaos remains an unrun
+# hardware/nightly-environment item tracked in docs/handoff-r5.md.
+on:
+  schedule:
+    - cron: "40 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-chaos
+  cancel-in-progress: false
+
+jobs:
+  dry-run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.14"
+      - name: Run EN-18 chaos scenarios with check evaluation
+        env:
+          PYTHONPATH: tests
+        run: |
+          set -euo pipefail
+          mkdir -p out/chaos
+          python3 -m support.chaos.run --dry-run \
+            --run-dir out/chaos --json-out out/chaos/summary.json
+      - name: Verify injected check failure fails the runner
+        env:
+          PYTHONPATH: tests
+        run: |
+          set -uo pipefail
+          mkdir -p out/chaos-negative
+          if python3 -m support.chaos.run --dry-run --scenario CH-01 \
+            --set ejects=2 --run-dir out/chaos-negative \
+            --json-out out/chaos-negative/summary.json; then
+            echo "chaos runner accepted ejects=2; check evaluation must fail" >&2
+            exit 1
+          fi
+      - name: Upload chaos evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: nightly-chaos
+          path: |
+            out/chaos
+            out/chaos-negative
+          if-no-files-found: error

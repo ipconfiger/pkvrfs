@@ -10,6 +10,7 @@ fn state() -> KvcatState {
         ..Default::default()
     };
     cfg.parsed_features.segment_v1_unsafe = true;
+    cfg.parsed_features.lease = "off".into();
     KvcatState::new(cfg, None)
 }
 
@@ -37,6 +38,7 @@ fn heartbeat(ns: &str, read: f64, write: f64, rw: f64, ww: f64) -> HeartbeatRequ
         read_weight: rw,
         write_weight: ww,
         applied_seq: 0,
+        ..Default::default()
     }
 }
 
@@ -71,12 +73,12 @@ fn claim_publish_and_delta() {
     // No claim allows publish.
     let (p, _) = s.publish("n", "anyone", &[meta("k4", "-")], 4000);
     assert_eq!(p, 1);
-    // Delta from 0 contains adds.
+    // Delta from 0 contains adds; a multi-object publish emits one seq/delta.
     let d = s.delta("n", 0).unwrap();
-    assert_eq!(d.seq, 3);
+    assert_eq!(d.seq, 2);
     assert_eq!(d.adds.len(), 3);
     assert!(d.removes.is_empty());
-    let d2 = s.delta("n", 2).unwrap();
+    let d2 = s.delta("n", 1).unwrap();
     assert_eq!(d2.adds.len(), 1);
     assert_eq!(d2.adds[0].key, "k4");
     // Parent child count.
@@ -260,9 +262,10 @@ fn delta_resync_max_keys_guard() {
     assert_eq!(s4.retire("n", 200), 6);
     let err = s4.delta("n", 6).unwrap_err();
     assert_eq!(err.error, "too_far_behind");
-    // ...while a per-key delta without removals still works at seq 0..6? The
-    // partial path (since=7) is empty and succeeds.
-    assert!(s4.delta("n", 7).unwrap().removes.is_empty());
+    // ...while a delta from the current seq (after batched publish + retire)
+    // is empty and succeeds.
+    let cur_seq = s4.namespaces.read().unwrap()["n"].seq;
+    assert!(s4.delta("n", cur_seq).unwrap().removes.is_empty());
 
     // Small retire delta below the limit is returned normally.
     let s5 = state_with_delta_limit(5);
@@ -270,8 +273,9 @@ fn delta_resync_max_keys_guard() {
     s5.claim("n", "i", 60, &keys5, 0);
     let metas5: Vec<ObjMeta> = keys5.iter().map(|k| meta(k, "-")).collect();
     s5.publish("n", "i", &metas5, 100);
+    let seq5 = s5.namespaces.read().unwrap()["n"].seq;
     assert_eq!(s5.retire("n", 200), 4);
-    let d5 = s5.delta("n", 4).unwrap();
+    let d5 = s5.delta("n", seq5).unwrap();
     assert_eq!(d5.removes.len(), 4);
 
     // delta_resync_max_keys = 0 disables the guard.
@@ -287,7 +291,15 @@ fn delta_resync_max_keys_guard() {
 
 #[test]
 fn publish_over_tombstone_and_parent_changes() {
-    let s = state();
+    let mut cfg = Config {
+        s3_endpoint: "http://127.0.0.1:9100".into(),
+        s3_bucket: "kv".into(),
+        kvcat_meta_bucket: "meta".into(),
+        ..Default::default()
+    };
+    cfg.parsed_features.segment_v1_unsafe = true;
+    cfg.parsed_features.delete_mode = "on".into();
+    let s = KvcatState::new(cfg, None);
     s.claim("n", "i", 60, &["p".into(), "c".into(), "c2".into()], 0);
     s.publish(
         "n",
@@ -295,18 +307,46 @@ fn publish_over_tombstone_and_parent_changes() {
         &[meta("p", "-"), meta("c", "p"), meta("c2", "p")],
         100,
     );
-    // Change parent of c to c2.
+    // Change parent/xxh3 of existing Present c: SE-02 ownership rejects the
+    // content change even with an active claim, leaving the row untouched.
     let mut m = meta("c", "c2");
     m.xxh3 = "bb".into();
-    let (p, sk) = s.publish("n", "i", &[m], 200);
-    assert_eq!((p, sk), (1, 0));
+    let (p, sk) = s.publish("n", "i", &[m.clone()], 200);
+    assert_eq!((p, sk), (0, 1));
+    {
+        let map = s.namespaces.read().unwrap();
+        let ns = map.get("n").unwrap();
+        assert_eq!(ns.objs["c"].parent, "p");
+        assert_eq!(ns.child_count["p"], 2);
+        assert!(!ns.child_count.contains_key("c2"));
+    }
+    // Tombstone c then republish with new parent c2 (owner still holds claim
+    // from the initial batch) updates child counts.
+    s.report(
+        "n",
+        &ReportRequest {
+            absent: vec![AbsentReport {
+                key: "c".into(),
+                reason: "404".into(),
+            }],
+            ..Default::default()
+        },
+        300,
+    );
+    assert_eq!(
+        s.claim("n", "i", 60, &["c".into()], 300),
+        vec!["granted".to_string()]
+    );
+    let (p, _) = s.publish("n", "i", &[m], 400);
+    assert_eq!(p, 1);
     {
         let map = s.namespaces.read().unwrap();
         let ns = map.get("n").unwrap();
         assert_eq!(ns.child_count["p"], 1);
         assert_eq!(ns.child_count["c2"], 1);
     }
-    // Tombstone c2 and republish.
+    // Tombstone c2 and republish over it (claim still active) restores child
+    // count for p.
     s.report(
         "n",
         &ReportRequest {
@@ -316,16 +356,19 @@ fn publish_over_tombstone_and_parent_changes() {
             }],
             ..Default::default()
         },
-        300,
+        500,
     );
     let map = s.namespaces.read().unwrap();
     let ns = map.get("n").unwrap();
     assert!(matches!(ns.objs["c2"].state, ObjState::Tomb { .. }));
     assert_eq!(ns.child_count["c2"], 1);
     drop(map);
-    let (p, _) = s.publish("n", "i", &[meta("c2", "p")], 400);
+    assert_eq!(
+        s.claim("n", "i", 60, &["c2".into()], 500),
+        vec!["granted".to_string()]
+    );
+    let (p, _) = s.publish("n", "i", &[meta("c2", "p")], 600);
     assert_eq!(p, 1);
-    // Publish over tombstone appends child count for new parent p.
     let map = s.namespaces.read().unwrap();
     assert_eq!(map.get("n").unwrap().child_count["p"], 1);
 }
@@ -531,11 +574,11 @@ async fn snapshot_and_filter() {
     assert!(cached.snapshot.is_none());
     let decoded = decode_snapshot_bytes(&cached.binary).unwrap();
     assert_eq!(decoded.keys, 2);
-    assert_eq!(decoded.seq, 2);
+    assert_eq!(decoded.seq, 1);
     let built_at = decoded.built_at_ms;
     let f = decoded.into_filter().unwrap().unwrap();
-    assert!(f.contains(b"k1"));
-    assert!(f.contains(b"k2"));
+    assert!(f.contains_kid_bytes(b"k1"));
+    assert!(f.contains_kid_bytes(b"k2"));
     // Binary bytes are shared (Bytes O(1) clone) on cache hits.
     let hit = s.snapshot_binary("n", 35).await.unwrap();
     assert_eq!(cached.binary.as_ptr(), hit.as_ptr());
@@ -563,18 +606,21 @@ async fn snapshot_and_filter() {
     let snap3 = s.build_snapshot_cached("n", 60).await.unwrap();
     let d3 = decode_snapshot_bytes(&snap3.binary).unwrap();
     assert_eq!(d3.keys, 1);
-    assert_eq!(d3.seq, 3);
+    assert_eq!(d3.seq, 2);
     let f3 = d3.into_filter().unwrap().unwrap();
-    assert!(f3.contains(b"k2"));
+    assert!(f3.contains_kid_bytes(b"k2"));
     // Filter lazily restored from a persisted snapshot (ensure_filter).
     let mut map = s.namespaces.write().unwrap();
     let ns = map.get_mut("n").unwrap();
     assert!(ns.filter.is_some());
     ns.snapshot = Some(Snapshot {
         ns: "n".into(),
-        seq: 3,
+        seq: 2,
         keys: 1,
-        filter: Some(f3.to_snapshot()),
+        filter: Some(match &f3 {
+            kvs3_common::snapfmt::Filter::Fuse16(f) => f.to_snapshot(),
+            kvs3_common::snapfmt::Filter::Bf16(_) => panic!("expected fuse16"),
+        }),
         built_at_ms: 60,
     });
     ns.filter = None;
@@ -941,7 +987,15 @@ fn register_bucket_mismatch_rejected() {
 
 #[tokio::test]
 async fn purge_does_not_append_delta_and_republish_over_tombstone() {
-    let s = state();
+    let mut cfg = Config {
+        s3_endpoint: "http://127.0.0.1:9100".into(),
+        s3_bucket: "kv".into(),
+        kvcat_meta_bucket: "meta".into(),
+        ..Default::default()
+    };
+    cfg.parsed_features.segment_v1_unsafe = true;
+    cfg.parsed_features.delete_mode = "on".into();
+    let s = KvcatState::new(cfg, None);
     s.claim("n", "i", 60, &["k".into()], 0);
     s.publish("n", "i", &[meta("k", "-")], 10);
     let seq0 = s.namespaces.read().unwrap()["n"].seq;
@@ -982,14 +1036,21 @@ async fn purge_does_not_append_delta_and_republish_over_tombstone() {
     );
     let mut m = meta("j", "-");
     m.xxh3 = "bb".into();
-    let (p, _) = s.publish("n", "i", &[m], 50);
+    // Missing/absent tombstones require an active claim before republish
+    // (SE-02); the original claim was consumed by the first publish.
+    assert_eq!(s.publish("n", "i", std::slice::from_ref(&m), 50).0, 0);
+    assert_eq!(
+        s.claim("n", "i", 60, &["j".into()], 60),
+        vec!["granted".to_string()]
+    );
+    let (p, _) = s.publish("n", "i", &[m], 60);
     assert_eq!(p, 1);
     let map = s.namespaces.read().unwrap();
     let st = map.get("n").unwrap();
     assert_eq!(st.present_count(), 1);
     assert_eq!(st.tombstone_count(), 0);
     assert!(st.due_index.is_empty());
-    assert!(st.leaf_index.contains(&(0, 50, "j".to_string())));
+    assert!(st.leaf_index.contains(&(0, 60, "j".to_string())));
 }
 #[tokio::test]
 async fn report_notifies_only_on_seq_change() {
@@ -1122,14 +1183,15 @@ fn durability_temp_index_publish_update_tombstone_and_legacy_serde() {
         assert_eq!(ns.objs["t"].durability, Durability::Durable);
         assert!(ns.temp_index.is_empty());
     }
-    // Switch back to temp and rebuild across tombstone/purge.
+    // Durable->temp same-content publish is ignored (SE-02); row stays
+    // durable and is not TTL-indexed.
     let (p3, _) = s.publish("n", "i", &[tm.clone()], 300);
     assert_eq!(p3, 0);
     {
         let map = s.namespaces.read().unwrap();
         let ns = map.get("n").unwrap();
-        assert_eq!(ns.objs["t"].durability, Durability::Temp);
-        assert!(ns.temp_index.contains(&(100, "t".to_string())));
+        assert_eq!(ns.objs["t"].durability, Durability::Durable);
+        assert!(ns.temp_index.is_empty());
     }
     {
         let mut map = s.namespaces.write().unwrap();
@@ -1137,12 +1199,13 @@ fn durability_temp_index_publish_update_tombstone_and_legacy_serde() {
         assert!(ns.tombstone("t", 400));
         assert!(ns.temp_index.is_empty());
         assert!(ns.due_index.contains(&(400, "t".to_string())));
-        assert!(ns.temp_due_index.contains(&(400, "t".to_string())));
-        assert!(!ns.durable_due_index.contains(&(400, "t".to_string())));
+        assert!(ns.durable_due_index.contains(&(400, "t".to_string())));
+        assert!(!ns.temp_due_index.contains(&(400, "t".to_string())));
         // Rebuild from objs restores all derived indexes for a tombstone.
         ns.rebuild_indexes();
         assert!(ns.due_index.contains(&(400, "t".to_string())));
-        assert!(ns.temp_due_index.contains(&(400, "t".to_string())));
+        assert!(ns.durable_due_index.contains(&(400, "t".to_string())));
+        assert!(!ns.temp_due_index.contains(&(400, "t".to_string())));
         assert!(ns.purge("t"));
         assert!(ns.due_index.is_empty());
         assert!(ns.temp_due_index.is_empty());
@@ -1532,4 +1595,257 @@ fn multi_bucket_registration_binds_namespace() {
     d3.bucket = "kvZ".into();
     assert_eq!(s.register("n2", "i", &d3).status, "mismatch");
     assert!(!s.knows_ns("n2"));
+}
+
+#[test]
+fn se02_publish_ownership_durability_and_tomb_reasons() {
+    let mut cfg = Config {
+        s3_endpoint: "http://127.0.0.1:9100".into(),
+        s3_bucket: "kv".into(),
+        kvcat_meta_bucket: "meta".into(),
+        ..Default::default()
+    };
+    cfg.parsed_features.segment_v1_unsafe = true;
+    cfg.parsed_features.delete_mode = "on".into();
+    let s = KvcatState::new(cfg, None);
+    // Durable publish.
+    let mut m = meta("k1", "-");
+    m.xxh3 = "aa".into();
+    assert_eq!(s.publish("n", "i", std::slice::from_ref(&m), 100), (1, 0));
+    // Present different content without claim -> conflict, row unchanged.
+    let mut diff = m.clone();
+    diff.xxh3 = "bb".into();
+    assert_eq!(
+        s.publish("n", "i", std::slice::from_ref(&diff), 200),
+        (0, 1)
+    );
+    {
+        let map = s.namespaces.read().unwrap();
+        assert_eq!(map["n"].objs["k1"].xxh3, "aa");
+    }
+    assert_eq!(
+        s.metrics
+            .publish_rejected_counts
+            .lock()
+            .unwrap()
+            .get("conflict")
+            .copied(),
+        Some(1)
+    );
+    // Same-content durable->temp is ignored (SE-02). temp->durable updates.
+    let mut temp_same = m.clone();
+    temp_same.durability = "temp".into();
+    assert_eq!(
+        s.publish("n", "i", std::slice::from_ref(&temp_same), 300),
+        (0, 1)
+    );
+    {
+        let map = s.namespaces.read().unwrap();
+        let st = &map["n"];
+        assert_eq!(st.objs["k1"].durability, Durability::Durable);
+        assert!(!st.temp_index.contains(&(100, "k1".to_string())));
+    }
+    let mut temp = meta("k2", "-");
+    temp.durability = "temp".into();
+    assert_eq!(
+        s.publish("n", "i", std::slice::from_ref(&temp), 400),
+        (1, 0)
+    );
+    let mut durable = temp.clone();
+    durable.durability = "durable".into();
+    assert_eq!(
+        s.publish("n", "i", std::slice::from_ref(&durable), 500),
+        (0, 1)
+    );
+    {
+        let map = s.namespaces.read().unwrap();
+        assert_eq!(map["n"].objs["k2"].durability, Durability::Durable);
+        assert!(!map["n"].temp_index.contains(&(400, "k2".to_string())));
+    }
+    // Tomb from an absent/corrupt report requires a claim; other tomb reasons
+    // and a held claim are accepted.
+    {
+        let mut map = s.namespaces.write().unwrap();
+        let st = map.get_mut("n").unwrap();
+        st.tombstone_reason("k1", 600, "absent");
+    }
+    assert_eq!(s.publish("n", "i", std::slice::from_ref(&m), 700), (0, 1));
+    assert_eq!(
+        s.metrics
+            .publish_rejected_counts
+            .lock()
+            .unwrap()
+            .get("needs_claim")
+            .copied(),
+        Some(1)
+    );
+    assert_eq!(
+        s.claim("n", "i", 60, &["k1".into()], 800),
+        vec!["granted".to_string()]
+    );
+    assert_eq!(s.publish("n", "i", std::slice::from_ref(&m), 800).0, 1);
+    // Deleting tombstone is rejected unless in takeover quarantine.
+    {
+        let mut map = s.namespaces.write().unwrap();
+        let st = map.get_mut("n").unwrap();
+        st.tombstone_reason("k1", 900, "lru");
+        st.objs.get_mut("k1").unwrap().deleting = true;
+    }
+    assert_eq!(s.publish("n", "i", std::slice::from_ref(&m), 900), (0, 1));
+    assert_eq!(
+        s.metrics
+            .publish_rejected_counts
+            .lock()
+            .unwrap()
+            .get("deleting")
+            .copied(),
+        Some(1)
+    );
+}
+
+#[test]
+fn publish_batches_delta_and_auto_key_change_window() {
+    let mut cfg = Config {
+        s3_endpoint: "http://127.0.0.1:9100".into(),
+        s3_bucket: "kv".into(),
+        kvcat_meta_bucket: "meta".into(),
+        ..Default::default()
+    };
+    cfg.delta_log_capacity = 4;
+    cfg.parsed_features.snapshot_mode = "auto".into();
+    cfg.parsed_features.delta_log_max_changes = 10;
+    let s = KvcatState::new(cfg, None);
+    let metas: Vec<ObjMeta> = (0..4).map(|i| meta(&format!("b{i}"), "-")).collect();
+    let (p, _, seq) = s.publish_with_seq("n", "i", &metas, 100);
+    assert_eq!(p, 4);
+    assert_eq!(seq, 1, "one publish batch must consume one seq");
+    {
+        let map = s.namespaces.read().unwrap();
+        assert_eq!(map["n"].log.len(), 1);
+    }
+    // Auto snapshot mode trims by delta_log_max_changes key changes, not the
+    // legacy delta_log_capacity entry count.
+    for i in 0..20 {
+        let m = meta(&format!("k{i}"), "-");
+        let _ = s.publish("n", "i", std::slice::from_ref(&m), 200 + i);
+    }
+    {
+        let map = s.namespaces.read().unwrap();
+        let st = &map["n"];
+        assert!(st.log_key_changes <= 10, "changes={}", st.log_key_changes);
+        assert!(st.log.len() <= 10);
+        assert!(st.log_floor > 0);
+    }
+}
+
+#[test]
+fn namespace_creation_is_capped_and_strict_route_checks() {
+    let s = state();
+    for i in 0..300 {
+        s.ensure_ns(&format!("ns{i}"));
+    }
+    assert_eq!(s.namespaces.read().unwrap().len(), MAX_NAMESPACES);
+    assert!(!s.try_ensure_ns("overflow"));
+    assert!(!s.try_ensure_ns_rotated("overflow2", 1000));
+    assert!(!s.knows_ns("overflow"));
+}
+
+#[tokio::test]
+async fn bf16_snapshot_is_cached_and_encoded_with_flags_and_crc() {
+    let s = state();
+    let h = vec![9u8; 32];
+    let kid = kvs3_common::key::key_id(&h, 7).unwrap();
+    let mut m = meta(&kid, "-");
+    m.xxh3 = "aa".into();
+    assert_eq!(s.publish("n", "i", &[m], 100), (1, 0));
+    let b1 = s.snapshot_binary_bf16("n", 1000).await.unwrap();
+    assert_eq!(&b1[..8], b"KVS3SNP2");
+    assert_eq!(b1[8], 0b11);
+    let crc = u32::from_le_bytes(b1[b1.len() - 4..].try_into().unwrap());
+    assert_eq!(crc, crc32fast::hash(&b1[..b1.len() - 4]));
+    assert!(s.bf16_caches.lock().unwrap().contains_key("n"));
+    let b2 = s.snapshot_binary_bf16("n", 2000).await.unwrap();
+    assert_eq!(b1, b2, "second request must use the cached bf16 bytes");
+    // Shared decoder now accepts the kvcat bf16 format and exposes a shared
+    // Filter::Bf16 that rejects truncation/bit flips.
+    let decoded = decode_snapshot_bytes(&b1).unwrap();
+    assert_eq!(decoded.seq, 1);
+    assert_eq!(decoded.timeline, s.timeline.load(Ordering::Relaxed));
+    match decoded.filter.as_ref().unwrap() {
+        kvs3_common::snapfmt::Filter::Bf16(f) => {
+            let raw = crate::bf16::key_to_id(&kid).unwrap();
+            assert!(f.contains(&raw));
+        }
+        other => panic!("expected bf16 filter, got {}", other.kind()),
+    }
+    let mut flipped = b1.to_vec();
+    let n = flipped.len();
+    flipped[n - 10] ^= 1;
+    assert!(decode_snapshot_bytes(&flipped).is_err());
+    assert!(decode_snapshot_bytes(&b1[..b1.len() - 1]).is_err());
+}
+
+#[test]
+fn delta_auto_window_keeps_ten_thousand_changes_and_batch_seq() {
+    let mut cfg = Config {
+        s3_endpoint: "http://127.0.0.1:9100".into(),
+        s3_bucket: "kv".into(),
+        kvcat_meta_bucket: "meta".into(),
+        ..Default::default()
+    };
+    cfg.parsed_features.snapshot_mode = "auto".into();
+    let s = KvcatState::new(cfg.clone(), None);
+    // 4,096-object publish consumes exactly one seq/delta.
+    let metas: Vec<ObjMeta> = (0..4096).map(|i| meta(&format!("b{i:05}"), "-")).collect();
+    let (p, _, seq) = s.publish_with_seq("n", "i", &metas, 100);
+    assert_eq!(p, 4096);
+    assert_eq!(seq, 1);
+    {
+        let map = s.namespaces.read().unwrap();
+        assert_eq!(map["n"].log.len(), 1);
+        assert_eq!(map["n"].log.front().unwrap().adds.len(), 4096);
+    }
+    // 10,000 single-key changes stay inside the auto key-change window and
+    // are all returned from since=0.
+    let s2 = KvcatState::new(cfg, None);
+    for i in 0..10_000u64 {
+        let m = meta(&format!("k{i:05}"), "-");
+        let _ = s2.publish("n", "i", std::slice::from_ref(&m), 200 + i);
+    }
+    {
+        let map = s2.namespaces.read().unwrap();
+        let st = &map["n"];
+        assert!(
+            st.log_key_changes <= 131_072,
+            "changes={}",
+            st.log_key_changes
+        );
+    }
+    let d = s2.delta("n", 0).unwrap();
+    assert_eq!(d.adds.len(), 10_000);
+}
+
+#[test]
+fn publish_recently_purged_key_requires_claim_for_20s() {
+    let s = state();
+    assert_eq!(s.publish("n", "i", &[meta("p", "-")], 100).0, 1);
+    {
+        let mut map = s.namespaces.write().unwrap();
+        let st = map.get_mut("n").unwrap();
+        assert!(st.tombstone("p", 500));
+        assert!(st.purge_at("p", 1000));
+    }
+    // Within 20 s of purge: unclaimed publish is rejected needs_claim.
+    assert_eq!(s.publish("n", "i", &[meta("p", "-")], 5_000).0, 0);
+    assert_eq!(
+        s.metrics
+            .publish_rejected_counts
+            .lock()
+            .unwrap()
+            .get("needs_claim")
+            .copied(),
+        Some(1)
+    );
+    // After the 20 s cleared window a late publish is accepted again.
+    assert_eq!(s.publish("n", "i", &[meta("p", "-")], 25_000).0, 1);
 }

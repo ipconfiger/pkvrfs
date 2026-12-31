@@ -139,8 +139,8 @@ fn dp04_decide_table_abort_halt_keep() {
     // Halt when unissued transfer time exceeds 1.1*tail(next) with big ahead.
     // Craft a plan with small tail but large own unissued bytes.
     let v3 = View {
-        k: 0,
-        next: 0,
+        k: 2,
+        next: 3,
         n,
         bad: n,
         halted: false,
@@ -149,10 +149,10 @@ fn dp04_decide_table_abort_halt_keep() {
         ahead: 0.0,
         others_inflight: 0.0,
         streams: 4.0,
-        b: 1e3,
+        b: 7.0,
         gap: 0.0,
     };
-    let _ = decide(&p, &v3);
+    assert_eq!(decide(&p, &v3), Act::Halt);
 }
 
 #[test]
@@ -566,6 +566,7 @@ fn dp03_v2_rejects_65536_rows_as_config() {
     let now = Instant::now();
     let job = GetJob {
         job_id: 99,
+        req16: String::new(),
         slots: (0..n as i32).collect(),
         keys_blob: vec![0u8; n * 36],
         key_offsets: (0..=n as u32).map(|i| i * 36).collect(),
@@ -838,7 +839,10 @@ fn av06_ffi_guard_catches_panic_and_poisoned_locks_recover() {
         let _p = engine2.inner.control.lock().unwrap();
         panic!("poison control for AV-06 test");
     }));
-    assert!(engine2.read_ready());
+    // Poison recovery must enter irreversible FAILED instead of continuing
+    // to serve with potentially half-updated state.
+    assert!(!engine2.read_ready());
+    assert!(engine2.inner.exec.bit_set(crate::read_exec::EXEC_FAILED));
     let _ = engine2.lookup_probe(&offload_key(1));
     assert!(!engine2.current_ns_id().is_empty());
 }
@@ -1718,4 +1722,340 @@ fn dp07_permit_report_uses_in_use_and_fixed_local_caps() {
     assert_eq!(gc, inner.cfg.io.max_inflight_reads.max(1) as u32);
     assert_eq!(pc, inner.cfg.io.max_inflight_puts.max(1) as u32);
     assert!(gc > 0 && pc > 0);
+}
+
+#[test]
+fn c002_single_congested_event_cuts_window_once() {
+    let mut cfg = base_cfg();
+    cfg["io"]["max_inflight_reads"] = json!(32);
+    let engine = make_engine_v(cfg);
+    let inner = engine.inner.clone();
+    let exec = inner.exec.clone();
+    exec.set_fleet_limit(32);
+    // Drive the overload window true with 4 recent 503s, then feed one fresh
+    // Congested event; the 1 s overloaded window must not re-cut.
+    for _ in 0..4 {
+        exec.note_status(503, 1_000);
+    }
+    exec.tick_window(1_000, true, true);
+    let after_one = exec.gate.limit();
+    assert_eq!(after_one, 22, "one 0.7 cut of 32 lanes");
+    for t in [1_250u64, 1_500, 1_750, 2_000] {
+        exec.tick_window(t, false, false);
+    }
+    assert_eq!(exec.gate.limit(), after_one, "single event must not re-cut");
+}
+
+#[test]
+fn c006_may_retry_checks_row_after_bad_and_remaining_time() {
+    let engine = make_engine();
+    let inner = engine.inner.clone();
+    let spec = make_get_job(&inner, vec![offload_key(1); 50]);
+    let plan = JobPlan::new(&inner.cfg, inner.row_bytes, &spec, inner.feat.read_stop);
+    let mut rj =
+        crate::read_exec::ReadJob::new(spec, std::sync::Arc::from(inner.current_ns_id()), plan, 1);
+    rj.bad.store(1, Ordering::Relaxed);
+    assert!(inner.exec.may_retry(&rj, 0, 0, 1.0e12));
+    assert!(!inner.exec.may_retry(&rj, 1, 0, 1.0e12));
+    assert!(!inner.exec.may_retry(&rj, 7, 0, 1.0e12));
+    // Remaining deadline must cover pending bytes at bandwidth B.
+    rj.plan.deadline_at = Instant::now();
+    assert!(!inner.exec.may_retry(&rj, 0, 0, 1.0e12));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c007_submit_refuses_exec_breaker_or_ep_down_and_alldown_sets_bit() {
+    let server = spawn_row_server(row_server_handler(None, 0)).await;
+    let cfg = v2_cfg(
+        &server,
+        json!({"read_exec": "v2", "read_stop": false, "endpoint_health": "off"}),
+    );
+    let (engine, _buf) = setup_v2(cfg, 4);
+    let inner = engine.inner.clone();
+    inner.exec.set_bit(crate::read_exec::EXEC_BREAKER);
+    inner
+        .exec
+        .submit(&inner, make_get_job(&inner, vec![offload_key(1)]));
+    let comp = inner.completions.lock().unwrap().pop_front().unwrap();
+    assert_eq!(comp.failures, vec![FAIL_LOCAL]);
+    assert!(!inner.exec.slots.is_held(0));
+    inner.exec.clear_bit(crate::read_exec::EXEC_BREAKER);
+
+    // AllDown event hook sets EXEC_EP_DOWN under the core lock.
+    let hook = inner.exec.event_hook();
+    hook(kvs3_common::s3::endpoints::EpEvent::AllDown);
+    assert!(inner.exec.bit_set(crate::read_exec::EXEC_EP_DOWN));
+    inner
+        .exec
+        .submit(&inner, make_get_job(&inner, vec![offload_key(2)]));
+    let comp = inner.completions.lock().unwrap().pop_front().unwrap();
+    assert_eq!(comp.failures, vec![FAIL_LOCAL]);
+    assert!(!inner.exec.slots.is_held(0));
+    // Usable clears the bit and allows a fresh job.
+    hook(kvs3_common::s3::endpoints::EpEvent::Usable);
+    assert!(!inner.exec.bit_set(crate::read_exec::EXEC_EP_DOWN));
+}
+
+#[test]
+fn c009_halted_job_remaining_counts_only_inflight_rows() {
+    let engine = make_engine();
+    let inner = engine.inner.clone();
+    let n = 2048usize;
+    inner.exec.slots.configure(n);
+    let job = make_get_job(&inner, vec![offload_key(1); n]);
+    inner.exec.submit(&inner, job);
+    let (j, row) = inner.exec.next_row(Instant::now()).unwrap();
+    assert_eq!(row, 0);
+    inner
+        .exec
+        .end_job(&inner, &j, crate::read_exec::End::Stopped, false);
+    // Post-stop rows are excluded; only the one in-flight row remains.
+    assert_eq!(inner.exec.demand().0, inner.row_bytes as u64);
+    assert_eq!(
+        inner.exec.bytes_ahead(f64::INFINITY),
+        inner.row_bytes as u64
+    );
+    inner.exec.finish(&inner, &j);
+    assert_eq!(inner.exec.demand().0, 0);
+    assert_eq!(inner.exec.bytes_ahead(f64::INFINITY), 0);
+}
+
+#[test]
+fn c010_heartbeat_err_clears_fallback_and_keeps_degraded_clamp() {
+    let mut cfg = base_cfg();
+    cfg["features"] = json!({"read_exec": "v2", "endpoint_health": "off"});
+    cfg["io"]["max_inflight_reads"] = json!(32);
+    let engine = make_engine_v(cfg);
+    let inner = engine.inner.clone();
+    {
+        let mut b = inner.budget.lock().unwrap();
+        b.readers = 1;
+    }
+    let now = 1_000_000u64;
+    inner.last_hb_ok_ms.store(0, Ordering::Release);
+    inner.read_pending_since_ms.store(now, Ordering::Release);
+    inner.last_permit_ms.store(0, Ordering::Release);
+    inner.exec.set_fleet_limit(32);
+    assert!(inner.start_read_fallback_due(now + 50));
+    crate::apply_heartbeat_err(&inner, now + 500);
+    assert_eq!(inner.exec.fleet_limit(), 32, "degraded clamp persists");
+    assert!(!inner.start_read_fallback_due(now + 10_000));
+}
+
+fn sample_job(
+    inner: &Arc<EngineInner>,
+    rows: usize,
+    rx: u64,
+    first_byte_ms: u32,
+    blocked_ms: u64,
+) -> Arc<crate::read_exec::ReadJob> {
+    let spec = make_get_job(inner, vec![offload_key(1); rows]);
+    let plan = JobPlan::new(&inner.cfg, inner.row_bytes, &spec, inner.feat.read_stop);
+    let mut rj =
+        crate::read_exec::ReadJob::new(spec, std::sync::Arc::from(inner.current_ns_id()), plan, 1);
+    rj.submitted_ms = 0;
+    rj.first_byte_ms.store(first_byte_ms, Ordering::Relaxed);
+    rj.blocked_ms.store(blocked_ms, Ordering::Relaxed);
+    rj.rx.store(rx, Ordering::Relaxed);
+    rj.ok_rows.store(rows as u32, Ordering::Relaxed);
+    for i in 0..rows {
+        rj.codes[i].store(FAIL_OK, Ordering::Relaxed);
+    }
+    *rj.started.lock().unwrap() = Some(Instant::now() - Duration::from_secs(2));
+    Arc::new(rj)
+}
+
+#[test]
+fn c011_bw_sample_falls_back_to_grant_when_offer_absent() {
+    let mut cfg = base_cfg();
+    cfg["features"] = json!({
+        "read_exec": "v2",
+        "read_stop": true,
+        "admission_bw": "v2",
+        "endpoint_health": "off"
+    });
+    let engine = make_engine_v(cfg);
+    let inner = engine.inner.clone();
+    assert!(inner.feat.admission_v2, "admission_v2 must resolve");
+    let link = inner.cfg.io.link_bytes_per_s as f64;
+    {
+        let mut b = inner.budget.lock().unwrap();
+        b.grant = Some(link);
+        b.offer = 0.0;
+        b.offer_at_ms = 0;
+        b.bw = crate::budget::BwEstimator::new(link);
+    }
+    if mono_now_ms() < 50 {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let now_ms = mono_now_ms();
+    let rx = (500_000.0 * (now_ms as f64 / 1000.0)) as u64;
+    let job = sample_job(&inner, 16, rx, 1, 0);
+    inner.exec.set_active_for_test(1);
+    inner.exec.finish(&inner, &job);
+    let cap = inner.budget.lock().unwrap().bw.current_cap();
+    assert!(
+        (cap - 575_000.0).abs() < 80_000.0,
+        "legacy offer=None must fall back to grant, cap={cap}"
+    );
+}
+
+#[test]
+fn c012_bw_sample_uses_first_byte_rate_and_rejects_blocked_jobs() {
+    let mut cfg = base_cfg();
+    cfg["features"] = json!({
+        "read_exec": "v2",
+        "read_stop": true,
+        "admission_bw": "v2",
+        "endpoint_health": "off"
+    });
+    let engine = make_engine_v(cfg);
+    let inner = engine.inner.clone();
+    let link = inner.cfg.io.link_bytes_per_s as f64;
+    {
+        let mut b = inner.budget.lock().unwrap();
+        b.grant = Some(link);
+        b.offer_at_ms = 0;
+        b.bw = crate::budget::BwEstimator::new(link);
+    }
+    // Body rate is timed from the first body byte (submitted_ms=0,
+    // first_byte=1ms), not from the 2 s row-issue start.
+    if mono_now_ms() < 50 {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let now_ms = mono_now_ms();
+    let rx = (500_000.0 * (now_ms as f64 / 1000.0)) as u64;
+    let ok_job = sample_job(&inner, 16, rx, 1, 0);
+    inner.exec.set_active_for_test(1);
+    inner.exec.finish(&inner, &ok_job);
+    let cap = inner.budget.lock().unwrap().bw.current_cap();
+    assert!((cap - 575_000.0).abs() < 80_000.0, "cap={cap}");
+    // A job blocked >=5% of its elapsed time is rejected and leaves cap alone.
+    inner.budget.lock().unwrap().bw = crate::budget::BwEstimator::new(link);
+    let blocked_job = sample_job(&inner, 16, rx, 1, 200);
+    inner.exec.set_active_for_test(1);
+    inner.exec.finish(&inner, &blocked_job);
+    assert_eq!(inner.budget.lock().unwrap().bw.current_cap(), link);
+}
+
+#[test]
+fn c075_segmented_tentative_probe_returns_rows_and_eta() {
+    use kvs3_common::proto::TentativeKey;
+    let engine = make_engine();
+    let inner = engine.inner.clone();
+    let keys: Vec<Vec<u8>> = (1..=3).map(offload_key).collect();
+    let kid3 = key_id_string(&keys[2]).unwrap();
+    let seg = TentativeKey {
+        key: key_id_string(&keys[0]).unwrap(),
+        ttl_ms: 5000,
+        owner16: "other".into(),
+        eta_ms: 250,
+        rows: 3,
+        last16: kid3[..16].to_string(),
+        last_eta_ms: 250,
+    };
+    let mut p = crate::presence::Presence::new();
+    let now = 1_000u64;
+    p.set_tentative_segments(std::slice::from_ref(&seg), now, None);
+    let raw: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
+    assert_eq!(p.tentative_run_from_raw(&raw, 0, now), (3, Some(250)));
+    // Own owner16 entries are ignored.
+    p.set_tentative_segments(std::slice::from_ref(&seg), now, Some("other"));
+    assert_eq!(p.tentative_run_from_raw(&raw, 0, now), (0, None));
+    // Broken segment (last16 mismatch) confirms only the first row.
+    let mut bad = seg;
+    bad.last16 = "0000000000000000".into();
+    p.set_tentative_segments(&[bad], now, None);
+    assert_eq!(p.tentative_run_from_raw(&raw, 0, now), (1, Some(250)));
+    let _ = &inner;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c015_truncated_resume_sends_range_if_match_and_charges_zero_retry_bytes() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let row = vec![9u8; 8];
+    let xxh = xxh3_hex(&row);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let reqs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let r2 = reqs.clone();
+    let row_srv = row.clone();
+    let xxh_srv = xxh.clone();
+    tokio::spawn(async move {
+        let mut first = true;
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                break;
+            };
+            let reqs = r2.clone();
+            let row = row_srv.clone();
+            let xxh = xxh_srv.clone();
+            let is_first = first;
+            first = false;
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                loop {
+                    let n = s.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let text = String::from_utf8_lossy(&buf).to_string();
+                reqs.lock().unwrap().push(text.clone());
+                let first_line = text.lines().next().unwrap_or("");
+                let path = first_line.split(' ').nth(1).unwrap_or("");
+                let parts: Vec<&str> = path.split('/').collect();
+                let ns = parts.get(3).copied().unwrap_or("");
+                let kid = parts.last().copied().unwrap_or("").trim_end_matches(".kv");
+                let meta = format!(
+                    "etag: \"etag-1\"\r\nx-amz-meta-kv-ns: {ns}\r\nx-amz-meta-kv-key: {kid}\r\nx-amz-meta-kv-parent: -\r\nx-amz-meta-kv-xxh3: {xxh}\r\n"
+                );
+                if is_first {
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n{meta}Connection: close\r\n\r\n"
+                    );
+                    let _ = s.write_all(head.as_bytes()).await;
+                    let _ = s.write_all(&row[..4]).await;
+                    let _ = s.shutdown().await;
+                } else {
+                    let head = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\nContent-Range: bytes 4-7/8\r\n{meta}Connection: close\r\n\r\n"
+                    );
+                    let _ = s.write_all(head.as_bytes()).await;
+                    let _ = s.write_all(&row[4..]).await;
+                }
+            });
+        }
+    });
+    let server = format!("http://{addr}");
+    let cfg = v2_cfg(
+        &server,
+        json!({"read_exec": "v2", "read_stop": false, "endpoint_health": "off", "get_retries": 1}),
+    );
+    let (engine, _buf) = setup_v2(cfg, 4);
+    let inner = engine.inner.clone();
+    spawn_exec(&inner);
+    let job = make_get_job(&inner, vec![offload_key(1)]);
+    inner.exec.submit(&inner, job);
+    let comp = wait_completion(&inner).await;
+    assert_eq!(comp.failures, vec![FAIL_OK]);
+    assert_eq!(comp.retries, 1);
+    // The resumed attempt must send Range and If-Match; a 206 resume adds
+    // zero duplicate/retry bytes.
+    let seen = reqs.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    let second = seen[1].to_ascii_lowercase();
+    assert!(second.contains("range: bytes=4-7"), "{second}");
+    assert!(second.contains("if-match: \"etag-1\""), "{second}");
+    let sids: Vec<usize> = engine.drain_samples().iter().map(|(s, _)| *s).collect();
+    assert!(
+        sids.contains(&0) && sids.contains(&2),
+        "get object_seconds missing: {sids:?}"
+    );
+    let _ = &inner;
 }

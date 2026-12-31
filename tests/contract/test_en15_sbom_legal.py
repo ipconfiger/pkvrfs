@@ -62,11 +62,34 @@ def test_generate_sbom_and_legal_and_check(tmp_path):
     assert "zstd 0.13.0: MIT" in text
 
 
+def test_en15_check_sbom_subject_digest_required_and_checked():
+    ci_dir = str(ROOT / "ci")
+    if ci_dir not in sys.path:
+        sys.path.insert(0, ci_dir)
+    import check_sbom  # noqa: E402
+
+    meta = _metadata()
+    subject = "b" * 64
+    sbom = check_sbom.generate(meta, "kvs3-kvcat", "a" * 40, subject)
+    props = {p["name"]: p["value"]
+             for p in sbom["metadata"]["properties"]}
+    assert props["kvs3:subject_sha256"] == subject
+    assert check_sbom.check_sbom(sbom, meta, "kvs3-kvcat", "a" * 40, subject) == []
+    errs = check_sbom.check_sbom(sbom, meta, "kvs3-kvcat", "a" * 40, "c" * 64)
+    assert any("subject sha256" in e for e in errs), errs
+    missing = check_sbom.generate(meta, "kvs3-kvcat", "a" * 40)
+    errs = check_sbom.check_sbom(missing, meta, "kvs3-kvcat", "a" * 40, subject)
+    assert any("missing kvs3:subject_sha256" in e for e in errs), errs
+
+
 def test_en15_workflow_uses_actual_crate_sbom_names_and_pyo3_plan():
     nimg = (ROOT / ".github" / "workflows" / "nightly-image.yml").read_text(encoding="utf-8")
     assert "--package kvs3-kvcat" in nimg
     rel = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
-    assert "for pkg in kvs3-kvcat kvs3-mocks3; do" in rel
+    for pkg in ("kvs3-kvcat", "kvs3-mocks3", "kvs3-engine"):
+        assert f"--package {pkg}" in rel, pkg
+    assert "release/sbom/wheel.cdx.json" in rel
+    assert "kvs3-image-manifest" in rel and "IMAGE_DIGEST" in rel
     plan = (ROOT / "docs" / "pyo3-upgrade-plan.md").read_text(encoding="utf-8")
     for needle in ("RUSTSEC-2025-0020", "0.24.1", "allow_threads", "downcast",
                    "exceptions.toml", "abi3-py312"):

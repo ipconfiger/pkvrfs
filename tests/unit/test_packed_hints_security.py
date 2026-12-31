@@ -591,11 +591,15 @@ def test_cross_job_write_after_l5_and_https_reject(creds_file):
     # FakeEngine pending semantics: submitted keys count as present for write.
     eng.submit_put(2, [0, 1], plan.keys, plan.meta)
     assert packed.maybe_present_for_write(eng, [k1]) == [True]
-    # SE-03: https catalog allowed; endpoints stay http:// only.
+    # SE-03/C162: https catalog needs control_tls=on; endpoints stay http://.
     with pytest.raises(ConfigError) as ei:
         TierConfig.parse(tier_cfg_dict(creds_file, endpoints=["https://x:9000"]))
     assert "http://" in str(ei.value)
-    cfg_https = TierConfig.parse(tier_cfg_dict(creds_file, catalog_url="https://cat:7070"))
+    with pytest.raises(ConfigError):
+        TierConfig.parse(tier_cfg_dict(creds_file, catalog_url="https://cat:7070"))
+    cfg_https = TierConfig.parse(tier_cfg_dict(
+        creds_file, catalog_url="https://cat:7070",
+        features={"control_tls": "on"}))
     assert cfg_https.catalog_url == "https://cat:7070"
 
 

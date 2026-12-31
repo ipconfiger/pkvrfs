@@ -147,9 +147,7 @@ Segment 相关 `stats_map` 指标（Python metrics 均定义为 gauge）：`put_
 | t_fixed_s | 0.05 | >= 0；ETA 固定开销 |
 | h2d_bytes_per_s_per_gpu | 25000000000 | >= 1；CPU→GPU 每卡带宽假设（实测大块约 15–24 GB/s） |
 | prefill_cost | 对象 / 必填 | 必须包含 a_s_per_tok >= 0 与 b_s_per_tok2 >= 0（T_rec(L,c)=a*L+b*((c+L)^2-c^2)） |
-| prefetch_window | 0 | >= 0；lookup HIT 后向引擎提交接下来的 N 个 prefix chunks 的 scratch prefetch（引擎需支持 submit_prefetch，旧引擎安全跳过）；prefetch 只预热引擎内部 scratch 缓存，不写 vLLM primary slot，命中后 GET 仍以一次拷贝写入 slot（不计 zero_copy 指标）；0 关闭 |
-
-prefetch 相关 `stats_map` 指标（Python metrics 均定义为 gauge）：`prefetch_requests`、`prefetch_hits`、`prefetch_drops`。
+| prefetch_window | 0 | 已移除（DP-17）；兼容字段必须为 0，非 0 校验报错；不再有 scratch prefetch 或 `prefetch_requests`/`prefetch_hits`/`prefetch_drops` 指标 |
 
 ### 2.7 write_policy
 
@@ -159,7 +157,7 @@ prefetch 相关 `stats_map` 指标（Python metrics 均定义为 gauge）：`pre
 | min_store_prompt_tokens | 2048 | >= 0；小于该值的 prompt 不写冷层 |
 | frontier_window_tokens | 32768 | >= 0 |
 | session_decode_blocks | false | bool；仅 session 类请求允许 decode 块 |
-| prefix_closed | true | bool；前缀链闭包（父块缺失则停止后续写入） |
+| prefix_closed | true | 已弃用（R5.3），仅为兼容保留，无实际作用（consumer=none） |
 | static_rate_bytes_s | 125000000 | >= 1；写令牌桶静态速率；默认 125000000，enforce_write_budget=true 时实际生效（此前未接入） |
 | max_pending_bytes | 8589934592 | >= 0；全局在途写字节上限（约 8 GiB）；0 表示不限制（Python 与引擎语义一致） |
 | write_burst_bytes | 0（自动） | >= 0；写令牌桶容量/允许透支上限，0 选择 max(static_rate*4, 4GiB) |
@@ -167,10 +165,10 @@ prefetch 相关 `stats_map` 指标（Python metrics 均定义为 gauge）：`pre
 | enforce_write_budget | true | bool；true 时 PUT 准入按 static_rate_bytes_s/write_burst_bytes 写令牌桶扣减，余额不足按 R2-37 FAIL_SKIPPED；成功写入字节计入消耗，其余在作业结束/取消时退款；false 为回滚开关（仍受 write_enabled/breaker 约束） |
 | claim_mode | sync | sync 或 advisory；sync 保持原行为；advisory 下 claim 与上传并行（claim 不串行阻塞上传启动），claim 失败/超时且 allow_unclaimed_writes=false 时中止作业并按 R2-08 best-effort release 已授权键；内容寻址幂等使 claim 成为协调优化而非写前闸门 |
 | durability | durable | durable 或 temp；无 `durability_by_class` 命中（或 class 为空/未知）时的 fallback；PUT 请求头/对象元数据携带 `kv-durability`，temp 对象写入 temp_bucket（若配置）并走短 TTL/短 grace；显式 JSON 设置可覆盖 fallback |
-| durability_by_class | `{"auto":"temp","session":"temp","shared":"durable"}` | 可选对象（缺失用默认映射，显式 `{}` 关闭 class 路由）；key 仅允许 `auto`/`session`/`shared`，value 仅允许 `durable`/`temp`，未知 key/value 或非字符串校验失败；按 `PutJob.meta[i].class` 为每个 key 解析 durability，未命中/空 class 回退 `durability`；HTTP/RDMA PUT 的请求头、ObjMeta.durability、bucket 选择及 segment 分组（durability 变化处断开）均按解析结果 |
+| durability_by_class | `{"auto":"durable","session":"durable","shared":"durable"}` | 可选对象（缺失用默认全 durable 映射，显式 `{}` 关闭 class 路由）；key 仅允许 `auto`/`session`/`shared`，value 仅允许 `durable`/`temp`，未知 key/value 或非字符串校验失败；按 `PutJob.meta[i].class` 为每个 key 解析 durability，未命中/空 class 回退 `durability`；HTTP/RDMA PUT 的请求头、ObjMeta.durability、bucket 选择及 segment 分组（durability 变化处断开）均按解析结果 |
 | temp_bucket | null | 可选独立 temp 桶（空串/空白归一为 null）；durability 解析为 temp 时用于 PUT；GET 在主桶 404 NoSuchKey 时回退该桶；未配置时 temp 对象仍写主桶（仅 TTL/grace 生效）。temp 桶的单副本/无 file-sync/短生命周期由运维在 RustFS bucket 策略配置，KVS3 只负责标记、路由、TTL/grace、GC/对账 |
 
-写预算、Durability 与 Presence 相关 `stats_map` 指标（Python metrics 均定义为 gauge）：`write_budget_denied`、`write_budget_refunded_bytes`、`write_budget_enforced`、`write_durability_temp`（`durability=temp` 或 `durability_by_class` 存在任意 temp 映射时为 1；默认映射含 temp 故默认=1）、`put_temp_objects`（成功 PUT 且解析为 temp 的 key/对象数；segment 按成功 key 数计）、`put_durable_objects`（成功 PUT 且解析为 durable 的 key/对象数；segment 按成功 key 数计）、`put_attempts`、`put_attempt_bytes`、`put_orphan_bytes`、`put_physical_wa`、`presence_adds_len`、`presence_removes_len`、`dropped_publishes`、`dropped_publishes_stale_ns`、`dropped_publishes_queue_full`。
+写预算、Durability 与 Presence 相关 `stats_map` 指标（Python metrics 均定义为 gauge）：`write_budget_denied`、`write_budget_refunded_bytes`、`write_budget_enforced`、`write_durability_temp`（`durability=temp` 或 `durability_by_class` 存在任意 temp 映射时为 1；默认映射全 durable 故默认=0）、`put_temp_objects`（成功 PUT 且解析为 temp 的 key/对象数；segment 按成功 key 数计）、`put_durable_objects`（成功 PUT 且解析为 durable 的 key/对象数；segment 按成功 key 数计）、`put_attempts`、`put_attempt_bytes`、`put_orphan_bytes`、`put_physical_wa`、`presence_adds_len`、`presence_removes_len`、`dropped_publishes`、`dropped_publishes_stale_ns`、`dropped_publishes_queue_full`。
 
 写放大/孤儿口径：`put_attempts`/`put_attempt_bytes` 统计实际发起的 PUT 数据尝试：HTTP PUT 每次调用（含 401/403 凭据刷新重试与 503 重试）计 1 次、`body.len()` 字节；segment PUT 每次调用（含同样重试）计 1 次、segment `total_bytes` 字节；RDMA PUT 在 CreateMultipartUpload 成功并实际尝试 UploadPart 时计 1 次、`row_bytes` 字节（Create 失败未上传不计；UploadPart decline/uncertain 后回退 HTTP 会再计 HTTP 尝试）。`bytes_put` 仍只计成功 PUT 的逻辑字节；`put_physical_wa` = `put_attempt_bytes / max(bytes_put, 1)`，`bytes_put==0` 时为 0（不含 kvcat/reconcile 写量）。`put_orphan_bytes` 统计已上传/尝试但未发布或废弃的逻辑字节：segment PUT 失败最终回退时本次 segment `total_bytes`；advisory claim 失败/超时且 `allow_unclaimed_writes=false`，或 claim 成功后因 Exists/Busy/Tombstoned/Unknown/None 被丢弃的上传成功 ObjMeta `len`；publish 因队列满或 stale ns 被丢弃的 ObjMeta `len`（包括 `enqueue_publishes`、`flush_pending_publishes`、`select_publish_batch`、put.rs stale ns 丢弃）。普通 HTTP fallback 逐 key 成功不计孤儿；单次 HTTP 失败未成功也不计孤儿。
 
@@ -203,7 +201,7 @@ CreateMultipartUpload(HTTP) → UploadPart(RDMA，空体，校验 `x-amz-rdma-re
 
 ### 2.9 features
 
-特性开关容器；未知键告警并计数，已知枚举键的未知取值回落默认值并计入 `config_clamped_total`。
+特性开关容器；未知键告警并计数，已知枚举键的未知取值回落默认值并计入 `config_clamped_total`。部署模板显式给出 §3.6 默认值（`deploy/kvcat/kvcat.toml` 的 `[features]` 与 `deploy/vllm/*.json` 的 `features`）。
 
 <!-- BEGIN FEATURES -->
 | 键 | 类型 | 默认值 | 取值 | 消费方 |
@@ -239,6 +237,101 @@ CreateMultipartUpload(HTTP) → UploadPart(RDMA，空体，校验 `x-amz-rdma-re
 | `mac_key_prev_file` | str | `""` | string | engine |
 <!-- END FEATURES -->
 
+### 2.10 配置键总表（自动生成）
+
+> 由 `python -m kvs3.tools.gen_config --write --docs-out docs/config-reference.md` 从 `schema/config.json` 生成；请勿手工修改标记块内容。
+
+<!-- BEGIN CONFIG SCHEMA -->
+| Key | Type | Default | Range/Values | Consumer | Since |
+|---|---|---|---|---|---|
+| `type` | enum | `"RustFSKVTier"` | `RustFSKVTier` | none | HEAD |
+| `module_path` | enum | `"kvs3.vllm_tier"` | `kvs3.vllm_tier` | none | HEAD |
+| `locality` | enum | `"REMOTE"` | `LOCAL`、`REMOTE` | none | HEAD |
+| `access_mode` | enum | `"readwrite"` | `read`、`write`、`readwrite` | none | HEAD |
+| `enable_kv_events` | bool | `false` |  | none | HEAD |
+| `trust_client_hints` | enum | `"signed"` | `signed`、`all`、`none` | tier | HEAD |
+| `gateway_hmac_key_file` | str | `null` |  | tier | HEAD |
+| `allow_hybrid` | bool | `false` |  | tier | HEAD |
+| `endpoints` | str_list | `null` |  | engine | HEAD |
+| `bucket` | str | `null` |  | engine | HEAD |
+| `region` | str | `"us-east-1"` |  | engine | HEAD |
+| `credentials_file` | str | `null` |  | engine | HEAD |
+| `catalog_url` | str | `null` |  | engine | HEAD |
+| `startup_probe` | enum | `"warn"` | `warn`、`fail` | engine | HEAD |
+| `catalog_token_file` | str | `null` |  | engine | HEAD |
+| `catalog_meta_bucket` | str | `"kvcat-meta"` |  | engine | HEAD |
+| `instance_id` | str | `""` |  | both | HEAD |
+| `mac_key_file` | str | `null` |  | both | HEAD |
+| `backpressure` | object | `null` |  | none | HEAD |
+| `backpressure.backpressure_cls` | enum | `null` | `EMABackpressureDetector` | none | HEAD |
+| `backpressure.policy_cls` | enum | `null` | `ThrottledDropPolicy` | none | HEAD |
+| `backpressure.high_water_s` | float | `null` | 0.. | none | HEAD |
+| `backpressure.low_water_s` | float | `null` | 0.. | none | HEAD |
+| `backpressure.failure_threshold` | int | `null` | 1.. | none | HEAD |
+| `namespace` | object | `null` |  | both | HEAD |
+| `namespace.model_fp` | str | `null` |  | both | HEAD |
+| `namespace.hash_algo` | enum | `null` | `sha256_cbor` | both | HEAD |
+| `namespace.weights_epoch` | enum | `"static"` | `static`、`fenced` | both | HEAD |
+| `namespace.tenant_partition` | str | `null` |  | both | HEAD |
+| `namespace.weights_version_file` | str | `null` |  | both | HEAD |
+| `io` | object | `{}` |  | engine | HEAD |
+| `io.threads` | int | `10` | 1..64 | engine | HEAD |
+| `io.cpu_list` | str | `null` |  | engine | HEAD |
+| `io.connections` | int | `48` | 1..4096 | engine | HEAD |
+| `io.max_inflight_reads` | int | `32` | 1..256 | engine | HEAD |
+| `io.max_inflight_puts` | int | `3` | 1.. | engine | HEAD |
+| `io.get_timeout_ms` | int | `5000` | 100..60000 | engine | HEAD |
+| `io.put_timeout_ms` | int | `20000` | 100..120000 | engine | HEAD |
+| `io.link_bytes_per_s` | int | `11500000000` | 1.. | engine | HEAD |
+| `io.fleet_size` | int | `1` | 1.. | engine | HEAD |
+| `io.segment_max_chunks` | int | `0` | 0.. | engine | HEAD |
+| `io.segment_max_bytes` | int | `268435456` | 0.. | engine | HEAD |
+| `io.segment_gap_max_rows` | int | `4` | 0.. | engine | HEAD |
+| `breaker` | object | `{}` |  | engine | HEAD |
+| `breaker.error_rate` | float | `0.05` | 0..1 | engine | HEAD |
+| `breaker.p99_s` | float | `2` | 0.. | engine | HEAD |
+| `breaker.open_s` | float | `30` | 0.. | engine | HEAD |
+| `read_policy` | object | `{}` |  | both | HEAD |
+| `read_policy.mode` | enum | `"ttft"` | `ttft`、`throughput` | tier | HEAD |
+| `read_policy.gamma` | float | `0.85` | 0.8.. | tier | HEAD |
+| `read_policy.min_load_tokens` | int | `2048` | 0.. | both | HEAD |
+| `read_policy.deadline_beta` | float | `1` | 0.. | both | HEAD |
+| `read_policy.deadline_floor_ms` | int | `300` | 0.. | both | HEAD |
+| `read_policy.deadline_cap_ms` | int | `20000` | 1..50000 | both | HEAD |
+| `read_policy.ttft_budget_s` | float | `10` | 0.. | tier | HEAD |
+| `read_policy.t_fixed_s` | float | `0.05` | 0.. | tier | HEAD |
+| `read_policy.h2d_bytes_per_s_per_gpu` | int | `25000000000` | 1.. | both | HEAD |
+| `read_policy.prefetch_window` | int | `0` | 0.. | tier | HEAD |
+| `read_policy.prefill_cost` | object | `{"a_s_per_tok": 0, "b_s_per_tok2": 0}` |  | both | HEAD |
+| `read_policy.prefill_cost.a_s_per_tok` | float | `0` | 0.. | both | HEAD |
+| `read_policy.prefill_cost.b_s_per_tok2` | float | `0` | 0.. | both | HEAD |
+| `write_policy` | object | `{}` |  | both | HEAD |
+| `write_policy.admission` | enum | `"second_hit"` | `second_hit`、`always` | both | HEAD |
+| `write_policy.min_store_prompt_tokens` | int | `2048` | 0.. | both | HEAD |
+| `write_policy.frontier_window_tokens` | int | `32768` | 0.. | both | HEAD |
+| `write_policy.session_decode_blocks` | bool | `false` |  | both | HEAD |
+| `write_policy.prefix_closed` | bool | `true` |  | none | HEAD |
+| `write_policy.static_rate_bytes_s` | int | `125000000` | 1.. | both | HEAD |
+| `write_policy.max_pending_bytes` | int | `8589934592` | 0.. | both | HEAD |
+| `write_policy.allow_unclaimed_writes` | bool | `false` |  | both | HEAD |
+| `write_policy.enforce_write_budget` | bool | `true` |  | both | HEAD |
+| `write_policy.claim_mode` | enum | `"sync"` | `sync`、`advisory` | both | HEAD |
+| `write_policy.durability` | enum | `"durable"` | `durable`、`temp` | both | HEAD |
+| `write_policy.durability_by_class` | map | `{"auto": "durable", "session": "durable", "shared": "durable"}` | `durable`、`temp` | both | HEAD |
+| `write_policy.temp_bucket` | str | `null` |  | both | HEAD |
+| `write_policy.write_burst_bytes` | int | `0` | 0.. | both | HEAD |
+| `rdma` | object | `{}` |  | engine | HEAD |
+| `rdma.enabled` | bool | `false` |  | engine | HEAD |
+| `rdma.put_enabled` | bool | `true` |  | engine | HEAD |
+| `rdma.mode` | enum | `"http"` | `http`、`get`、`rdma`、`all` | engine | HEAD |
+| `rdma.agent_name` | str | `null` |  | engine | HEAD |
+| `rdma.transfer_timeout_ms` | int | `60000` | 1.. | engine | HEAD |
+| `rdma.release_margin_ms` | int | `5000` | 0.. | engine | HEAD |
+| `rdma.require` | bool | `false` |  | engine | HEAD |
+| `rdma.adaptive_fallback` | bool | `true` |  | engine | HEAD |
+| `rdma.decline_threshold` | int | `5` | 0.. | engine | HEAD |
+| `rdma.fallback_cooldown_ms` | int | `30000` | 0.. | engine | HEAD |
+<!-- END CONFIG SCHEMA -->
 ## 3. 完整最小配置示例（请替换尖括号占位）
 
 ~~~json
@@ -308,7 +401,6 @@ CreateMultipartUpload(HTTP) → UploadPart(RDMA，空体，校验 `x-amz-rdma-re
           "ttft_budget_s": 10.0,
           "t_fixed_s": 0.05,
           "h2d_bytes_per_s_per_gpu": 25000000000,
-          "prefetch_window": 0,
           "prefill_cost": {
             "a_s_per_tok": 0.0000505,
             "b_s_per_tok2": 4.73e-10
@@ -319,7 +411,6 @@ CreateMultipartUpload(HTTP) → UploadPart(RDMA，空体，校验 `x-amz-rdma-re
           "min_store_prompt_tokens": 2048,
           "frontier_window_tokens": 32768,
           "session_decode_blocks": false,
-          "prefix_closed": true,
           "static_rate_bytes_s": 125000000,
           "max_pending_bytes": 8589934592,
           "allow_unclaimed_writes": false,
@@ -327,8 +418,8 @@ CreateMultipartUpload(HTTP) → UploadPart(RDMA，空体，校验 `x-amz-rdma-re
           "claim_mode": "sync",
           "durability": "durable",
           "durability_by_class": {
-            "auto": "temp",
-            "session": "temp",
+            "auto": "durable",
+            "session": "durable",
             "shared": "durable"
           },
           "temp_bucket": null
@@ -386,7 +477,7 @@ io.threads=4；benchmark 期间另有 deadline_floor_ms=30000、deadline_cap_ms=
 | gc_delete_batch_keys | 500 | 每个 DeleteObjects 请求的 key 数（validate 100..=1000）；与并发默认 4 配合默认 2000/tick 为 4 路并发 |
 | trash_grace_s / ns_reclaim_idle_s | 300 / 3600 | purge 后 trash 回收滞后的保守窗口（秒）与空闲命名空间回收阈值（秒） |
 
-Temp durability 说明：engine 在 PUT 时先按 `write_policy.durability_by_class[PutJob.meta[i].class]` 解析每个 key 的 durability（未命中/空 class 回退 `write_policy.durability`；默认映射 `auto/session→temp`、`shared→durable`），解析为 temp 时路由到 `write_policy.temp_bucket`（若配置且不同于主桶），写 `kv-durability: temp` 头并在 publish ObjMeta 携带 `durability="temp"`；durable 仍写主桶。GET 先查主桶，仅当返回 404 `NoSuchKey` 且配置了 temp_bucket（且不同于主桶）时再用同一 GetSpec/RDMA headers 查询 temp 桶；`NoSuchBucket`/`AccessDenied`/5xx/timeout 不回退。kvcat 对 Temp 对象按 `temp_ttl_s` 墓碑化、按 `temp_grace_s` 宽限后从对象所属桶（temp→temp_bucket，否则 s3_bucket）删除；verify 与 reconcile 同样按 durability 选桶（reconcile 同时 LIST 主桶与 temp 桶，temp 桶孤儿只入账不删除）。**运维需在 RustFS 为 temp_bucket 配置单副本（EC 1/x）、关闭 file-sync/同步复制并使用短生命周期策略**；KVS3 负责标记、路由、TTL/grace、GC 与对账/verify，不负责改变服务端存储策略。不配置 `temp_bucket` 时 temp 对象仍在主桶，仅 TTL/grace 与标记生效。回滚：`durability_by_class` 置 `{}`、`durability` 改回 `durable` 并将 `temp_bucket` 置空/null。
+Temp durability 说明：engine 在 PUT 时先按 `write_policy.durability_by_class[PutJob.meta[i].class]` 解析每个 key 的 durability（未命中/空 class 回退 `write_policy.durability`；默认映射全为 `durable`（auto/session/shared→durable），模板显式给出该映射），解析为 temp 时路由到 `write_policy.temp_bucket`（若配置且不同于主桶），写 `kv-durability: temp` 头并在 publish ObjMeta 携带 `durability="temp"`；durable 仍写主桶。GET 先查主桶，仅当返回 404 `NoSuchKey` 且配置了 temp_bucket（且不同于主桶）时再用同一 GetSpec/RDMA headers 查询 temp 桶；`NoSuchBucket`/`AccessDenied`/5xx/timeout 不回退。kvcat 对 Temp 对象按 `temp_ttl_s` 墓碑化、按 `temp_grace_s` 宽限后从对象所属桶（temp→temp_bucket，否则 s3_bucket）删除；verify 与 reconcile 同样按 durability 选桶（reconcile 同时 LIST 主桶与 temp 桶，temp 桶孤儿只入账不删除）。**运维需在 RustFS 为 temp_bucket 配置单副本（EC 1/x）、关闭 file-sync/同步复制并使用短生命周期策略**；KVS3 负责标记、路由、TTL/grace、GC 与对账/verify，不负责改变服务端存储策略。不配置 `temp_bucket` 时 temp 对象仍在主桶，仅 TTL/grace 与标记生效。回滚：`durability_by_class` 置 `{}`、`durability` 改回 `durable` 并将 `temp_bucket` 置空/null。
 | bucket_quota_bytes | null | 可选；用于容量/水位估算的桶配额（字节） |
 | region | us-east-1 | SigV4 region |
 | access_key | null | 可选；缺省读取环境变量 AWS_ACCESS_KEY_ID |

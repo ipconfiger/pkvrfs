@@ -22,10 +22,17 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv)
     tool = ROOT / "python" / "kvs3" / "tools" / "gen_config.py"
     if not tool.is_file():
-        print("gen_config: python/kvs3/tools/gen_config.py not present; skipping", file=sys.stderr)
-        return 0
+        print(f"gen_config: missing generator {tool}; refusing to skip silently", file=sys.stderr)
+        return 1
     env = os.environ.copy()
-    cmd = [sys.executable, str(tool)]
+    cmd = [
+        sys.executable,
+        str(tool),
+        "--schema", str(ROOT / "schema" / "config.json"),
+        "--py-out", str(ROOT / "python" / "kvs3" / "_schema_gen.py"),
+        "--rust-out", str(ROOT / "crates" / "kvs3-engine" / "src" / "config_gen.rs"),
+        "--docs-out", str(ROOT / "docs" / "config-reference.md"),
+    ]
     if not args.write:
         cmd.append("--check")
     res = subprocess.run(cmd, cwd=str(ROOT), env=env)

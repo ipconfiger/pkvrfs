@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 kvs3-common = { path = "../kvs3-common" }
 kvs3-kvcat = { path = "../kvs3-kvcat" }
+kvs3-bench = { path = "../kvs3-bench" }
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["fs"] }

@@ -1,14 +1,21 @@
 """Key-family classification and §3.1 authorization matrix for the EN-09 gate.
 
-This module is the small, test-side stand-in for the EN-25 registry
-(`ci/keyspace.toml`).  It intentionally mirrors the R5_DEV_PLAN §3.1 table and
-the IAM matrix in tests/support/iam_eval.py so that the recording proxy and the
-least-privilege tests classify every S3 key the same way the policies do.
+The key-family table is loaded from the authoritative EN-25 registry
+(`ci/keyspace.toml`) so the least-privilege recording proxy, the Python matrix
+checks and `ci/gen_iam.py` cannot drift on family ids, actions or `since`
+values.  `KVS3_KEYSPACE_TOML` can point at an alternate registry file (used by
+contract tests).
 """
 from __future__ import annotations
 
+import os
 import re
+import tomllib
 from dataclasses import dataclass
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+KEYSPACE_TOML = Path(os.environ.get("KVS3_KEYSPACE_TOML", ROOT / "ci" / "keyspace.toml"))
 
 META_BUCKET_DEFAULT = "kvcat-meta"
 DATA_BUCKET_DEFAULT = "kv-tier1"
@@ -46,86 +53,56 @@ class KeyFamily:
     sample: str | None = None
 
 
-def _family(fid: str, bucket_kind: str, key: str, *, engine=(), kvcat=(),
-            since: str = "R5.0", migrate_kvcat=None) -> KeyFamily:
-    return KeyFamily(
-        id=fid,
-        bucket_kind=bucket_kind,
-        key=key,
-        engine=frozenset(engine),
-        kvcat=frozenset(kvcat),
-        since=since,
-        migrate_kvcat=None if migrate_kvcat is None else frozenset(migrate_kvcat),
-        sample=key,
-    )
+def _render_sample(pattern: str) -> str:
+    return pattern.format_map({
+        "ns16": NS16,
+        "inst16": INST16,
+        "hash64": HASH64,
+        "h0h1": "00",
+        "h2h3": "00",
+        "group": "0",
+        "bucket": DATA_BUCKET_DEFAULT,
+        "seq": "000001",
+        "ms": "1700000000000",
+        "job8": "00000000",
+        "part": "1",
+    })
 
 
-# Keep the family ids/action sets identical to tests/support/iam_eval.py for the
-# families shared with the SE-01 contract matrix.  "since" follows the EN-25
-# registry design: only families available at the current R5.0 release are
-# required to have observed allow cells in LP-10.
-KEY_FAMILIES = [
-    _family("row", "data",
-            f"kv/{NS16}/00/00/{HASH64}-g0.kv",
-            engine=("Get", "Put"), kvcat=("Get", "Delete"), since="R5.0"),
-    _family("probe", "data",
-            f"kv/_kvs3_probe/{INST16}",
-            engine=("Get", "Put"), kvcat=("Get", "Delete"), since="R5.0"),
-    _family("ns-descriptor", "data",
-            f"_ns/{NS16}.json",
-            engine=("Get", "Put"), kvcat=("Get",), since="R5.0"),
-    _family("epoch", "meta",
-            f"_epoch/{DATA_BUCKET_DEFAULT}.json",
-            kvcat=("Get", "Put"), since="R5.0"),
-    _family("epoch-legacy", "meta",
-            "_epoch.json",
-            kvcat=(), since="R5.0", migrate_kvcat=("Get",)),
-    _family("meta-state-v1", "meta",
-            f"kvcat-meta/{DATA_BUCKET_DEFAULT}/{NS16}/state-latest.zst",
-            kvcat=("Get", "Put", "Delete"), since="R5.0"),
-    _family("meta-wal-v1", "meta",
-            f"kvcat-meta/{DATA_BUCKET_DEFAULT}/{NS16}/wal/000001.zst",
-            kvcat=("Get", "Put", "Delete"), since="R5.0"),
-    _family("meta-snap-v1", "meta",
-            f"kvcat-meta/{DATA_BUCKET_DEFAULT}/{NS16}/snap-latest",
-            engine=("Get",), kvcat=("Get", "Put", "Delete"), since="R5.0"),
-    _family("meta-v2-state", "meta",
-            f"kvcat-meta/{DATA_BUCKET_DEFAULT}/{NS16}/v2/state-latest.zst",
-            kvcat=("Get", "Put", "Delete"), since="R5.1"),
-    _family("meta-v2-snap", "meta",
-            f"kvcat-meta/{DATA_BUCKET_DEFAULT}/{NS16}/v2/snap-latest",
-            engine=("Get",), kvcat=("Get", "Put", "Delete"), since="R5.1"),
-    _family("lease", "meta",
-            f"kvcat-meta/{DATA_BUCKET_DEFAULT}/LEASE",
-            kvcat=("Get", "Put"), since="R5.2"),
-    _family("rules", "meta",
-            f"kvcat-meta/{DATA_BUCKET_DEFAULT}/RULES",
-            kvcat=("Get", "Put"), since="R5.3"),
-    _family("meta-probe", "meta",
-            f"kvcat-meta/{DATA_BUCKET_DEFAULT}/_probe/{INST16}",
-            kvcat=("Get", "Put", "Delete"), since="R5.2"),
-    _family("v1-frozen", "meta",
-            f"kvcat-meta/{DATA_BUCKET_DEFAULT}/v1-frozen/{NS16}/state-latest.zst",
-            kvcat=("Get", "Put", "Delete"), since="R5.2"),
-    _family("seg2", "data",
-            f"seg2/{NS16}/00/00/1700000000000-{INST16}-00000000-1.seg",
-            since="R5.5"),
-    _family("seg-v1", "data",
-            f"seg/{NS16}/00/00/1.seg",
-            since="R5.5"),
-]
+def _load_key_families(path: Path = KEYSPACE_TOML) -> list[KeyFamily]:
+    doc = tomllib.loads(Path(path).read_text(encoding="utf-8"))
+    out: list[KeyFamily] = []
+    for row in doc.get("family", []):
+        fid = str(row["id"])
+        bucket = str(row.get("bucket", "data"))
+        if bucket not in ("data", "meta"):
+            raise ValueError(f"keyspace family {fid}: bad bucket {bucket!r}")
+        key = _render_sample(str(row["pattern"]))
+        # The temporary legacy epoch read grant is the only migration-only
+        # exception in the R5 design (see delivery.md migration section).
+        migrate = ("Get",) if fid == "epoch-legacy" else None
+        out.append(KeyFamily(
+            id=fid,
+            bucket_kind=bucket,
+            key=key,
+            engine=frozenset(row.get("engine", [])),
+            kvcat=frozenset(row.get("kvcat", [])),
+            since=str(row.get("since", "R5.0")),
+            migrate_kvcat=None if migrate is None else frozenset(migrate),
+            sample=key,
+        ))
+    return out
+
+
+KEY_FAMILIES = _load_key_families()
 
 FAMILY_BY_ID = {f.id: f for f in KEY_FAMILIES}
 
-# Allowed cells with no production caller in the R5.0 gate.  LP-06/LP-07
-# exercise every other R5.0 allow cell; kvcat deliberately never reads `_ns/`
-# (rebuild is AV-12), and the wildcard-covered probe/own-snapshot cells have no
-# caller on the kvcat side in current code.
+# Design exemption (delivery.md LP-10): the only allowed cell with no current
+# caller in the R5.0 gate is kvcat reading `_ns/` (rebuild is AV-12).  Every
+# other allowed cell must be observed; do not add blanket exemptions here.
 NO_CURRENT_CALLER = {
     ("kvcat", "Get", "ns-descriptor"),
-    ("kvcat", "Get", "probe"),
-    ("kvcat", "Delete", "probe"),
-    ("kvcat", "Get", "meta-snap-v1"),
 }
 
 # Patterns are checked in order; meta patterns must not be shadowed by data
@@ -229,7 +206,7 @@ def classify_key(key: str, bucket: str | None = None, action: str | None = None,
     # Metadata-bucket key models.
     if not expect("meta"):
         return "UNKNOWN"
-    if key == "_epoch.json":
+    if key in ("_epoch.json", "kvcat-meta/_epoch.json"):
         return "epoch-legacy"
     if _META_EPOCH.match(key):
         return "epoch"

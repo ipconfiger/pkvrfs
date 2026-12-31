@@ -296,6 +296,9 @@ pub trait ObjectStore: Send + Sync {
         Err(StoreError::Unsupported("put_if_absent".into()))
     }
 
+    /// Legacy conditional/PUT helper retained for older callers. The default
+    /// is NOT allowed to silently downgrade to an unconditional write (AV-02);
+    /// stores must implement it explicitly.
     async fn put_conditional(
         &self,
         bucket: &str,
@@ -304,8 +307,8 @@ pub trait ObjectStore: Send + Sync {
         meta: &BTreeMap<String, String>,
         if_match: Option<&str>,
     ) -> Result<PutObjectResult, StoreError> {
-        let _ = if_match;
-        self.put(bucket, key, body, meta).await
+        let _ = (bucket, key, body, meta, if_match);
+        Err(StoreError::Unsupported("put_conditional".into()))
     }
     async fn head(&self, bucket: &str, key: &str) -> Result<GetObject, StoreError>;
     async fn delete_objects(
@@ -313,6 +316,16 @@ pub trait ObjectStore: Send + Sync {
         bucket: &str,
         keys: &[String],
     ) -> Result<DeleteResult, StoreError>;
+    /// DeleteObjects with per-call options (AV-04 presigned delete window).
+    async fn delete_objects_opts(
+        &self,
+        bucket: &str,
+        keys: &[String],
+        opts: &CallOpts,
+    ) -> Result<DeleteResult, StoreError> {
+        let _ = opts;
+        self.delete_objects(bucket, keys).await
+    }
     async fn list(
         &self,
         bucket: &str,

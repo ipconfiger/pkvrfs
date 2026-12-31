@@ -326,11 +326,17 @@ def compute_fingerprint(model_dir: str, revision: Optional[str] = None,
                         attn_backend: Optional[str] = None,
                         full_hash: bool = False, *, extras: Optional[dict] = None,
                         workers: int = 16) -> str:
-    """Backward-compatible helper; revision is accepted but no longer used."""
-    del revision, full_hash  # full hashes never affect model_fp
+    """Backward-compatible helper; revision is accepted but no longer used.
+
+    full_hash still returns only model_fp; callers that need the per-shard
+    hashes must use fingerprint_report(). The flag is honoured here so the
+    computation is not silently skipped.
+    """
+    del revision  # revision metadata is not part of the content fingerprint
     if extras is None:
         extras = _legacy_extras(quant, hf_overrides, attn_backend)
-    return fingerprint_report(model_dir, extras, workers=workers)["model_fp"]
+    report = fingerprint_report(model_dir, extras, workers=workers, full_hash=full_hash)
+    return report["model_fp"]
 
 
 def main(argv: Optional[list[str]] = None) -> int:

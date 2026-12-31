@@ -124,6 +124,8 @@ pub fn key_id_from_offload_into(key: &[u8], out: &mut [u8]) -> Result<usize, Key
     key_id_into(hash, group_idx, out)
 }
 
+/// SE-02 canonical key id: exactly 64 lowercase hex characters, `-g`, and a
+/// canonical decimal u32 group index (no leading zeros except `0`).
 pub fn parse_key_id(k: &str) -> Result<OffloadKey, KeyError> {
     let idx = k
         .rfind("-g")
@@ -133,6 +135,22 @@ pub fn parse_key_id(k: &str) -> Result<OffloadKey, KeyError> {
     if hex_part.is_empty() {
         return Err(KeyError::InvalidKeyId(k.to_string()));
     }
+    if !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(KeyError::Hex(k.to_string()));
+    }
+    if hex_part.len() != 64
+        || !hex_part
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(KeyError::InvalidKeyId(k.to_string()));
+    }
+    if group_str.is_empty()
+        || !group_str.bytes().all(|b| b.is_ascii_digit())
+        || (group_str.len() > 1 && group_str.starts_with('0'))
+    {
+        return Err(KeyError::InvalidGroup(group_str.to_string()));
+    }
     let block_hash = hex::decode(hex_part).map_err(|e| KeyError::Hex(e.to_string()))?;
     let group_idx: u32 = group_str
         .parse()
@@ -141,6 +159,73 @@ pub fn parse_key_id(k: &str) -> Result<OffloadKey, KeyError> {
         block_hash,
         group_idx,
     })
+}
+
+/// Strong 36-byte canonical key id (32-byte block hash + big-endian u32
+/// group index), used by SE-02 validation boundaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct KeyId(pub [u8; 36]);
+
+impl KeyId {
+    pub const NONE: KeyId = KeyId([0u8; 36]);
+
+    pub fn parse_kid(s: &str) -> Result<Self, KeyError> {
+        let ok = parse_key_id(s)?;
+        let mut out = [0u8; 36];
+        out[..32].copy_from_slice(&ok.block_hash);
+        out[32..].copy_from_slice(&ok.group_idx.to_be_bytes());
+        Ok(Self(out))
+    }
+
+    /// Offload keys are exactly 36 bytes; reject shorter/legacy keys.
+    pub fn from_offload(b: &[u8]) -> Result<Self, KeyError> {
+        if b.len() != 36 {
+            return Err(KeyError::InvalidKeyId(format!(
+                "offload key must be 36 bytes, got {}",
+                b.len()
+            )));
+        }
+        let mut out = [0u8; 36];
+        out.copy_from_slice(b);
+        Ok(Self(out))
+    }
+
+    pub fn as_bytes(&self) -> &[u8; 36] {
+        &self.0
+    }
+
+    pub fn to_kid(&self) -> String {
+        let group = u32::from_be_bytes(self.0[32..36].try_into().unwrap());
+        format!("{}-g{group}", hex::encode(&self.0[..32]))
+    }
+}
+
+/// Strong 8-byte namespace id (16 lowercase hex characters).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct NsId(pub [u8; 8]);
+
+impl NsId {
+    pub fn parse(s: &str) -> Result<Self, KeyError> {
+        if s.len() != 16
+            || !s
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(KeyError::InvalidKeyId(format!("invalid ns id: {s}")));
+        }
+        let raw = hex::decode(s).map_err(|e| KeyError::Hex(e.to_string()))?;
+        let mut out = [0u8; 8];
+        out.copy_from_slice(&raw);
+        Ok(Self(out))
+    }
+
+    pub fn as_bytes(&self) -> &[u8; 8] {
+        &self.0
+    }
+
+    pub fn to_hex(&self) -> String {
+        hex::encode(self.0)
+    }
 }
 
 /// Object key: kv/<ns_id>/<hex[0..2]>/<hex[2..4]>/<hex>-g<group>.kv
@@ -328,7 +413,7 @@ pub fn parse_object_key(object: &str) -> Result<(String, Vec<u8>, u32), KeyError
     }
     let ns_id = parts[1].to_string();
     let stem = &parts[4][..parts[4].len() - 3];
-    let ok = parse_key_id(stem)?;
+    let ok = parse_key_id(stem).map_err(|_| KeyError::InvalidObjectKey(object.to_string()))?;
     let hex_hash = hex::encode(&ok.block_hash);
     if hex_hash.len() < 4 {
         return Err(KeyError::InvalidObjectKey(object.to_string()));

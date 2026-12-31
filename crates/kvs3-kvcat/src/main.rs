@@ -47,19 +47,21 @@ async fn writer_activation(st: Arc<KvcatState>, epoch: u64, took_over: bool) {
                     "writer lease acquired and authoritative reload completed",
                     &[("writer_epoch", &epoch.to_string())],
                 );
-                eprintln!("lease_acquired writer_epoch={epoch}");
                 return;
             }
             st.metrics
                 .takeover_reload_failures_total
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            eprintln!(
+            kvs3_kvcat::logging::emit_auto(
+                "error",
+                format!(
                 "takeover_reauthoritative_failed attempt={attempt} errors={errs:?} staying Loading"
+            ),
             );
             if attempt >= 5 {
-                eprintln!(
+                kvs3_kvcat::logging::emit_auto("error", format!(
                     "takeover_reauthoritative_exhausted attempts={attempt}; writer stays Loading and will retry"
-                );
+                ));
             }
             let delay = 200u64.saturating_mul(1u64 << attempt.min(4)).min(5000);
             tokio::time::sleep(Duration::from_millis(delay)).await;
@@ -86,7 +88,6 @@ async fn writer_activation(st: Arc<KvcatState>, epoch: u64, took_over: bool) {
             "writer lease acquired",
             &[("writer_epoch", &epoch.to_string())],
         );
-        eprintln!("lease_acquired writer_epoch={epoch}");
     }
 }
 
@@ -176,7 +177,7 @@ async fn async_main() {
                 match args.get(i).and_then(|v| v.parse::<u64>().ok()) {
                     Some(g) => cli_generation = Some(g),
                     None => {
-                        eprintln!("invalid --generation");
+                        kvs3_kvcat::logging::emit_auto("error", "invalid --generation".to_string());
                         std::process::exit(78);
                     }
                 }
@@ -186,7 +187,7 @@ async fn async_main() {
                 match args.get(i).and_then(|v| v.parse::<u64>().ok()) {
                     Some(u) => cli_until = Some(u),
                     None => {
-                        eprintln!("invalid --until");
+                        kvs3_kvcat::logging::emit_auto("error", "invalid --until".to_string());
                         std::process::exit(78);
                     }
                 }
@@ -196,7 +197,10 @@ async fn async_main() {
                 match args.get(i).and_then(|v| v.parse::<u32>().ok()) {
                     Some(c) if c > 0 && c <= 1024 => cli_concurrency = c,
                     _ => {
-                        eprintln!("invalid --concurrency");
+                        kvs3_kvcat::logging::emit_auto(
+                            "error",
+                            "invalid --concurrency".to_string(),
+                        );
                         std::process::exit(78);
                     }
                 }
@@ -232,7 +236,7 @@ async fn async_main() {
                 return;
             }
             other => {
-                eprintln!("unknown argument: {other}");
+                kvs3_kvcat::logging::emit_auto("error", format!("unknown argument: {other}"));
                 std::process::exit(2);
             }
         }
@@ -247,14 +251,7 @@ async fn async_main() {
         let cfg_json = serde_json::to_value(&cfg).unwrap_or(serde_json::Value::Null);
         let doc = serde_json::json!({
             "config": cfg_json,
-            "metrics": [
-                "kvs3_kvcat_objects", "kvs3_kvcat_usage_ratio", "kvs3_kvcat_tombstones",
-                "kvs3_kvcat_instances_active", "kvs3_kvcat_http_requests_total",
-                "kvs3_kvcat_http_request_seconds", "kvs3_kvcat_overload_rejected_total",
-                "kvs3_kvcat_ns_objects", "kvs3_kvcat_writer_epoch", "kvs3_kvcat_lease_state",
-                "kvs3_kvcat_fencing_mode", "kvs3_kvcat_write_gate", "kvs3_kvcat_rules_rev",
-                "kvs3_kvcat_meter_failures_total", "kvs3_kvcat_gc_deletes_total"
-            ],
+            "metrics": kvs3_kvcat::metrics::metric_names(),
             "events": [
                 "lease_acquired", "lease_lost", "lease_suspended", "fencing_probe",
                 "fence_placed", "manifest_commit", "ckpt_shard", "wal_truncated",
@@ -277,31 +274,35 @@ async fn async_main() {
     let text = match std::fs::read_to_string(&config_path) {
         Ok(t) => t,
         Err(e) => {
-            eprintln!("cannot read config {config_path}: {e}");
+            kvs3_kvcat::logging::emit_auto(
+                "error",
+                format!("cannot read config {config_path}: {e}"),
+            );
             std::process::exit(if check_config { 78 } else { 2 });
         }
     };
     let mut cfg = match Config::from_toml_str(&text) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("invalid config: {e}");
+            kvs3_kvcat::logging::emit_auto("error", format!("invalid config: {e}"));
             std::process::exit(if check_config { 78 } else { 2 });
         }
     };
+    kvs3_common::obs::set_log_level(&cfg.parsed_features.log_level);
     for w in &cfg.feature_warnings {
-        eprintln!("kvs3-kvcat warning: {w}");
+        kvs3_kvcat::logging::emit_auto("warn", format!("kvs3-kvcat warning: {w}"));
     }
     if let Err(e) = cfg.load_token_files() {
-        eprintln!("invalid token file: {e}");
+        kvs3_kvcat::logging::emit_auto("error", format!("invalid token file: {e}"));
         std::process::exit(if check_config { 78 } else { 2 });
     }
     if let Err(e) = cfg.validate() {
-        eprintln!("invalid config: {e}");
+        kvs3_kvcat::logging::emit_auto("error", format!("invalid config: {e}"));
         std::process::exit(if check_config { 78 } else { 2 });
     }
     if check_config {
         if strict && !cfg.feature_warnings.is_empty() {
-            eprintln!("config has warnings (strict mode)");
+            kvs3_kvcat::logging::emit_auto("warn", "config has warnings (strict mode)".to_string());
             std::process::exit(78);
         }
         println!("config ok");
@@ -312,7 +313,7 @@ async fn async_main() {
         .clone()
         .or_else(|| std::env::var("AWS_ACCESS_KEY_ID").ok())
         .unwrap_or_else(|| {
-            eprintln!("missing AWS_ACCESS_KEY_ID");
+            kvs3_kvcat::logging::emit_auto("error", "missing AWS_ACCESS_KEY_ID".to_string());
             std::process::exit(2);
         });
     let secret_key = cfg
@@ -320,7 +321,7 @@ async fn async_main() {
         .clone()
         .or_else(|| std::env::var("AWS_SECRET_ACCESS_KEY").ok())
         .unwrap_or_else(|| {
-            eprintln!("missing AWS_SECRET_ACCESS_KEY");
+            kvs3_kvcat::logging::emit_auto("error", "missing AWS_SECRET_ACCESS_KEY".to_string());
             std::process::exit(2);
         });
     let session_token = std::env::var("AWS_SESSION_TOKEN").ok();
@@ -404,10 +405,10 @@ async fn async_main() {
                     .store(1, std::sync::atomic::Ordering::Relaxed);
             }
             other => {
-                eprintln!(
+                kvs3_kvcat::logging::emit_auto("error", format!(
                     "fencing_startup_refused status={:?} step={} detail={} ha={} state_format={} (conditional writes required)",
                     other, probe.step, probe.detail, cfg.parsed_features.ha, cfg.parsed_features.state_format
-                );
+                ));
                 std::process::exit(4);
             }
         }
@@ -420,11 +421,14 @@ async fn async_main() {
             &cfg.parsed_features.tls_key,
         );
         if let Err(e) = tf.reload_if_changed() {
-            eprintln!("tls config error: {e}");
+            kvs3_kvcat::logging::emit_auto("error", format!("tls config error: {e}"));
             std::process::exit(78);
         }
         let Some(server_config) = tf.server_config.clone() else {
-            eprintln!("tls config error: no server config");
+            kvs3_kvcat::logging::emit_auto(
+                "error",
+                "tls config error: no server config".to_string(),
+            );
             std::process::exit(78);
         };
         state
@@ -465,7 +469,9 @@ async fn async_main() {
                         }
                     }
                     Ok(false) => {}
-                    Err(e) => eprintln!("TLS reload rejected: {e}"),
+                    Err(e) => {
+                        kvs3_kvcat::logging::emit_auto("error", format!("TLS reload rejected: {e}"))
+                    }
                 }
             }
         });
@@ -479,7 +485,7 @@ async fn async_main() {
             loop {
                 iv.tick().await;
                 if let Err(e) = st.reload_secrets() {
-                    eprintln!("secret_reload_rejected: {e}");
+                    kvs3_kvcat::logging::emit_auto("error", format!("secret_reload_rejected: {e}"));
                 }
             }
         });
@@ -516,10 +522,10 @@ async fn async_main() {
                 .await;
                 match p.status {
                     kvs3_kvcat::lease::FencingStatus::Unknown => {
-                        eprintln!(
+                        kvs3_kvcat::logging::emit_auto("warn", format!(
                             "fencing_probe unknown step={} detail={}; retrying before enabling writes",
                             p.step, p.detail
-                        );
+                        ));
                         tokio::time::sleep(Duration::from_millis(500)).await;
                     }
                     _ => break p,
@@ -541,9 +547,12 @@ async fn async_main() {
                         st.fencing_mode
                             .store(2, std::sync::atomic::Ordering::Relaxed);
                     }
-                    eprintln!(
-                        "fencing_probe observe step={} detail={} note={msg}",
-                        probe.step, probe.detail
+                    kvs3_kvcat::logging::emit_auto(
+                        "warn",
+                        format!(
+                            "fencing_probe observe step={} detail={} note={msg}",
+                            probe.step, probe.detail
+                        ),
                     );
                 }
                 kvs3_kvcat::lease::FencingGate::AllowFlocked(msg) => {
@@ -558,18 +567,27 @@ async fn async_main() {
                         }
                     }
                     if !ok_flock {
-                        eprintln!(
+                        kvs3_kvcat::logging::emit_auto(
+                            "error",
+                            format!(
                             "fencing_startup_refused {msg}: cannot acquire local flock; exiting"
+                        ),
                         );
                         std::process::exit(4);
                     }
-                    eprintln!(
-                        "fencing_probe degraded step={} detail={} note={msg} local_flock=held",
-                        probe.step, probe.detail
+                    kvs3_kvcat::logging::emit_auto(
+                        "warn",
+                        format!(
+                            "fencing_probe degraded step={} detail={} note={msg} local_flock=held",
+                            probe.step, probe.detail
+                        ),
                     );
                 }
                 kvs3_kvcat::lease::FencingGate::Refuse(msg) => {
-                    eprintln!("fencing_startup_refused {msg}");
+                    kvs3_kvcat::logging::emit_auto(
+                        "error",
+                        format!("fencing_startup_refused {msg}"),
+                    );
                     std::process::exit(4);
                 }
             }
@@ -649,10 +667,10 @@ async fn async_main() {
                         Err(kvs3_kvcat::lease::AcquireError::Retry(_)) => {}
                         Err(kvs3_kvcat::lease::AcquireError::Unsupported) => {
                             if lease_mode == kvs3_kvcat::lease::LeaseMode::Enforce {
-                                eprintln!("lease_unsupported store lacks conditional writes; lease=enforce cannot start (exit 4)");
+                                kvs3_kvcat::logging::emit_auto("error", "lease_unsupported store lacks conditional writes; lease=enforce cannot start (exit 4)".to_string());
                                 std::process::exit(4);
                             }
-                            eprintln!("lease unsupported store; lease=warn treating as single-node observe");
+                            kvs3_kvcat::logging::emit_auto("warn", "lease unsupported store; lease=warn treating as single-node observe".to_string());
                             st.lease_state.set_role(kvs3_kvcat::lease::Role::Active);
                         }
                         Err(kvs3_kvcat::lease::AcquireError::Lost) => {
@@ -670,10 +688,10 @@ async fn async_main() {
     let listener = tokio::net::TcpListener::bind(&cfg.listen)
         .await
         .unwrap_or_else(|e| {
-            eprintln!("cannot bind {}: {e}", cfg.listen);
+            kvs3_kvcat::logging::emit_auto("error", format!("cannot bind {}: {e}", cfg.listen));
             std::process::exit(2);
         });
-    println!("kvcat listening on {}", cfg.listen);
+    kvs3_kvcat::logging::emit_auto("warn", format!("kvcat listening on {}", cfg.listen));
     {
         let st = state.clone();
         tokio::spawn(async move {
@@ -697,18 +715,21 @@ async fn async_main() {
                 .await
             {
                 Ok(foreign) if !foreign.is_empty() => {
-                    eprintln!(
+                    kvs3_kvcat::logging::emit_auto("warn", format!(
                         "kvs3-kvcat warning: isolating {} foreign bucket namespace partition(s) in {}: {:?}",
                         foreign.len(),
                         meta_bucket,
                         foreign
-                    );
+                    ));
                     st.metrics
                         .foreign_partitions_detected
                         .store(foreign.len() as u64, std::sync::atomic::Ordering::Relaxed);
                 }
                 Ok(_) => {}
-                Err(e) => eprintln!("kvs3-kvcat warning: foreign partition scan failed: {e}"),
+                Err(e) => kvs3_kvcat::logging::emit_auto(
+                    "error",
+                    format!("kvs3-kvcat warning: foreign partition scan failed: {e}"),
+                ),
             }
         });
     }
@@ -741,7 +762,7 @@ async fn async_main() {
                 let report = gc::gc_tick(&st, real_now_ms()).await;
                 st.loops.done("gc", real_now_ms());
                 if report.delete_errors > 0 || report.poisoned > 0 {
-                    eprintln!(
+                    kvs3_kvcat::logging::emit_auto("error", format!(
                         "kvs3-kvcat gc: usage={:.3} backlog={} tombstoned={} purged={} batches={} delete_errors={} poisoned={}",
                         report.usage,
                         report.due_backlog,
@@ -750,7 +771,7 @@ async fn async_main() {
                         report.delete_batches,
                         report.delete_errors,
                         report.poisoned
-                    );
+                    ));
                 }
                 let has_backlog =
                     report.due_backlog > 0 || report.purged > 0 || report.delete_errors > 0;
@@ -853,7 +874,10 @@ async fn async_main() {
                         continue;
                     }
                     if let Err(e) = st.refresh_snapshot_cache(&ns, real_now_ms()).await {
-                        eprintln!("snapshot build error for {ns}: {e}");
+                        kvs3_kvcat::logging::emit_auto(
+                            "error",
+                            format!("snapshot build error for {ns}: {e}"),
+                        );
                     }
                 }
                 st.loops.done("snapshot", real_now_ms());
@@ -893,12 +917,12 @@ async fn async_main() {
                     next_full = Some(now + Duration::from_secs(full_s));
                     let errs = snapshot::persist_all(&st, real_now_ms()).await;
                     for e in errs {
-                        eprintln!("persist error: {e}");
+                        kvs3_kvcat::logging::emit_auto("error", format!("persist error: {e}"));
                     }
                 } else {
                     let errs = snapshot::persist_incremental_all(&st, real_now_ms()).await;
                     for e in errs {
-                        eprintln!("persist error: {e}");
+                        kvs3_kvcat::logging::emit_auto("error", format!("persist error: {e}"));
                     }
                 }
                 st.loops.done("persist", real_now_ms());
@@ -945,10 +969,13 @@ async fn async_main() {
                             st.cfg.total_capacity_bytes(),
                             st.cfg.dwpd_budget,
                         ) {
-                            eprintln!("kvs3-kvcat warning: 7-day write consumption exceeds budget by >20%");
+                            kvs3_kvcat::logging::emit_auto("error", "kvs3-kvcat warning: 7-day write consumption exceeds budget by >20%".to_string());
                         }
                     }
-                    Err(e) => eprintln!("write meter read failed: {e}"),
+                    Err(e) => kvs3_kvcat::logging::emit_auto(
+                        "error",
+                        format!("write meter read failed: {e}"),
+                    ),
                 }
                 st.loops.done("dwpd", real_now_ms());
             }
@@ -1046,9 +1073,15 @@ async fn async_main() {
                         }
                     }
                 });
-                println!("kvcat admin listening on {admin_addr}");
+                kvs3_kvcat::logging::emit_auto(
+                    "warn",
+                    format!("kvcat admin listening on {admin_addr}"),
+                );
             }
-            Err(e) => eprintln!("kvcat warning: cannot bind admin_listen {admin_addr}: {e}"),
+            Err(e) => kvs3_kvcat::logging::emit_auto(
+                "error",
+                format!("kvcat warning: cannot bind admin_listen {admin_addr}: {e}"),
+            ),
         }
     }
     {
@@ -1061,7 +1094,10 @@ async fn async_main() {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
             let reconciled = reconcile::reconcile_all(&st, real_now_ms(), true).await;
-            println!("kvcat startup reconcile: {} namespace(s)", reconciled.len());
+            kvs3_kvcat::logging::emit_auto(
+                "warn",
+                format!("kvcat startup reconcile: {} namespace(s)", reconciled.len()),
+            );
         });
     }
     let shutdown = async {
@@ -1112,19 +1148,29 @@ async fn async_main() {
     {
         Ok(errs) => {
             for e in errs {
-                eprintln!("shutdown persist error: {e}");
+                kvs3_kvcat::logging::emit_auto("error", format!("shutdown persist error: {e}"));
             }
         }
-        Err(_) => eprintln!(
-            "shutdown persist timed out after {}s",
-            persist_timeout.as_secs()
+        Err(_) => kvs3_kvcat::logging::emit_auto(
+            "warn",
+            format!(
+                "shutdown persist timed out after {}s",
+                persist_timeout.as_secs()
+            ),
         ),
     }
     let epoch_timeout = Duration::from_millis(cfg.s3_timeout_ms.max(1000) * 2);
     match tokio::time::timeout(epoch_timeout, state.persist_epoch()).await {
-        Ok(Ok(epoch)) => println!("kvcat shutdown persisted epoch {epoch}"),
-        Ok(Err(e)) => eprintln!("shutdown epoch persist error: {e}"),
-        Err(_) => eprintln!("shutdown epoch persist timed out"),
+        Ok(Ok(epoch)) => kvs3_kvcat::logging::emit_auto(
+            "warn",
+            format!("kvcat shutdown persisted epoch {epoch}"),
+        ),
+        Ok(Err(e)) => {
+            kvs3_kvcat::logging::emit_auto("error", format!("shutdown epoch persist error: {e}"))
+        }
+        Err(_) => {
+            kvs3_kvcat::logging::emit_auto("warn", "shutdown epoch persist timed out".to_string())
+        }
     }
     let held_client = { lease_client_slot.lock().await.take() };
     if let Some(mut client) = held_client {
@@ -1344,7 +1390,7 @@ async fn run_cli(cmd: &str, cfg: &Config, store: Arc<dyn ObjectStore>, a: &CliAr
     match cmd {
         "rotate-token" => {
             if a.file.is_empty() {
-                eprintln!("--file is required");
+                kvs3_kvcat::logging::emit_auto("warn", "--file is required".to_string());
                 return 78;
             }
             let fleet = a.file.contains("fleet") || cfg.parsed_features.fleet_key_file == a.file;
@@ -1353,14 +1399,20 @@ async fn run_cli(cmd: &str, cfg: &Config, store: Arc<dyn ObjectStore>, a: &CliAr
                     let (new_tok, prev) = match kvs3_kvcat::secret::rotate_begin(&a.file, fleet) {
                         Ok(v) => v,
                         Err(e) => {
-                            eprintln!("rotate-token begin: {e}");
+                            kvs3_kvcat::logging::emit_auto(
+                                "warn",
+                                format!("rotate-token begin: {e}"),
+                            );
                             return 78;
                         }
                     };
                     let gen = kvs3_kvcat::secret::generation_of(&new_tok);
                     if !a.configs.is_empty() {
                         if let Err(e) = await_secret_generation(&a.configs, gen).await {
-                            eprintln!("rotate-token begin: {e}");
+                            kvs3_kvcat::logging::emit_auto(
+                                "warn",
+                                format!("rotate-token begin: {e}"),
+                            );
                             return 75;
                         }
                     }
@@ -1379,7 +1431,10 @@ async fn run_cli(cmd: &str, cfg: &Config, store: Arc<dyn ObjectStore>, a: &CliAr
                     let (cur, prev) = match kvs3_kvcat::secret::read_validated(&a.file, fleet) {
                         Ok(v) => v,
                         Err(e) => {
-                            eprintln!("rotate-token finish: {e}");
+                            kvs3_kvcat::logging::emit_auto(
+                                "warn",
+                                format!("rotate-token finish: {e}"),
+                            );
                             return 78;
                         }
                     };
@@ -1387,13 +1442,16 @@ async fn run_cli(cmd: &str, cfg: &Config, store: Arc<dyn ObjectStore>, a: &CliAr
                     if !a.configs.is_empty() {
                         for c in &a.configs {
                             let Some(addr) = admin_addr_for_config(c) else {
-                                eprintln!("cannot resolve admin address from {c}");
+                                kvs3_kvcat::logging::emit_auto(
+                                    "error",
+                                    format!("cannot resolve admin address from {c}"),
+                                );
                                 return 78;
                             };
                             match http_get_small(&addr, "/metrics").await {
                                 Ok((200, body)) if metric_secret_generation(&body, gen) => {}
                                 _ => {
-                                    eprintln!("rotate-token finish: instance {addr} has not adopted {gen}");
+                                    kvs3_kvcat::logging::emit_auto("warn", format!("rotate-token finish: instance {addr} has not adopted {gen}"));
                                     return 75;
                                 }
                             }
@@ -1413,26 +1471,37 @@ async fn run_cli(cmd: &str, cfg: &Config, store: Arc<dyn ObjectStore>, a: &CliAr
                             0
                         }
                         Err(e) => {
-                            eprintln!("rotate-token finish: {e}");
+                            kvs3_kvcat::logging::emit_auto(
+                                "warn",
+                                format!("rotate-token finish: {e}"),
+                            );
                             78
                         }
                     }
                 }
                 _ => {
-                    eprintln!("usage: kvcat rotate-token begin|finish --file F [--config ...]");
+                    kvs3_kvcat::logging::emit_auto(
+                        "warn",
+                        "usage: kvcat rotate-token begin|finish --file F [--config ...]"
+                            .to_string(),
+                    );
                     78
                 }
             }
         }
         "issue-token" => {
             if a.key_file.is_empty() || a.instances.is_empty() {
-                eprintln!("usage: kvcat issue-token --key-file F --instance A [--instance B ...]");
+                kvs3_kvcat::logging::emit_auto(
+                    "warn",
+                    "usage: kvcat issue-token --key-file F --instance A [--instance B ...]"
+                        .to_string(),
+                );
                 return 78;
             }
             let (key, _) = match kvs3_kvcat::secret::read_validated(&a.key_file, true) {
                 Ok(v) => v,
                 Err(e) => {
-                    eprintln!("issue-token: {e}");
+                    kvs3_kvcat::logging::emit_auto("warn", format!("issue-token: {e}"));
                     return 78;
                 }
             };
@@ -1444,7 +1513,7 @@ async fn run_cli(cmd: &str, cfg: &Config, store: Arc<dyn ObjectStore>, a: &CliAr
         }
         "rebuild" => {
             if !a.confirm_bucket.is_empty() && a.confirm_bucket != cfg.s3_bucket {
-                eprintln!("confirm-bucket mismatch");
+                kvs3_kvcat::logging::emit_auto("error", "confirm-bucket mismatch".to_string());
                 return 78;
             }
             let bucket = if a.bucket.is_empty() {
@@ -1453,9 +1522,12 @@ async fn run_cli(cmd: &str, cfg: &Config, store: Arc<dyn ObjectStore>, a: &CliAr
                 a.bucket.clone()
             };
             if bucket != cfg.s3_bucket {
-                eprintln!(
-                    "--bucket {bucket} does not match configured s3_bucket {}",
-                    cfg.s3_bucket
+                kvs3_kvcat::logging::emit_auto(
+                    "warn",
+                    format!(
+                        "--bucket {bucket} does not match configured s3_bucket {}",
+                        cfg.s3_bucket
+                    ),
                 );
                 return 78;
             }
@@ -1471,7 +1543,10 @@ async fn run_cli(cmd: &str, cfg: &Config, store: Arc<dyn ObjectStore>, a: &CliAr
                     {
                         Ok(r) if r.status == 200 => r,
                         _ => {
-                            eprintln!("rebuild: list kv/ failed");
+                            kvs3_kvcat::logging::emit_auto(
+                                "error",
+                                "rebuild: list kv/ failed".to_string(),
+                            );
                             return 75;
                         }
                     };
@@ -1492,7 +1567,10 @@ async fn run_cli(cmd: &str, cfg: &Config, store: Arc<dyn ObjectStore>, a: &CliAr
                 set.into_iter().collect()
             };
             if namespaces.is_empty() {
-                eprintln!("rebuild: no namespaces found (use --ns to force one)");
+                kvs3_kvcat::logging::emit_auto(
+                    "warn",
+                    "rebuild: no namespaces found (use --ns to force one)".to_string(),
+                );
                 return 75;
             }
             let mut rc = 0;
@@ -1513,7 +1591,7 @@ async fn run_cli(cmd: &str, cfg: &Config, store: Arc<dyn ObjectStore>, a: &CliAr
                         println!("{}", serde_json::to_string(&r).unwrap_or_default());
                     }
                     Err(e) => {
-                        eprintln!("rebuild {n}: {e}");
+                        kvs3_kvcat::logging::emit_auto("warn", format!("rebuild {n}: {e}"));
                         rc = if e.contains("already exists") { 78 } else { 75 };
                     }
                 }
@@ -1527,14 +1605,17 @@ async fn run_cli(cmd: &str, cfg: &Config, store: Arc<dyn ObjectStore>, a: &CliAr
                 a.bucket.clone()
             };
             if bucket != cfg.s3_bucket {
-                eprintln!(
-                    "--bucket {bucket} does not match configured s3_bucket {}",
-                    cfg.s3_bucket
+                kvs3_kvcat::logging::emit_auto(
+                    "warn",
+                    format!(
+                        "--bucket {bucket} does not match configured s3_bucket {}",
+                        cfg.s3_bucket
+                    ),
                 );
                 return 78;
             }
             if a.ns.is_empty() {
-                eprintln!("--ns is required");
+                kvs3_kvcat::logging::emit_auto("warn", "--ns is required".to_string());
                 return 78;
             }
             if a.list {
@@ -1546,13 +1627,16 @@ async fn run_cli(cmd: &str, cfg: &Config, store: Arc<dyn ObjectStore>, a: &CliAr
                         0
                     }
                     Err(e) => {
-                        eprintln!("restore --list: {e}");
+                        kvs3_kvcat::logging::emit_auto("warn", format!("restore --list: {e}"));
                         75
                     }
                 }
             } else {
                 let Some(g) = a.generation else {
-                    eprintln!("--generation G or --list is required");
+                    kvs3_kvcat::logging::emit_auto(
+                        "warn",
+                        "--generation G or --list is required".to_string(),
+                    );
                     return 78;
                 };
                 let lease_key =
@@ -1563,13 +1647,16 @@ async fn run_cli(cmd: &str, cfg: &Config, store: Arc<dyn ObjectStore>, a: &CliAr
                             serde_json::from_slice::<kvs3_kvcat::lease::LeaseDoc>(&resp.body)
                         {
                             if doc.state != "released" {
-                                eprintln!("restore: LEASE is held by {}; use POST /v1/admin/ns/{}/rollback on the active primary", doc.holder, a.ns);
+                                kvs3_kvcat::logging::emit_auto("warn", format!("restore: LEASE is held by {}; use POST /v1/admin/ns/{}/rollback on the active primary", doc.holder, a.ns));
                                 return 75;
                             }
                         }
                     }
                 } else {
-                    eprintln!("restore: cannot read LEASE");
+                    kvs3_kvcat::logging::emit_auto(
+                        "error",
+                        "restore: cannot read LEASE".to_string(),
+                    );
                     return 75;
                 }
                 match kvs3_kvcat::persist2::runtime::rollback_ns(
@@ -1603,7 +1690,7 @@ async fn run_cli(cmd: &str, cfg: &Config, store: Arc<dyn ObjectStore>, a: &CliAr
                         0
                     }
                     Err(e) => {
-                        eprintln!("restore: {e}");
+                        kvs3_kvcat::logging::emit_auto("warn", format!("restore: {e}"));
                         if e.contains("later than") || e.contains("invalid") {
                             78
                         } else if e.contains("not found") {
@@ -1629,13 +1716,14 @@ async fn run_cli(cmd: &str, cfg: &Config, store: Arc<dyn ObjectStore>, a: &CliAr
                     Err(_) => return 75,
                 }
             } else if a.ns.is_empty() {
-                eprintln!("--ns or --all required");
+                kvs3_kvcat::logging::emit_auto("warn", "--ns or --all required".to_string());
                 return 78;
             } else {
                 vec![a.ns.clone()]
             };
+            let mut any_bad = false;
             for n in namespaces {
-                match kvs3_kvcat::persist2::runtime::recover_v2(
+                let loaded = match kvs3_kvcat::persist2::runtime::recover_v2(
                     store.clone(),
                     &cfg.kvcat_meta_bucket,
                     &cfg.s3_bucket,
@@ -1644,24 +1732,61 @@ async fn run_cli(cmd: &str, cfg: &Config, store: Arc<dyn ObjectStore>, a: &CliAr
                 )
                 .await
                 {
-                    Ok(loaded) => {
-                        println!(
-                            "{}",
-                            serde_json::json!({
-                                "ns": n,
-                                "seq": loaded.last_seq,
-                                "ok": true,
-                                "damaged_wal": loaded.damaged_wal
-                            })
-                        );
-                    }
+                    Ok(l) => l,
                     Err(e) => {
-                        eprintln!("verify-shadow {n}: {e}");
-                        return 75;
+                        kvs3_kvcat::logging::emit_auto("warn", format!("verify-shadow {n}: {e}"));
+                        any_bad = true;
+                        continue;
                     }
+                };
+                let v1 = kvs3_kvcat::snapshot::load_state(
+                    &store,
+                    &cfg.kvcat_meta_bucket,
+                    &cfg.s3_bucket,
+                    &n,
+                )
+                .await;
+                let (v1_present, v1_seq, v1_recs) = match v1 {
+                    Some(st) => {
+                        let seq = st.seq;
+                        let recs: std::collections::BTreeMap<
+                            [u8; 36],
+                            kvs3_kvcat::persist2::format::ObjRec,
+                        > = kvs3_kvcat::persist2::runtime::ns_state_to_recs(&st)
+                            .into_iter()
+                            .map(|r| (r.key, r))
+                            .collect();
+                        (true, seq, recs)
+                    }
+                    None => (false, 0, std::collections::BTreeMap::new()),
+                };
+                let mismatched =
+                    kvs3_kvcat::persist2::runtime::diff_shards(&v1_recs, &loaded.records);
+                let ok = v1_present
+                    && !loaded.damaged_wal
+                    && mismatched.is_empty()
+                    && v1_seq == loaded.last_seq;
+                if !ok {
+                    any_bad = true;
                 }
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ns": n,
+                        "seq": loaded.last_seq,
+                        "v1_seq": v1_seq,
+                        "v1_present": v1_present,
+                        "ok": ok,
+                        "damaged_wal": loaded.damaged_wal,
+                        "mismatched_shards": mismatched
+                    })
+                );
             }
-            0
+            if any_bad {
+                70
+            } else {
+                0
+            }
         }
         "export-v1" => {
             let target = if a.target.is_empty() {
@@ -1670,17 +1795,23 @@ async fn run_cli(cmd: &str, cfg: &Config, store: Arc<dyn ObjectStore>, a: &CliAr
                 a.target.as_str()
             };
             if !matches!(target, "r5.1" | "head") {
-                eprintln!("export-v1: unsupported --target {target} (use r5.1 or head)");
+                kvs3_kvcat::logging::emit_auto(
+                    "warn",
+                    format!("export-v1: unsupported --target {target} (use r5.1 or head)"),
+                );
                 return 78;
             }
             if !a.confirm_bucket.is_empty() && a.confirm_bucket != cfg.s3_bucket {
-                eprintln!("confirm-bucket mismatch");
+                kvs3_kvcat::logging::emit_auto("error", "confirm-bucket mismatch".to_string());
                 return 78;
             }
             if a.force && a.confirm_bucket != cfg.s3_bucket {
-                eprintln!(
-                    "--force requires --confirm-bucket matching {}",
-                    cfg.s3_bucket
+                kvs3_kvcat::logging::emit_auto(
+                    "error",
+                    format!(
+                        "--force requires --confirm-bucket matching {}",
+                        cfg.s3_bucket
+                    ),
                 );
                 return 78;
             }
@@ -1692,11 +1823,14 @@ async fn run_cli(cmd: &str, cfg: &Config, store: Arc<dyn ObjectStore>, a: &CliAr
                         match serde_json::from_slice::<kvs3_kvcat::lease::LeaseDoc>(&resp.body) {
                             Ok(doc) if doc.state == "released" => {}
                             Ok(doc) => {
-                                eprintln!("export-v1: LEASE still held by {} (use --force --confirm-bucket {})", doc.holder, cfg.s3_bucket);
+                                kvs3_kvcat::logging::emit_auto("warn", format!("export-v1: LEASE still held by {} (use --force --confirm-bucket {})", doc.holder, cfg.s3_bucket));
                                 return 75;
                             }
                             Err(_) => {
-                                eprintln!("export-v1: unreadable LEASE");
+                                kvs3_kvcat::logging::emit_auto(
+                                    "warn",
+                                    "export-v1: unreadable LEASE".to_string(),
+                                );
                                 return 75;
                             }
                         }
@@ -1707,7 +1841,7 @@ async fn run_cli(cmd: &str, cfg: &Config, store: Arc<dyn ObjectStore>, a: &CliAr
                 }
             }
             if a.ns.is_empty() && !a.all {
-                eprintln!("--ns or --all required");
+                kvs3_kvcat::logging::emit_auto("warn", "--ns or --all required".to_string());
                 return 78;
             }
             let namespaces: Vec<String> = if a.all {
@@ -1737,28 +1871,31 @@ async fn run_cli(cmd: &str, cfg: &Config, store: Arc<dyn ObjectStore>, a: &CliAr
                 {
                     Ok(l) => l,
                     Err(e) => {
-                        eprintln!("export-v1 {n}: {e}");
+                        kvs3_kvcat::logging::emit_auto("warn", format!("export-v1 {n}: {e}"));
                         return 75;
                     }
                 };
                 let json = match kvs3_kvcat::persist2::runtime::export_v1_json(&loaded, now) {
                     Ok(j) => j,
                     Err(e) => {
-                        eprintln!("export-v1 {n}: {e}");
+                        kvs3_kvcat::logging::emit_auto("warn", format!("export-v1 {n}: {e}"));
                         return 70;
                     }
                 };
                 let compressed = match zstd::stream::encode_all(json.as_slice(), 3) {
                     Ok(c) => c,
                     Err(e) => {
-                        eprintln!("export-v1 zstd: {e}");
+                        kvs3_kvcat::logging::emit_auto("warn", format!("export-v1 zstd: {e}"));
                         return 70;
                     }
                 };
                 if target == "head" && compressed.len() > 64 * 1024 * 1024 {
-                    eprintln!(
-                        "export-v1 {n}: compressed state {} exceeds 64 MiB head read limit",
-                        compressed.len()
+                    kvs3_kvcat::logging::emit_auto(
+                        "error",
+                        format!(
+                            "export-v1 {n}: compressed state {} exceeds 64 MiB head read limit",
+                            compressed.len()
+                        ),
                     );
                     return 78;
                 }
@@ -1794,7 +1931,10 @@ async fn run_cli(cmd: &str, cfg: &Config, store: Arc<dyn ObjectStore>, a: &CliAr
                 match put {
                     Ok(r) if r.status == 200 => {}
                     _ => {
-                        eprintln!("export-v1 {n}: put failed");
+                        kvs3_kvcat::logging::emit_auto(
+                            "error",
+                            format!("export-v1 {n}: put failed"),
+                        );
                         return 75;
                     }
                 }
@@ -1810,7 +1950,10 @@ async fn run_cli(cmd: &str, cfg: &Config, store: Arc<dyn ObjectStore>, a: &CliAr
                 {
                     Ok(r) if r.status == 200 && r.body == compressed => {}
                     _ => {
-                        eprintln!("export-v1 {n}: readback verification failed");
+                        kvs3_kvcat::logging::emit_auto(
+                            "error",
+                            format!("export-v1 {n}: readback verification failed"),
+                        );
                         return 70;
                     }
                 }
@@ -1825,7 +1968,10 @@ async fn run_cli(cmd: &str, cfg: &Config, store: Arc<dyn ObjectStore>, a: &CliAr
                 )
                 .await
                 {
-                    eprintln!("export-v1 {n}: demote MANIFEST role failed: {e}");
+                    kvs3_kvcat::logging::emit_auto(
+                        "error",
+                        format!("export-v1 {n}: demote MANIFEST role failed: {e}"),
+                    );
                     return 70;
                 }
                 // Clean v1 WAL segments so stale history cannot be replayed.
@@ -1852,7 +1998,10 @@ async fn run_cli(cmd: &str, cfg: &Config, store: Arc<dyn ObjectStore>, a: &CliAr
                             }
                         }
                         _ => {
-                            eprintln!("export-v1 {n}: WAL list failed");
+                            kvs3_kvcat::logging::emit_auto(
+                                "error",
+                                format!("export-v1 {n}: WAL list failed"),
+                            );
                             return 75;
                         }
                     }
@@ -1881,7 +2030,10 @@ async fn run_cli(cmd: &str, cfg: &Config, store: Arc<dyn ObjectStore>, a: &CliAr
                         )
                     });
                     if !ok {
-                        eprintln!("export-v1 {n}: WAL cleanup incomplete: {outcomes:?}");
+                        kvs3_kvcat::logging::emit_auto(
+                            "warn",
+                            format!("export-v1 {n}: WAL cleanup incomplete: {outcomes:?}"),
+                        );
                         return 70;
                     }
                 }
@@ -2086,5 +2238,36 @@ mod cli_tests {
             ..Default::default()
         };
         let _ = run_cli("rebuild", &cfg, store.clone(), &rb).await;
+    }
+
+    #[tokio::test]
+    async fn c107_verify_shadow_all_compares_and_exits_70_on_mismatch_or_damage() {
+        // Populated bucket: --all must iterate namespaces and exit 70 when the
+        // v1 authority is missing/diverged (was previously a silent exit 0).
+        let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+        seed_v2(store.clone()).await;
+        let cfg = cli_cfg();
+        let all = CliArgs {
+            all: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            run_cli("verify-shadow", &cfg, store.clone(), &all).await,
+            70
+        );
+        // Corrupt WAL: damaged_wal must also make verify-shadow exit 70.
+        let bad = "kvcat-meta/kv/ns/v2/wal/0000000000000002.kw";
+        store
+            .put("meta", bad, b"corrupt-wal", &Default::default())
+            .await
+            .unwrap();
+        let one = CliArgs {
+            ns: "ns".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            run_cli("verify-shadow", &cfg, store.clone(), &one).await,
+            70
+        );
     }
 }

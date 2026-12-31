@@ -74,8 +74,11 @@ def test_io_segment_config_fields(creds_file):
     assert data2["io"]["segment_max_chunks"] == 8
     assert data2["io"]["segment_max_bytes"] == 1048576
     assert data2["io"]["segment_gap_max_rows"] == 0
+    # zero_is_default: Python normalizes 0 to the schema default before the
+    # engine sees it (EN-26 parity).
     cfg3 = TierConfig.parse(tier_cfg_dict(creds_file, io={"segment_max_bytes": 0}))
-    assert cfg3.io.segment_max_bytes == 0
+    assert cfg3.io.segment_max_bytes == 268435456
+    assert json.loads(cfg3.to_json())["io"]["segment_max_bytes"] == 268435456
     # Invalid types and negative values are rejected for every field.
     for key in ("segment_max_chunks", "segment_max_bytes", "segment_gap_max_rows"):
         for bad in (-1, True, 1.5, "4", None):

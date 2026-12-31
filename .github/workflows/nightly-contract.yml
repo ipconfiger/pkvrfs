@@ -44,6 +44,11 @@ jobs:
             -v "$PWD/out:/out" \
             "kvs3-vllm-contract:${GITHUB_SHA}" \
             bash -lc 'set -euo pipefail; python3 -m pip install --no-deps --no-index dist/wheel/kvs3-*.whl; pytest tests/vllm_contract --red-suite gn01 -vv --junitxml=/out/gn01.xml'
+      - name: Gate GN-01 manifest equality
+        if: always()
+        run: |
+          set -euo pipefail
+          python3 ci/gate.py --suite gn01 --results out
       - if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:

@@ -26,6 +26,8 @@ pub enum SigError {
     InvalidTimestamp(String),
     #[error("payload hash mismatch")]
     PayloadMismatch,
+    #[error("presigned request expired")]
+    Expired,
 }
 
 pub fn amz_date_from_epoch(secs: u64) -> String {
@@ -604,6 +606,165 @@ pub fn parse_auth_header(value: &str) -> Result<ParsedAuth, SigError> {
         signed_headers: signed.split(';').map(|s| s.to_string()).collect(),
         signature: sig,
     })
+}
+
+/// Build a SigV4 query-string presigned request (AV-04). Returns the full
+/// query string including `X-Amz-Signature`, valid for `expires_s` seconds from
+/// `now_epoch`. The `GET`/`POST` request itself needs no Authorization header.
+#[allow(clippy::too_many_arguments)]
+pub fn presign_query(
+    method: &str,
+    path: &str,
+    query: &str,
+    authority: &str,
+    creds: &Credentials,
+    region: &str,
+    service: &str,
+    now_epoch: u64,
+    expires_s: u32,
+) -> Result<String, SigError> {
+    let amz_date = amz_date_from_epoch(now_epoch);
+    let date = &amz_date[..8];
+    let scope = format!("{date}/{region}/{service}/aws4_request");
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for part in query.split('&').filter(|p| !p.is_empty()) {
+        let (k, v) = part.split_once('=').unwrap_or((part, ""));
+        pairs.push((percent_decode(k), percent_decode(v)));
+    }
+    pairs.push(("X-Amz-Algorithm".into(), "AWS4-HMAC-SHA256".into()));
+    pairs.push((
+        "X-Amz-Credential".into(),
+        format!("{}/{scope}", creds.access_key_id),
+    ));
+    pairs.push(("X-Amz-Date".into(), amz_date.clone()));
+    pairs.push(("X-Amz-Expires".into(), expires_s.to_string()));
+    pairs.push(("X-Amz-SignedHeaders".into(), "host".into()));
+    let encoded_pairs: Vec<(String, String)> = pairs
+        .iter()
+        .map(|(k, v)| (uri_encode(k, true), uri_encode(v, true)))
+        .collect();
+    let qs = join_encoded_pairs(encoded_pairs);
+    let mut headers = BTreeMap::new();
+    headers.insert("host".to_string(), authority.to_string());
+    let signed_names = ["host"];
+    let key = signing_key_array(&creds.secret_access_key, date, region, service);
+    let sig = compute_signature_core(
+        method,
+        path,
+        &qs,
+        &headers,
+        &signed_names,
+        "host",
+        "UNSIGNED-PAYLOAD",
+        &key,
+        date,
+        region,
+        service,
+        &amz_date,
+    );
+    Ok(format!("{qs}&X-Amz-Signature={sig}"))
+}
+
+/// Verify a query-string presigned request (AV-04) including expiry.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_presigned_query(
+    method: &str,
+    path: &str,
+    query: &str,
+    authority: &str,
+    creds: &Credentials,
+    expected_region: &str,
+    now_epoch: u64,
+) -> Result<(), SigError> {
+    let mut raw_parts: Vec<&str> = Vec::new();
+    let mut params: BTreeMap<String, String> = BTreeMap::new();
+    for part in query.split('&').filter(|p| !p.is_empty()) {
+        let (k, v) = part.split_once('=').unwrap_or((part, ""));
+        let kd = percent_decode(k);
+        if kd == "X-Amz-Signature" {
+            continue;
+        }
+        params.insert(kd, percent_decode(v));
+        raw_parts.push(part);
+    }
+    let alg = params
+        .get("X-Amz-Algorithm")
+        .ok_or(SigError::MissingHeader("X-Amz-Algorithm".into()))?;
+    if alg != "AWS4-HMAC-SHA256" {
+        return Err(SigError::InvalidAuth("bad algorithm".into()));
+    }
+    let amz_date = params
+        .get("X-Amz-Date")
+        .ok_or(SigError::MissingHeader("X-Amz-Date".into()))?;
+    let ts = parse_amz_date(amz_date)?;
+    let expires: u64 = params
+        .get("X-Amz-Expires")
+        .and_then(|s| s.parse().ok())
+        .ok_or(SigError::MissingHeader("X-Amz-Expires".into()))?;
+    if expires == 0 || expires > 604_800 {
+        return Err(SigError::InvalidTimestamp(amz_date.clone()));
+    }
+    if now_epoch > ts.saturating_add(expires) {
+        return Err(SigError::Expired);
+    }
+    if now_epoch.saturating_add(900) < ts {
+        return Err(SigError::ClockSkew(ts as i64 - now_epoch as i64));
+    }
+    let cred = params
+        .get("X-Amz-Credential")
+        .ok_or(SigError::MissingHeader("X-Amz-Credential".into()))?;
+    let parts: Vec<&str> = cred.split('/').collect();
+    if parts.len() != 5 || parts[4] != "aws4_request" {
+        return Err(SigError::InvalidAuth("bad credential scope".into()));
+    }
+    if parts[0] != creds.access_key_id || parts[2] != expected_region || parts[3] != "s3" {
+        return Err(SigError::InvalidAuth("credential scope mismatch".into()));
+    }
+    if !amz_date.starts_with(parts[1]) {
+        return Err(SigError::InvalidAuth("credential date mismatch".into()));
+    }
+    let signed_headers = params
+        .get("X-Amz-SignedHeaders")
+        .cloned()
+        .unwrap_or_else(|| "host".into());
+    if signed_headers != "host" {
+        return Err(SigError::InvalidAuth("unexpected signed headers".into()));
+    }
+    let signature = params
+        .get("X-Amz-Signature")
+        .cloned()
+        .or_else(|| {
+            // X-Amz-Signature was skipped from params; recover it.
+            query.split('&').find_map(|part| {
+                let (k, v) = part.split_once('=').unwrap_or((part, ""));
+                (percent_decode(k) == "X-Amz-Signature").then(|| percent_decode(v))
+            })
+        })
+        .ok_or(SigError::MissingHeader("X-Amz-Signature".into()))?;
+    let canonical = canonical_query(&raw_parts.join("&"));
+    let mut headers = BTreeMap::new();
+    headers.insert("host".to_string(), authority.to_string());
+    let signed_names = ["host"];
+    let key = signing_key_array(&creds.secret_access_key, parts[1], expected_region, "s3");
+    let expected = compute_signature_core(
+        method,
+        path,
+        &canonical,
+        &headers,
+        &signed_names,
+        "host",
+        "UNSIGNED-PAYLOAD",
+        &key,
+        parts[1],
+        expected_region,
+        "s3",
+        amz_date,
+    );
+    if constant_time_eq(expected.as_bytes(), signature.as_bytes()) {
+        Ok(())
+    } else {
+        Err(SigError::SignatureMismatch)
+    }
 }
 
 /// Verify a SigV4 signed request. Header keys must be lowercase. Body is used

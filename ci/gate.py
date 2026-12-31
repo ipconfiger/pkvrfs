@@ -109,18 +109,61 @@ def load_allow(path: Path, today: dt.date, errs: list[str]) -> set[str]:
     return allow
 
 
-def load_red(path: Path) -> list[dict[str, Any]]:
+def _validate_red_archive(entry: dict[str, Any], root: Path) -> list[str]:
+    errs: list[str] = []
+    rc = str(entry.get("rc", "?"))
+    archive = str(entry.get("archive", ""))
+    if not archive:
+        return [f"red {rc}: 缺 archive 路径"]
+    p = root / archive
+    if not p.is_file():
+        return [f"red {rc}: 缺存档 {archive}"]
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return [f"red {rc}: 存档无法解析 {archive}: {exc}"]
+    if not isinstance(doc, dict):
+        return [f"red {rc}: 存档不是对象 {archive}"]
+    if doc.get("schema") != "kvs3-result/1":
+        errs.append(f"red {rc}: 存档 schema 不是 kvs3-result/1")
+    if doc.get("valid") is not True:
+        errs.append(f"red {rc}: 存档 valid 不是 true")
+    bid = str(doc.get("build_id", ""))
+    if not re.fullmatch(r"[0-9a-f]{40}", bid):
+        errs.append(f"red {rc}: 存档 build_id 不是 40 位提交 ({bid!r})")
+    asserts = [a for a in doc.get("asserts", []) if isinstance(a, dict)
+               and str(a.get("id")) == rc]
+    if not asserts:
+        errs.append(f"red {rc}: 存档缺少 id={rc} 的断言")
+    elif not any(a.get("pass") is False for a in asserts):
+        errs.append(f"red {rc}: 存档断言 pass 不是 false（红证明必须失败）")
+    entry_test = str(entry.get("test", ""))
+    for a in asserts:
+        atest = a.get("test")
+        if atest and entry_test and _short_node(str(atest)) != _short_node(entry_test):
+            errs.append(f"red {rc}: 存档 test 与登记不一致 ({atest} != {entry_test})")
+    return errs
+
+
+def load_red(path: Path, root: Path | None = None,
+             errs: list[str] | None = None) -> list[dict[str, Any]]:
     if not path.is_file():
         return []
     try:
         doc = tomllib.loads(path.read_text(encoding="utf-8"))
     except (OSError, tomllib.TOMLDecodeError):
+        if errs is not None:
+            errs.append(f"red 登记表无法解析: {path}")
         return []
     entries = doc.get("red", [])
     if not isinstance(entries, list):
         return []
-    return [e for e in entries if isinstance(e, dict)
-            and str(e.get("state", "")).lower() == "red"]
+    out = [e for e in entries if isinstance(e, dict)
+           and str(e.get("state", "")).lower() == "red"]
+    if root is not None and errs is not None:
+        for entry in out:
+            errs.extend(_validate_red_archive(entry, root))
+    return out
 
 
 def _is_allowed(node: str, allow: set[str]) -> bool:
@@ -239,7 +282,7 @@ def check(cfg: dict[str, Any], needs: dict[str, Any], results: Path, root: Path,
         if r != "success":
             errs.append(f"{j}: {r}")
     allow = load_allow(root / "ci" / "skip-allowlist.toml", today, errs)
-    red = load_red(root / "proof" / "red" / "index.toml")
+    red = load_red(root / "proof" / "red" / "index.toml", root, errs)
     for j in sorted(jobs):
         spec = jobs.get(j) or {}
         if not isinstance(spec, dict):
@@ -286,6 +329,22 @@ def check(cfg: dict[str, Any], needs: dict[str, Any], results: Path, root: Path,
             for n in sorted(ignored):
                 if not _is_allowed(n, allow):
                     errs.append(f"{j}: 未授权 ignore {n}")
+    perf_cfg = cfg.get("perf")
+    if isinstance(perf_cfg, dict) and perf_cfg.get("enabled"):
+        meta_rel = str(perf_cfg.get("meta", "perf-gate.json"))
+        mp = results / "result-lint" / meta_rel
+        if not mp.is_file():
+            errs.append(f"perf: 缺性能门禁元数据 result-lint/{meta_rel}")
+        else:
+            try:
+                meta = json.loads(mp.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                errs.append(f"perf: 元数据无法解析: {exc}")
+            else:
+                if not isinstance(meta, dict):
+                    errs.append("perf: 元数据不是对象")
+                elif not meta.get("ok"):
+                    errs.append("perf: " + str(meta.get("message") or "performance gate failed"))
     return errs
 
 
@@ -293,7 +352,7 @@ def check_suite(suite: str, results: Path, root: Path, today: dt.date) -> list[s
     """Nightly-style single-suite verdict against ci/test-manifest/<suite>.txt."""
     errs: list[str] = []
     allow = load_allow(root / "ci" / "skip-allowlist.toml", today, errs)
-    red = load_red(root / "proof" / "red" / "index.toml")
+    red = load_red(root / "proof" / "red" / "index.toml", root, errs)
     mp = root / "ci" / "test-manifest" / f"{suite}.txt"
     if not mp.is_file():
         return errs + [f"suite {suite}: 缺清单 {suite}.txt"]
@@ -357,6 +416,94 @@ def _parse_env_file(path: Path) -> dict[str, str]:
     return out
 
 
+def check_governance(root: Path) -> list[str]:
+    """EN-01 protection files: CODEOWNERS and the checked-in main ruleset."""
+    errs: list[str] = []
+    candidates = [root / ".github" / "CODEOWNERS", root / "CODEOWNERS",
+                  root / "docs" / "CODEOWNERS"]
+    owners = next((p for p in candidates if p.is_file()), None)
+    if owners is None:
+        errs.append("缺 CODEOWNERS（.github/CODEOWNERS、CODEOWNERS 或 docs/CODEOWNERS）")
+    else:
+        rules = []
+        for line in owners.read_text(encoding="utf-8").splitlines():
+            stripped = line.split("#", 1)[0].strip()
+            if not stripped:
+                continue
+            parts = stripped.split()
+            if len(parts) >= 2:
+                rules.append(parts[0].lstrip("/"))
+        for prefix in ("ci/", ".github/", "proof/red/"):
+            covered = any(
+                pat in ("*", "**", prefix, prefix.rstrip("/")) or pat.startswith(prefix)
+                for pat in rules
+            )
+            if not covered:
+                errs.append(f"CODEOWNERS 未覆盖 {prefix}")
+    ruleset = root / "ci" / "ruleset-main.json"
+    if not ruleset.is_file():
+        errs.append("缺 ci/ruleset-main.json")
+    else:
+        try:
+            doc = json.loads(ruleset.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            errs.append(f"ci/ruleset-main.json: {exc}")
+            doc = None
+        if isinstance(doc, dict):
+            if doc.get("target") != "branch" or doc.get("enforcement") != "active":
+                errs.append("ci/ruleset-main.json: target/enforcement 必须是 branch/active")
+            types = {r.get("type") for r in doc.get("rules", []) if isinstance(r, dict)}
+            for need in ("deletion", "non_fast_forward", "pull_request",
+                         "required_status_checks"):
+                if need not in types:
+                    errs.append(f"ci/ruleset-main.json: 缺规则 {need}")
+            status = next((r for r in doc.get("rules", [])
+                           if isinstance(r, dict) and r.get("type") == "required_status_checks"),
+                          {})
+            checks = (status.get("parameters") or {}).get("required_status_checks") or []
+            gate_check = next((c for c in checks if isinstance(c, dict)
+                               and c.get("context") == "gate"), None)
+            if gate_check is None:
+                errs.append("ci/ruleset-main.json: required_status_checks 缺 gate")
+            elif gate_check.get("integration_id") != 15368:
+                errs.append("ci/ruleset-main.json: gate integration_id 必须为 GitHub Actions 15368")
+            pr = next((r for r in doc.get("rules", [])
+                       if isinstance(r, dict) and r.get("type") == "pull_request"), {})
+            params = pr.get("parameters") or {}
+            if not isinstance(params.get("required_approving_review_count"), int):
+                errs.append("ci/ruleset-main.json: pull_request 缺 required_approving_review_count")
+            if not isinstance(params.get("require_code_owner_review"), bool):
+                errs.append("ci/ruleset-main.json: pull_request 缺 require_code_owner_review")
+        elif doc is not None:
+            errs.append("ci/ruleset-main.json: 顶层必须是对象")
+    return errs
+
+
+def nightly_suites(root: Path) -> set[str]:
+    suites: set[str] = set()
+    wf_dir = root / ".github" / "workflows"
+    if not wf_dir.is_dir():
+        return suites
+    for wf in sorted(wf_dir.glob("*.yml")):
+        text = wf.read_text(encoding="utf-8")
+        suites.update(re.findall(r"gate\.py\s+--suite\s+([a-z0-9_-]+)", text))
+    return suites
+
+
+def check_suite_manifests(root: Path) -> list[str]:
+    errs: list[str] = []
+    for suite in sorted(nightly_suites(root)):
+        mp = root / "ci" / "test-manifest" / f"{suite}.txt"
+        if not mp.is_file():
+            errs.append(f"nightly suite {suite}: 缺清单 ci/test-manifest/{suite}.txt")
+            continue
+        lines = [line.strip() for line in mp.read_text(encoding="utf-8").splitlines()
+                 if line.strip()]
+        if lines != sorted(set(lines)):
+            errs.append(f"ci/test-manifest/{suite}.txt: 未排序或有重复")
+    return errs
+
+
 def check_config(root: Path, today: dt.date) -> list[str]:
     errs: list[str] = []
     tp = root / "ci" / "gate.toml"
@@ -391,6 +538,8 @@ def check_config(root: Path, today: dt.date) -> list[str]:
             if lines != sorted(set(lines)):
                 errs.append(f"ci/test-manifest/{manifest}: 未排序或有重复")
     load_allow(root / "ci" / "skip-allowlist.toml", today, errs)
+    errs.extend(check_governance(root))
+    errs.extend(check_suite_manifests(root))
     # Tool version parity across the checked-in sources.
     tv_path = root / "ci" / "tool-versions.toml"
     env_path = root / "ci" / "versions.env"
@@ -418,6 +567,7 @@ def check_config(root: Path, today: dt.date) -> list[str]:
             "KVS3_MANYLINUX_IMAGE": "manylinux_image",
             "KVS3_MANYLINUX_DIGEST": "manylinux_digest",
             "KVS3_RUSTUP_INIT_SHA256": "rustup_init_sha256",
+            "KVS3_LLVM_COV_VERSION": "llvm_cov",
         }
         for key, field in mapping.items():
             if str(tv.get(field, "")) != str(env.get(key, "")):
@@ -531,8 +681,12 @@ def _self_test() -> list[str]:
             }])
             reds = copy.deepcopy(red if red is not None else [{
                 "rc": "RC-X", "suite": "gn01", "test": "tests.unit.test_a::test_xfail",
-                "gate": "GN-01", "fixed_by": "X", "archive": "x", "state": "red",
+                "gate": "GN-01", "fixed_by": "X",
+                "archive": "proof/red/RC-X.json", "state": "red",
             }])
+            for entry in reds:
+                if isinstance(entry, dict) and not entry.get("archive"):
+                    entry["archive"] = f"proof/red/{entry.get('rc', 'RC-X')}.json"
             mf = copy.deepcopy(manifests if manifests is not None else {
                 "rust-test.txt": "tests.rust::test_a\n",
                 "py-unit.txt": "tests.unit.test_a::test_ok\n",
@@ -549,6 +703,21 @@ def _self_test() -> list[str]:
                 for e in reds
             )
             (root / "proof" / "red" / "index.toml").write_text(red_text, encoding="utf-8")
+            for entry in reds:
+                if not isinstance(entry, dict):
+                    continue
+                ap = root / str(entry.get("archive", ""))
+                ap.parent.mkdir(parents=True, exist_ok=True)
+                ap.write_text(json.dumps({
+                    "schema": "kvs3-result/1",
+                    "build_id": "a" * 40,
+                    "valid": True,
+                    "asserts": [{
+                        "id": entry.get("rc", "RC-X"),
+                        "op": "<=", "limit": 1, "pass": False,
+                        "test": entry.get("test", ""),
+                    }],
+                }), encoding="utf-8")
 
             files: dict[str, str] = {
                 "result-py-unit/unit.xml": _junit_xml(
@@ -655,7 +824,8 @@ def _self_test() -> list[str]:
         expect_count=1, expect=["py-unit: xfailed tests.unit.test_a::test_ok"])
     run_case("xfail-registered", unit_cases=[
         ("tests.unit.test_a", "test_ok", "xfail")],
-        red=[{"rc": "RC-X", "test": "tests.unit.test_a::test_ok", "state": "red"}],
+        red=[{"rc": "RC-X", "test": "tests.unit.test_a::test_ok", "state": "red",
+              "archive": "proof/red/RC-X.json"}],
         expect_count=0)
     run_case("rerun-failure", unit_cases=[
         ("tests.unit.test_a", "test_ok", "rerun")],

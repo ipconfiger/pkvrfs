@@ -611,16 +611,16 @@
     {
       "account": "engine",
       "action": "Put",
-      "allowed": false,
-      "expected": false,
+      "allowed": true,
+      "expected": true,
       "family": "seg-v1",
       "resource": "arn:aws:s3:::kv-tier1/seg/0123456789abcdef/00/00/1700000000000-0123456789abcdef-00000000-1.seg"
     },
     {
       "account": "engine",
       "action": "Delete",
-      "allowed": false,
-      "expected": false,
+      "allowed": true,
+      "expected": true,
       "family": "seg-v1",
       "resource": "arn:aws:s3:::kv-tier1/seg/0123456789abcdef/00/00/1700000000000-0123456789abcdef-00000000-1.seg"
     },

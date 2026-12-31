@@ -1,0 +1,19 @@
+# Explicit waivers for the dual-backend S3 semantics suite (EN-12 / GN-02).
+# Each entry documents why a case is not executed against a non-mocks3 backend.
+# Tests fail if a waiver is missing, incomplete or expired instead of passing
+# vacuously (C252).
+
+[waivers.cond_12]
+reason = "ignore_conditions fault injection uses the mocks3-only /_mock/faults API"
+owner = "qa-platform"
+expires = "2027-06-30"
+
+[waivers.cond_13]
+reason = "apply_then_error fault injection uses the mocks3-only /_mock/faults API"
+owner = "qa-platform"
+expires = "2027-06-30"
+
+[waivers.overload_01_02_03_permits_degraded_and_slowdown]
+reason = "degraded read-permit/SlowDown overload behavior is injected via mocks3 --read-permits"
+owner = "qa-platform"
+expires = "2027-06-30"

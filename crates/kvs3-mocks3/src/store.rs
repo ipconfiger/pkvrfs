@@ -180,6 +180,9 @@ pub struct MockStore {
     pub faults: Arc<FaultEngine>,
     /// Serialises all writes so conditional writes are atomic within mocks3.
     cond_lock: Mutex<()>,
+    /// Serialises snapshot+write persistence so concurrent saves cannot
+    /// overwrite newer state with an older snapshot or share temp files.
+    persist_lock: Mutex<()>,
     buckets: Mutex<BTreeSet<String>>,
     pub strict_buckets: bool,
     pub uploads: Mutex<HashMap<String, Upload>>,
@@ -215,6 +218,7 @@ impl MockStore {
             stats: Stats::default(),
             faults,
             cond_lock: Mutex::new(()),
+            persist_lock: Mutex::new(()),
             buckets: Mutex::new(BTreeSet::new()),
             strict_buckets,
             uploads: Mutex::new(HashMap::new()),
@@ -256,7 +260,9 @@ impl MockStore {
 
     pub fn save(&self) {
         if let Some(dir) = &self.data_dir {
-            let _ = persist::save_snapshot(dir, &self.memory.snapshot());
+            let _guard = self.persist_lock.lock().unwrap();
+            let snap = self.memory.snapshot();
+            let _ = persist::save_snapshot(dir, &snap);
         }
     }
 
@@ -310,15 +316,12 @@ impl MockStore {
         Ok(obj)
     }
 
-    /// Delete one key, optionally requiring an ETag match. Returns `Err` on
-    /// ETag mismatch; missing keys succeed (idempotent delete).
-    pub fn delete_one(
+    fn delete_one_locked(
         &self,
         bucket: &str,
         key: &str,
         if_match: Option<&str>,
     ) -> Result<bool, CondFail> {
-        let _guard = self.cond_lock.lock().unwrap();
         let existing = self.memory.get_sync(bucket, key);
         if let Some(want) = if_match {
             if let Some(o) = &existing {
@@ -334,7 +337,48 @@ impl MockStore {
         Ok(existed)
     }
 
+    /// Delete one key, optionally requiring an ETag match. Returns `Err` on
+    /// ETag mismatch; missing keys succeed (idempotent delete). The mutation
+    /// and its persistence snapshot happen under the same write lock so a
+    /// concurrent PUT cannot be overwritten by a stale snapshot.
+    pub fn delete_one(
+        &self,
+        bucket: &str,
+        key: &str,
+        if_match: Option<&str>,
+    ) -> Result<bool, CondFail> {
+        let _guard = self.cond_lock.lock().unwrap();
+        let existed = self.delete_one_locked(bucket, key, if_match)?;
+        if existed {
+            self.save();
+        }
+        Ok(existed)
+    }
+
+    /// Batched deletes under one write lock and one persistence snapshot.
+    pub fn delete_batch(
+        &self,
+        bucket: &str,
+        items: &[(String, Option<String>)],
+    ) -> Vec<Result<bool, CondFail>> {
+        let _guard = self.cond_lock.lock().unwrap();
+        let mut out = Vec::with_capacity(items.len());
+        let mut any_deleted = false;
+        for (key, if_match) in items {
+            let res = self.delete_one_locked(bucket, key, if_match.as_deref());
+            if matches!(res, Ok(true)) {
+                any_deleted = true;
+            }
+            out.push(res);
+        }
+        if any_deleted {
+            self.save();
+        }
+        out
+    }
+
     pub fn remove_bucket(&self, bucket: &str) {
+        let _guard = self.cond_lock.lock().unwrap();
         self.buckets.lock().unwrap().remove(bucket);
         self.save();
     }
@@ -344,12 +388,14 @@ impl MockStore {
     }
 
     pub fn delete(&self, bucket: &str, keys: &[String]) -> Vec<String> {
+        let _guard = self.cond_lock.lock().unwrap();
         let deleted = self.memory.delete_sync(bucket, keys);
         self.save();
         deleted
     }
 
     pub fn crash_lose_last(&self, n: usize) -> usize {
+        let _guard = self.cond_lock.lock().unwrap();
         let lost = self.memory.crash_lose_last(n);
         self.save();
         lost
@@ -360,6 +406,7 @@ impl MockStore {
     }
 
     pub fn import_snapshot(&self, snap: &MemorySnapshot) {
+        let _guard = self.cond_lock.lock().unwrap();
         self.memory.import_snapshot(snap);
         let mut buckets = self.buckets.lock().unwrap();
         buckets.clear();
@@ -370,6 +417,7 @@ impl MockStore {
     }
 
     pub fn reset(&self) {
+        let _guard = self.cond_lock.lock().unwrap();
         self.memory.clear();
         self.faults.clear();
         self.buckets.lock().unwrap().clear();
@@ -458,6 +506,43 @@ mod tests {
         // New store without data dir works too.
         let st3 = MockStore::new(None, Arc::new(FaultEngine::new()));
         assert_eq!(st3.snapshot().objects.len(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_put_delete_persistence_stays_consistent_with_memory() {
+        let dir = std::env::temp_dir().join(format!("mocks3-store-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let st = Arc::new(MockStore::new(
+            Some(dir.clone()),
+            Arc::new(FaultEngine::new()),
+        ));
+        let mut handles = Vec::new();
+        for t in 0..8u64 {
+            let st = st.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..60u64 {
+                    let key = format!("k-{t}-{i}");
+                    st.put("b", &key, vec![t as u8], BTreeMap::new());
+                    // Delete a previously written key every iteration to force
+                    // interleaved DELETE saves with concurrent PUT saves.
+                    if i > 0 {
+                        let del = format!("k-{t}-{}", i - 1);
+                        let _ = st.delete_one("b", &del, None);
+                    }
+                    if i % 7 == 0 {
+                        st.save();
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let expected = st.snapshot();
+        assert!(!expected.objects.is_empty());
+        let reloaded = MockStore::new(Some(dir.clone()), Arc::new(FaultEngine::new()));
+        assert_eq!(reloaded.snapshot(), expected);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

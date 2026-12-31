@@ -1,7 +1,9 @@
 use super::*;
 use std::future::Future;
+#[cfg(not(loom))]
 use std::sync::Arc;
 
+#[cfg(not(loom))]
 fn block_on<F: Future>(mut f: F) -> F::Output {
     // Minimal single-threaded executor: enough for PermitGate tests.
     use std::task::{Context, Poll};
@@ -83,4 +85,51 @@ fn gate_cancelled_waiter_releases_slot() {
     let g = block_on(gate.acquire());
     assert_eq!(gate.in_use(), 1);
     drop(g);
+}
+
+#[cfg(loom)]
+#[test]
+fn dp07_l1_gate_acquire_drop_cancel_set_limit_model() {
+    use crate::shim::Arc;
+    loom::model(|| {
+        let gate = Arc::new(PermitGate::new(2));
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        // Acquire one permit: immediate Ready.
+        let guard = {
+            let mut a = Box::pin(gate.acquire());
+            match Future::poll(a.as_mut(), &mut cx) {
+                std::task::Poll::Ready(g) => g,
+                std::task::Poll::Pending => panic!("first acquire pending"),
+            }
+        };
+        assert_eq!(gate.in_use(), 1);
+        // Lower the limit below in_use; a new waiter must be Pending and its
+        // cancellation must remove the queue entry without leaking a permit.
+        gate.set_limit(1);
+        {
+            let mut a = Box::pin(gate.acquire());
+            assert!(matches!(
+                Future::poll(a.as_mut(), &mut cx),
+                std::task::Poll::Pending
+            ));
+            assert_eq!(gate.waiting(), 1);
+            drop(a);
+            assert_eq!(gate.waiting(), 0);
+        }
+        drop(guard);
+        assert_eq!(gate.in_use(), 0);
+        gate.set_limit(2);
+        {
+            let mut a = Box::pin(gate.acquire());
+            let g = match Future::poll(a.as_mut(), &mut cx) {
+                std::task::Poll::Ready(g) => g,
+                std::task::Poll::Pending => panic!("acquire after raise pending"),
+            };
+            assert_eq!(gate.in_use(), 1);
+            drop(g);
+        }
+        assert_eq!(gate.in_use(), 0);
+        assert_eq!(gate.waiting(), 0);
+    });
 }

@@ -63,3 +63,21 @@ region = "us-east-1"
 # or kvs3-kvcat); the file must exist even when access_key/secret_key below are used.
 # access_key = "<kvcat-account-ak>"
 # secret_key = "<kvcat-account-sk>"
+
+# Feature switches (R5_DEV_PLAN §3.6 defaults; rollback-safe container).
+# Unknown keys warn; wrong types fail. lease=warn enables AV-03 detection in
+# warn mode without blocking writes (flip to enforce is gated on KPI-42).
+[features]
+segment_v1_unsafe = false
+legacy_epoch_import = false
+lease = "warn"
+snapshot_mode = "exact"
+filter_bf16 = false
+state_format = "v1"
+delete_mode = "legacy"
+strict_parse = false
+strict_ns = false
+instance_tokens = "off"
+ha = false
+control_tls = "off"
+read_focus = "off"

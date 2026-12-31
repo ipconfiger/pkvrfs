@@ -39,7 +39,18 @@ jobs:
           python3 ci/check_claims.py
           python3 ci/abba.py --self-test
           python3 ci/perf_guard.py --test
+          python3 ci/hot_icount.py --check-exempt
           python3 ci/nightly_perf.py --check
+      - name: Nightly gate freshness (EN-10)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          python3 ci/nightly_freshness.py --collect-gh \
+            --repo "${{ github.repository }}" --out out/freshness.json
+          python3 ci/nightly_freshness.py --freshness out/freshness.json \
+            --status-file out/freshness-status.json
 
   gn03:
     if: vars.KVS3_METAL_PERF_ENABLED == 'true' && (github.event_name != 'workflow_dispatch' || inputs.gate == 'GN-03')
@@ -49,8 +60,16 @@ jobs:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
           persist-credentials: false
-      - name: GN-03 scenario run (placeholder; exits 78 until implemented)
-        run: python3 ci/nightly_perf.py --run GN-03
+      - uses: ./.github/actions/setup
+        with:
+          no_cache: "false"
+          nextest: "false"
+      - name: Build bench hot binary
+        run: cargo build --locked --release -p kvs3-bench --bin hot
+      - name: GN-03 hot-path workload run
+        env:
+          KVS3_BIN_DIR: target/release
+        run: python3 ci/nightly_perf.py --run GN-03 --out-dir out/nightly-perf
 
   gn04:
     if: vars.KVS3_METAL_PERF_ENABLED == 'true' && (github.event_name != 'workflow_dispatch' || inputs.gate == 'GN-04')
@@ -60,8 +79,16 @@ jobs:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
           persist-credentials: false
-      - name: GN-04 scenario run (placeholder; exits 78 until implemented)
-        run: python3 ci/nightly_perf.py --run GN-04
+      - uses: ./.github/actions/setup
+        with:
+          no_cache: "false"
+          nextest: "false"
+      - name: Build bench hot binary
+        run: cargo build --locked --release -p kvs3-bench --bin hot
+      - name: GN-04 kvcat control-plane hot-path run
+        env:
+          KVS3_BIN_DIR: target/release
+        run: python3 ci/nightly_perf.py --run GN-04 --out-dir out/nightly-perf
 
   gn05:
     if: vars.KVS3_METAL_PERF_ENABLED == 'true' && (github.event_name != 'workflow_dispatch' || inputs.gate == 'GN-05')
@@ -71,5 +98,62 @@ jobs:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
           persist-credentials: false
-      - name: GN-05 scenario run (placeholder; exits 78 until implemented)
-        run: python3 ci/nightly_perf.py --run GN-05
+      - uses: ./.github/actions/setup
+        with:
+          no_cache: "false"
+          nextest: "false"
+      - name: Build bench hot binary
+        run: cargo build --locked --release -p kvs3-bench --bin hot
+      - name: GN-05 per-key/per-step hot-path run
+        env:
+          KVS3_BIN_DIR: target/release
+        run: python3 ci/nightly_perf.py --run GN-05 --out-dir out/nightly-perf
+
+  gp09:
+    if: vars.KVS3_METAL_PERF_ENABLED == 'true' && github.event_name == 'schedule'
+    runs-on: [self-hosted, kvs3-cpu]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - id: setup
+        uses: ./.github/actions/setup
+        with:
+          no_cache: "true"
+          nextest: "false"
+      - name: Build current and baseline hot binaries
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p kvs3-bench --bin hot
+          baseline=""
+          if git rev-parse --verify HEAD^ >/dev/null 2>&1; then
+            rm -rf /tmp/kvs3-gp09-base /tmp/kvs3-gp09-baseline-hot
+            git worktree add --detach /tmp/kvs3-gp09-base HEAD^
+            if (cd /tmp/kvs3-gp09-base && cargo build --locked --release -p kvs3-bench --bin hot) >/tmp/gp09-base-build.log 2>&1; then
+              cp /tmp/kvs3-gp09-base/target/release/hot /tmp/kvs3-gp09-baseline-hot
+              baseline=/tmp/kvs3-gp09-baseline-hot
+            else
+              echo "GP-09: baseline build lacks hot binary; recording current only" >&2
+            fi
+            git worktree remove --force /tmp/kvs3-gp09-base || true
+          fi
+          echo "GP09_BASELINE_HOT=${baseline}" >> "$GITHUB_ENV"
+      - name: GP-09 hot icount (callgrind)
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          python3 ci/hot_icount.py --check-exempt
+          args=(--run --hot-bin target/release/hot --out out/gp09-hot.json)
+          if [ -n "${GP09_BASELINE_HOT:-}" ] && [ -x "$GP09_BASELINE_HOT" ]; then
+            args+=(--baseline-hot-bin "$GP09_BASELINE_HOT")
+          fi
+          python3 ci/hot_icount.py "${args[@]}"
+      - name: Upload GP-09 evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: gp09-hot-icount
+          path: out/gp09-hot.json
+          if-no-files-found: ignore

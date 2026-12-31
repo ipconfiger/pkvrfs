@@ -1,0 +1,192 @@
+{
+  "lane": "mocks",
+  "status": "completed",
+  "summary": "Pass 2 round 2 completed all mocks-lane scope claims: C216 keyspace registry loaded from ci/keyspace.toml, C230 GP-09 hot.rs binary, C258 chaos check evaluation/CLI, C259 EN-21 RDMA/NIXL simulation + NIXL stub integration + e2e matrix/long runners, plus the previous C241/C244/C247-C254 fixes. C252 residual is verified fixed by the deploy-ci gn02-semantics nightly job/ci/rustfs_semantics.sh alongside the waivers and non-vacuous test changes. Container cargo tests, clippy, and test-integration tests/mocks3 tests/e2e all pass.",
+  "claims": [
+    {
+      "id": "C241",
+      "status": "fixed",
+      "summary": "MockStore::save serializes snapshot+write under persist_lock, meta temp names use TMP_SEQ, and all delete/reset/import/crash/bucket mutations persist under cond_lock; api delete paths no longer save outside the lock.",
+      "behavior_changes": "Concurrent PUT/DELETE with --data-dir cannot resurrect objects, lose acknowledged writes, or share .meta.tmp-<pid>.",
+      "tests_added": "persist::tests::concurrent_saves_never_share_meta_temp_and_leave_valid_state; store::tests::concurrent_put_delete_persistence_stays_consistent_with_memory"
+    },
+    {
+      "id": "C244",
+      "status": "fixed",
+      "summary": "record_fixtures.py creates bucket/precondition target, requires a real low-privilege account for access_denied, records status/headers/body plus manifest and validates codes; tests/mocks3/test_recorded_fixtures.py replays recordings against mocks3 and skips explicitly when absent; rustfs_rules docs/tests distinguish golden samples from recordings.",
+      "behavior_changes": "Recorder no longer mislabels SignatureDoesNotMatch as AccessDenied and recorded artifacts are consumed by pytest (skip until a real recording is committed).",
+      "tests_added": "tests/mocks3/test_record_fixtures.py::test_recorder_creates_bucket_precondition_and_uses_denied_account; test_recorder_requires_denied_account_and_reports_not_run; tests/mocks3/test_recorded_fixtures.py::test_recorded_rustfs_fixtures_match_mocks3; rustfs_rules::tests::ms06_golden_samples_match_error_xml"
+    },
+    {
+      "id": "C247",
+      "status": "fixed",
+      "summary": "benchpeer parse_query percent-decodes query values per RFC 3986 with '+' kept literal; prefix/token LIST semantics decode correctly.",
+      "behavior_changes": "Encoded prefix=kv%2Fns%2F decodes to kv/ns/; '+' in values is not rewritten to space.",
+      "tests_added": "server::tests::parse_query_decodes_values_and_keeps_plus_literal; encoded_list_prefix_matches_memory_objects"
+    },
+    {
+      "id": "C248",
+      "status": "fixed",
+      "summary": "benchpeer memory-table PUT holds one memory guard across If-None-Match/If-Match existence check and insert.",
+      "behavior_changes": "Concurrent If-None-Match:* writers have exactly one 200 winner and 412 for the rest.",
+      "tests_added": "server::tests::memory_table_if_none_match_has_one_winner"
+    },
+    {
+      "id": "C249",
+      "status": "fixed",
+      "summary": "benchpeer selects PUT fault before mutating; Error/Reset/Blackhole skip commit unless apply_then_error is set.",
+      "behavior_changes": "Injected PUT failure leaves the key absent; apply_then_error preserves commit-before-error.",
+      "tests_added": "server::tests::put_faults_skip_commit_unless_apply_then_error"
+    },
+    {
+      "id": "C250",
+      "status": "fixed",
+      "summary": "KVCat harness waits on GET /v1/readyz (503 while loading) instead of unconditional /v1/healthz.",
+      "behavior_changes": "Tests no longer race kvcat loading; start fails if readyz never becomes 200.",
+      "tests_added": "tests/mocks3/test_harness_readyz.py::test_kvcat_start_waits_for_readyz; test_kvcat_start_fails_if_readyz_never_200"
+    },
+    {
+      "id": "C251",
+      "status": "fixed",
+      "summary": "Semantics Backend tracks run-created objects and deletes them on rustfs reset, ensures buckets, and test_list_09 uses a unique prefix-scoped assertion.",
+      "behavior_changes": "RustFS semantics runs are order-independent and do not assume an empty shared bucket.",
+      "tests_added": "test_list_09_empty_bucket prefix-scoped; Backend._touched reset cleanup exercised by tests/mocks3/test_semantics.py"
+    },
+    {
+      "id": "C252",
+      "status": "fixed",
+      "summary": "Waivers.toml with owner/expiry/reason plus explicit non-vacuous skip/fail for non-mocks3 fault/overload cases and waiver integrity test are in place; deploy-ci added the nightly-rustfs gn02-semantics job and ci/rustfs_semantics.sh setting KVS3_SEMANTICS_BACKEND=rustfs (verified in worktree).",
+      "behavior_changes": "Fault/overload cases cannot pass vacuously on rustfs; nightly now invokes the dual-backend semantics suite against RustFS.",
+      "tests_added": "tests/mocks3/test_semantics.py::test_waivers_have_owner_expiry_and_reason; tests/mocks3/waivers.toml"
+    },
+    {
+      "id": "C253",
+      "status": "fixed",
+      "summary": "kvs3-loadgen audit accepts --access-key/--secret-key/--session-token or AWS env fallbacks, signs LP with supplied credentials, and reports a clear credential hint on 403.",
+      "behavior_changes": "Audit works against strict IAM accounts/RustFS; 403 exits 2 with AccessDenied/credential explanation.",
+      "tests_added": "audit::tests::audit_cli_resolves_credentials_and_explains_403"
+    },
+    {
+      "id": "C254",
+      "status": "fixed",
+      "summary": "kvs3-loadgen drive populates env from kvs3-bench hostcpu fingerprint, records invalid reasons for missing build/artifact/zero samples/claim failures/snapshot ratio, emits concrete asserts, and exits 1 when invalid.",
+      "behavior_changes": "Dead kvcat/zero-traffic runs emit valid=false with reasons and non-zero exit instead of valid=true.",
+      "tests_added": "drive::tests::dead_kvcat_run_is_invalid_and_asserts_fail; zero_volume_and_missing_artifact_fields_are_invalid; environment_id_is_populated"
+    },
+    {
+      "id": "C216",
+      "status": "fixed",
+      "summary": "tests/support/keyspace.py now loads ci/keyspace.toml as the single source for family ids, actions, bucket kinds and since values (no hardcoded divergent since table), aligns meta-v2/lease/rules/meta-probe/v1-frozen at R5.0 and segment registry values with TOML (seg2 R5.5; seg-v1 engine Put/Delete R5.0), and reduces NO_CURRENT_CALLER to the single design exemption kvcat Get ns-descriptor. tests/support/iam_eval.py mirrors the seg-v1 engine Put/Delete grant/sample key, and tests/real/least_privilege/test_keyspace.py release/cell expectations were updated for the current TOML (C028).",
+      "behavior_changes": "families_for_release/expected cells now match the authoritative registry and include the previously hidden allowed R5.0 cells plus opt-in seg-v1 engine Put/Delete; LP-10 no longer exempts blanket probe/snapshot cells.",
+      "tests_added": "tests/mocks3/test_keyspace_registry.py::test_keyspace_families_match_toml_ids_actions_and_since; test_release_filter_follows_toml_and_design_r55_segments; test_no_extra_no_current_caller_exemptions; test_expected_r50_cells_include_previously_hidden_policy_allows; tests/real/least_privilege/test_keyspace.py updated expectations"
+    },
+    {
+      "id": "C230",
+      "status": "fixed",
+      "summary": "Implemented crates/kvs3-bench/src/bin/hot.rs with the 12 GP-09 cases, global allocator counting with preparation outside the measured loop, JSON output schema kvs3-hot/1 (n/allocs/alloc_bytes/checksum), --list, and fail-closed --check-tools (exit 78 when valgrind is unavailable); wired as a normal workspace bin and verified CLI against deploy-ci nightly_perf/hot_icount integration.",
+      "behavior_changes": "hot <case> <N> now performs real hot-function workloads and emits deterministic JSON; missing tools/cases fail closed instead of returning placeholder success.",
+      "tests_added": "hot::tests::list_and_unknown_case_fail_closed; all_cases_run_and_emit_schema_json; allocation_fields_are_emitted_for_loop; missing_tool_check_fails_closed"
+    },
+    {
+      "id": "C258",
+      "status": "fixed",
+      "summary": "Chaos Runner evaluates every scenario.checks entry against observed/telemetry or deterministic short simulation, includes generic_checks over request results, fails closed when a live run has no load_fn/measurements, records verdict/check/failure fields, and exposes python -m support.chaos.run with --dry-run/--short/--list/--set/--json-out exiting non-zero on failures; nightly-chaos workflow (deploy-ci) invokes it.",
+      "behavior_changes": "Runner no longer silently passes with results=[]; missing observations, failed steps, failed responses or violated checks produce ok=false/verdict=fail and CLI exit 1.",
+      "tests_added": "tests/mocks3/test_chaos_runner.py::test_live_runner_without_load_fn_fails_closed; test_every_declared_scenario_check_has_evaluator_and_dry_run_passes; test_failed_request_and_telemetry_violation_fail_checks; test_generic_checks_fail_on_failed_responses; test_cli_dry_run_pass_fail_and_list"
+    },
+    {
+      "id": "C259",
+      "status": "fixed",
+      "summary": "Implemented crates/kvs3-mocks3/src/rdma_sim.rs (metadata pid/region validation, dram:0:0xADDR:LEN validation, process_vm_readv/writev delivery, deliver/ignore/refuse/late_write/partial_500/short rules) wired into GET and multipart RDMA PUT with /_mock/rdma_sim admin config and fault-rule rdma overrides; added x-rustfs-nixl header handling tests. kvs3-nixl-stub is a workspace cdylib member and tests/support/nixl_stub.py builds it; tests/e2e/matrix runs cases.json pr_subset/full with mocks3 HTTP and rdma-stub subprocesses that dlopen libnixl_capi.so through the engine FFI path and assert paired register/deregister calls; added deterministic tests/e2e/long runner for KPI-10/11/48; updated deploy/e2e/matrix/README.md and tests/real/nixl_stub/README.md.",
+      "behavior_changes": "mocks3 can simulate RustFS NIXL RDMA delivery without hardware; PR e2e matrix now executes real tier scenarios combining class/durability/mac/groups/row_bytes/restart/transport; long/soak short runner is CI-runnable and deterministic; rustfs/N-1 matrix cases skip explicitly.",
+      "tests_added": "rdma_sim::tests::parses_and_validates_registered_buffer; rules_select_behaviors_and_default; api::tests::rdma_sim_delivers_reads_and_writes_parts_via_peer_memory; tests/e2e/matrix/test_matrix.py::test_e2e_matrix_case (pr_subset 13 cases); tests/e2e/long/test_long.py (4 tests)"
+    }
+  ],
+  "changed_files": [
+    "crates/kvs3-mocks3/src/rdma_sim.rs",
+    "crates/kvs3-mocks3/src/faults.rs",
+    "crates/kvs3-mocks3/src/api.rs",
+    "crates/kvs3-mocks3/src/main.rs",
+    "crates/kvs3-mocks3/src/store.rs",
+    "crates/kvs3-mocks3/src/persist.rs",
+    "crates/kvs3-mocks3/src/rustfs_rules.rs",
+    "crates/kvs3-bench/Cargo.toml",
+    "crates/kvs3-bench/src/bin/hot.rs",
+    "crates/kvs3-bench/src/rules.rs",
+    "crates/kvs3-bench/src/server.rs",
+    "crates/kvs3-loadgen/src/audit.rs",
+    "crates/kvs3-loadgen/src/drive.rs",
+    "crates/kvs3-loadgen/src/main.rs",
+    "crates/kvs3-loadgen/src/gen_state.rs",
+    "tests/support/keyspace.py",
+    "tests/support/chaos/runner.py",
+    "tests/support/chaos/world.py",
+    "tests/support/chaos/run.py",
+    "tests/support/nixl_stub.py",
+    "tests/support/harness.py",
+    "tests/mocks3/test_keyspace_registry.py",
+    "tests/mocks3/test_chaos_runner.py",
+    "tests/mocks3/test_harness_readyz.py",
+    "tests/mocks3/test_record_fixtures.py",
+    "tests/mocks3/test_recorded_fixtures.py",
+    "tests/mocks3/waivers.toml",
+    "tests/mocks3/test_semantics.py",
+    "tests/mocks3/record_fixtures.py",
+    "tests/mocks3/fixtures/accounts.json",
+    "tests/mocks3/fixtures/denied-policy.json",
+    "tests/mocks3/fixtures/README.md",
+    "tests/e2e/matrix/__init__.py",
+    "tests/e2e/matrix/scenario.py",
+    "tests/e2e/matrix/worker.py",
+    "tests/e2e/matrix/test_matrix.py",
+    "tests/e2e/long/__init__.py",
+    "tests/e2e/long/runner.py",
+    "tests/e2e/long/test_long.py",
+    "deploy/e2e/matrix/README.md",
+    "tests/real/nixl_stub/README.md",
+    "Cargo.lock (cargo-resolved kvs3-bench -> kvs3-common/kvs3-kvcat deps only from this lane)"
+  ],
+  "validation": [
+    {
+      "command": "scripts/dev-container.sh cargo test -p kvs3-mocks3 -p kvs3-bench -p kvs3-loadgen -p kvs3-nixl-stub && cargo build -p kvs3-nixl-stub --release",
+      "exit_code": 0,
+      "summary": "All tests passed: bench 17+4 hot tests, loadgen 16, mocks3 35, nixl-stub 2; release cdylib built."
+    },
+    {
+      "command": "scripts/dev-container.sh test-integration tests/mocks3 tests/e2e -q",
+      "exit_code": 0,
+      "summary": "115 passed, 1 skipped in 70.16s (skip: recorded RustFS fixtures absent); includes 13-case PR matrix and long deterministic tests."
+    },
+    {
+      "command": "scripts/dev-container.sh cargo clippy -p kvs3-mocks3 -p kvs3-bench -p kvs3-loadgen -p kvs3-nixl-stub --all-targets -- -D warnings",
+      "exit_code": 0,
+      "summary": "Clippy clean for all four lane crates."
+    },
+    {
+      "command": "scripts/dev-container.sh test-integration tests/contract/test_iam_matrix.py tests/mocks3/test_keyspace_registry.py -q",
+      "exit_code": 0,
+      "summary": "13 passed in 0.04s (IAM contract matrix + keyspace registry alignment after C028 seg-v1 mirror update)."
+    },
+    {
+      "command": "scripts/dev-container.sh exec sh -c 'export KVS3_USE_INSTALLED=1 PYTHONPATH=/cache/site KVS3_BIN_DIR=/cache/target/debug PYTHONDONTWRITEBYTECODE=1; pytest tests/real/least_privilege/test_keyspace.py tests/real/least_privilege/test_s3_tap.py -q'",
+      "exit_code": 0,
+      "summary": "10 passed in 3.10s; LP unit tests are host-privilege-free. test_least_privilege.py lp_08 skips cleanly without KVS3_ENABLE_REAL_RUSTFS (verified 1 skipped in 0.04s)."
+    }
+  ],
+  "pr_e2e_workflow_cli": [
+    "cargo build -p kvs3-nixl-stub",
+    "python -m pytest tests/e2e/matrix -q",
+    "python -m pytest tests/e2e/long -q"
+  ],
+  "cross_lane_needs": [
+    "deploy-ci/orchestrator: add the new tests/e2e/matrix and tests/e2e/long tests to the e2e-smoke/nightly manifests as needed; nightly-chaos and nightly-rustfs semantics workflows already match the CLI implemented here.",
+    "orchestrator: note Cargo.lock carries the kvs3-bench dependency additions required by hot.rs (kvs3-common, kvs3-kvcat); root Cargo.toml already lists kvs3-nixl-stub.",
+    "GN-02 RustFS LP-10 real gate: seg-v1 engine Put/Delete are now required allowed cells in R5.0 and LP-01..07 may not exercise opt-in segment writes; if the real gate run reports seg-v1 missing, add LP coverage or confirm an explicit exemption in the LP lane."
+  ],
+  "remaining": [
+    "Real RustFS fixture recordings (tests/mocks3/fixtures/recorded/manifest.json) are absent, so test_recorded_rustfs_fixtures_match_mocks3 skips; recorder logic is covered by fake-RustFS tests.",
+    "Full matrix rustfs backend and N-1 version cases skip explicitly in the PR runner because RustFS/N-1 artifacts are not configured; the full mocks3 N/N set is covered when KVS3_E2E_MATRIX_FULL=1.",
+    "Live root/network chaos and long GN-11 hardware-scale runs remain hardware/nightly-environment work; CI runs the deterministic check-evaluating short modes."
+  ],
+  "notes": "No edits were made outside the allowed round-2 paths plus the explicit cross-lane follow-up for tests/support/iam_eval.py and tests/real/least_privilege/test_keyspace.py; no commit was created. Existing interrupted-run edits were preserved and verified. Deploy-ci workflow additions (nightly-chaos, nightly-rustfs gn02-semantics, nightly-perf hot/hot_icount wiring) were inspected and matched by the CLIs implemented in this lane. C028 seg-v1 engine Put/Delete mirror was updated in iam_eval and LP test expectations and validated against the contract IAM matrix."
+}

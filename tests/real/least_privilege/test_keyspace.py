@@ -70,12 +70,19 @@ def test_keyspace_matrix_matches_se01_iam_matrix():
 def test_release_filter_and_allowed_cells():
     r50 = {f.id for f in keyspace.families_for_release("R5.0")}
     assert "row" in r50 and "meta-snap-v1" in r50 and "epoch" in r50
-    assert "lease" not in r50 and "seg2" not in r50 and "meta-v2-state" not in r50
+    # C216/C028: the authoritative TOML makes these R5.0 families; seg2 stays
+    # R5.5 while legacy seg-v1 is an opt-in engine Put/Delete grant.
+    assert "lease" in r50 and "meta-v2-state" in r50 and "seg-v1" in r50
+    assert "seg2" not in r50
     cells = keyspace.all_allowed_object_cells(release="R5.0")
     assert ("engine", "Put", "row") in cells
     assert ("kvcat", "Delete", "row") in cells
     assert ("engine", "Get", "meta-snap-v1") in cells
     assert ("kvcat", "Get", "ns-descriptor") in cells
+    assert ("engine", "Put", "seg-v1") in cells
+    assert ("engine", "Delete", "seg-v1") in cells
+    assert ("engine", "Get", "seg-v1") not in cells
+    assert not any(fam == "seg2" for _, _, fam in cells)
     assert ("engine", "Get", "epoch") not in cells
     # No allowed cell is classified as UNKNOWN by its own sample key.
     for fam in keyspace.families_for_release("R5.0"):

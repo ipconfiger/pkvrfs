@@ -56,6 +56,8 @@ _METRIC_DEFS: tuple[MetricDef, ...] = (
     MetricDef("tentative_total", "counter", ("result",), "Tentative wait results"),
     MetricDef("cold_hit_requests_total", "counter", ("result",), "Cold hit SLO by request"),
     MetricDef("write_rows_total", "counter", ("result",), "Write row outcomes"),
+    MetricDef("secret_reload_failed_total", "counter", ("file",), "Secret/credential file reload failures"),
+    MetricDef("build_info", "gauge", ("build_id", "version"), "Tier build id and version"),
     MetricDef("log_dropped_total", "counter", (), "Structured log lines dropped"),
     MetricDef("get_retries_total", "counter", ("reason",), "GET object retries"),
     MetricDef("catalog_timeline", "gauge", (), "Catalog timeline generation"),
@@ -74,8 +76,8 @@ _METRIC_DEFS: tuple[MetricDef, ...] = (
     MetricDef("would_eject", "gauge", (), "Endpoints that would be ejected in observe mode"),
     MetricDef("probe_total", "counter", (), "Endpoint probe count"),
     MetricDef("congested_total", "counter", (), "Endpoint congestion signals"),
-    MetricDef("admit_bandwidth_bytes_per_s", "gauge", (), "Admission bandwidth estimate"),
-    MetricDef("read_permits", "gauge", (), "Fleet GET permits held"),
+    MetricDef("admit_bandwidth_bytes_per_s", "gauge", ("kind",), "Admission bandwidth estimate"),
+    MetricDef("read_permits", "gauge", ("kind",), "Fleet GET permits held"),
     MetricDef("endpoint_state", "gauge", ("ep",), "Endpoint health summary"),
     MetricDef("register_rejected_total", "counter", ("reason",), "Registration rejections"),
     MetricDef("config_errors_total", "counter", (), "Engine configuration errors"),
@@ -128,6 +130,10 @@ _METRIC_DEFS: tuple[MetricDef, ...] = (
     MetricDef("put_physical_wa", "gauge", (), "Write amplification: put_attempt_bytes / bytes_put"),
     MetricDef("put_temp_objects", "gauge", (), "Successful PUT keys/objects resolved to temp durability"),
     MetricDef("put_durable_objects", "gauge", (), "Successful PUT keys/objects resolved to durable durability"),
+    MetricDef("put_rate_bytes_per_s", "gauge", (), "PUT rate estimate in bytes per second"),
+    MetricDef("claim_retries", "counter", (), "Catalog claim retries"),
+    MetricDef("control_lock_hot", "counter", (), "Control lock hot-path contention events"),
+    MetricDef("publish_queue_len", "gauge", (), "Pending publish queue length"),
     MetricDef("presence_adds_len", "gauge", (), "Presence filter add delta entries"),
     MetricDef("presence_removes_len", "gauge", (), "Presence filter remove delta entries"),
     MetricDef("dropped_publishes", "gauge", (), "Publishes dropped due to staleness or full queue"),
@@ -161,6 +167,7 @@ _METRIC_DEFS: tuple[MetricDef, ...] = (
     MetricDef("own_writes_keys", "gauge", (), "Own-write filter keys"),
     MetricDef("key_cooldown", "gauge", (), "Keys in failure cooldown"),
     MetricDef("presence_tentative_len", "gauge", (), "Tentative presence entries"),
+    MetricDef("quarantined_slots", "gauge", (), "Quarantined GPU slots"),
     MetricDef("block", "gauge", (), "Read block bitmask"),
     MetricDef("write_block", "gauge", (), "Write block bitmask"),
 )
@@ -181,6 +188,8 @@ CUMULATIVE_ENGINE_EXACT = frozenset({
     "publish_replayed_total",
     "slot_conflict",
     "retry_denied",
+    "claim_retries",
+    "control_lock_hot",
 })
 CUMULATIVE_ENGINE_PREFIXES = (
     "verify_fail:",
@@ -255,9 +264,14 @@ def _make_metadata(counter_cls: Any, gauge_cls: Any, hist_cls: Any, d: MetricDef
 
 
 @functools.lru_cache(maxsize=None)
+def _metadata_classes_cached(loader: Any) -> tuple[Any, Any, Any]:
+    return loader()
+
+
+@functools.lru_cache(maxsize=None)
 def _vllm_metric_definitions_cached(loader: Any) -> dict[str, Any]:
     try:
-        counter_cls, gauge_cls, hist_cls = loader()
+        counter_cls, gauge_cls, hist_cls = _metadata_classes_cached(loader)
     except ImportError:
         return {d.full_name: d for d in _METRIC_DEFS}
     out: dict[str, Any] = {}
@@ -296,11 +310,12 @@ def vllm_metric_definitions(extra_config: Any = None) -> dict[str, Any]:
     MetricDef in the lightweight mock environment. Results are cached per
     metadata loader so repeated scrapes do not rebuild definition objects.
     """
-    out = dict(_vllm_metric_definitions_cached(_load_metadata_classes))
+    loader = _load_metadata_classes
+    out = dict(_vllm_metric_definitions_cached(loader))
     engine_defs = _engine_metric_defs()
     if engine_defs:
         try:
-            counter_cls, gauge_cls, hist_cls = _load_metadata_classes()
+            counter_cls, gauge_cls, hist_cls = _metadata_classes_cached(loader)
         except ImportError:
             for d in engine_defs:
                 out.setdefault(PREFIX + d.name, d)
@@ -328,6 +343,45 @@ def _label_values(d: MetricDef, labels: tuple[tuple[str, str], ...]) -> tuple[st
     return tuple(mapping.get(name, "") for name in d.labels)
 
 
+_SKIP_ENGINE_STATS = frozenset({
+    "adds_keys", "removes_keys", "prefetch_requests", "prefetch_hits",
+    "prefetch_drops",
+})
+
+
+def resolve_engine_stat(key: str) -> Optional[tuple[str, tuple[tuple[str, str], ...]]]:
+    """Map one engine stats_map key to (metric name, label pairs).
+
+    Returns None for historical keys intentionally dropped from the emitted
+    metric set. Raises AssertionError for unregistered keys so a new engine
+    counter cannot silently disappear from the scrape contract.
+    """
+    if key in _SKIP_ENGINE_STATS:
+        return None
+    if key == "config_error":
+        return ("config_errors_total", ())
+    if key == "numa_bind_failures":
+        return ("numa_bind_failures_total", ())
+    if ":" in key:
+        base_name, label = key.split(":", 1)
+        if key.startswith("verify_fail:"):
+            return ("verify_fail_total", (("reason", label),))
+        for prefix, metric_name, label_name in (
+            ("load_outcome_total:", "load_outcome_total", "outcome"),
+            ("write_rows_total:", "write_rows_total", "result"),
+            ("register_rejected_total:", "register_rejected_total", "reason"),
+            ("register_rejected:", "register_rejected_total", "reason"),
+        ):
+            if key.startswith(prefix):
+                return (metric_name, ((label_name, label),))
+        base_def = _DEFS_BY_NAME.get(base_name)
+        if base_def is not None and base_def.labels:
+            return (base_name, ((base_def.labels[0], label),))
+    md = _DEFS_BY_NAME.get(key)
+    assert md is not None, f"unregistered engine metric: {key}"
+    return (key, ())
+
+
 def _fill_real_stats(stats: Any, metrics: "Metrics", engine_stats: Optional[dict[str, Any]]) -> None:
     defs = _DEFS_BY_NAME
     for (name, labels), value in metrics.counters.items():
@@ -342,61 +396,27 @@ def _fill_real_stats(stats: Any, metrics: "Metrics", engine_stats: Optional[dict
         for x in vals:
             stats.observe_histogram(PREFIX + name, x, lv)
     if engine_stats:
+        keys = set(engine_stats)
         for k, v in engine_stats.items():
             if not isinstance(v, (int, float)) or isinstance(v, bool):
                 continue
-            if k.startswith("verify_fail:"):
-                reason = k.split(":", 1)[1]
-                stats.increase_counter(PREFIX + "verify_fail_total", float(v), (reason,))
-                continue
-            matched_prefixed = False
-            for prefix, metric_name, label_name in (
-                ("load_outcome_total:", "load_outcome_total", "outcome"),
-                ("write_rows_total:", "write_rows_total", "result"),
-                ("register_rejected_total:", "register_rejected_total", "reason"),
-            ):
-                if k.startswith(prefix):
-                    label = k.split(":", 1)[1]
-                    d = defs[metric_name]
-                    lv = _label_values(d, ((label_name, label),))
-                    stats.increase_counter(PREFIX + metric_name, float(v), lv)
-                    matched_prefixed = True
-                    break
-            if matched_prefixed:
-                continue
-            if k.startswith("register_rejected:"):
-                # Legacy alias emitted alongside register_rejected_total:* by
-                # stats_map; only use it when the canonical key is absent.
+            if (k.startswith("register_rejected:")
+                    and not k.startswith("register_rejected_total:")):
+                # Legacy duplicate alias: when the canonical key is present the
+                # alias is rejected rather than double-counted.
                 label = k.split(":", 1)[1]
-                if f"register_rejected_total:{label}" in engine_stats:
+                if f"register_rejected_total:{label}" in keys:
                     continue
-                stats.increase_counter(
-                    PREFIX + "register_rejected_total", float(v), (label,))
+            target = resolve_engine_stat(k)
+            if target is None:
                 continue
-            if ":" in k:
-                base_name, label = k.split(":", 1)
-                base_def = defs.get(base_name)
-                if base_def is not None and base_def.labels:
-                    lv = _label_values(base_def, ((base_def.labels[0], label),))
-                    if base_def.type == "counter":
-                        stats.increase_counter(PREFIX + base_name, float(v), lv)
-                    else:
-                        stats.set_gauge(PREFIX + base_name, float(v), lv)
-                    continue
-            if k == "config_error":
-                stats.increase_counter(PREFIX + "config_errors_total", float(v), ())
-            elif k == "numa_bind_failures":
-                stats.increase_counter(PREFIX + "numa_bind_failures_total", float(v), ())
-            elif k in ("adds_keys", "removes_keys", "prefetch_requests",
-                      "prefetch_hits", "prefetch_drops"):
-                continue
+            metric_name, label_pairs = target
+            d = defs[metric_name]
+            lv = _label_values(d, label_pairs)
+            if d.type == "counter":
+                stats.increase_counter(PREFIX + metric_name, float(v), lv)
             else:
-                md = defs.get(k)
-                assert md is not None, f"unregistered engine metric: {k}"
-                if md.type == "counter":
-                    stats.increase_counter(PREFIX + k, float(v), ())
-                else:
-                    stats.set_gauge(PREFIX + k, float(v), ())
+                stats.set_gauge(PREFIX + metric_name, float(v), lv)
 
 
 def make_connector_stats(metrics: "Metrics", engine_stats: Optional[dict[str, Any]] = None):

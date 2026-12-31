@@ -23,6 +23,7 @@ import json
 import math
 import os
 import re
+import secrets
 import stat
 import sys
 import time
@@ -56,6 +57,33 @@ def redact_text(text: str, secrets: list[str]) -> str:
     return out
 
 
+def _ensure_python_path() -> None:
+    for cand in (os.environ.get("KVS3_SITE"), os.path.join(ROOT, "python")):
+        if cand and os.path.isdir(os.path.join(cand, "kvs3")) and cand not in sys.path:
+            sys.path.insert(0, cand)
+
+
+def _validate_local_config(raw: dict) -> str | None:
+    _ensure_python_path()
+    try:
+        from kvs3.config import ConfigError, TierConfig
+        from kvs3.tools.lint import lint_config
+    except Exception as exc:  # noqa: BLE001
+        return f"config validation unavailable: {exc}"
+    try:
+        if "kv_connector_extra_config" in raw:
+            errors = lint_config(
+                raw, require_credentials_file=False, check_credentials_file=False)
+            if errors:
+                return "; ".join(errors)
+        else:
+            TierConfig.parse(
+                raw, require_credentials_file=False, check_credentials_file=False)
+    except ConfigError as exc:
+        return f"config: {exc}"
+    return None
+
+
 def _parse_int_pair_line(text: str) -> dict[str, list[int]]:
     out: dict[str, list[int]] = {}
     for line in text.splitlines():
@@ -76,6 +104,9 @@ def check_cfg(ctx: Any, timeout_s: float) -> Finding:
     err = getattr(ctx, "cfg_error", None)
     if err:
         return _finding("cfg", "FAIL", str(err), "local config parses and validates")
+    if getattr(ctx, "cfg_present", True) is False:
+        return _finding("cfg", "SKIP", None, "local config parses and validates",
+                        "no --config provided")
     return _finding("cfg", "OK", "parsed", "local config parses and validates")
 
 
@@ -166,12 +197,26 @@ def check_numa(ctx: Any, timeout_s: float) -> Finding:
     return _finding("numa", "OK", numa, "same NUMA node")
 
 
+# Embedded copy of deploy/rustfs/sysctl.conf so the check still works when
+# the image does not ship the repository template.
+_DEFAULT_SYSCTL_TEMPLATE: dict[str, list[int]] = {
+    "net.core.rmem_max": [268435456],
+    "net.core.wmem_max": [268435456],
+    "net.core.netdev_max_backlog": [250000],
+    "net.ipv4.tcp_rmem": [4096, 131072, 134217728],
+    "net.ipv4.tcp_wmem": [4096, 65536, 134217728],
+    "net.ipv4.tcp_slow_start_after_idle": [0],
+    "net.ipv4.tcp_mtu_probing": [1],
+}
+
+
 def _sysctl_template() -> dict[str, list[int]]:
     path = os.path.join(ROOT, "deploy", "rustfs", "sysctl.conf")
     try:
-        return _parse_int_pair_line(open(path, encoding="utf-8").read())
+        parsed = _parse_int_pair_line(open(path, encoding="utf-8").read())
     except OSError:
-        return {}
+        parsed = {}
+    return parsed or dict(_DEFAULT_SYSCTL_TEMPLATE)
 
 
 def check_sysctl(ctx: Any, timeout_s: float) -> Finding:
@@ -259,14 +304,22 @@ def check_kvcat(ctx: Any, timeout_s: float) -> Finding:
     kv = getattr(ctx, "kvcat", None)
     if not kv:
         return _finding("kvcat", "SKIP", None, "/v1/readyz 200, claim p99 <= 10 ms")
-    if not kv.get("ready"):
+    ready = kv.get("ready")
+    if ready is None:
+        return _finding("kvcat", "SKIP", kv, "/v1/readyz 200",
+                        "kvcat has no /v1/readyz")
+    if not ready:
         return _finding("kvcat", "FAIL", kv, "/v1/readyz 200", "start kvcat / check config")
     p99 = kv.get("claim_p99_ms")
     if p99 is not None and p99 > 10.0:
         return _finding("kvcat", "FAIL", {"claim_p99_ms": p99}, "<= 10 ms",
                         "check CPU saturation / S3 latency")
-    if kv.get("fencing_mode") == "degraded":
+    fencing = kv.get("fencing_mode")
+    if fencing == "degraded":
         return _finding("kvcat", "WARN", kv, "fencing_mode ok", "check fencing/lease")
+    if p99 is None and fencing not in ("ok",):
+        return _finding("kvcat", "SKIP", kv, "/v1/readyz 200, claim p99 <= 10 ms",
+                        "claim p99/fencing metrics unavailable")
     return _finding("kvcat", "OK", kv, "/v1/readyz 200, claim p99 <= 10 ms")
 
 
@@ -306,6 +359,55 @@ def check_read_throughput(ctx: Any, timeout_s: float) -> Finding:
     return _finding("read_throughput", "OK", {"best": best, "link": link}, ">= 80% link")
 
 
+def check_storage_env(ctx: Any, timeout_s: float) -> Finding:
+    env = getattr(ctx, "rustfs_env", None)
+    if env is None:
+        return _finding("storage_env", "SKIP", None,
+                        "RustFS env sane (no metadata bucket in lockless cache)")
+    problems: list[str] = []
+    lockless = str(env.get("RUSTFS_LOCKLESS_CACHE_BUCKETS", "") or "")
+    buckets = [b.strip() for b in lockless.split(",") if b.strip()]
+    meta = getattr(ctx, "meta_bucket", None) or "kvcat-meta"
+    data_bucket = getattr(ctx, "bucket", None) or ""
+    if meta in buckets:
+        problems.append(f"RUSTFS_LOCKLESS_CACHE_BUCKETS includes metadata bucket {meta!r}")
+    if data_bucket and data_bucket in buckets:
+        problems.append(f"RUSTFS_LOCKLESS_CACHE_BUCKETS includes data bucket {data_bucket!r}")
+    for key in ("RUSTFS_ACCESS_KEY", "RUSTFS_SECRET_KEY"):
+        if str(env.get(key, "") or "").strip():
+            problems.append(f"{key} set in plaintext environment")
+    if problems:
+        return _finding("storage_env", "FAIL", problems,
+                        "RustFS env sane", "use credential files and omit metadata buckets")
+    return _finding("storage_env", "OK", sorted(env), "RustFS env sane")
+
+
+def check_storage_disk(ctx: Any, timeout_s: float) -> Finding:
+    disks = getattr(ctx, "disks", None)
+    if not disks:
+        return _finding("storage_disk", "SKIP", None, "all local disks healthy")
+    bad = [d for d in disks if isinstance(d, dict) and not d.get("healthy", False)]
+    if bad:
+        return _finding("storage_disk", "FAIL", bad, "all local disks healthy",
+                        "replace failing disk / check device state")
+    return _finding("storage_disk", "OK", len(disks), "all local disks healthy")
+
+
+def check_storage_l0(ctx: Any, timeout_s: float) -> Finding:
+    l0 = getattr(ctx, "storage_l0", None)
+    if not l0:
+        return _finding("storage_l0", "SKIP", None, "L0 read-only sampling >= target")
+    best = l0.get("bytes_per_s")
+    target = l0.get("target_bytes_per_s")
+    if best is None or target is None:
+        return _finding("storage_l0", "SKIP", l0, "L0 read-only sampling >= target")
+    if best < 0.8 * target:
+        return _finding("storage_l0", "WARN", {"bytes_per_s": best,
+                                               "target_bytes_per_s": target},
+                        ">= 80% target", "inspect disks/PCIe")
+    return _finding("storage_l0", "OK", {"bytes_per_s": best}, ">= 80% target")
+
+
 @dataclasses.dataclass(frozen=True)
 class Check:
     id: str
@@ -333,6 +435,12 @@ CHECKS: list[Check] = [
     Check("read_throughput", 15.0, check_read_throughput),
 ]
 
+STORAGE_CHECKS: list[Check] = [
+    Check("storage_env", 0.5, check_storage_env),
+    Check("storage_disk", 0.5, check_storage_disk),
+    Check("storage_l0", 10.0, check_storage_l0),
+]
+
 
 def _secrets_of(ctx: Any) -> list[str]:
     out: list[str] = []
@@ -347,7 +455,8 @@ def run(ctx: Any, budget_s: float = 60.0) -> list[Finding]:
     end = time.monotonic() + budget_s
     out: list[Finding] = []
     secrets = _secrets_of(ctx)
-    for chk in CHECKS:
+    checks = STORAGE_CHECKS if getattr(ctx, "role", "edge") == "storage" else CHECKS
+    for chk in checks:
         left = end - time.monotonic()
         if left < chk.budget_s:
             out.append(Finding(chk.id, "SKIP", None, "", "超出总预算"))
@@ -524,6 +633,8 @@ class RealContext:
         self.bucket = args.bucket
         self.meta_bucket = args.meta_bucket
         self.cfg_error = None
+        self.cfg_present = False
+        self.role = getattr(args, "role", "edge")
         self.local_build = args.build_id or os.environ.get("KVS3_BUILD_ID") or _native_build_id()
         self.remote_build = None
         self.local_time = time.time()
@@ -544,6 +655,9 @@ class RealContext:
         self.cpu_has_avx2 = None
         self.madv_populate_write = None
         self.cpu_bytes_to_use = None
+        self.rustfs_env = None
+        self.disks = None
+        self.storage_l0 = None
         self.config_raw = None
         self._cpu_list: str | None = None
         self._iface: str | None = None
@@ -575,9 +689,9 @@ class RealContext:
             extra: dict | None = None, body: bytes = b"",
             ak: str | None = None, sk: str | None = None) -> tuple[int, dict, bytes]:
         headers = dict(extra or {})
-        headers = _s3_sign(method, self.host, f"/{bucket}/{key}", query, headers, body,
-                           ak or self.ak, sk or self.sk, self.region)
         path = f"/{bucket}" + (f"/{key}" if key else "")
+        headers = _s3_sign(method, self.host, path, query, headers, body,
+                           ak or self.ak, sk or self.sk, self.region)
         url = self.endpoint + urllib.parse.quote(path, safe="/-_.~")
         if query:
             url += "?" + query
@@ -587,8 +701,10 @@ class RealContext:
         cli_cpu_bytes = int(getattr(args, "cpu_bytes_to_use", 0) or 0)
         if cli_cpu_bytes > 0:
             self.cpu_bytes_to_use = cli_cpu_bytes
+        self.cfg_present = False
         if not args.config:
             return
+        self.cfg_present = True
         try:
             raw = json.load(open(args.config, encoding="utf-8"))
         except Exception as exc:  # noqa: BLE001
@@ -598,6 +714,9 @@ class RealContext:
             self.cfg_error = "config: expected JSON object"
             return
         self.config_raw = raw
+        cfg_err = _validate_local_config(raw)
+        if cfg_err is not None:
+            self.cfg_error = cfg_err
         tier: dict | None = None
         extra = raw.get("kv_connector_extra_config")
         if isinstance(extra, dict):
@@ -654,36 +773,63 @@ class RealContext:
             "timeout_b": timeout_b,
         }
 
-    def _collect_kvcat(self, args: argparse.Namespace) -> None:
-        if not args.kvcat_url:
-            return
-        base = args.kvcat_url.rstrip("/")
-        self.kvcat = {"ready": False, "claim_p99_ms": None, "fencing_mode": "unknown"}
+    @staticmethod
+    def _metric_number(line: str) -> float | None:
+        parts = line.split()
+        if len(parts) < 2:
+            return None
         try:
-            st, hd, _body = self._http("GET", base + "/v1/healthz")
-            if "date" in hd:
-                try:
-                    self.kvcat_date = dt.datetime.strptime(
-                        hd["date"], "%a, %d %b %Y %H:%M:%S %Z"
-                    ).replace(tzinfo=dt.timezone.utc).timestamp()
-                except ValueError:
-                    pass
-            self.kvcat["ready"] = st == 200
-            if st == 200:
-                self.kvcat["fencing_mode"] = "ok"
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            st, _hd, body = self._http("GET", base + "/metrics")
-            if st != 200:
-                return
-            text = body.decode("utf-8", errors="ignore")
-            m = re.search(r'kvs3_kvcat_build_info\{[^}]*build_id="([^"]*)"', text)
-            if m and m.group(1):
-                self.remote_build = m.group(1)
-            self.permits = self._parse_permits_text(text)
-        except Exception:  # noqa: BLE001
-            pass
+            return float(parts[-1])
+        except ValueError:
+            return None
+
+    @staticmethod
+    def _parse_fencing_mode(text: str) -> str | None:
+        for line in text.splitlines():
+            if line.startswith("#") or not line.startswith("kvs3_kvcat_fencing_mode"):
+                continue
+            val = RealContext._metric_number(line)
+            if val is None:
+                continue
+            if int(val) == 1:
+                return "ok"
+            if int(val) == 2:
+                return "degraded"
+            return "unknown"
+        return None
+
+    @staticmethod
+    def _parse_claim_p99_ms(text: str) -> float | None:
+        buckets: list[tuple[float, float]] = []
+        inf_cum: float | None = None
+        for line in text.splitlines():
+            if line.startswith("#") or not line.startswith(
+                    "kvs3_kvcat_http_request_seconds_bucket{"):
+                continue
+            m_route = re.search(r'route="([^"]*)"', line)
+            if not m_route or "/claim" not in m_route.group(1) \
+                    or "claim/release" in m_route.group(1):
+                continue
+            m_le = re.search(r'le="([^"]*)"', line)
+            val = RealContext._metric_number(line)
+            if not m_le or val is None:
+                continue
+            le = m_le.group(1)
+            if le == "+Inf":
+                inf_cum = val
+                continue
+            try:
+                buckets.append((float(le), val))
+            except ValueError:
+                continue
+        if inf_cum is None or inf_cum <= 0 or not buckets:
+            return None
+        buckets.sort()
+        threshold = math.ceil(0.99 * inf_cum)
+        for le_us, cum in buckets:
+            if cum >= threshold:
+                return le_us / 1000.0
+        return None
 
     @staticmethod
     def _parse_permits_text(text: str) -> dict[str, int] | None:
@@ -692,19 +838,120 @@ class RealContext:
         for line in text.splitlines():
             if line.startswith("#"):
                 continue
-            if line.startswith("get_permits_total") or line.startswith("kvs3_kvcat_get_permits_total"):
+            stripped = line.strip()
+            m = re.match(
+                r'^(?:kvs3_kvcat_)?(get|put)_permits_total(?:\{[^}]*\})?\s+'
+                r'([-+0-9.eE]+)$', stripped)
+            if m:
                 try:
-                    total["get"] += int(float(line.split()[-1]))
+                    total[m.group(1)] += int(float(m.group(2)))
                     found = True
-                except (ValueError, IndexError):
+                except ValueError:
                     pass
-            if line.startswith("put_permits_total") or line.startswith("kvs3_kvcat_put_permits_total"):
+                continue
+            m = re.match(
+                r'^kvs3_kvcat_permits_total\{[^}]*kind="(get|put)"[^}]*\}\s+'
+                r'([-+0-9.eE]+)$', stripped)
+            if m:
                 try:
-                    total["put"] += int(float(line.split()[-1]))
+                    total[m.group(1)] += int(float(m.group(2)))
                     found = True
-                except (ValueError, IndexError):
+                except ValueError:
                     pass
         return {"read": total["get"], "put": total["put"]} if found else None
+
+    def _collect_kvcat(self, args: argparse.Namespace) -> None:
+        raw_urls = getattr(args, "kvcat_url", None)
+        if not raw_urls:
+            return
+        urls = [raw_urls] if isinstance(raw_urls, str) else list(raw_urls)
+        ready_vals: list[bool | None] = []
+        p99_vals: list[float] = []
+        fencing_vals: list[str] = []
+        permit_totals = {"get": 0, "put": 0}
+        permits_found = False
+        for url in urls:
+            base = str(url).rstrip("/")
+            ready: bool | None = False
+            claim_p99: float | None = None
+            fencing = "unknown"
+            fence_decided = False
+            try:
+                st, hd, body = self._http("GET", base + "/v1/readyz")
+                if "date" in hd:
+                    try:
+                        self.kvcat_date = dt.datetime.strptime(
+                            hd["date"], "%a, %d %b %Y %H:%M:%S %Z"
+                        ).replace(tzinfo=dt.timezone.utc).timestamp()
+                    except ValueError:
+                        pass
+                if st in (404, 405):
+                    ready = None  # old kvcat without readyz
+                else:
+                    ready = st == 200
+                    try:
+                        payload = json.loads(body.decode("utf-8"))
+                    except (ValueError, UnicodeDecodeError):
+                        payload = None
+                    if isinstance(payload, dict):
+                        if "ready" in payload:
+                            ready = bool(payload.get("ready"))
+                        degraded = payload.get("degraded")
+                        if isinstance(degraded, list):
+                            fence_decided = True
+                            if "fencing_degraded" in degraded:
+                                fencing = "degraded"
+                            elif "fencing_unknown" in degraded:
+                                fencing = "unknown"
+                            else:
+                                fencing = "ok"
+                    if ready and not fence_decided and st == 200:
+                        fencing = "ok"
+            except Exception:  # noqa: BLE001
+                ready = False
+            try:
+                st, _hd, body = self._http("GET", base + "/metrics")
+                if st == 200:
+                    text = body.decode("utf-8", errors="ignore")
+                    m = re.search(r'kvs3_kvcat_build_info\{[^}]*build_id="([^"]*)"', text)
+                    if m and m.group(1):
+                        self.remote_build = m.group(1)
+                    parsed_p99 = self._parse_claim_p99_ms(text)
+                    if parsed_p99 is not None:
+                        claim_p99 = parsed_p99
+                    metric_fencing = self._parse_fencing_mode(text)
+                    if metric_fencing is not None:
+                        fencing = metric_fencing
+                    parsed_permits = self._parse_permits_text(text)
+                    if parsed_permits is not None:
+                        permit_totals["get"] += parsed_permits["read"]
+                        permit_totals["put"] += parsed_permits["put"]
+                        permits_found = True
+            except Exception:  # noqa: BLE001
+                pass
+            ready_vals.append(ready)
+            if claim_p99 is not None:
+                p99_vals.append(claim_p99)
+            fencing_vals.append(fencing)
+        if any(r is False for r in ready_vals):
+            ready_agg: bool | None = False
+        elif ready_vals and all(r is True for r in ready_vals):
+            ready_agg = True
+        else:
+            ready_agg = None
+        if "degraded" in fencing_vals:
+            fencing_agg = "degraded"
+        elif all(f == "ok" for f in fencing_vals) and fencing_vals:
+            fencing_agg = "ok"
+        else:
+            fencing_agg = "unknown"
+        self.kvcat = {
+            "ready": ready_agg,
+            "claim_p99_ms": max(p99_vals) if p99_vals else None,
+            "fencing_mode": fencing_agg,
+        }
+        self.permits = ({"read": permit_totals["get"], "put": permit_totals["put"]}
+                        if permits_found else None)
 
     def _parse_permits(self, kvcat_url: str) -> dict[str, int] | None:
         try:
@@ -727,6 +974,8 @@ class RealContext:
             self.cfg_error = self.cfg_error or f"credentials file: {exc}"
             self.ak = self.sk = ""
         self._collect_host(args)
+        if args.role == "storage":
+            self._collect_storage(args)
         self._collect_kvcat(args)
         if not self.sk:
             return
@@ -768,12 +1017,16 @@ class RealContext:
         except Exception:  # noqa: BLE001
             self.iam = None
         try:
-            probe = "kv/_kvs3_probe/" + hashlib.sha256(self.ak.encode()).hexdigest()[:16]
-            first = self._s3("PUT", self.bucket, probe, extra={"if-none-match": "*"},
+            # Distinct per-run key: never collide with the IAM probe key or a
+            # leftover conditional probe from a previous run.
+            cond_prefix = ("kv/_kvs3_probe/cond-"
+                           + hashlib.sha256(self.ak.encode()).hexdigest()[:12] + "-")
+            cond_key = cond_prefix + secrets.token_hex(8)
+            first = self._s3("PUT", self.bucket, cond_key, extra={"if-none-match": "*"},
                              body=b"kvs3-probe-16byt")[0]
-            second = self._s3("PUT", self.bucket, probe, extra={"if-none-match": "*"},
+            second = self._s3("PUT", self.bucket, cond_key, extra={"if-none-match": "*"},
                               body=b"kvs3-probe-16byt")[0]
-            missing = self._s3("PUT", self.bucket, "kv/_kvs3_probe/missingcond",
+            missing = self._s3("PUT", self.bucket, cond_prefix + secrets.token_hex(8),
                                extra={"if-match": "*"}, body=b"x")[0]
             self.conditional = {"first": first, "second": second, "missing_if_match": missing}
         except Exception:  # noqa: BLE001
@@ -926,10 +1179,23 @@ class RealContext:
         try:
             libc = ctypes.CDLL(None, use_errno=True)
             if hasattr(libc, "madvise"):
-                buf = ctypes.create_string_buffer(4096)
-                rc = libc.madvise(ctypes.cast(buf, ctypes.c_void_p), ctypes.c_size_t(4096),
-                                  ctypes.c_int(22))
-                self.madv_populate_write = rc == 0
+                libc.mmap.restype = ctypes.c_void_p
+                libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int,
+                                      ctypes.c_int, ctypes.c_int, ctypes.c_long]
+                libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+                libc.madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+                libc.madvise.restype = ctypes.c_int
+                # Page-aligned anonymous mapping; MADV_POPULATE_WRITE = 23.
+                addr = libc.mmap(None, 4096, 1 | 2, 2 | 0x20, -1, 0)
+                bad = ctypes.c_void_p(-1).value
+                if addr is not None and addr != bad:
+                    try:
+                        ctypes.set_errno(0)
+                        rc = libc.madvise(ctypes.c_void_p(addr), ctypes.c_size_t(4096),
+                                          ctypes.c_int(23))
+                        self.madv_populate_write = rc == 0
+                    finally:
+                        libc.munmap(ctypes.c_void_p(addr), ctypes.c_size_t(4096))
         except Exception:  # noqa: BLE001
             pass
         self.nic = None
@@ -969,6 +1235,90 @@ class RealContext:
         except OSError:
             pass
 
+    @staticmethod
+    def _sample_l0_read(path: str, seconds: float) -> float | None:
+        chunk = 2 * 1024 * 1024
+        try:
+            fd = os.open(path, os.O_RDONLY)
+        except OSError:
+            return None
+        try:
+            size = os.fstat(fd).st_size
+            if size <= 0:
+                return None
+            start = time.monotonic()
+            total = 0
+            offset = 0
+            while time.monotonic() - start < seconds:
+                n = min(chunk, size - offset)
+                if n <= 0:
+                    offset = 0
+                    n = min(chunk, size)
+                try:
+                    data = os.pread(fd, n, offset)
+                except OSError:
+                    break
+                if not data:
+                    break
+                total += len(data)
+                offset += len(data)
+            elapsed = max(1e-6, time.monotonic() - start)
+            return total / elapsed if total else None
+        finally:
+            os.close(fd)
+
+    def _collect_storage(self, args: argparse.Namespace) -> None:
+        env: dict[str, str] = {}
+        try:
+            for line in _read_text("/etc/default/rustfs").splitlines():
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, val = line.split("=", 1)
+                env[key.strip()] = val.strip().strip(chr(34)).strip("'")
+        except OSError:
+            pass
+        for key, val in os.environ.items():
+            if key.startswith("RUSTFS_"):
+                env[key] = val
+        self.rustfs_env = env
+        disks: list[dict[str, Any]] | None = []
+        try:
+            names = sorted(os.listdir("/sys/block"))
+        except OSError:
+            disks = None
+        if disks is not None:
+            for name in names:
+                if name.startswith(("loop", "ram", "zram", "dm-")):
+                    continue
+                base = f"/sys/block/{name}"
+                healthy = True
+                detail = ""
+                try:
+                    state = _read_text(base + "/device/state").strip()
+                    if state not in ("running", "live"):
+                        healthy = False
+                        detail = f"state={state}"
+                except OSError:
+                    pass
+                try:
+                    ro = _read_text(base + "/ro").strip()
+                    if ro == "1":
+                        healthy = False
+                        detail = (detail + "; read-only").strip("; ")
+                except OSError:
+                    pass
+                disks.append({"name": name, "healthy": healthy, "detail": detail})
+        self.disks = disks
+        self.storage_l0 = None
+        device = getattr(args, "l0_device", None)
+        if device:
+            seconds = float(getattr(args, "l0_seconds", 5.0) or 5.0)
+            target = float(getattr(args, "l0_target_bytes_per_s", 10_350_000_000.0) or 0.0)
+            best = self._sample_l0_read(str(device), seconds)
+            if best is not None:
+                self.storage_l0 = {"bytes_per_s": best, "target_bytes_per_s": target}
+
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="kvs3 doctor", description="read-only kvs3 self-check")
@@ -977,12 +1327,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--meta-bucket", default="kvcat-meta")
     p.add_argument("--creds-file", default="/etc/kvs3/creds.json")
     p.add_argument("--config", default=None)
-    p.add_argument("--kvcat-url", default=None)
+    p.add_argument("--kvcat-url", action="append", default=None)
     p.add_argument("--region", default="us-east-1")
     p.add_argument("--role", choices=["edge", "storage"], default="edge")
     p.add_argument("--build-id", default=None)
     p.add_argument("--link-bytes-per-s", type=float, default=11_500_000_000)
     p.add_argument("--cpu-bytes-to-use", type=int, default=0)
+    p.add_argument("--l0-device", default=None,
+                   help="storage role: existing file/device for read-only L0 sampling")
+    p.add_argument("--l0-seconds", type=float, default=5.0)
+    p.add_argument("--l0-target-bytes-per-s", type=float, default=10_350_000_000.0)
     p.add_argument("--rdma-server-timeout", type=float, default=None)
     p.add_argument("--budget-s", type=float, default=60.0)
     p.add_argument("--json", action="store_true")

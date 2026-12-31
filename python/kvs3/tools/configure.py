@@ -157,6 +157,24 @@ def _fp_extras_from_ns(ns: argparse.Namespace) -> dict:
     return extras
 
 
+def _stored_fp_extras(tier: dict) -> Optional[dict]:
+    features = tier.get("features")
+    if isinstance(features, dict) and isinstance(features.get("fp_extras"), dict):
+        return dict(features["fp_extras"])
+    return None
+
+
+def _compute_model_fp(ns: argparse.Namespace, model_dir: str,
+                      extras: dict) -> tuple[str, Optional[dict]]:
+    """Compute model_fp and, with --full-hash, the per-shard full hashes."""
+    if getattr(ns, "full_hash", False):
+        rep = fingerprint.fingerprint_report(
+            model_dir, extras=extras, full_hash=True,
+        )
+        return rep["model_fp"], rep.get("full_hash") or {}
+    return fingerprint.compute_fingerprint(model_dir, extras=extras), None
+
+
 def _plan_kvcat_update(ns: argparse.Namespace, result: dict, out_cfg: dict) -> tuple[Optional[str], list[dict]]:
     warnings: list[dict] = []
     row_bytes = int(result["layout"]["row_bytes"])
@@ -971,6 +989,7 @@ def build_plan_core(ns: argparse.Namespace, base_cfg: Optional[dict], base_tier:
     else:
         status = "ok"
     fp_extras = _fp_extras_from_ns(ns)
+    full_hashes: Optional[dict] = None
     if ns.model_fp:
         if not re.fullmatch(r"[0-9a-fA-F]{16}", ns.model_fp):
             raise ConfigureError("--model-fp must be 16 hex characters")
@@ -984,10 +1003,7 @@ def build_plan_core(ns: argparse.Namespace, base_cfg: Optional[dict], base_tier:
         if not has_weight_evidence(ns.model_dir):
             raise ConfigureError("model directory has no safetensors/index evidence; pass --model-fp explicitly")
         try:
-            model_fp = fingerprint.compute_fingerprint(
-                ns.model_dir, extras=fp_extras,
-                full_hash=getattr(ns, "full_hash", False),
-            )
+            model_fp, full_hashes = _compute_model_fp(ns, ns.model_dir, fp_extras)
         except fingerprint.FingerprintError as exc:
             raise ConfigureError(str(exc)) from exc
         fp_source = "computed"
@@ -997,7 +1013,8 @@ def build_plan_core(ns: argparse.Namespace, base_cfg: Optional[dict], base_tier:
         "model": {"arch": b_info["arch"], "b_tok_bytes": layout["b_tok_bytes"],
                   "source": layout["b_tok_source"], "fields_used": b_info["fields_used"],
                   "kv_dtype": ns.kv_cache_dtype, "tp_size": tp_size, "mla_single_copy": mla_single_copy},
-        "fingerprint": {"value": model_fp, "source": fp_source, "extras": fp_extras},
+        "fingerprint": {"value": model_fp, "source": fp_source, "extras": fp_extras,
+                        **({"full_hash": full_hashes} if full_hashes is not None else {})},
         "layout": {"tokens_per_chunk": layout["tokens_per_chunk"], "block_size": layout["block_size"],
                    "row_bytes": layout["row_bytes"], "target_range": [LAYOUT_ROW_LOW, LAYOUT_ROW_HIGH],
                    "source": layout["tpc_source"], "runtime_checked": layout["runtime_checked"]},
@@ -1270,6 +1287,13 @@ def cmd_check(ns: argparse.Namespace) -> int:
     if cli_tpc is not None and cli_tpc != chosen:
         _warn(warnings, "BLOCK_SIZE_DIFFERS", "kv_connector_extra_config.block_size",
               f"configured block_size={cli_tpc}, recommended={chosen}")
+    stored_extras = _stored_fp_extras(tier)
+    cli_extras = _fp_extras_from_ns(ns)
+    fp_extras = stored_extras if stored_extras is not None else cli_extras
+    if stored_extras is not None and cli_extras != stored_extras:
+        _warn(warnings, "FP_EXTRAS_FROM_CONFIG", "features.fp_extras",
+              "using fp_extras stored in config; CLI fp options differ")
+    full_hashes = None
     if ns.model_fp:
         if not re.fullmatch(r"[0-9a-fA-F]{16}", ns.model_fp):
             raise ConfigureError("--model-fp must be 16 hex characters")
@@ -1282,10 +1306,7 @@ def cmd_check(ns: argparse.Namespace) -> int:
         if not has_weight_evidence(ns.model_dir):
             raise ConfigureError("model directory has no safetensors/index evidence; pass --model-fp explicitly")
         try:
-            expected_fp = fingerprint.compute_fingerprint(
-                ns.model_dir, extras=_fp_extras_from_ns(ns),
-                full_hash=getattr(ns, "full_hash", False),
-            )
+            expected_fp, full_hashes = _compute_model_fp(ns, ns.model_dir, fp_extras)
         except fingerprint.FingerprintError as exc:
             raise ConfigureError(str(exc)) from exc
     ns_obj = tier.get("namespace")
@@ -1349,7 +1370,10 @@ def cmd_check(ns: argparse.Namespace) -> int:
             errors.append({"code": "E_FLEET", "field": "fleet", "message": err})
     report = {"schema_version": 1, "status": "ok" if not errors else "invalid",
               "model": {"arch": b_info["arch"], "b_tok_bytes": layout["b_tok_bytes"], "source": layout["b_tok_source"]},
-              "fingerprint": {"actual": actual_fp, "expected": expected_fp},
+              "fingerprint": {"actual": actual_fp, "expected": expected_fp,
+                              "extras": fp_extras,
+                              **({"full_hash": full_hashes}
+                                 if full_hashes is not None else {})},
               "layout": layout, "warnings": warnings, "errors": errors, "fit": fit,
               "summary": f"{len(errors)} error(s), {len(warnings)} warning(s)"}
     if ns.json:

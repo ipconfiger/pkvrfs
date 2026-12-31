@@ -75,7 +75,10 @@ since = "R5.0"
 id = "meta-snap-v1"
 bucket = "meta"
 pattern = "kvcat-meta/{bucket}/{ns16}/snap-latest"
-grant = "kvcat-meta/kv-*/*/snap-latest"
+# The wildcard also covers the legacy engine fallback key
+# kvcat-meta/{ns16}/snap-latest (read-only Get for the instance account); the
+# engine still probes both keys when kvcat is unavailable.
+grant = "kvcat-meta/*/snap-latest"
 engine = ["Get"]
 kvcat = ["Get", "Put", "Delete"]
 since = "R5.0"
@@ -141,16 +144,19 @@ pattern = "seg2/{ns16}/{h0h1}/{h2h3}/{ms}-{inst16}-{job8}-{part}.seg"
 grant = "seg2/*"
 engine = []
 kvcat = []
-since = "R5.1"
+since = "R5.5"
 
 [[family]]
 id = "seg-v1"
 bucket = "data"
 pattern = "seg/{ns16}/{h0h1}/{h2h3}/{ms}-{inst16}-{job8}-{part}.seg"
 grant = "seg/*"
-engine = []
+# Legacy v1 segment packing is opt-in (features.segment_v1_unsafe); the engine
+# writes seg/* and best-effort deletes rejected segment objects. Bookkeeping is
+# handled by kvcat reconcile via ListBucket; kvcat itself does not write seg/*.
+engine = ["Put", "Delete"]
 kvcat = []
-since = "R5.1"
+since = "R5.0"
 
 [ports]
 rustfs_s3 = 9000

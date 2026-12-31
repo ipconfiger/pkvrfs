@@ -44,3 +44,41 @@ fn slab_reuse_and_time_wheel() {
     assert_eq!(w.bucket_len(), 60);
     assert_eq!(w.take_due(120), vec![KeyId([4; 36])]);
 }
+
+#[test]
+fn cp09_compact_kernel_target_unimplemented_and_object_memory_budget() {
+    // CP-09 target status: the live NsState directory still uses the legacy
+    // String-keyed kernel (documented at kernel.rs module level); these
+    // compact primitives are not yet wired into persistence. Guard the layout
+    // budget so a future migration cannot regress below the 96 B slot size,
+    // and record the current serialized per-object baseline.
+    assert_eq!(std::mem::size_of::<KeyId>(), 36);
+    assert_eq!(std::mem::size_of::<Slot>(), SLOT_SIZE);
+    assert_eq!(SLOT_SIZE, 96);
+    let mut st = crate::state::NsState::default();
+    for i in 0..100u32 {
+        let hash = vec![i as u8; 32];
+        let kid = kvs3_common::key::key_id(&hash, 0).unwrap();
+        let meta = kvs3_common::proto::ObjMeta {
+            key: kid,
+            len: 64,
+            pos: 0,
+            parent: "-".into(),
+            class: "auto".into(),
+            xxh3: "aa".into(),
+            durability: String::new(),
+            seg: String::new(),
+            seg_off: 0,
+            mac: String::new(),
+        };
+        st.insert_present(&meta.key, &meta, 100, 100);
+    }
+    let encoded = serde_json::to_vec(&st).unwrap();
+    let per_obj = encoded.len() / st.objs.len().max(1);
+    // Baseline legacy JSON is roughly 300-400 B/object; fail loudly on a
+    // pathological growth while CP-09 migration remains pending.
+    assert!(
+        per_obj < 700,
+        "legacy per-object JSON ballooned: {per_obj} B/object"
+    );
+}

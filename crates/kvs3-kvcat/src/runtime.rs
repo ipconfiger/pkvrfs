@@ -36,6 +36,7 @@ pub async fn run(
                 let now = env.now_ms();
                 let _ = state.claim_reaper_tick(now);
                 let _ = crate::gc::verify_pending_tombstones(&state, now).await;
+                let _ = crate::snapshot::flush_v2_journals(&state, now).await;
             }
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {

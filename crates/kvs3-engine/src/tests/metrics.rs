@@ -110,3 +110,73 @@ fn counters() {
     assert_eq!(m.put_temp_objects.load(Ordering::Relaxed), 2);
     assert_eq!(m.put_durable_objects.load(Ordering::Relaxed), 4);
 }
+
+#[test]
+fn c052_register_rejected_emits_one_series_per_reason() {
+    let engine = crate::tests::make_engine();
+    let inner = engine.inner.clone();
+    inner.metrics.inc_register_rejected("bucket");
+    inner.metrics.inc_register_rejected("bucket");
+    let stats = inner.stats_map();
+    assert_eq!(stats.get("register_rejected_total:bucket"), Some(&2.0));
+    assert!(!stats.contains_key("register_rejected:bucket"));
+}
+
+#[test]
+fn c053_c062_metric_descriptors_match_frame_and_samples() {
+    use pyo3::types::PyBytesMethods;
+    use pyo3::Python;
+    crate::tests::ensure_python();
+    let engine = crate::tests::make_engine();
+    let inner = engine.inner.clone();
+    let descs = crate::engine_metric_descs();
+    assert!(descs.len() >= 90);
+    assert!(descs
+        .iter()
+        .all(|(n, k, l, h)| !n.is_empty() && !k.is_empty() && !h.is_empty() && !l.contains(':')));
+    assert_eq!(descs.len(), crate::ENGINE_METRIC_DESCS.len());
+    let mut names: std::collections::BTreeSet<(&str, &str)> = Default::default();
+    for (n, k, l, _) in &descs {
+        assert!(names.insert((n.as_str(), l.as_str())), "duplicate {n}/{l}");
+        assert!(k == "counter" || k == "gauge", "kind {k}");
+    }
+    inner.metrics.write_rows("exists", 3);
+    inner.metrics.inc_register_rejected("ns_id");
+    inner.push_sample(0, 0.125);
+    Python::with_gil(|py| {
+        let f1 = engine.stats_frame(py).unwrap();
+        let b1 = f1.as_bytes();
+        assert_eq!(b1.len(), 8 + 8 * descs.len());
+        let g1 = u64::from_le_bytes(b1[..8].try_into().unwrap());
+        let idx_slot = descs.iter().position(|d| d.0 == "slot_conflict").unwrap();
+        let v = f64::from_le_bytes(b1[8 + idx_slot * 8..16 + idx_slot * 8].try_into().unwrap());
+        assert_eq!(v, 0.0);
+        inner.exec.slot_conflict.fetch_add(1, Ordering::Relaxed);
+        let f2 = engine.stats_frame(py).unwrap();
+        let b2 = f2.as_bytes();
+        let g2hdr = u64::from_le_bytes(b2[..8].try_into().unwrap());
+        assert!(g2hdr > g1);
+        let v2 = f64::from_le_bytes(b2[8 + idx_slot * 8..16 + idx_slot * 8].try_into().unwrap());
+        assert_eq!(v2, 1.0);
+        // Frames carry cumulative counters (second increment -> 2, no reset).
+        inner.exec.slot_conflict.fetch_add(1, Ordering::Relaxed);
+        let f3 = engine.stats_frame(py).unwrap();
+        let b3 = f3.as_bytes();
+        let v3 = f64::from_le_bytes(b3[8 + idx_slot * 8..16 + idx_slot * 8].try_into().unwrap());
+        assert_eq!(v3, 2.0);
+    });
+    let drained = engine.drain_samples();
+    assert!(drained
+        .iter()
+        .any(|(sid, vals)| *sid == 0 && vals.contains(&0.125)));
+    // Labeled series map into frame indices via name:value keys.
+    let stats = inner.stats_map();
+    assert!(stats.contains_key("admit_bandwidth_bytes_per_s:cap"));
+    assert!(stats.contains_key("admit_bandwidth_bytes_per_s:grant"));
+    assert!(stats.contains_key("admit_bandwidth_bytes_per_s:offer"));
+    assert!(stats.contains_key("admit_bandwidth_bytes_per_s:admit"));
+    assert!(stats.contains_key("read_permits:granted"));
+    assert!(stats.contains_key("read_permits:in_use"));
+    assert!(stats.contains_key("read_permits:cwnd"));
+    assert!(!stats.contains_key("register_rejected:ns_id"));
+}

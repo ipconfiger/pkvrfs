@@ -120,7 +120,7 @@ def test_en30_5_preflight_version_changelog_build_and_ga(tmp_path):
     assert any("GA" in e for e in ga)
 
 
-def test_en30_4_verify_release_signature_hashes_build_ids(tmp_path):
+def _release_fixture(tmp_path):
     rel = tmp_path / "release"
     (rel / "bin").mkdir(parents=True)
     (rel / "wheel").mkdir()
@@ -128,51 +128,176 @@ def test_en30_4_verify_release_signature_hashes_build_ids(tmp_path):
     kvcat = rel / "bin" / "kvcat"
     kvcat.write_text(f"#!/bin/sh\necho {BID}\n")
     kvcat.chmod(kvcat.stat().st_mode | stat.S_IEXEC)
+    mocks3 = rel / "bin" / "mocks3"
+    mocks3.write_text(f"#!/bin/sh\necho {BID}\n")
+    mocks3.chmod(mocks3.stat().st_mode | stat.S_IEXEC)
     wheel = rel / "wheel" / "kvs3-1.0.0-cp312-abi3-manylinux_2_34_x86_64.whl"
     with zipfile.ZipFile(wheel, "w") as z:
         z.writestr("kvs3/_native.abi3.so", b"native" + BID.encode())
-    (rel / "sbom" / "kvcat.cdx.json").write_text(json.dumps({"build_id": BID}))
-    (rel / "provenance.json").write_text(json.dumps({"build_id": BID}))
-    files = {
-        "bin/kvcat": kvcat.read_bytes(),
-        "wheel/" + wheel.name: wheel.read_bytes(),
-        "sbom/kvcat.cdx.json": (rel / "sbom" / "kvcat.cdx.json").read_bytes(),
-        "provenance.json": (rel / "provenance.json").read_bytes(),
+    image_digest = "sha256:" + "b" * 64
+    (rel / "IMAGE_DIGEST").write_text(image_digest + "\n")
+    hashes = {
+        "kvcat": hashlib.sha256(kvcat.read_bytes()).hexdigest(),
+        "mocks3": hashlib.sha256(mocks3.read_bytes()).hexdigest(),
+        "wheel": hashlib.sha256(wheel.read_bytes()).hexdigest(),
     }
-    manifest = {"build_id": BID, "version": "1.0.0",
-                "files": {k: {"sha256": hashlib.sha256(v).hexdigest(), "bytes": len(v)}
-                          for k, v in files.items()}}
+    for name, subject in (("kvcat", hashes["kvcat"]), ("mocks3", hashes["mocks3"]),
+                          ("wheel", hashes["wheel"])):
+        (rel / "sbom" / f"{name}.cdx.json").write_text(json.dumps({
+            "bomFormat": "CycloneDX",
+            "metadata": {
+                "component": {"name": name, "type": "application"},
+                "properties": [
+                    {"name": "kvs3:build_id", "value": BID},
+                    {"name": "kvs3:subject_sha256", "value": subject},
+                ],
+            },
+            "components": [],
+        }, indent=2))
+    subjects = [
+        {"name": "bin/kvcat", "digest": {"sha256": hashes["kvcat"]}},
+        {"name": "bin/mocks3", "digest": {"sha256": hashes["mocks3"]}},
+        {"name": wheel.relative_to(rel).as_posix(), "digest": {"sha256": hashes["wheel"]}},
+    ]
+    (rel / "provenance.json").write_text(json.dumps({
+        "build_id": BID, "image_digest": image_digest, "subject": subjects,
+    }, indent=2))
+    manifest = {
+        "build_id": BID, "version": "1.0.0", "epoch": 315532800,
+        "image_digest": image_digest,
+        "files": {
+            "bin/kvcat": {"sha256": hashes["kvcat"], "bytes": kvcat.stat().st_size},
+            "bin/mocks3": {"sha256": hashes["mocks3"], "bytes": mocks3.stat().st_size},
+            wheel.relative_to(rel).as_posix(): {
+                "sha256": hashes["wheel"], "bytes": wheel.stat().st_size},
+        },
+    }
     (rel / "MANIFEST.json").write_text(json.dumps(manifest, indent=2))
-    rows = []
-    for relpath in list(manifest["files"]) + ["MANIFEST.json"]:
-        if relpath == "MANIFEST.json":
-            data = (rel / relpath).read_bytes()
-        else:
-            data = files[relpath]
-        rows.append(f"{hashlib.sha256(data).hexdigest()}  {relpath}")
-    (rel / "SHA256SUMS").write_text("\n".join(rows) + "\n")
     (rel / "SHA256SUMS.sig").write_text("sig")
     (rel / "SHA256SUMS.pem").write_text("pem")
+    (rel / "IMAGE_DIGEST.sig").write_text("sig")
+    (rel / "IMAGE_DIGEST.pem").write_text("pem")
+    _rewrite_release_sums(rel)
+    return rel
+
+
+def _rewrite_release_sums(rel: Path):
+    rows = []
+    for p in sorted(rel.rglob("*")):
+        if not p.is_file():
+            continue
+        name = p.relative_to(rel).as_posix()
+        if name == "SHA256SUMS" or name.startswith("SHA256SUMS."):
+            continue
+        if name.startswith("IMAGE_DIGEST."):
+            continue
+        rows.append(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {name}")
+    (rel / "SHA256SUMS").write_text("\n".join(rows) + "\n")
+
+
+def _fake_cosign(tmp_path):
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
+    log = tmp_path / "cosign.log"
     cosign = fake_bin / "cosign"
-    cosign.write_text("#!/bin/sh\n[ \"$FAKE_COSIGN_MODE\" = ok ] || exit 1\nexit 0\n")
+    cosign.write_text(
+        "#!/bin/sh\n"
+        "printf '%s\\n' \"$*\" >> \"$FAKE_COSIGN_LOG\"\n"
+        "[ \"$FAKE_COSIGN_MODE\" = ok ] || exit 1\n"
+        "case \"$*\" in *--certificate-identity-regexp*) ;; *) exit 3;; esac\n"
+        "case \"$*\" in *--certificate-oidc-issuer*) ;; *) exit 4;; esac\n"
+        "exit 0\n")
     cosign.chmod(0o755)
     env = {**os.environ, "PATH": str(fake_bin) + os.pathsep + os.environ["PATH"],
-           "FAKE_COSIGN_MODE": "ok"}
+           "FAKE_COSIGN_MODE": "ok", "FAKE_COSIGN_LOG": str(log)}
+    return env, log
+
+
+def test_en30_4_verify_release_signature_hashes_build_ids(tmp_path):
+    rel = _release_fixture(tmp_path)
+    env, log = _fake_cosign(tmp_path)
     res = subprocess.run([str(ROOT / "deploy" / "verify-release.sh"), str(rel)],
                          capture_output=True, text=True, env=env)
     assert res.returncode == 0, res.stderr
-    # Tamper 1 byte -> hash verification fails.
-    (rel / "provenance.json").write_text(json.dumps({"build_id": BID}) + " ")
+    calls = log.read_text(encoding="utf-8").splitlines()
+    assert len(calls) == 2
+    for call, blob in zip(calls, ("SHA256SUMS", "IMAGE_DIGEST")):
+        assert "verify-blob" in call
+        assert "--certificate-identity-regexp" in call
+        assert "github\\.com/ipconfiger/pkvrfs" in call
+        assert "--certificate-oidc-issuer" in call
+        assert call.endswith(blob)
+    # Explicit identity override is passed to cosign.
+    log.write_text("", encoding="utf-8")
+    res = subprocess.run([str(ROOT / "deploy" / "verify-release.sh"), str(rel)],
+                         capture_output=True, text=True,
+                         env={**env, "COSIGN_IDENTITY_REGEXP": "^https://example.invalid/"})
+    assert res.returncode == 0, res.stderr
+    assert "^https://example.invalid/" in log.read_text(encoding="utf-8")
+    # Tamper 1 byte -> hash verification fails (rewrite manifest+sums would hide it,
+    # so keep stale MANIFEST/SHA256SUMS here).
+    (rel / "provenance.json").write_text((rel / "provenance.json").read_text(encoding="utf-8") + " ")
     res = subprocess.run([str(ROOT / "deploy" / "verify-release.sh"), str(rel)],
                          capture_output=True, text=True, env=env)
     assert res.returncode != 0
-    # Different signer identity -> cosign failure.
+    # Different signer identity / cosign failure.
     res = subprocess.run([str(ROOT / "deploy" / "verify-release.sh"), str(rel)],
                          capture_output=True, text=True,
                          env={**env, "FAKE_COSIGN_MODE": "bad"})
     assert res.returncode != 0
+
+
+def test_en30_verify_release_rejects_missing_sbom_and_subject_mismatch(tmp_path):
+    rel = _release_fixture(tmp_path)
+    env, _ = _fake_cosign(tmp_path)
+    # Remove the wheel SBOM while keeping build_id in the others -> fail closed.
+    (rel / "sbom" / "wheel.cdx.json").unlink()
+    _rewrite_release_sums(rel)
+    res = subprocess.run([str(ROOT / "deploy" / "verify-release.sh"), str(rel)],
+                         capture_output=True, text=True, env=env)
+    assert res.returncode != 0 and "SBOM" in res.stderr, res.stderr
+    rel = _release_fixture(tmp_path / "case2")
+    env, _ = _fake_cosign(tmp_path / "case2")
+    # Alter SBOM subject hash but recalculate all outer hashes -> fail closed.
+    sb = rel / "sbom" / "kvcat.cdx.json"
+    doc = json.loads(sb.read_text(encoding="utf-8"))
+    for prop in doc["metadata"]["properties"]:
+        if prop["name"] == "kvs3:subject_sha256":
+            prop["value"] = "c" * 64
+    sb.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+    _rewrite_release_sums(rel)
+    res = subprocess.run([str(ROOT / "deploy" / "verify-release.sh"), str(rel)],
+                         capture_output=True, text=True, env=env)
+    assert res.returncode != 0 and "subject" in res.stderr.lower(), res.stderr
+    rel = _release_fixture(tmp_path / "case3")
+    env, _ = _fake_cosign(tmp_path / "case3")
+    # Alter provenance subject digest with valid outer hashes -> fail closed.
+    prov_path = rel / "provenance.json"
+    prov = json.loads(prov_path.read_text(encoding="utf-8"))
+    prov["subject"][0]["digest"]["sha256"] = "d" * 64
+    prov_path.write_text(json.dumps(prov, indent=2), encoding="utf-8")
+    _rewrite_release_sums(rel)
+    res = subprocess.run([str(ROOT / "deploy" / "verify-release.sh"), str(rel)],
+                         capture_output=True, text=True, env=env)
+    assert res.returncode != 0 and "provenance" in res.stderr.lower(), res.stderr
+
+
+def test_en30_release_image_digest_manifest_and_signing_wiring():
+    builder = (ROOT / "deploy" / "docker" / "build-image.sh").read_text(encoding="utf-8")
+    assert 'PUSH_DIGEST="${repo_digest##*@}"' in builder
+    assert 'IMAGE_DIGEST="$PUSH_DIGEST"' in builder
+    assert '"image_digest": "$IMAGE_DIGEST"' in builder
+    rel = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    assert "kvs3-image-manifest" in rel and "dist/kvs3-image-manifest.json" in rel
+    assert "release/sbom/wheel.cdx.json" in rel
+    assert "cosign sign-blob" in rel and "release/IMAGE_DIGEST" in rel
+    verify = (ROOT / "deploy" / "verify-release.sh").read_text(encoding="utf-8")
+    for needle in ("IMAGE_DIGEST.sig", "IMAGE_DIGEST.pem", "image_digest",
+                   "kvs3:subject_sha256", "provenance"):
+        assert needle in verify, needle
+    for rel in ("deploy/docker/scripts/build-artifacts.sh", "ci/build_artifacts.sh"):
+        text = (ROOT / rel).read_text(encoding="utf-8")
+        assert "SOURCE_DATE_EPOCH" in text and '"epoch"' in text, rel
 
 
 def test_en30_support_matrix_generated_and_prebuilt_dir_documented():

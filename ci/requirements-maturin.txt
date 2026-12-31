@@ -1,0 +1,5 @@
+# Hash-locked build tool for reproducible wheel builds (EN-17/EN-30).
+# Install with: pip install --require-hashes -r ci/requirements-maturin.txt
+# Keep in sync with ci/tool-versions.toml (maturin) and ci/versions.env.
+maturin==1.17.1 \
+    --hash=sha256:74eaa23a15afa1d59c19f47edddc0717dea240ce64b0db1af039fa55df4232bc

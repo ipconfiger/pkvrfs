@@ -934,13 +934,13 @@ fn signing_key_cache_reuses_current_date_and_rebuilds_on_rollover() {
             session_token: None,
         },
     );
-    let k1 = store.cached_sign_key("20261223", "s3");
+    let k1 = store.cached_sign_key("20261223", "s3", "sk");
     let expected = sigv4::signing_key_array("sk", "20261223", "us-east-1", "s3");
     assert_eq!(k1, expected);
     // Same date returns the cached key; a different date derives a new one.
-    let k2 = store.cached_sign_key("20261223", "s3");
+    let k2 = store.cached_sign_key("20261223", "s3", "sk");
     assert_eq!(k1, k2);
-    let k3 = store.cached_sign_key("20261224", "s3");
+    let k3 = store.cached_sign_key("20261224", "s3", "sk");
     assert_ne!(k1, k3);
     assert_eq!(
         k3,
@@ -1983,4 +1983,441 @@ async fn en08_3_percent_path_and_generic_reader() {
         .unwrap();
     assert_eq!(resp.status, 200);
     assert_eq!(resp.body, b"hello");
+}
+
+#[tokio::test]
+async fn c068_presigned_delete_expiry_and_signature() {
+    use crate::s3::{CallOpts, ObjectStore};
+    let body = b"<DeleteResult><Deleted><Key>k</Key></Deleted></DeleteResult>".to_vec();
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        String::from_utf8_lossy(&body)
+    )
+    .into_bytes();
+    let (url, seen) = spawn_capture_server(vec![resp]).await;
+    let store = S3Store::new(vec![url], "b", "us-east-1", creds());
+    let now = sigv4::epoch_now();
+    let expired = CallOpts {
+        sign_window: Some((now.saturating_sub(100), 10)),
+        ..Default::default()
+    };
+    let r = store
+        .delete_objects_opts("b", &["k".into()], &expired)
+        .await
+        .unwrap();
+    assert_eq!(r.status, 403);
+    assert!(seen.lock().await.is_empty());
+    let valid = CallOpts {
+        sign_window: Some((now, 10)),
+        ..Default::default()
+    };
+    let r = store
+        .delete_objects_opts("b", &["k".into()], &valid)
+        .await
+        .unwrap();
+    assert_eq!(r.status, 200);
+    assert_eq!(r.deleted, vec!["k".to_string()]);
+    let raw = seen.lock().await[0].clone();
+    let (method, path, query, headers, _body) = split_request(&raw);
+    assert_eq!(method, "POST");
+    assert_eq!(path, "/b");
+    assert!(query.contains("delete="), "{query}");
+    assert!(query.contains("X-Amz-Expires=10"), "{query}");
+    assert!(query.contains("X-Amz-Signature="), "{query}");
+    assert!(!headers.contains_key("authorization"));
+    let host = headers.get("host").unwrap().clone();
+    sigv4::verify_presigned_query(&method, &path, &query, &host, &creds(), "us-east-1", now)
+        .unwrap();
+    assert!(sigv4::verify_presigned_query(
+        &method,
+        &path,
+        &query,
+        &host,
+        &creds(),
+        "us-east-1",
+        now + 11
+    )
+    .is_err());
+}
+
+#[tokio::test]
+async fn c021_probe_endpoint_404_xml_body_does_put_then_get() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let methods = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let stored = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let m2 = methods.clone();
+    let s2 = stored.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let m = m2.clone();
+            let st = s2.clone();
+            tokio::spawn(async move {
+                let req = read_full_http_request(&mut stream).await;
+                let first = req.lines().next().unwrap_or("");
+                let method = first.split(' ').next().unwrap_or("").to_string();
+                m.lock().unwrap().push(method.clone());
+                let (status, body) = if method == "GET" {
+                    let have = st.lock().unwrap().clone();
+                    if have.is_empty() {
+                        (
+                            404,
+                            b"<Error><Code>NoSuchKey</Code><Message>The specified key does not exist for probe</Message><RequestId>abc123</RequestId></Error>".to_vec(),
+                        )
+                    } else {
+                        (200, have)
+                    }
+                } else if method == "PUT" {
+                    let pos = req.find("\r\n\r\n").map(|p| p + 4).unwrap_or(req.len());
+                    *st.lock().unwrap() = req.as_bytes()[pos..].to_vec();
+                    (200, Vec::new())
+                } else {
+                    (405, Vec::new())
+                };
+                let head = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+                let _ = stream.read(&mut [0u8; 1]).await;
+            });
+        }
+    });
+    let store = Arc::new(S3Store::new(
+        vec![format!("http://{addr}")],
+        "b",
+        "us-east-1",
+        creds(),
+    ));
+    store.set_probe_target("b", "kv/_kvs3_probe/inst");
+    let code = store.probe_endpoint(&addr.to_string(), true).await.unwrap();
+    assert_eq!(code, 200);
+    assert_eq!(
+        methods.lock().unwrap().clone(),
+        vec!["GET".to_string(), "PUT".to_string(), "GET".to_string()]
+    );
+    assert_eq!(stored.lock().unwrap().len(), 16);
+}
+
+#[tokio::test]
+async fn c013_row_get_resume_on_stale_pool_and_changed_etag() {
+    use crate::s3::endpoints::Mode;
+    use crate::s3::row_get::{GetFail, GetRowRequest, RowGetOpts, RowSink};
+    use crate::s3::GetSpec;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let full: Vec<u8> = (0..8u8).map(|i| 0x40 + i).collect();
+    let xxh = hex_xxh3(&full);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let reqs = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let r2 = reqs.clone();
+    let full_srv = full.clone();
+    let xxh_srv = xxh.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let reqs = r2.clone();
+            let full = full_srv.clone();
+            let xxh = xxh_srv.clone();
+            tokio::spawn(async move {
+                loop {
+                    let req = read_full_http_request(&mut stream).await;
+                    if req.is_empty() {
+                        break;
+                    }
+                    reqs.lock().unwrap().push(req.clone());
+                    let n = reqs.lock().unwrap().len();
+                    let meta = format!(
+                        "etag: \"e1\"\r\nx-amz-meta-kv-ns: ns\r\nx-amz-meta-kv-key: k\r\nx-amz-meta-kv-parent: -\r\nx-amz-meta-kv-xxh3: {xxh}\r\n"
+                    );
+                    if n == 1 {
+                        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: 8\r\n{meta}\r\n");
+                        let _ = stream.write_all(head.as_bytes()).await;
+                        let _ = stream.write_all(&full).await;
+                        continue;
+                    } else if n == 2 {
+                        drop(stream);
+                        break;
+                    } else {
+                        let head = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\nContent-Range: bytes 4-7/8\r\n{meta}Connection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(head.as_bytes()).await;
+                        let _ = stream.write_all(&full[4..]).await;
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    let store = Arc::new(S3Store::new(
+        vec![format!("http://{addr}")],
+        "b",
+        "us-east-1",
+        creds(),
+    ));
+    store.install_endpoint_health(Mode::Off, true);
+    let set = store.endpoint_set().unwrap();
+    let spec = GetSpec {
+        expected_len: 8,
+        ns_id: "ns",
+        key_id: "k",
+        parent: "-",
+        mac_key: None,
+    };
+    let req = GetRowRequest {
+        bucket: "b",
+        object_key: "obj",
+        spec: &spec,
+    };
+    let opts = RowGetOpts::default();
+    let mut dst1 = [0u8; 8];
+    let first_ident = {
+        let mut sink = RowSink::new(&mut dst1, 8);
+        let lease = set.pick(None).unwrap();
+        store.get_row(&req, &mut sink, &lease, &opts).await.unwrap();
+        let ident = sink.ident().cloned().unwrap();
+        ident
+    };
+    assert_eq!(&dst1, full.as_slice());
+    let mut dst2 = [0u8; 8];
+    dst2[..4].copy_from_slice(&full[..4]);
+    {
+        let mut sink = RowSink::new(&mut dst2, 8);
+        sink.dst[..4].copy_from_slice(&full[..4]);
+        sink.advance(4).unwrap();
+        sink.ident = Some(first_ident.clone());
+        let lease = set.pick(None).unwrap();
+        store.get_row(&req, &mut sink, &lease, &opts).await.unwrap();
+    }
+    assert_eq!(&dst2, full.as_slice());
+    let reqs_now = reqs.lock().unwrap().clone();
+    assert!(reqs_now.len() >= 3);
+    let resumed = &reqs_now[1];
+    assert!(resumed.to_ascii_lowercase().contains("range: bytes=4-7"));
+    assert!(resumed.to_ascii_lowercase().contains("if-match: \"e1\""));
+
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let full2 = full.clone();
+    let xxh2 = xxh.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener2.accept().await {
+            let _req = read_full_http_request(&mut stream).await;
+            let meta = format!(
+                "etag: \"e2\"\r\nx-amz-meta-kv-ns: ns\r\nx-amz-meta-kv-key: k\r\nx-amz-meta-kv-parent: -\r\nx-amz-meta-kv-xxh3: {xxh2}\r\n"
+            );
+            let head =
+                format!("HTTP/1.1 200 OK\r\nContent-Length: 8\r\n{meta}Connection: close\r\n\r\n");
+            let _ = stream.write_all(head.as_bytes()).await;
+            let _ = stream.write_all(&full2).await;
+            let _ = stream.read(&mut [0u8; 1]).await;
+        }
+    });
+    let store2 = Arc::new(S3Store::new(
+        vec![format!("http://{addr2}")],
+        "b",
+        "us-east-1",
+        creds(),
+    ));
+    store2.install_endpoint_health(Mode::Off, true);
+    let set2 = store2.endpoint_set().unwrap();
+    let mut dst3 = [0u8; 8];
+    dst3[..4].copy_from_slice(&full[..4]);
+    let mut sink = RowSink::new(&mut dst3, 8);
+    sink.dst[..4].copy_from_slice(&full[..4]);
+    sink.advance(4).unwrap();
+    sink.ident = Some(first_ident);
+    let lease = set2.pick(None).unwrap();
+    let err = store2
+        .get_row(&req, &mut sink, &lease, &opts)
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, GetFail::Changed);
+}
+
+async fn c019_spawn_fixed_server(resp: Vec<u8>) -> (String, Arc<AtomicUsize>) {
+    use tokio::io::AsyncWriteExt;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h2 = hits.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let resp = resp.clone();
+            let h = h2.clone();
+            tokio::spawn(async move {
+                h.fetch_add(1, Ordering::SeqCst);
+                let _ = read_full_http_request(&mut stream).await;
+                let _ = stream.write_all(&resp).await;
+            });
+        }
+    });
+    (format!("http://{addr}"), hits)
+}
+
+fn c019_row_resp(body: &[u8], status: u16) -> Vec<u8> {
+    let xxh = hex_xxh3(body);
+    let reason = if status == 200 { "OK" } else { "Server Error" };
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\netag: \"e1\"\r\nx-amz-meta-kv-ns: ns\r\nx-amz-meta-kv-key: k\r\nx-amz-meta-kv-parent: -\r\nx-amz-meta-kv-xxh3: {xxh}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let mut out = head.into_bytes();
+    out.extend_from_slice(body);
+    out
+}
+
+#[tokio::test]
+async fn c019_rdma_presend_connect_fails_over_without_uncertainty() {
+    use crate::s3::http1::HttpConfig;
+    use crate::s3::RdmaHeaders;
+    let body = b"abcdefgh".to_vec();
+    let (good, good_hits) = c019_spawn_fixed_server(c019_row_resp(&body, 200)).await;
+    let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = dead.local_addr().unwrap();
+    drop(dead);
+    let bad = format!("http://{dead_addr}");
+    let hc = HttpConfig {
+        connect_timeout: Duration::from_millis(150),
+        read_timeout: Duration::from_millis(400),
+        total_timeout: Some(Duration::from_millis(500)),
+        ..Default::default()
+    };
+    let store = S3Store::with_http_config(
+        vec![bad.clone(), good.clone()],
+        "b",
+        "us-east-1",
+        creds(),
+        hc.clone(),
+    );
+    let spec = GetSpec {
+        expected_len: 8,
+        ns_id: "ns",
+        key_id: "k",
+        parent: "-",
+        mac_key: None,
+    };
+    let rdma = RdmaHeaders {
+        agent: "agent".into(),
+        metadata: "meta".into(),
+        buffer: "dram:0:0x0:8".into(),
+    };
+    let mut dst = [0u8; 8];
+    let out = store
+        .get_into_rdma("b", "obj", &spec, &mut dst, Some(&rdma))
+        .await;
+    assert!(!out.uncertain, "pre-send connect must be certain");
+    assert!(out.result.is_ok(), "outcome {:?}", out.result);
+    assert_eq!(out.result.unwrap().status, 200);
+    assert_eq!(&dst, body.as_slice());
+    assert_eq!(good_hits.load(Ordering::SeqCst), 1);
+
+    // Single unreachable endpoint: certain failure, no uncertain quarantine.
+    let store_one = S3Store::with_http_config(vec![bad], "b", "us-east-1", creds(), hc);
+    let mut dst2 = [0u8; 8];
+    let out2 = store_one
+        .get_into_rdma("b", "obj", &spec, &mut dst2, Some(&rdma))
+        .await;
+    assert!(!out2.uncertain);
+    assert!(out2.result.is_err());
+    assert!(out2.rdma_attempted);
+}
+
+#[tokio::test]
+async fn c069_get_into_fails_over_on_500_and_blackhole_deadline() {
+    use crate::s3::endpoints::Mode;
+    use crate::s3::http1::HttpConfig;
+    let body = b"abcdefgh".to_vec();
+    let (s500, h500) = c019_spawn_fixed_server(c019_row_resp(b"err", 500)).await;
+    let (good, hgood) = c019_spawn_fixed_server(c019_row_resp(&body, 200)).await;
+    let hc = HttpConfig {
+        connect_timeout: Duration::from_millis(150),
+        read_timeout: Duration::from_millis(500),
+        total_timeout: Some(Duration::from_millis(400)),
+        ..Default::default()
+    };
+    let store = S3Store::with_http_config(
+        vec![s500, good.clone()],
+        "b",
+        "us-east-1",
+        creds(),
+        hc.clone(),
+    );
+    let spec = GetSpec {
+        expected_len: 8,
+        ns_id: "ns",
+        key_id: "k",
+        parent: "-",
+        mac_key: None,
+    };
+    let mut dst = [0u8; 8];
+    let r = store.get_into("b", "obj", &spec, &mut dst).await;
+    assert!(r.is_ok(), "500 should fail over: {:?}", r);
+    assert_eq!(r.unwrap().status, 200);
+    assert_eq!(&dst, body.as_slice());
+    assert_eq!(h500.load(Ordering::SeqCst), 1);
+    assert_eq!(hgood.load(Ordering::SeqCst), 1);
+
+    // Blackhole first endpoint: per-attempt timeout leaves budget for the
+    // healthy second endpoint before the object deadline.
+    use tokio::io::AsyncReadExt;
+    let hole = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hole_addr = hole.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = hole.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                tokio::time::sleep(Duration::from_millis(2000)).await;
+            });
+        }
+    });
+    let (good2, hgood2) = c019_spawn_fixed_server(c019_row_resp(&body, 200)).await;
+    let store2 = Arc::new(S3Store::with_http_config(
+        vec![format!("http://{hole_addr}"), good2],
+        "b",
+        "us-east-1",
+        creds(),
+        hc,
+    ));
+    store2.install_endpoint_health(Mode::Off, false);
+    let spec2 = GetSpec {
+        expected_len: 8,
+        ns_id: "ns",
+        key_id: "k",
+        parent: "-",
+        mac_key: None,
+    };
+    let mut dst2 = [0u8; 8];
+    let t0 = std::time::Instant::now();
+    let out = store2
+        .get_into_rdma_deadline(
+            "b",
+            "obj",
+            &spec2,
+            &mut dst2,
+            None,
+            Some(std::time::Instant::now() + Duration::from_millis(300)),
+        )
+        .await;
+    assert!(
+        t0.elapsed() < Duration::from_millis(400),
+        "took {:?}",
+        t0.elapsed()
+    );
+    assert!(out.result.is_ok(), "outcome {:?}", out.result);
+    assert_eq!(&dst2, body.as_slice());
+    assert_eq!(hgood2.load(Ordering::SeqCst), 1);
 }

@@ -1,0 +1,123 @@
+# Expected tier metric registry (EN-14/EN-23 acceptance list).
+# Fields mirror design/tier-policy.md: name, labels, since (plus type for checks).
+schema = 1
+
+[[metric]]
+name = "config_unknown_total"
+type = "counter"
+labels = []
+since = "R5.0"
+
+[[metric]]
+name = "config_clamped_total"
+type = "counter"
+labels = []
+since = "R5.0"
+
+[[metric]]
+name = "load_outcome_total"
+type = "counter"
+labels = ["outcome"]
+since = "R5.0"
+
+[[metric]]
+name = "weights_state"
+type = "gauge"
+labels = []
+since = "R5.0"
+
+[[metric]]
+name = "register_rejected_total"
+type = "counter"
+labels = ["reason"]
+since = "R5.0"
+
+[[metric]]
+name = "build_info"
+type = "gauge"
+labels = ["build_id", "version"]
+since = "R5.0"
+
+[[metric]]
+name = "object_seconds"
+type = "histogram"
+labels = ["op", "phase"]
+since = "R5.1"
+
+[[metric]]
+name = "write_rows_total"
+type = "counter"
+labels = ["result"]
+since = "R5.1"
+
+[[metric]]
+name = "method_seconds"
+type = "histogram"
+labels = ["method"]
+since = "R5.1"
+
+[[metric]]
+name = "cold_hit_requests_total"
+type = "counter"
+labels = ["result"]
+since = "R5.1"
+
+[[metric]]
+name = "read_admission_total"
+type = "counter"
+labels = ["decision", "reason"]
+since = "R5.1"
+
+[[metric]]
+name = "tentative_wait_seconds"
+type = "histogram"
+labels = []
+since = "R5.1"
+
+[[metric]]
+name = "tentative_total"
+type = "counter"
+labels = ["result"]
+since = "R5.1"
+
+[[metric]]
+name = "admit_bandwidth_bytes_per_s"
+type = "gauge"
+labels = ["kind"]
+since = "R5.1"
+
+[[metric]]
+name = "get_retries_total"
+type = "counter"
+labels = ["reason"]
+since = "R5.1"
+
+[[metric]]
+name = "read_permits"
+type = "gauge"
+labels = ["kind"]
+since = "R5.1"
+
+[[metric]]
+name = "endpoint_state"
+type = "gauge"
+labels = ["ep"]
+since = "R5.1"
+
+[[metric]]
+name = "panics_total"
+type = "counter"
+labels = []
+since = "R5.2"
+
+[[metric]]
+name = "catalog_timeline"
+type = "gauge"
+labels = []
+since = "R5.2"
+
+[[metric]]
+name = "quarantined_slots"
+type = "gauge"
+labels = []
+since = "R5.2"

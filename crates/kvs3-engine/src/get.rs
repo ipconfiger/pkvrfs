@@ -71,6 +71,41 @@ fn s3_error_code(body: &[u8]) -> Option<String> {
     Some(text[start..start + end].trim().to_string())
 }
 
+fn log_get_failed(
+    inner: &Arc<EngineInner>,
+    job: &Arc<GetJob>,
+    key: &[u8],
+    resp: &IntoResponse,
+    ep: Option<&str>,
+) {
+    let kid = kvs3_common::key::key_id_from_offload(key).unwrap_or_default();
+    let key16: String = kid.chars().take(16).collect();
+    let status = resp.status.to_string();
+    let request_id = resp
+        .headers
+        .get("x-amz-request-id")
+        .cloned()
+        .unwrap_or_default();
+    let code = s3_error_code(&resp.error_body).unwrap_or_default();
+    let ctx = kvs3_common::obs::LogCtx {
+        instance_id: &inner.cfg.instance_id,
+        job_id: job.job_id,
+        req16: &job.req16,
+        key16: &key16,
+        ep: ep.unwrap_or(""),
+        status: &status,
+        s3_request_id: &request_id,
+        ..Default::default()
+    };
+    kvs3_common::obs::log_event(
+        "get_failed",
+        "warn",
+        &ctx,
+        &format!("GET failed status {} code {}", resp.status, code),
+        &[],
+    );
+}
+
 pub(crate) fn cooldown_key(inner: &Arc<EngineInner>, key: &[u8], reason: &str) {
     inner
         .presence
@@ -96,32 +131,16 @@ async fn call_get_into(
     fetch_deadline: Instant,
     rdma: Option<&RdmaHeaders>,
 ) -> (Result<IntoResponse, StoreError>, CallFlags) {
-    match tokio::time::timeout_at(
-        fetch_deadline.into(),
-        s3.get_into_rdma(bucket, obj_key, spec, dst, rdma),
-    )
-    .await
-    {
-        Ok(outcome) => {
-            let flags = CallFlags {
-                uncertain: outcome.uncertain,
-                rdma_fallback: outcome.rdma_fallback,
-            };
-            (outcome.result, flags)
-        }
-        Err(_) => {
-            // The timeout fired after request headers may have been sent; a
-            // native transfer could still land in dst later.
-            let attempted = rdma.is_some();
-            (
-                Err(StoreError::Timeout("get_into timeout".into())),
-                CallFlags {
-                    uncertain: attempted,
-                    rdma_fallback: false,
-                },
-            )
-        }
-    }
+    // The deadline is enforced inside get_into_rdma_deadline so a blackholed
+    // endpoint times out and fails over before the outer object deadline.
+    let outcome = s3
+        .get_into_rdma_deadline(bucket, obj_key, spec, dst, rdma, Some(fetch_deadline))
+        .await;
+    let flags = CallFlags {
+        uncertain: outcome.uncertain,
+        rdma_fallback: outcome.rdma_fallback,
+    };
+    (outcome.result, flags)
 }
 
 async fn fetch_one(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize) -> (u8, bool) {
@@ -502,7 +521,7 @@ async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize
     }
     // One control-lock acquisition yields both the S3 store and the derived
     // MAC key (previously two separate control locks on every GET).
-    let (s3, mac_key) = match inner.get_s3_and_mac_key() {
+    let (mut s3, mac_key) = match inner.get_s3_and_mac_key() {
         Ok(v) => v,
         Err(e) => {
             inner.record_config_error(&format!("GET s3 unavailable: {e}"));
@@ -627,8 +646,9 @@ async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize
             ));
             if refresh_s3_credentials(inner).is_ok() {
                 if let Ok(s3b) = get_s3(inner) {
+                    s3 = s3b;
                     let (r2, f2) =
-                        call_get_into(&s3b, main_bucket, obj_key, &spec, dst, fetch_deadline, None)
+                        call_get_into(&s3, main_bucket, obj_key, &spec, dst, fetch_deadline, None)
                             .await;
                     res = r2;
                     flags = f2;
@@ -679,8 +699,9 @@ async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize
             if let Ok(ref r) = r2 {
                 if (r.status == 401 || r.status == 403) && refresh_s3_credentials(inner).is_ok() {
                     if let Ok(s3b) = get_s3(inner) {
+                        s3 = s3b;
                         let (r3, f3) = call_get_into(
-                            &s3b,
+                            &s3,
                             &temp_bucket,
                             obj_key,
                             &spec,
@@ -706,28 +727,12 @@ async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize
             if Instant::now() >= job.deadline {
                 return (FAIL_CANCELLED, uncertain);
             }
-            inner
-                .breaker
-                .lock()
-                .unwrap_or_else(|e| {
-                    kvs3_sync::lock::note_poison();
-                    e.into_inner()
-                })
-                .record_error(now_s, elapsed);
             return (FAIL_TRANSIENT, uncertain);
         }
         Err(
             StoreError::Chunked | StoreError::MissingContentLength | StoreError::ShortBody { .. },
         ) => {
             inner.metrics.verify_fail("len");
-            inner
-                .breaker
-                .lock()
-                .unwrap_or_else(|e| {
-                    kvs3_sync::lock::note_poison();
-                    e.into_inner()
-                })
-                .record_error(now_s, elapsed);
             return (FAIL_TRANSIENT, uncertain);
         }
         Err(StoreError::LengthMismatch { .. }) => {
@@ -741,19 +746,18 @@ async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize
                 cooldown_key(inner, key, "parent");
                 return (FAIL_LOCAL, uncertain);
             }
+            if reason == "mac" {
+                // R5/DP-05: MAC mismatch is a local key/config failure, never
+                // reported as object corruption or absent.
+                inner.metrics.verify_fail("mac");
+                cooldown_key(inner, key, "mac");
+                return (FAIL_LOCAL, uncertain);
+            }
             inner.metrics.verify_fail(&reason);
             inner.mark_absent_raw_key(key, &reason, true);
             return (FAIL_CORRUPT, uncertain);
         }
         Err(_) => {
-            inner
-                .breaker
-                .lock()
-                .unwrap_or_else(|e| {
-                    kvs3_sync::lock::note_poison();
-                    e.into_inner()
-                })
-                .record_error(now_s, elapsed);
             return (FAIL_TRANSIENT, uncertain);
         }
         Ok(r) => r,
@@ -769,14 +773,6 @@ async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize
                     || code.eq_ignore_ascii_case("AccessDenied") =>
             {
                 inner.metrics.verify_fail("status");
-                inner
-                    .breaker
-                    .lock()
-                    .unwrap_or_else(|e| {
-                        kvs3_sync::lock::note_poison();
-                        e.into_inner()
-                    })
-                    .record_error(now_s, elapsed);
                 let attempt_bucket = if temp_retried {
                     inner.get_temp_bucket().unwrap_or(main_bucket)
                 } else {
@@ -790,14 +786,6 @@ async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize
             }
             _ => {
                 inner.metrics.verify_fail("status");
-                inner
-                    .breaker
-                    .lock()
-                    .unwrap_or_else(|e| {
-                        kvs3_sync::lock::note_poison();
-                        e.into_inner()
-                    })
-                    .record_error(now_s, elapsed);
                 return (FAIL_TRANSIENT, uncertain);
             }
         }
@@ -805,44 +793,30 @@ async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize
     if resp.status == 401 || resp.status == 403 {
         let code = s3_error_code(&resp.error_body).unwrap_or_default();
         inner.metrics.verify_fail("status");
-        inner
-            .breaker
-            .lock()
-            .unwrap_or_else(|e| {
-                kvs3_sync::lock::note_poison();
-                e.into_inner()
-            })
-            .record_error(now_s, elapsed);
         inner.record_config_error(&format!("GET status {} code {code}", resp.status));
         cooldown_key(inner, key, "403");
         return (FAIL_CONFIG, uncertain);
     }
     if resp.status != 200 {
         inner.metrics.verify_fail("status");
-        inner
-            .breaker
-            .lock()
-            .unwrap_or_else(|e| {
-                kvs3_sync::lock::note_poison();
-                e.into_inner()
-            })
-            .record_error(now_s, elapsed);
-        if resp.status >= 500 || resp.status == 408 || resp.status == 429 {
+        if matches!(resp.status, 408 | 429 | 500 | 502 | 503 | 504) {
+            inner
+                .breaker
+                .lock()
+                .unwrap_or_else(|e| {
+                    kvs3_sync::lock::note_poison();
+                    e.into_inner()
+                })
+                .record_error(now_s, elapsed);
+            log_get_failed(inner, job, key, &resp, None);
             return (FAIL_TRANSIENT, uncertain);
         }
         inner.record_config_error(&format!("GET unexpected status {}", resp.status));
+        log_get_failed(inner, job, key, &resp, None);
         return (FAIL_CONFIG, uncertain);
     }
     if resp.bytes_read != inner.row_bytes {
         inner.metrics.verify_fail("len");
-        inner
-            .breaker
-            .lock()
-            .unwrap_or_else(|e| {
-                kvs3_sync::lock::note_poison();
-                e.into_inner()
-            })
-            .record_error(now_s, elapsed);
         return (FAIL_TRANSIENT, uncertain);
     }
     if Instant::now() >= job.deadline {
@@ -883,6 +857,12 @@ async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize
     }
     inner.metrics.add_get_bytes(bytes);
     inner.metrics.add_zero_copy_get(bytes);
+    // EN-14 object_seconds: queue wait (submitted -> dispatch) and body service.
+    inner.push_sample(
+        0,
+        start.saturating_duration_since(job.submitted).as_secs_f64(),
+    );
+    inner.push_sample(2, start.elapsed().as_secs_f64());
     // Single budget lock: release inflight bytes and record window bytes.
     read_guard.finish_success(bytes);
     // Zero-allocation access report: store the compact raw key; kid strings

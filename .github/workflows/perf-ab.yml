@@ -31,13 +31,21 @@ jobs:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
           persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          no_cache: "false"
+          nextest: "false"
+      - name: Build bench hot binary
+        run: cargo build --locked --release -p kvs3-bench --bin hot
       - name: Validate PR input
         env:
           PR: ${{ inputs.pr }}
         run: |
           set -euo pipefail
           [[ "$PR" =~ ^[0-9]+$ ]] || { echo "pr must be numeric" >&2; exit 1; }
-      - name: ABBA leg runner (placeholder; exits 78 until implemented)
+      - name: ABBA leg runner
+        env:
+          KVS3_BIN_DIR: target/release
         run: |
           python3 ci/abba.py --self-test
-          python3 ci/nightly_perf.py --run GN-03
+          python3 ci/nightly_perf.py --run GN-03 --out-dir out/abba

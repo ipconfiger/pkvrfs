@@ -1,0 +1,928 @@
+[
+  {
+    "title": "v2 waits after admitting prefix and leaves wait_t0 stale when p.loads blocks _try_wait",
+    "severity": "medium",
+    "category": "concurrency/lifecycle/metrics/DP-10",
+    "area": "python/kvs3/vllm_tier.py",
+    "claim": "_replan's v.ok branch calls _try_wait after admitting prefix [i,hi), setting wait_t0/retry=hi and returning RETRY instead of prefix HIT then MISS. Later p.loads>0 makes _try_wait return hi without clearing wait_t0, so load time accumulates into waited and can trigger premature timeout/wait_over.",
+    "evidence": "vllm_tier.py:618-637 calls _try_wait in v.ok after admission; :510-511 early returns hi when p.loads without _end_wait; :541-548 sets wait_t0/retry; :486-492 computes waited from wait_t0.",
+    "source_findings": [
+      "R12-F3"
+    ],
+    "source_claim_ids": [
+      "B4a-C03"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Prefix-admitted requests are marked RETRY and charged wait budget during load; stale wait_t0 inflates tentative_wait_seconds and can disable later tentative waiting.",
+    "recommended_fix": "Do not call _try_wait when hi>i; or finalize/clear wait_t0 whenever _try_wait returns early for p.loads; add prefix-hit+tentative completion test.",
+    "verification": "v2 test k1 present/k2 tentative: lookup(k1), submit_load(k1), advance completion; assert no RETRY/stale wait_t0 and tentative_total behavior matches DP-10.",
+    "id": "C149",
+    "verdict": {
+      "claim_id": "C149",
+      "verdict": "PARTIAL",
+      "severity_assessment": "medium",
+      "fact_check": "The stale wait_t0 effect is real: after a prefix-admitted wait (wait_t0 set, retry=hi), _replan returns early for inside keys with p.loads>0 (vllm_tier.py:611-614) or non-inside with p.loads>0 (598) without _end_wait; after the load completes, the next _replan hits _end_wait('hit') at 619-620 or _try_wait (520) and counts the load time as waited. Repro: 2.0s load → tentative_wait_seconds=2.01, wait_over=True. However _try_wait's p.loads early return (510-511) is unreachable from _replan in v2, and HIT-then-RETRY within a step is the DP-10 contract (test_scan.py:15-21), not a defect.",
+      "corrected_claim": "In v2, wait_t0 is not cleared when the step boundary or in-flight loads interrupt the wait; the subsequent _replan (v.ok → _end_wait('hit') or _try_wait) counts load/step time into waited, inflating tentative_wait_seconds and setting wait_over prematurely. Prefix HIT followed by RETRY for the tentative key is intended DP-10 behavior.",
+      "evidence": "vllm_tier.py:598,611-614,619-620,520; repro /tmp/opencode/c149_trace.py",
+      "notes": "Also observed (unclaimed): with a prefix, p.retry is reset at the next step's _replan and the inside-branch skips re-evaluation, so k2 goes RETRY→MISS after one step."
+    }
+  },
+  {
+    "title": "on_request_keys appends unaligned VMain keys to PrefixChain, desyncing indices",
+    "severity": "medium",
+    "category": "compatibility/EN-27/data-integrity",
+    "area": "python/kvs3/vllm_tier.py",
+    "claim": "on_request_keys uses positions only for truncation, then extends chain with all keys; extend ignores positions and accepts boundary/unaligned/gapped keys while compat.prefix_keys filters aligned keys, so chain and prefix indices diverge. Submit paths infer pos/parent from chain index.",
+    "evidence": "vllm_tier.py:786-813 filters p%tpc only for truncation and extends at :807; request_state.py:115-134 extend ignores positions; compat.py:76-93 filters unaligned; vllm_tier.py:865-874,1031-1035 infer pos/parent. List positions skips truncation; exceptions leave partial state.",
+    "source_findings": [
+      "R12-F5"
+    ],
+    "source_claim_ids": [
+      "B4a-C05"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Boundary/non-contiguous main key reports shift chain indices; v2 admission probes start wrong and run FFI sends wrong positions/parents; changed keys may skip truncation.",
+    "recommended_fix": "Validate p>0, p%tpc==0, expected offset; filter unaligned keys; rebuild/truncate on gaps/changes using positions; support dict/sequence and clear chain_synced on errors.",
+    "verification": "MainReqContext on_request_keys {k1:4,k3:6,k2:8}: assert chain [k1,k2], index_of(k2)==1, v2 lookup(k2) HIT.",
+    "id": "C151",
+    "verdict": {
+      "claim_id": "C151",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "on_request_keys (vllm_tier.py:786-815) uses positions only to truncate, then st.chain.extend(keys) (request_state.py:115-134) appends every same-group 36-byte key regardless of alignment/gaps, while compat.prefix_keys (compat.py:86-92) drops unaligned keys. Verified: keys {k1:4,k3:6,k2:8} give chain [k1,k3,k2], index_of(k2)=2 vs prefix index 1; storing chain-contiguous [k1,k3] emits pos 8 instead of 6.",
+      "corrected_claim": "Chain built by on_request_keys ignores positions (extend), so chain indices diverge from compat.prefix_keys; submit_get_run/plan_fast infer pos/parent from chain index and send wrong values when unaligned/gapped keys precede aligned ones.",
+      "evidence": "python/kvs3/vllm_tier.py:786-815 (extend :807; pos from chain idx :1027-1035; run submit :864-874); python/kvs3/request_state.py:115-134,286-292; python/kvs3/compat.py:76-93",
+      "notes": "Ad-hoc pytest with mock MainReqContext reproduced divergence and wrong pos. Medium: needs unaligned/gapped key before aligned keys (e.g. tokens_per_chunk > block size)."
+    }
+  },
+  {
+    "title": "ReadPolicy treats rows==0 as admissible with min_load_tokens=0 in throughput mode",
+    "severity": "medium",
+    "category": "correctness/policy",
+    "area": "python/kvs3/policies.py",
+    "claim": "decide() only rejects L<min_load_tokens; with min_load_tokens=0 and throughput mode, rows=0 returns Verdict(True,'eta'). _replan then records admission/hit and first_hit_at for a missing key and bypasses tentative handling. ReadPolicy.admit has same zero-row gap.",
+    "evidence": "policies.py:107-119 returns eta<=budget when L<min is false; vllm_tier.py:617-637 records admission/hit and skips tentative when run==0; policies.py:154-171 admit; config-reference allows min_load_tokens>=0; contract driver.py:119-128 uses throughput,min_load_tokens=0.",
+    "source_findings": [
+      "R12-F7"
+    ],
+    "source_claim_ids": [
+      "B4a-C07"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Missing/tentative rows are reported as admitted/hit in metrics and first_hit_at SLO; DP-10 wait/frontier branch bypassed; best_rows discovery can mark disc_ok.",
+    "recommended_fix": "Return Verdict(False,'absent') when rows==0 before min check; reject n==0 in admit; guard total_rows==0 discovery; add min_load=0 tests.",
+    "verification": "v2 test throughput,min_load_tokens=0 with missing key: assert no admission/hit counter, no first_hit_at.",
+    "id": "C153",
+    "verdict": {
+      "claim_id": "C153",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "decide() (policies.py:107-119) only rejects L<min_load_tokens; with min_load_tokens=0 (allowed, config.py:503) rows=0 falls through to the eta check and returns ok in throughput mode. In _replan (vllm_tier.py:604-637) a missing key (run=0) then records read_admission_total{admit,hit}=1 and lookup_decisions_total{hit}=1, sets first_hit_at, and skips the tentative wait; lookup still returns MISS. admit() returns True/'hit' for n=0.",
+      "corrected_claim": "With min_load_tokens=0, decide()/admit() treat zero rows as admissible; _replan records admission/hit metrics and first_hit_at for an absent key and bypasses tentative handling.",
+      "evidence": "python/kvs3/policies.py:107-119,154-191; python/kvs3/vllm_tier.py:466-477,604-637; python/kvs3/config.py:503; tests/vllm_contract/driver.py:119-121",
+      "notes": "Ad-hoc pytest (admission_bw/read_exec=v2, read_stop, throughput, min_load_tokens=0, probe run=0) reproduced counters and first_hit_at."
+    }
+  },
+  {
+    "title": "Stored KV events omit exists/skipped-present rows in non-coalesced path",
+    "severity": "medium",
+    "category": "events/protocol/DP-01",
+    "area": "python/kvs3/vllm_tier.py",
+    "claim": "Non-coalesced store events are built from codes==FAIL_OK rather than c.ok; exists/skipped rows have ok=true/failures=7 so are excluded, while coalesced path uses c_ok and emits them, violating D3 (events by ok flags).",
+    "evidence": "vllm_tier.py:1213-1221 ok from codes==FAIL_OK; :946-947 appends event only for ok; coalesced :1202-1210 uses c_ok; engine put.rs:1520-1525,1600-1607 sets exists ok=true failures=7; design D3:134.",
+    "source_findings": [
+      "R12-F8"
+    ],
+    "source_claim_ids": [
+      "B4a-C08"
+    ],
+    "merge_reason": "singleton",
+    "impact": "With enable_kv_events, already-present rows are absent from event stream, behavior differs by coalescing, downstream consumers miss presence.",
+    "recommended_fix": "Build event keys from c_ok (completion.ok) regardless of failure codes; keep failures for result classification; add skipped/exists event test.",
+    "verification": "Test enable_kv_events=True with ok=[True], failures=(7,), outcome='skipped'; assert one stored_event for key.",
+    "id": "C154",
+    "verdict": {
+      "claim_id": "C154",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "Non-coalesced store completions derive event keys from codes==FAIL_OK (vllm_tier.py:1213-1217) and emit only when non-empty (:946-947). Engine marks exists rows ok=true, failures=7 (put.rs:1521-1525,1603-1607), so they are excluded; coalesced path uses c.ok (:1204). Verified: Completion(ok=(True,), failures=(7,)) yields no OffloadingEvent; failures=(0,) yields one. Design D3 (tier-policy.md:134) says events follow ok.",
+      "corrected_claim": "Non-coalesced stored events omit exists/skipped rows (ok=true, failures=7) because they are built from FAIL_OK codes, unlike the coalesced path.",
+      "evidence": "python/kvs3/vllm_tier.py:946-947,1199-1221; crates/kvs3-engine/src/put.rs:1521-1525,1603-1607; dev-docs/review_r5/design/tier-policy.md:134",
+      "notes": "Ad-hoc pytest with _events list populated reproduced missing event for failures=(7,)."
+    }
+  },
+  {
+    "title": "Coalesced store parts over-report transfer_bytes for exists/skipped rows",
+    "severity": "medium",
+    "category": "metrics/backpressure/data-integrity",
+    "area": "python/kvs3/vllm_tier.py",
+    "claim": "store_parts computes transfer_bytes as len(part_ok)*row_bytes from completion.ok; exists rows have ok=true/failures=7 but transfer 0 bytes, so coalesced stores report row_bytes per skip to JobResult/bytes_total.",
+    "evidence": "vllm_tier.py:1202-1210 passes len(part_ok)*row_bytes; put.rs:1520-1525,1600-1607 exists ok=true failures=7 and :1909 notes 0 bytes; _record_store_result :948-958 accounts bytes; coalesce test covers ok=true+failures=0 not failures=7.",
+    "source_findings": [
+      "R12-F9"
+    ],
+    "source_claim_ids": [
+      "B4a-C09"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Coalesced exists/skipped rows report false transferred bytes to vLLM and bytes_total, contrary DP-01-2 zero-byte skip semantics (separate from RC-16 latency duplication).",
+    "recommended_fix": "Compute transfer bytes from actually written rows (FAIL_OK/written count) or report 0 per coalesced part; add exists-row coalesced test asserting 0 bytes.",
+    "verification": "test_segment_coalesce with ok=[True,True], failures=(0,7), bytes=row_bytes, outcome='partial': exists part transfer_bytes 0, bytes_total row_bytes.",
+    "id": "C155",
+    "verdict": {
+      "claim_id": "C155",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "Coalesced path computes transfer_bytes=len(part_ok)*row_bytes from c.ok (vllm_tier.py:1204-1210); exists rows have ok=true/failures=7 but transfer 0 bytes (put.rs:1908-1909). Verified: coalesced job ok=(True,True), failures=(0,7), bytes=64 gives both JobResults transfer_bytes=64 and bytes_total=128 (expected 64). Existing coalesce test uses ok=[True,False,False] with failures=(0,7,2), never the real exists shape.",
+      "corrected_claim": "Coalesced store parts report row_bytes per exists/skipped row (ok=true, failures=7) to JobResult.transfer_bytes and bytes_total, contrary to engine zero-byte semantics.",
+      "evidence": "python/kvs3/vllm_tier.py:948-958,1199-1211; crates/kvs3-engine/src/put.rs:1521-1525,1908-1909; tests/unit/test_segment_coalesce.py:75-86",
+      "notes": "Ad-hoc pytest (segment_max_chunks=2, rdma.mode=http, segment_v1_unsafe) reproduced 128 vs 64."
+    }
+  },
+  {
+    "title": "Python accepts https catalog URLs with control_tls=off while engine rejects",
+    "severity": "high",
+    "category": "config-parity/security",
+    "area": "python/kvs3/config.py",
+    "claim": "TierConfig.parse accepts https:// catalog_url/catalog_urls when control_tls is off/omitted, but Rust EngineConfig::parse rejects https catalogues unless control_tls=on; configure validation only checks endpoints for https.",
+    "evidence": "config.py:418-421 catalog_url regex allows https and 736-759 scheme check only when control_tls==on; configure.py:1096-1101 only endpoints; config.rs:548-584 allowed_url rejects https with tls off; tests/read_exec.rs:1273-1280 expects Err.",
+    "source_findings": [
+      "R13-F2"
+    ],
+    "source_claim_ids": [
+      "B4a-C16"
+    ],
+    "merge_reason": "singleton",
+    "impact": "lint/configure accept/emit https+control_tls=off that fails engine startup; Python CA requirement also diverges (config.rs:586-590 accepts absent/empty CA).",
+    "recommended_fix": "Reject https catalog_url/catalog_urls unless control_tls==on in Python and align CA semantics; add bidirectional parity tests.",
+    "verification": "catalog_url='https://cat:7070' with no features: Python parses and to_json sets control_tls off; EngineConfig::parse fails; same for catalog_urls.",
+    "id": "C162",
+    "verdict": {
+      "claim_id": "C162",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "TierConfig.parse accepts https catalog_url/catalog_urls with control_tls off (config.py:418-421; scheme checked only when control_tls=='on' at :748-754) and to_json emits control_tls 'off'. Rust EngineConfig::parse rejects https unless control_tls=on (config.rs:548-579; test src/tests/read_exec.rs:1277-1280). configure.py:1096-1101 flags https only for endpoints. Python also demands a CA when tls=on while Rust accepts absent/empty CA (config.rs:585-591).",
+      "corrected_claim": "Python lint/parse and configure accept https catalog URLs with control_tls off, which the engine rejects at startup; CA requirements also diverge.",
+      "evidence": "python/kvs3/config.py:418-421,736-759; python/kvs3/tools/configure.py:1096-1101; crates/kvs3-engine/src/config.rs:548-591; crates/kvs3-engine/src/tests/read_exec.rs:1273-1280",
+      "notes": "Ad-hoc pytest: https catalog_url and catalog_urls parse OK with control_tls=off. Engine construction (lib.rs:5709) would fail loudly; hence medium."
+    }
+  },
+  {
+    "title": "CS-04 durability_by_class default diverges across schema/Python, Rust, templates and docs",
+    "severity": "high",
+    "category": "config-defaults/data-integrity",
+    "area": "crates/kvs3-engine/src/config.rs",
+    "claim": "Schema/Python default durability_by_class to all durable, but Rust config.rs defaults auto/session to temp and its tests assert temp; deploy templates omit durability_by_class despite CS-04 requiring explicit all-durable, and docs still show temp.",
+    "evidence": "schema/config.json:711-717 and config.py:55 all durable; config.rs:104-112 temp for auto/session; tests/config.rs:42-50 assert temp; deploy/vllm/llama31-70b.json:72-80 and session-pool.json:70-78 omit it; design tier-policy.md:1404-1408,1461; config-reference.md:170,389.",
+    "source_findings": [
+      "R13-F3"
+    ],
+    "source_claim_ids": [
+      "B4a-C17"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Mixed-version/rolling deployments and direct engine construction use temp durability (short TTL, behavior CS-04 meant to remove) while generated configs use durable; templates/docs contradict.",
+    "recommended_fix": "Set Rust default all durable or generate from schema, update tests, add explicit durability_by_class to all five templates, update docs, add parity test.",
+    "verification": "grep durability_by_class deploy/vllm/*.json empty; compare schema:713-717 vs config.rs:106-110; cargo config tests.",
+    "id": "C163",
+    "verdict": {
+      "claim_id": "C163",
+      "verdict": "PARTIAL",
+      "severity_assessment": "medium",
+      "fact_check": "Verified divergence: schema/config.json:711-717 and config.py:55 default all durable; Rust default_durability_by_class (config.rs:106-112) maps auto/session→temp and tests/config.rs:44-50 asserts temp; deploy/vllm/*.json omit the key (llama31-70b.json:72-80); config-reference.md:170,389 still show temp. But TierConfig.to_json always emits write_policy.durability_by_class explicitly (verified all-durable) and the only production EngineConfig::parse callers are the Engine ctor and validate_config.",
+      "corrected_claim": "Rust default, its tests, docs and deploy templates diverge from CS-04's all-durable default, but because Python to_json always sends an explicit all-durable map, the engine's temp default applies only to direct EngineConfig construction/validate_config, not to tier-driven or rolling deployments.",
+      "evidence": "crates/kvs3-engine/src/config.rs:100-112; crates/kvs3-engine/src/tests/config.rs:42-50; python/kvs3/config.py:55,313-341; schema/config.json:711-717; deploy/vllm/llama31-70b.json:72-80; docs/config-reference.md:170,389",
+      "notes": "grep + pytest of to_json confirmed explicit map. Medium (parity/CS-04 compliance), not high."
+    }
+  },
+  {
+    "title": "gen_config freshness gate false-green for missing Rust/docs artifacts",
+    "severity": "high",
+    "category": "ci/generated-artifacts",
+    "area": "ci/gen_config.py",
+    "claim": "ci/gen_config.py calls generator with only --check and returns 0 if tool missing; gen_config --check treats non-existent rust/docs outputs as fresh, render_rust is a stub, and config-reference has no CONFIG SCHEMA marker, so missing/stale EN-26 artifacts pass CI.",
+    "evidence": "ci/gen_config.py:23-31; tools/gen_config.py:338-353 skips non-existent paths, :284-298 stub, :301-321 docs render overwrites whole file; config-reference.md:208 only BEGIN FEATURES; config_gen.rs absent; ci.yml:98-102 only wrapper.",
+    "source_findings": [
+      "R13-F4"
+    ],
+    "source_claim_ids": [
+      "B4a-C18"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Required Rust config_gen.rs and generated docs table are neither generated nor freshness-checked; schema drift stays green and docs-out would clobber reference.",
+    "recommended_fix": "Pass explicit repo outputs, treat missing as stale, implement Rust generation and marker-spliced docs, fail when generator absent, add EN26 tests.",
+    "verification": "ci/gen_config.py --check exits 0 with config_gen.rs absent; --check --rust-out /tmp/no-such --docs-out /tmp/no-such returns 0.",
+    "id": "C164",
+    "verdict": {
+      "claim_id": "C164",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "ci/gen_config.py returns 0 when the tool file is absent (:24-26) and runs it with only --check (:29-30). tools/gen_config.py --check treats non-existent --rust-out/--docs-out as fresh (:343-350), render_rust is a stub (:284-298), render_docs emits a whole file (:301-321) and write mode overwrites (:358-359); docs/config-reference.md has only FEATURES markers (:208,:240); config_gen.rs does not exist; ci.yml:101 calls only the wrapper.",
+      "corrected_claim": "The gen_config freshness gate only checks _schema_gen.py; missing/stale Rust and docs artifacts pass CI.",
+      "evidence": "ci/gen_config.py:23-31; python/kvs3/tools/gen_config.py:284-321,338-359; docs/config-reference.md:208,240; .github/workflows/ci.yml:98-102",
+      "notes": "Ran `python ci/gen_config.py --check` → rc 0; `--check --rust-out /tmp/opencode/no-such.rs --docs-out /tmp/opencode/no-such.md` → rc 0."
+    }
+  },
+  {
+    "title": "Rust engine hand-parses config; validate_config accepts configs Python rejects",
+    "severity": "medium",
+    "category": "schema-parity/test-gap",
+    "area": "crates/kvs3-engine/src/config.rs",
+    "claim": "_native.validate_config delegates to handwritten EngineConfig::parse using serde(default) without deny_unknown_fields, accepts prefetch_window>0, missing/empty endpoints, and silently normalizes zeros unlike Python; no tests call validate_config and the >=200-case differential suite is missing.",
+    "evidence": "config.rs:438-465 no deny_unknown_fields, 466-495, 633-640 zero replacement, 334/350 prefetch_window unrejected; lib.rs:6881-6887 delegates; design tier-policy.md:2210,2234,2264,2272; config.py has 27 _get_int; test_r52_tier.py:24-73 tests only _schema_gen/TierConfig; no validate_config call.",
+    "source_findings": [
+      "R13-F5"
+    ],
+    "source_claim_ids": [
+      "B4a-C19"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Validation route used by tests/doctor/differential checks accepts configs Python rejects; EN-26 cross-language parity and zero-handwritten-defaults gate unmet.",
+    "recommended_fix": "Generate config_gen.rs or add deny_unknown_fields/generated checks, remove zero-replacement branches, normalize segment_max_bytes=0 in Python, add differential suite and use validate_config in lint/configure/doctor.",
+    "verification": "Call validate_config on endpoints=[], threads=0, prefetch_window=5 (returns Ok) vs TierConfig.parse rejects; grep _get_int (27) and serde(default = (5).",
+    "id": "C165",
+    "verdict": {
+      "claim_id": "C165",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "EngineConfig derives serde(default) without deny_unknown_fields (config.rs:433-461); parse replaces zeros with defaults (:466-495,633-641) and never rejects prefetch_window>0 (:334,:350). _native.validate_config delegates to it (lib.rs:6881-6887). Verified via the prebuilt extension: validate_config accepts endpoints=[], io.threads=0, prefetch_window=5, unknown key, p99_s=0, ttft_budget_s=0, all rejected by TierConfig.parse. No test calls the FFI; EN26-1 (≥200 cases) is absent; config.py has 27 _get_int(, config.rs 5 serde(default =.",
+      "corrected_claim": "validate_config/EngineConfig::parse is handwritten and laxer than TierConfig.parse (unknown keys, zeros, prefetch_window, empty endpoints) and is untested by any differential suite.",
+      "evidence": "crates/kvs3-engine/src/config.rs:334,350,433-495,633-641; crates/kvs3-engine/src/lib.rs:6881-6887; python/kvs3/config.py (27 _get_int(); tests/unit/test_r52_tier.py:24-73; dev-docs/review_r5/design/tier-policy.md:2264",
+      "notes": "Ad-hoc pytest through _native.validate_config (built 2026-12-29, consistent with HEAD source). grep: no test calls _native.validate_config."
+    }
+  },
+  {
+    "title": "check_features.py not wired into CI and test never checks real docs",
+    "severity": "medium",
+    "category": "test-quality/false-green",
+    "area": "ci/check_features.py",
+    "claim": "ci/check_features.py is not invoked by any CI workflow, and test_r50_features checks docs only against a synthetic docs.md built from markdown(), never real config-reference.md, so feature-table drift passes CI.",
+    "evidence": "ci.yml:95-102 omits check_features; test_r50_features.py:242-277 builds tmp_path/docs.md and tampers only that; ci/check_features.py has no workflow reference.",
+    "source_findings": [
+      "R13-F7"
+    ],
+    "source_claim_ids": [
+      "B4a-C21"
+    ],
+    "merge_reason": "singleton",
+    "impact": "EN-04 GP-04 consistency gate is dead in CI; REGISTRY/docs drift goes undetected.",
+    "recommended_fix": "Add check_features.py to lint workflow and add test calling check_docs on real docs/config-reference.md; keep tamper tests.",
+    "verification": "grep check_features .github/workflows empty; tamper feature table in registry without docs update, pytest test_r50_features still passes.",
+    "id": "C166",
+    "verdict": {
+      "claim_id": "C166",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "No workflow, gate.toml, gate.py or script invokes ci/check_features.py; the only reference is tests/unit/test_r50_features.py. That test checks registry/lifecycle against the real ci/features.toml but check_docs only against a tmp_path/docs.md generated from features.markdown(); main() is called with --docs pointing at the tampered tmp file. No test reads docs/config-reference.md for the feature table.",
+      "corrected_claim": "ci/check_features.py is dead in CI and the only test exercises check_docs against a synthetic tmp docs.md, so feature-table drift in docs/config-reference.md is never detected.",
+      "evidence": ".github/workflows/ci.yml:77-104 (no check_features step); grep check_features over *.yml/*.toml/*.sh/scripts -> only tests/unit/test_r50_features.py:245 and ci/check_features.py:195; tests/unit/test_r50_features.py:253-258,277",
+      "notes": "grep -rn check_features .github ci/gate.toml ci/gate.py scripts -> empty; python ci/check_features.py currently exits 0 (no present drift), so the gap is latent."
+    }
+  },
+  {
+    "title": "docs/config-reference.md tables contradict implementation",
+    "severity": "medium",
+    "category": "docs/config-parity",
+    "area": "docs/config-reference.md",
+    "claim": "config-reference still documents prefetch_window as supported (>=0), durability_by_class default temp, and prefix_closed active, while Python rejects nonzero prefetch_window, defaults all-durable, and treats prefix_closed as no effect. ALSO: docs/config-reference.md documents prefetch_window as valid and says prefetch_requests/hits/drops are exported as Python gauges, and docs/architecture.md repeats the export claim, while TierConfig rejects nonzero prefetch_window and _METRIC_DEFS no longer defines those metrics.",
+    "evidence": "config-reference.md:150,152,162,170,173,389 and example 329-333; config.py:522-527 rejects prefetch_window!=0; schema:644-650 prefix_closed consumer none; schema:711-717 and config.py:55 all durable; config.py:593 only stores prefix_closed. | docs/config-reference.md:150-152, docs/architecture.md:73-75; python/kvs3/config.py:522-527 raises ConfigError for prefetch_window!=0; python/kvs3/metrics.py lacks prefetch metrics (tests/unit/test_metrics_defs.py:31-36 asserts absent) and metrics.py:325-327 skips keys; crates/kvs3-engine/src/lib.rs:2394-2404 still emits raw stats_map keys.",
+    "source_findings": [
+      "R13-F8",
+      "R05-F15"
+    ],
+    "source_claim_ids": [
+      "B4a-C22",
+      "B2-C14"
+    ],
+    "merge_reason": "Same stale config docs claim prefetch_window supported and metrics exported.",
+    "impact": "Operators setting prefetch_window hit startup failure, expect wrong durability/TTL defaults, and rely on nonexistent prefix_closed behavior. | Operators following config-reference configure unsupported feature and expect nonexistent Prometheus series; documentation/contract mismatch with completed DP-17/R5.1 removal.",
+    "recommended_fix": "Update read_policy/write_policy tables and example to schema (prefetch_window must be 0, durability all-durable, prefix_closed deprecated), generate sections from schema. | Update config-reference/architecture to mark prefetch removed and list no prefetch metrics (or remove stale stats_map keys), and ensure EN-25 docs match metric/feature registry.",
+    "verification": "Compare docs lines 150,162,170,329-333 with schema/config.json and config.py; regenerate docs and diff. | Compare docs tables/claims against _METRIC_DEFS and TierConfig.parse tests; add docs parity check.",
+    "id": "C167",
+    "verdict": {
+      "claim_id": "C167",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "config-reference.md:150 documents prefetch_window '>= 0' and :152 lists prefetch_requests/hits/drops as gauges; architecture.md:63-74 repeats both. config.py:522-527 raises ConfigError for prefetch_window != 0; metrics.py:325-327 skips those keys (test_metrics_defs.py:31-36 asserts absence). Docs :162 say prefix_closed is active and :170/:329-333/:389 default durability_by_class to auto/session=temp, while schema/config.json:644-650 marks prefix_closed consumer none and :711-717 / config.py:55 default all-durable.",
+      "corrected_claim": "Docs still describe removed prefetch_window/metrics and stale prefix_closed/durability_by_class defaults that contradict TierConfig, schema and metrics at HEAD.",
+      "evidence": "docs/config-reference.md:150,152,162,170,173,329-333,389; docs/architecture.md:63-74; python/kvs3/config.py:55,522-527,593; schema/config.json:558-565,644-650,711-717; python/kvs3/metrics.py:325-327; crates/kvs3-engine/src/lib.rs:2393-2404",
+      "notes": "Verified by sed/grep at HEAD. Only nits: schema file is schema/config.json (not config.schema.json) and architecture.md lines are 63-74, not 73-75; engine config.rs:121 still stores prefix_closed with no consumer."
+    }
+  },
+  {
+    "title": "configure check ignores stored features.fp_extras; --full-hash is no-op",
+    "severity": "medium",
+    "category": "cli/config-roundtrip",
+    "area": "python/kvs3/tools/configure.py",
+    "claim": "generate writes non-default fp_extras and computes model_fp from CLI extras, but cmd_check always recomputes expected_fp from CLI defaults, so generated config fails check unless flags repeated; --full-hash is parsed then deleted by compute_fingerprint.",
+    "evidence": "configure.py:1371-1376 argparse defaults, 1023-1028 writes features.fp_extras, 1284-1288 check recomputes from ns, 983-993 generate; fingerprint.py:324-333 del full_hash; model-adaptation.md check example omits --hf-overrides.",
+    "source_findings": [
+      "R13-F11"
+    ],
+    "source_claim_ids": [
+      "B4a-C25"
+    ],
+    "merge_reason": "singleton",
+    "impact": "generate->check workflow unreliable for custom --hf-overrides; --full-hash silently produces no full hashes.",
+    "recommended_fix": "In check read config features.fp_extras or diff/error explicitly; implement full_hash reporting or remove flag; add generate->check roundtrip test.",
+    "verification": "Generate with hf_overrides {x:1}, run check without flags -> E_MODEL_FP_MISMATCH; --full-hash output lacks full_hash.",
+    "id": "C170",
+    "verdict": {
+      "claim_id": "C170",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "cmd_generate computes model_fp from _fp_extras_from_ns(ns) and apply_plan_to_config writes features.fp_extras (configure.py:1025-1028). cmd_check never reads features.fp_extras; it recomputes expected_fp from CLI defaults (1285-1288), so a config generated with non-default --hf-overrides fails check unless the same flags are repeated. --full-hash is accepted (1376) but compute_fingerprint does `del revision, full_hash` and returns only model_fp.",
+      "corrected_claim": "configure check ignores stored features.fp_extras and --full-hash is a no-op flag that never produces full hashes.",
+      "evidence": "python/kvs3/tools/configure.py:137-157,973,1025-1028,1285-1288,1376; python/kvs3/tools/fingerprint.py:324-333",
+      "notes": "Repro: generate --hf-overrides '{\"x\":1}' rc 0 and writes fp_extras; check without flags -> E_MODEL_FP_MISMATCH rc 1; check with same --hf-overrides -> rc 0."
+    }
+  },
+  {
+    "title": "Gateway tenant loader accepts empty API keys and missing secrets",
+    "severity": "high",
+    "category": "security/auth",
+    "area": "B4b Python gateway/weights/obs",
+    "claim": "load_tenants derives sha256 of item.get('api_key','') without rejecting empty values and does not validate salt_key/hmac_key/name uniqueness. authenticate accepts 'Authorization: Bearer ' because token.strip() is empty and matches sha256(''); missing salt_key yields b'' and shared predictable cache_salt.",
+    "evidence": "examples/gateway/server.py:32-53; no server tests found (test_gateway_tools covers only helpers).",
+    "source_findings": [
+      "R14-F6"
+    ],
+    "source_claim_ids": [
+      "B4b-C06"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Empty/omitted api_key allows unauthenticated tenant access via empty Bearer, duplicate keys collide, and omitted salt breaks cache isolation; example is the SE-05 gateway.",
+    "recommended_fix": "Reject empty/non-string api_key, salt_key, hmac_key and duplicate names/keys at load; require non-empty salts; constant-time compare; test empty Bearer and missing keys.",
+    "verification": "Tenant TOML omitting api_key/salt_key: authenticate('Bearer ',tenants) returns tenant; after fix load_tenants raises config error.",
+    "id": "C174",
+    "verdict": {
+      "claim_id": "C174",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "load_tenants uses str(item.get('api_key','')) and sha256 of it with no empty/non-string check and no name/key uniqueness validation (duplicate api_key entries silently collapse). authenticate accepts 'Bearer ' because token.strip()=='' matches sha256(b''). Missing salt_key becomes b'' so cache_salt = HMAC(b'', 'kvs3/v1') is shared/predictable; missing hmac_key becomes b'' -> `or None` disables signing. No tests cover load_tenants/authenticate.",
+      "corrected_claim": "The example gateway's tenant loader accepts empty/missing api_key and salt_key without validation, so an empty Bearer token authenticates and tenants share a predictable cache salt.",
+      "evidence": "examples/gateway/server.py:32-53,78-79; examples/gateway/tenants.example.toml",
+      "notes": "Repro: tenants.toml with api_key omitted -> load_tenants ok, authenticate('Bearer ') returns that tenant; 3 entries incl. duplicate api_key -> 2 tenants. Severity medium: server.py:3 declares the example NOT production-ready and the issue requires a misconfigured tenants.toml."
+    }
+  },
+  {
+    "title": "Weights ack boot always empty because KVS3_BOOT_ID is never set or passed",
+    "severity": "high",
+    "category": "data-integrity/weights",
+    "area": "B4b Python gateway/weights/obs",
+    "claim": "WeightsVerifier._write_ack writes boot from os.environ.get('KVS3_BOOT_ID',''), but no code/deploy sets it. vllm_tier computes self._boot_id=identity.boot_id() but constructs WeightsVerifier without it. weights_version.commit compares begin/commit acks' boot to detect restarts; both empty means the check never triggers.",
+    "evidence": "python/kvs3/weights.py:313-329; vllm_tier.py:198,302-312; tools/weights_version.py:96-105,132-141; grep finds no KVS3_BOOT_ID setter.",
+    "source_findings": [
+      "R14-F7"
+    ],
+    "source_claim_ids": [
+      "B4b-C07"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Commit silently proceeds if an instance restarted mid two-phase update, risking ready publication while an instance has mismatched weights/namespace.",
+    "recommended_fix": "Pass boot id into WeightsVerifier and write it in ack payloads; fail closed if boot missing; test differing boots between begin and commit.",
+    "verification": "Inspect ack JSON: currently boot empty; after fix matches identity.boot_id() and commit returns 1 when boot changes.",
+    "id": "C175",
+    "verdict": {
+      "claim_id": "C175",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "_write_ack writes 'boot': os.environ.get('KVS3_BOOT_ID',''); grep of the whole repo (py/sh/service/env/toml/yml/md, excluding target and review docs) finds KVS3_BOOT_ID only at weights.py:322, so it is never set. vllm_tier computes self._boot_id = identity.boot_id() (vllm_tier.py:198) but constructs WeightsVerifier (302-312) without it. weights_version.begin records ack boot (101) and commit compares (136); both '' -> never differs -> restart check never fires.",
+      "corrected_claim": "Ack payloads always carry boot='' because KVS3_BOOT_ID is never set or passed, so weights_version commit's boot-change detection is dead code.",
+      "evidence": "python/kvs3/weights.py:313-329 (322); python/kvs3/vllm_tier.py:198,302-312; python/kvs3/tools/weights_version.py:96-106,132-141",
+      "notes": "grep -rn BOOT_ID across repo -> only weights.py:322 and identity.py internals. Severity medium rather than high: a restarted instance still re-verifies its own fingerprint at startup (initial_init), so this is a lost safety net rather than the sole guard."
+    }
+  },
+  {
+    "title": "WeightsVerifier._run_new wedges pending pairs after transient failures",
+    "severity": "medium",
+    "category": "weights/lifecycle",
+    "area": "B4b Python gateway/weights/obs",
+    "claim": "If _start_proc finds no model dir or Popen raises OSError, _proc stays None while _pending_pair is already set; _finish_proc returns immediately and fp_request repeats the same pair with the equality guard skipping restart. Same wedge occurs on nonzero fingerprint exit or invalid JSON.",
+    "evidence": "python/kvs3/weights.py:333-350,366-389,399-428.",
+    "source_findings": [
+      "R14-F8"
+    ],
+    "source_claim_ids": [
+      "B4b-C08"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Transient failure (unready mount, subprocess OOM/nonzero, bad JSON) leaves fenced verifier blocked/miss-only indefinitely until an unrelated version/drain change alters the pair.",
+    "recommended_fix": "Track compute failure state; clear/retry _pending_pair with backoff when start or finish fails; do not suppress restart solely on pair equality; test recovery.",
+    "verification": "Fake fp_request constant pair with _resolve_dir=None: _pending_pair stays set and no second start; restoring dir still never recomputes.",
+    "id": "C176",
+    "verdict": {
+      "claim_id": "C176",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "In _run_new, when a new pair arrives _pending_pair/_pending_dn/_pending_fn are set and _start_proc is called. If _resolve_dir() is None or Popen raises OSError, _proc stays None; _finish_proc returns immediately on _proc None, and on nonzero exit/invalid JSON it returns before clearing _pending_pair. fp_request keeps returning the same pair and the (dn,fn) != _pending_pair guard skips restart, so nothing ever retries until the pair changes.",
+      "corrected_claim": "A transient fingerprint failure (missing dir, spawn error, nonzero exit, bad JSON) leaves _pending_pair set with no process, permanently wedging the verifier for that pair.",
+      "evidence": "python/kvs3/weights.py:366-389 (_start_proc),333-350 (_finish_proc),399-428 (_run_new)",
+      "notes": "Simulated with a fake engine: fake fingerprint printing non-JSON -> start calls stayed 1, _pending_pair (1,1) kept, zero submits even after the fake was fixed; _resolve_dir=None case also never retried after the dir appeared."
+    }
+  },
+  {
+    "title": "WeightsVerifier._run_new leaks subprocesses and submits stale fp under new signature",
+    "severity": "medium",
+    "category": "weights/concurrency",
+    "area": "B4b Python gateway/weights/obs",
+    "claim": "_start_proc overwrites self._proc without terminating the old subprocess, and loading (pair None) does not terminate a running one, contrary to design. _finish_proc computes signature after the old process exits and submits/caches old fp under the new signature; _run_new also reuses a signature cached up to 1s before fp_request.",
+    "evidence": "python/kvs3/weights.py:366-389,399-408,351-358,394-398,419-423; design tier-policy.md:2069,2078.",
+    "source_findings": [
+      "R14-F9"
+    ],
+    "source_claim_ids": [
+      "B4b-C09"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Processes leak (possible CPU/IO storm); stale fp may be submitted/cached for a newer file_no/signature, risking wrong weights/namespace identity.",
+    "recommended_fix": "Terminate existing _proc before starting and on loading; bind each proc to launch signature and discard mismatched results; recompute signature after new pair; add lifecycle tests.",
+    "verification": "Slow fake subprocess with pair A then B: assert old process terminated and _last_fp not reused across signature change.",
+    "id": "C177",
+    "verdict": {
+      "claim_id": "C177",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "_start_proc assigns self._proc = Popen(...) without terminating a previous process; nothing in weights.py calls terminate/kill (grep empty), and pair None (loading) only skips work. _finish_proc computes sig = _fp_signature() after the old process exits and submits/caches that fp under the new sig (_last_fp_sig). _run_new refreshes sig only every 1.0 s, so fp_request can be bound to a signature up to 1 s old. Design tier-policy.md:2078 requires terminating the subprocess on loading or a new pair.",
+      "corrected_claim": "WeightsVerifier never terminates an in-flight fingerprint subprocess when the pair changes or loading occurs, and submits the old result under a signature computed at finish time.",
+      "evidence": "python/kvs3/weights.py:351-358,366-389,387-389,399-408; dev-docs/review_r5/design/tier-policy.md:2069,2078",
+      "notes": "Simulation: pair A then B -> two processes alive concurrently, _proc is the newer; pair=None afterwards -> newer process still running. grep -n 'terminate\\|kill' weights.py -> none."
+    }
+  },
+  {
+    "title": "Weights fingerprint subprocess PYTHONPATH off by one directory",
+    "severity": "medium",
+    "category": "weights/deployment",
+    "area": "B4b Python gateway/weights/obs",
+    "claim": "Both weights._compute and _start_proc compute pkg_root with three dirname() calls from python/kvs3/weights.py, yielding repo root, then check os.path.isdir(pkg_root/'kvs3'), false in this layout; PYTHONPATH should point at /repo/python. Subprocess python -m kvs3.tools.fingerprint fails unless kvs3 is installed or PYTHONPATH exported.",
+    "evidence": "python/kvs3/weights.py:191-199,374-382; three dirname gives /home/alex/Projects/KVS3 lacking kvs3/.",
+    "source_findings": [
+      "R14-F11"
+    ],
+    "source_claim_ids": [
+      "B4b-C11"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Source-tree runs without installed kvs3 make weights verification always unverifiable; strict/fenced mode blocks instance permanently. Installed deployments mask the bug.",
+    "recommended_fix": "Use parent of the kvs3 package directory for PYTHONPATH (two dirname calls) via shared helper; add subprocess test with PYTHONPATH unset in source tree.",
+    "verification": "Check os.path.isdir(dirname(dirname(dirname(weights.py)))/'kvs3') is False while two dirname is True; run fingerprint with PYTHONPATH unset fails.",
+    "id": "C178",
+    "verdict": {
+      "claim_id": "C178",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "Both _compute (192-195) and _start_proc (375-378) derive pkg_root with three dirname() calls from python/kvs3/weights.py, which yields the repo root; os.path.isdir(<root>/kvs3) is False in this layout, so PYTHONPATH is never prepended. The child `python -m kvs3.tools.fingerprint` then only works if kvs3 is installed, PYTHONPATH is already exported, or cwd happens to be python/.",
+      "corrected_claim": "The PYTHONPATH guard in weights.py points one directory too high (repo root instead of python/), so source-tree runs without an installed kvs3 cannot spawn the fingerprint subprocess.",
+      "evidence": "python/kvs3/weights.py:192-195,375-378",
+      "notes": "Computed: 3x dirname -> /home/alex/Projects/KVS3 (isdir .../kvs3 False); 2x -> .../python (True). `cd /tmp/opencode && env -u PYTHONPATH python3 -m kvs3.tools.fingerprint` -> ModuleNotFoundError."
+    }
+  },
+  {
+    "title": "Non-UTF-8 secret/key files raise uncaught UnicodeDecodeError",
+    "severity": "medium",
+    "category": "security/lifecycle",
+    "area": "B4b Python gateway/weights/obs",
+    "claim": "SecretFile._read, TokenFile.reload and HintKeys._poll_once read utf-8 but catch only OSError; a binary/partially written/non-UTF-8 key file raises UnicodeDecodeError. In constructors this propagates and crashes startup; in background threads it kills the reload thread leaving old keys with no polling or metric.",
+    "evidence": "python/kvs3/identity.py:156-160,280-289; python/kvs3/hints.py:224-246; background threads identity.py:129,238; hints.py:225.",
+    "source_findings": [
+      "R14-F12"
+    ],
+    "source_claim_ids": [
+      "B4b-C12"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Malformed/partially rotated key file can crash vLLM tier at startup or silently stop rotation, violating AV-12 retain-old-and-alert behavior.",
+    "recommended_fix": "Catch (OSError, UnicodeError) or decode bytes explicitly; treat decode errors as invalid content by keeping last good keys, recording failure metric/log, and keeping thread alive; test invalid UTF-8.",
+    "verification": "Write b'\\xff\\xfe' 0600 file and construct loaders: current UnicodeDecodeError escapes; after fix keys preserved, failure counted, thread alive.",
+    "id": "C179",
+    "verdict": {
+      "claim_id": "C179",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "SecretFile._read (identity.py:156-160) opens with encoding='utf-8' inside a try that catches only OSError; TokenFile.reload and HintKeys._poll_once (hints.py:241-246) do the same. A non-UTF-8 key file raises UnicodeDecodeError: in constructors it propagates (identity.py:129, hints.py:224) and in the poll threads it kills the thread (identity.py:202, hints.py:264), leaving stale keys with no further rotation.",
+      "corrected_claim": "Non-UTF-8 key/token files raise uncaught UnicodeDecodeError, crashing startup or silently killing the hot-reload thread.",
+      "evidence": "python/kvs3/identity.py:145-160,129,202; python/kvs3/hints.py:241-246,225,264",
+      "notes": "Repro: 0600 file with b'\\xff\\xfe\\x00bad' -> SecretFile/TokenFile/HintKeys constructors raise UnicodeDecodeError; valid file then rewritten to b'\\xff\\xfe' -> both poll threads dead after 2.5 s. Ran with tests/mock_vllm on sys.path."
+    }
+  },
+  {
+    "title": "HintKeys secret handling diverges and skips file-permission validation",
+    "severity": "medium",
+    "category": "security/key-management",
+    "area": "B4b Python gateway/weights/obs",
+    "claim": "HintKeys strips env KVS3_GATEWAY_HMAC_KEY while gateway._resolve_hmac_key and request_state._load_hmac_key use raw env bytes, so whitespace keys sign/verify with different bytes causing bad_sig. HintKeys._poll_once also lacks regular-file/0600/owner checks and silently truncates >2 lines (lines[:2]), unlike SecretFile and AV-12.",
+    "evidence": "python/kvs3/hints.py:217-220,231-253; gateway/plugin.py:25-31; request_state.py:34-37; identity.py:152-155.",
+    "source_findings": [
+      "R14-F13"
+    ],
+    "source_claim_ids": [
+      "B4b-C13"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Trailing-newline env secrets cause 100% hint rejection; rotations to world-readable/symlink files accepted; >2-line files silently misread instead of rejected.",
+    "recommended_fix": "Normalize secrets consistently (strip once or reject whitespace) so sign/verify bytes match; enforce S_ISREG/0600/owner and reject >2 lines in HintKeys; add tests.",
+    "verification": "Sign with plugin env key containing 'secret\\n' and verify via HintKeys.current(): signatures differ; chmod 0644 key loads anyway currently.",
+    "id": "C180",
+    "verdict": {
+      "claim_id": "C180",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "HintKeys.__init__ strips the env key (env.strip().encode()) while plugin._resolve_hmac_key (plugin.py:28-30) and request_state._load_hmac_key (request_state.py:35-37) use raw env bytes; vllm_tier passes HintKeys to ReqState.parse (vllm_tier.py:293,394). Repro: env key 'secret with trailing newline\\n' -> gateway-signed hint verifies as bad_sig via HintKeys.current(). _poll_once has no S_ISREG/0600/euid checks (unlike SecretFile identity.py:152-155) and takes lines[:2] instead of rejecting >2 lines (repro: 0644 file with 3 lines loaded as 2 keys).",
+      "corrected_claim": "HintKeys normalizes the env HMAC key differently from the gateway and legacy loader, skips file permission/owner validation, and silently truncates key files to two lines.",
+      "evidence": "python/kvs3/hints.py:217-220,228-253; python/kvs3/gateway/plugin.py:25-31; python/kvs3/request_state.py:34-37; python/kvs3/vllm_tier.py:293,394; python/kvs3/identity.py:152-155,162",
+      "notes": "Repro output: HintKeys env key b'secret with trailing newline'; verify_hint -> (False,'bad_sig'); 0644 3-line file -> (b'key1', b'key2')."
+    }
+  },
+  {
+    "title": "Gateway X-Session-Id affinity lookup is case-sensitive",
+    "severity": "medium",
+    "category": "gateway/API",
+    "area": "B4b Python gateway/weights/obs",
+    "claim": "server.pick_upstream reads only exact 'X-Session-Id' or 'x-session-id', so common 'X-Session-ID' (used by plugin test) yields None and routes by prompt hash; classify._session_header scans case-insensitively and marks class=session. HTTP header names are case-insensitive.",
+    "evidence": "examples/gateway/server.py:88-96; python/kvs3/gateway/classify.py:51-57; test_gateway_tools.py:90 uses 'X-Session-ID'.",
+    "source_findings": [
+      "R14-F14"
+    ],
+    "source_claim_ids": [
+      "B4b-C14"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Mixed-case X-Session-ID clients get session classification but no affinity, defeating KV cache locality across prompts.",
+    "recommended_fix": "Reuse classify._session_header or case-insensitive scan in pick_upstream; add mixed-case test asserting same upstream for different prompts.",
+    "verification": "Call pick_upstream(['u1','u2'], {'prompt':'a'}, {'X-Session-ID':'sess'}) and prompt 'b'; ensure same instance after fix.",
+    "id": "C181",
+    "verdict": {
+      "claim_id": "C181",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "server.py builds a plain case-sensitive dict from request.headers (line 131) and pick_upstream reads only exact 'X-Session-Id' or 'x-session-id' (line 90). plugin.rewrite uses classify._session_header (lower-case compare) so class=session. HTTP header names are case-insensitive, so mixed-case clients get session class but prompt-hash routing.",
+      "corrected_claim": "Gateway pick_upstream does a case-sensitive lookup for only two exact spellings of the session header; 'X-Session-ID' clients lose session affinity while still being classified as session.",
+      "evidence": "examples/gateway/server.py:90,131,135; python/kvs3/gateway/classify.py:51-57; python/kvs3/gateway/plugin.py:75-76; tests/unit/test_gateway_tools.py:53,90 ('X-Session-ID').",
+      "notes": "Ran pick_upstream with 16 upstreams/8 prompts: 'X-Session-ID' -> 8 distinct upstreams (identical to no header); 'X-Session-Id' -> single upstream. No test imports examples/gateway/server.py."
+    }
+  },
+  {
+    "title": "SE-05/CS-05/EN-22/EN-14 tests are false-green, missing real integration paths",
+    "severity": "medium",
+    "category": "test-quality",
+    "area": "B4b Python gateway/weights/obs",
+    "claim": "Gates avoid real wire boundaries: obslog test monkeypatches kvs3._native with fake log_event; weights tests use FakeEngine lacking fp_request and test only legacy run(); SE-05 tests omit replay through gateway/rewrite, expiry, polling thread, file permissions; no tests import examples/gateway/server.py; metrics tests use synthetic key=1 values, no two-scrape delta or real descriptor shape.",
+    "evidence": "tests/unit/test_r53_tools.py:202-219,259-266; test_r50_weights.py:149-230; fake_engine.py; test_r51_tier.py:404-475; test_metrics_defs.py:128-164; no examples.gateway tests.",
+    "source_findings": [
+      "R14-F16"
+    ],
+    "source_claim_ids": [
+      "B4b-C16"
+    ],
+    "merge_reason": "singleton",
+    "impact": "CI green while production paths for logging, fenced weights, gateway auth/routing, hint replay, and metric deltas are broken or untested; handoff claims lack executable evidence.",
+    "recommended_fix": "Add tests against real built _native (or symbol contract), fake engine with fp_request/submit_weights_fp, gateway server auth/session/GET/replay tests, stateful two-scrape metrics, HintKeys rotation/permission/UTF-8; wire into ci/test-manifest.",
+    "verification": "Inspect ci/test-manifest/py-unit.txt and grep tests for fp_request/log_event fakes and gateway server tests; find gaps.",
+    "id": "C183",
+    "verdict": {
+      "claim_id": "C183",
+      "verdict": "PARTIAL",
+      "severity_assessment": "medium",
+      "fact_check": "Mostly true: obslog test fakes kvs3._native (test_r53_tools.py:204-209,236,264) and the real module exposes no module-level log_event (only Engine.log_event method, lib.rs:6152); no test references fp_request/submit_weights_fp and FakeEngine lacks them; no test imports examples/gateway/server.py; metrics test uses {k:1.0} (test_metrics_defs.py:163); HintKeys polling thread start() and key-file permissions untested. But hint expiry IS tested (test_r51_tier.py:423 asserts 'expired').",
+      "corrected_claim": "Tests bypass real boundaries: obslog test fakes a non-existent module-level _native.log_event; fenced-weights FFI (fp_request/submit_weights_fp) and examples/gateway/server.py have zero tests; metrics tests use synthetic values; HintKeys polling thread and key-file permissions untested. Hint expiry and rid-binding are covered.",
+      "evidence": "tests/unit/test_r53_tools.py:204-209; tests/support/fake_engine.py:20 (no fp_request); python/kvs3/weights.py:296-425 untested; tests/unit/test_r51_tier.py:423 (expiry tested), :462-463 (_poll_once only); tests/unit/test_metrics_defs.py:163; crates/kvs3-engine/src/lib.rs:5705-5706,6150-6161 (Engine method only).",
+      "notes": "grep -rn 'fp_request|submit_weights_fp' tests/ -> none; grep 'examples/gateway' tests/ ci/ -> none; dir(kvs3._native) = [Completion, Engine, engine_metric_descs, validate_config]."
+    }
+  },
+  {
+    "title": "Doctor conditional-write probe collides with IAM probe key",
+    "severity": "high",
+    "category": "correctness",
+    "area": "B4c",
+    "claim": "RealContext IAM probe unconditionally PUTs kv/_kvs3_probe/<sha(ak)[:16]>, then conditional-write probe PUTs If-None-Match:* to the same key; first response is 412, not expected 200. Repeat runs also see the existing key.",
+    "evidence": "scripts/kvs3_doctor.py:500-517 (IAM PUT 505; conditional PUT 511-515); expects 200 at 254-262.",
+    "source_findings": [
+      "R15-F1"
+    ],
+    "source_claim_ids": [
+      "B4c-C01"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Doctor reports conditional_write FAIL and exits 1 against healthy RustFS; repeat runs fail deterministically.",
+    "recommended_fix": "Use a distinct per-run key for the conditional probe or run it before the unconditional PUT; handle pre-existing probe keys deterministically.",
+    "verification": "Unit test RealContext._collect against fake S3 recording key/order; assert conditional first PUT differs from prior IAM key.",
+    "id": "C188",
+    "verdict": {
+      "claim_id": "C188",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "IAM probe PUTs kv/_kvs3_probe/<sha256(ak)[:16]> unconditionally (line 505) and the conditional probe then PUTs the same key with If-None-Match:* (511-515). With conditional-write support the first response is 412, so check_conditional_write (258) FAILs; without support, second=200 also FAILs. Key persists across runs.",
+      "corrected_claim": "Doctor's If-None-Match:* probe reuses the key just created by the IAM probe, so conditional_write deterministically FAILs against a healthy S3.",
+      "evidence": "scripts/kvs3_doctor.py:500-507 (IAM PUT 505), :511-518 (conditional PUT same key), :254-262 (expects first=200).",
+      "notes": "Ran RealContext against a fake S3: PUT /kv/_kvs3_probe/7a96... -> 200, then PUT same key INM:* -> 412 (first=412) -> FAIL. Doctor is not a CI/deploy gate, so medium."
+    }
+  },
+  {
+    "title": "Doctor SigV4 signs bucket paths with trailing slash but sends none",
+    "severity": "high",
+    "category": "protocol/API",
+    "area": "B4c",
+    "claim": "_s3_sign signs f\"/{bucket}/{key}\" even when key is empty (canonical /bucket/), while the request URL uses /bucket, causing SignatureDoesNotMatch on ListObjectsV2 and HEAD bucket.",
+    "evidence": "scripts/kvs3_doctor.py:383, 440, 442-443, 467, 503.",
+    "source_findings": [
+      "R15-F2"
+    ],
+    "source_claim_ids": [
+      "B4c-C02"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Real RustFS returns 403 for IAM list (expected 200), failing check_iam; clock-skew HEAD gets auth error.",
+    "recommended_fix": "Use one path string: /bucket when key empty else /bucket/key; add SigV4 tests for bucket LIST/HEAD and key requests.",
+    "verification": "Test captures signed canonical path and request URL; assert match; run signed S3 mock.",
+    "id": "C189",
+    "verdict": {
+      "claim_id": "C189",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "_s3 signs canonical path f'/{bucket}/{key}' (line 440) even when key is empty, yielding '/bucket/', while the request URL uses '/bucket' (442-443). This affects HEAD bucket (467, clock skew) and ListObjectsV2 (503, iam.list). The project's own Rust client signs bucket-only requests as '/bucket' (http1.rs:1990).",
+      "corrected_claim": "Doctor signs bucket-only requests with canonical path '/bucket/' but sends '/bucket', so SigV4 verification fails for HEAD bucket and ListObjectsV2; object-key requests are unaffected.",
+      "evidence": "scripts/kvs3_doctor.py:383,440,442-443,467,503; crates/kvs3-common/src/s3/http1.rs:1990 (reference client signs '/{bucket}').",
+      "notes": "Fake S3 with server-side SigV4 recompute: HEAD /kv-tier1 and GET /kv-tier1 sig_ok=False; all key-bearing requests sig_ok=True. Real RustFS not available locally; 403 follows from SigV4 canonical-request mismatch."
+    }
+  },
+  {
+    "title": "Doctor kvcat check probes healthz and hardcodes fencing/p99",
+    "severity": "high",
+    "category": "correctness",
+    "area": "B4c",
+    "claim": "check_kvcat treats /v1/healthz 200 as ready and sets claim_p99_ms=None and fencing_mode='ok' unconditionally; healthz always returns 200 while readyz is the readiness endpoint.",
+    "evidence": "scripts/kvs3_doctor.py:474-482,522-529,239-251; crates/kvs3-kvcat/src/api.rs:256-268.",
+    "source_findings": [
+      "R15-F3"
+    ],
+    "source_claim_ids": [
+      "B4c-C03"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Unready/degraded kvcat and slow claims reported OK; check_kvcat never fails p99 or warns on fencing.",
+    "recommended_fix": "Probe /v1/readyz and require ready; read real claim p99 and fencing data; SKIP when unavailable instead of fabricating ok.",
+    "verification": "Fake HTTP healthz=200/readyz=503 plus degraded fencing asserts FAIL/WARN; test p99 >10ms.",
+    "id": "C190",
+    "verdict": {
+      "claim_id": "C190",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "RealContext probes /v1/healthz (lines 476, 525) and sets ready = (status == 200), claim_p99_ms=None and fencing_mode='ok' unconditionally (526). kvcat healthz always returns {\"status\":\"ok\"} 200 (api.rs:256-258); readiness is /v1/readyz which returns 503 when not ready (260-268). check_kvcat (239-251) therefore cannot detect unready/degraded kvcat or slow claims.",
+      "corrected_claim": "Doctor treats kvcat /v1/healthz (always 200) as readiness and hardcodes claim_p99_ms=None and fencing_mode='ok', so check_kvcat never fails on p99 or warns on degraded fencing.",
+      "evidence": "scripts/kvs3_doctor.py:474-482,522-529,239-251; crates/kvs3-kvcat/src/api.rs:27-29,256-268.",
+      "notes": "Code read; api.rs healthz handler is a constant Json{\"status\":\"ok\"}; readyz delegates to boot.ready_status."
+    }
+  },
+  {
+    "title": "Doctor permits check parses nonexistent metrics and cannot sum instances",
+    "severity": "high",
+    "category": "correctness",
+    "area": "B4c",
+    "claim": "_parse_permits scans /metrics for get_permits_total/put_permits_total, which kvcat's renderer never exports (names are config specs only), so the permits check is always SKIP; single --kvcat-url prevents summing instances.",
+    "evidence": "scripts/kvs3_doctor.py:531-548,217-226,609; crates/kvs3-kvcat/src/features.rs:64-79; state.rs:2045-2140.",
+    "source_findings": [
+      "R15-F4"
+    ],
+    "source_claim_ids": [
+      "B4c-C04"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Permit-cap violations (>56 get or >28 put) undetected; doctor exits 0 with SKIP.",
+    "recommended_fix": "Expose/read effective permit totals via kvcat config/ready endpoint or real gauges; accept multiple --kvcat-url and sum; test against real metrics.",
+    "verification": "Feed real kvcat /metrics to parser; assert detection; test two instances whose sum exceeds caps.",
+    "id": "C191",
+    "verdict": {
+      "claim_id": "C191",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "_parse_permits scans /metrics for lines starting with get_permits_total/put_permits_total (540-545). Those names exist only as config FeatureSpecs (features.rs:65,73); kvcat's prometheus_metrics (state.rs:2045-2141) and metrics.rs export no permit lines, so found stays False and permits is None -> check_permits SKIP. --kvcat-url is single-valued (609), so multi-instance sums are impossible.",
+      "corrected_claim": "Doctor's permits check parses metric names kvcat never exports and accepts only one kvcat URL, so it always SKIPs.",
+      "evidence": "scripts/kvs3_doctor.py:531-548,217-226,609; crates/kvs3-kvcat/src/features.rs:64-79; crates/kvs3-kvcat/src/state.rs:2045-2141; crates/kvs3-kvcat/src/metrics.rs (no 'permits').",
+      "notes": "grep 'permits' in kvcat metrics.rs -> none; in state.rs prometheus_metrics range -> none."
+    }
+  },
+  {
+    "title": "Doctor cfg check returns OK for absent/invalid config and early-returns host checks",
+    "severity": "medium",
+    "category": "correctness",
+    "area": "B4c",
+    "claim": "check_cfg keys only off cfg_error, which stays None when --config omitted; RealContext only json.loads without TierConfig.parse/schema validation; the credential early return skips _collect_host.",
+    "evidence": "scripts/kvs3_doctor.py:72-76,411,457-463.",
+    "source_findings": [
+      "R15-F6"
+    ],
+    "source_claim_ids": [
+      "B4c-C06"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Absent or schema-invalid config reports cfg OK; missing credentials hide all local host checks.",
+    "recommended_fix": "Validate with TierConfig.parse/lint; return SKIP when --config absent; run host collection before credential early return.",
+    "verification": "Run doctor without --config and with schema-invalid JSON; assert cfg SKIP/FAIL not OK.",
+    "id": "C193",
+    "verdict": {
+      "claim_id": "C193",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "check_cfg keys solely off cfg_error (72-76), which stays None when --config is omitted, reporting OK 'parsed'. RealContext only json.loads the config (460) with no TierConfig.parse/schema validation; a schema-invalid file yields cfg OK (verified). When credentials are missing/empty, _collect returns at 463-464 before _collect_host (521) and the kvcat probe, hiding nic/sysctl/shm/cpu/kernel/kvcat.",
+      "corrected_claim": "Doctor's cfg check reports OK when --config is absent or merely valid JSON, and missing credentials skip all host and kvcat collection.",
+      "evidence": "scripts/kvs3_doctor.py:72-76,411,457-464,521-529.",
+      "notes": "Ran RealContext with config='{\"namespace\":\"not-an-object\",\"bogus\":1}' -> cfg OK; without --config -> OK; with missing creds file -> no nic/sysctl/cpu attributes and kvcat None."
+    }
+  },
+  {
+    "title": "Doctor kernel check uses unaligned memory and wrong MADV advice",
+    "severity": "high",
+    "category": "correctness",
+    "area": "B4c",
+    "claim": "Kernel check calls madvise with advice 22 (MADV_POPULATE_READ) on a ctypes heap pointer that is not page-aligned; Linux returns EINVAL, making madv_populate_write False on healthy kernels. It should use advice 23 (WRITE).",
+    "evidence": "scripts/kvs3_doctor.py:565-572; mman-common.h:75-76 (READ=22,WRITE=23); observed unaligned ptr/EINVAL, aligned mmap succeeds.",
+    "source_findings": [
+      "R15-F7"
+    ],
+    "source_claim_ids": [
+      "B4c-C07"
+    ],
+    "merge_reason": "singleton",
+    "impact": "check_kernel FAILs healthy host ('use kernel >=5.14') and exits 1; wrong advice even if aligned.",
+    "recommended_fix": "Use page-aligned mmap mapping and MADV_POPULATE_WRITE (23); check rc and errno/ENOSYS.",
+    "verification": "Run _collect_host on supporting host and assert True; unit test aligned mapping.",
+    "id": "C194",
+    "verdict": {
+      "claim_id": "C194",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "Kernel check madvises a ctypes heap buffer (create_string_buffer(4096), line 569) whose address is not page-aligned; madvise requires page alignment and returns EINVAL. On this host (kernel 7.3) the doctor's own _collect_host yields madv_populate_write=False -> check_kernel FAIL; an aligned mmap with advice 22 or 23 returns 0. Advice 22 is MADV_POPULATE_READ; WRITE is 23.",
+      "corrected_claim": "Doctor kernel probe calls madvise with MADV_POPULATE_READ (22) on an unaligned heap pointer, producing EINVAL and a false kernel FAIL on kernels >= 5.14; it should use a page-aligned mapping and advice 23.",
+      "evidence": "scripts/kvs3_doctor.py:565-572,198-205; /usr/include/bits/mman-linux.h:108,110 (READ=22, WRITE=23) — the claim's mman-common.h:75-76 ref is off on this system.",
+      "notes": "Ran the exact ctypes call: ptr ...7d0 unaligned, rc=-1 errno=22 for advice 22 and 23; aligned mmap: rc=0 for both. Ran RealContext._collect_host -> madv_populate_write=False, check_kernel FAIL."
+    }
+  },
+  {
+    "title": "Doctor sysctl check passes because template is absent from image",
+    "severity": "medium",
+    "category": "compatibility",
+    "area": "B4c",
+    "claim": "_sysctl_template reads <ROOT>/deploy/rustfs/sysctl.conf; inside the image ROOT=/opt/kvs3 and Dockerfile never copies that file, so the template is empty and check_sysctl always returns OK.",
+    "evidence": "scripts/kvs3_doctor.py:32,158-184; deploy/docker/Dockerfile:44-51; rootfs kvs3:238-247.",
+    "source_findings": [
+      "R15-F8"
+    ],
+    "source_claim_ids": [
+      "B4c-C08"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Container doctor silently passes sysctl regardless of rmem_max/tcp_rmem, defeating docker run <image> doctor.",
+    "recommended_fix": "Embed expected sysctl values or copy deploy/rustfs/sysctl.conf into image; return SKIP/FAIL if template missing.",
+    "verification": "Simulate ROOT=/opt/kvs3 without template and low rmem_max; assert FAIL/WARN after fix.",
+    "id": "C195",
+    "verdict": {
+      "claim_id": "C195",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "_sysctl_template reads <ROOT>/deploy/rustfs/sysctl.conf and returns {} on OSError (158-163). The image copies scripts/kvs3_doctor.py to /opt/kvs3/scripts (Dockerfile:51) so ROOT=/opt/kvs3, and no Dockerfile line copies deploy/rustfs/sysctl.conf. With an empty template, check_sysctl (166-184) finds no low values and returns OK regardless of rmem_max/tcp_rmem (verified).",
+      "corrected_claim": "Inside the container the sysctl template is absent, so check_sysctl always reports OK; it only works in a repo checkout.",
+      "evidence": "scripts/kvs3_doctor.py:32,158-184; deploy/docker/Dockerfile:44-51 (no sysctl.conf copy); deploy/docker/rootfs/usr/local/bin/kvs3:238-247.",
+      "notes": "grep -rn sysctl deploy/docker/ -> no hits. Patched _sysctl_template -> {} and ran check_sysctl with rmem_max=4096 -> OK. Doctor is a manual tool; medium."
+    }
+  },
+  {
+    "title": "Doctor --role storage implements no storage checks",
+    "severity": "medium",
+    "category": "implementation-gap",
+    "area": "B4c",
+    "claim": "--role storage is used only to skip /dev/shm statvfs for non-edge; no L0 sampling, disk-health, or RustFS env checks (including RUSTFS_LOCKLESS_CACHE_BUCKETS) exist despite runbook and EN-13.",
+    "evidence": "scripts/kvs3_doctor.py:550-553,611; docs/ops-runbook.md:10-22; verification.md:1332.",
+    "source_findings": [
+      "R15-F10"
+    ],
+    "source_claim_ids": [
+      "B4c-C10"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Documented storage-role invocation reports only edge/credential findings and never validates storage; false green.",
+    "recommended_fix": "Implement storage collectors/checks/options or mark role unsupported and remove from runbook; add role contract tests.",
+    "verification": "role=storage fake context with bad RustFS env/disk health; assert findings appear.",
+    "id": "C197",
+    "verdict": {
+      "claim_id": "C197",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "--role appears only in build_parser (choices edge|storage) and _collect_host line 553, where non-edge skips statvfs('/dev/shm'). No L0 sampling, disk-health, or RustFS env (RUSTFS_LOCKLESS_CACHE_BUCKETS) code exists in the script (grep: no l0/disk/lockless). Runbook lines 13-14 and EN-13 (verification.md:1332) document these storage-role checks, so the documented invocation silently omits them.",
+      "corrected_claim": "--role storage only skips the /dev/shm statvfs; none of the L0 sampling, disk-health, or RustFS env checks documented in ops-runbook.md:13-14 and EN-13 are implemented.",
+      "evidence": "scripts/kvs3_doctor.py:553,611; docs/ops-runbook.md:13-14; dev-docs/review_r5/design/verification.md:1332",
+      "notes": "grep -n role scripts/kvs3_doctor.py → 2 hits only."
+    }
+  },
+  {
+    "title": "Hold compatibility mode is unwired and bypasses eid validation",
+    "severity": "medium",
+    "category": "security/lifecycle",
+    "area": "B4c",
+    "claim": "Rootfs kvs3 hold never writes /run/kvs3-serve/hold, yet Dockerfile/entrypoint default to hold; rootfs kvs3-serve rejects missing KVS3_ENGINE_ID instead of hold compat; package hold branch keeps any invalid nonempty eid and still locks/sweeps.",
+    "evidence": "rootfs kvs3:108-143; Dockerfile:98; kvs3-entrypoint:3-4; rootfs kvs3-serve:127-129; serve.py:145,150-157; delivery.md:1302.",
+    "source_findings": [
+      "R15-F18"
+    ],
+    "source_claim_ids": [
+      "B4c-C17"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Default container idles in hold; legacy hold+serve fails 78; invalid eid bypasses validation for lock paths and cleanup is not skipped.",
+    "recommended_fix": "Implement hold marker write/read and compat branch (warn, random valid eid, skip cleanup); always validate eid; default command serve.",
+    "verification": "Test hold creates marker/default serve; test hold marker plus invalid eid replaced/rejected with no sweep.",
+    "id": "C203",
+    "verdict": {
+      "claim_id": "C203",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "Rootfs _cmd_hold never writes /run/kvs3-serve/hold; Dockerfile CMD ['hold'] and the entrypoint default to hold (unchanged since the initial commit), while EN-28 item 7 (delivery.md:1302) says default becomes serve and hold writes a marker. Rootfs kvs3-serve returns 78 for missing KVS3_ENGINE_ID with no compat branch (README:122 docker exec ... kvs3 serve omits it). Package prepare_serve with the marker keeps an invalid nonempty eid: verified 'bad id!' → code 0 and lock 'kvs3-bad id!.lock' created.",
+      "corrected_claim": "Hold marker is never written though Dockerfile/entrypoint default to hold; rootfs kvs3-serve has no hold compat branch (78), and the package hold branch skips validation for invalid nonempty eids and still locks/sweeps.",
+      "evidence": "rootfs kvs3:108-143,250-251; Dockerfile:97-98; kvs3-entrypoint:3-4; rootfs kvs3-serve:127-129; python/kvs3/tools/serve.py:149-157; delivery.md:1302",
+      "notes": "Ran prepare_serve with hold marker: eid='bad id!' → 0 with lock created; eid='' → 0 with random eid."
+    }
+  },
+  {
+    "title": "Doctor and supervision tests are false-green for real paths",
+    "severity": "medium",
+    "category": "test-quality",
+    "area": "B4c",
+    "claim": "Test suite is false-green: test_doctor uses synthetic SimpleNamespace contexts and never RealContext/sign/parser/_collect_host/main; test_en28_supervision checks literal strings and injects tier_ready; test_r53_tools uses fake http_get and skips injection/concurrency.",
+    "evidence": "tests/contract/test_doctor.py:18-53,56-77,95-99; test_en28_supervision.py:17-49,71-85; tests/unit/test_r53_tools.py:45-61,64-161,167-183.",
+    "source_findings": [
+      "R15-F21"
+    ],
+    "source_claim_ids": [
+      "B4c-C20"
+    ],
+    "merge_reason": "singleton",
+    "impact": "All doctor false FAIL/SKIP bugs, missing engine_id injection, rootfs probe/drain mismatch, and image asset failures pass CI.",
+    "recommended_fix": "Add RealContext tests with fake S3/kvcat server (signature path, conditional order, readyz, permits, madvise), argv injection assertions, and probe/drain concurrency/CLI tests.",
+    "verification": "Run proposed tests on current code; each fails on specific bugs; pass after fixes.",
+    "id": "C206",
+    "verdict": {
+      "claim_id": "C206",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "test_doctor.py only calls doctor.run/render with SimpleNamespace contexts and compares CHECKS ids; no test references RealContext, _s3_sign, build_parser, _collect_host or main (grep: only test_doctor.py mentions kvs3_doctor). test_en28_supervision asserts substrings in unit/manifest files and injects tier_ready (line 83) so tier passes. test_r53_tools uses a fake http_get sequentially; prepare_serve tests assert only --port, with no hold-marker or concurrency case. RealContext never sets read_latency_p99_ms/read_throughput.",
+      "corrected_claim": "Doctor/supervision tests exercise only synthetic contexts, substring presence and sequential fakes, leaving RealContext collection, argv injection, rootfs probe/drain semantics and concurrency untested.",
+      "evidence": "tests/contract/test_doctor.py:18-53,56-77,95-99; tests/contract/test_en28_supervision.py:17-49,71-85; tests/unit/test_r53_tools.py:45-61,64-161; scripts/kvs3_doctor.py:420-421",
+      "notes": "pytest not installed locally; verified by reading tests and by direct behavioral runs (C196, C198-C210) that these tests do not cover."
+    }
+  },
+  {
+    "title": "R5 P1-P3 default feature flips absent; default deployment runs pre-R5 paths",
+    "severity": "high",
+    "category": "completeness/defaults",
+    "area": "features/config/deploy",
+    "claim": "Python and kvcat feature registries still default to pre-R5 values (read_exec=v1, read_stop=false, admission_bw=v1, endpoint_health=observe, get_retries=0, write_partial_grant=false, hot_ready=false; snapshot_mode=exact, filter_bf16=false, state_format=v1, delete_mode=legacy, lease=off, instance_tokens=off), and deploy/vllm/*.json lack a features block, so §3.6 default flips are inactive.",
+    "evidence": "python/kvs3/features.py:103-123; crates/kvs3-kvcat/src/features.rs:81-244; crates/kvs3-engine/src/config.rs:404-428; deploy/vllm/*.json has no features key.",
+    "source_findings": [
+      "R20-F1"
+    ],
+    "source_claim_ids": [
+      "B5c-C01"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Default deployments use v1 GET/admission/retry/endpoint/partial-write, legacy kvcat state/delete/lease and no instance-token auth; P1-P3 exit criteria and KPIs unmet despite handoff claiming implementation.",
+    "recommended_fix": "Apply §3.6 default flips on both sides with rollback-safe feature containers; update deploy templates; add contract test asserting default resolved Feat/kvcat features match §3.6.",
+    "verification": "Load default deploy template into EngineConfig and kvcat Config; assert resolved defaults; grep deploy templates for features.",
+    "id": "C263",
+    "verdict": {
+      "claim_id": "C263",
+      "verdict": "PARTIAL",
+      "severity_assessment": "medium",
+      "fact_check": "Defaults confirmed: python read_exec=v1, read_stop=False, admission_bw=v1, endpoint_health=observe, get_retries=0, write_partial_grant=False, hot_ready=False; kvcat lease=off, snapshot_mode=exact, filter_bf16=false, state_format=v1, delete_mode=legacy, instance_tokens=off. deploy/vllm/*.json and deploy/kvcat/kvcat.toml have no features block. However §3.6 schedules these flips for R5.1/R5.2/R5.3 gated on KPI evidence and separate PRs; ci/features.toml declares current='R5.0' and the handoff defers hardware KPIs. One genuine deviation: §3.6/fleet.md introduce `lease` with default `warn`, code has `off`.",
+      "corrected_claim": "Feature registries sit at §3.6 'introduced' (R5.0) values and deploy templates carry no features block, so default deployments run pre-flip paths; most flips are design-gated on pending KPI evidence, but `lease` defaults to `off` instead of the §3.6 introduced `warn`, and AV-03/AV-02 protections are inactive by default.",
+      "evidence": "python/kvs3/features.py:103-123; crates/kvs3-kvcat/src/features.rs:81-87,98-111; ci/features.toml:2; dev-docs/review_r5/R5_DEV_PLAN.md:495-519; design/fleet.md:677; CHANGELOG.md:8-9; schema/config.json:713-717",
+      "notes": "Compared §3.6 table with both registries; all defaults match 'introduced' values except lease. CS-04 R5.2 durability flip IS applied, so release labelling is inconsistent, but §3.6 flips are evidence-gated by design."
+    }
+  },
+  {
+    "title": "drain_jobs flushes stores then cancels queued PUTs; drain ignores flush_ms/publish queue",
+    "severity": "medium",
+    "category": "data-loss/lifecycle",
+    "area": "Python tier/engine drain",
+    "claim": "Python drain_jobs flushes all _pending_stores via _flush_bucket (submitting PUTs) then calls eng.drain(cancel_queued=True); engine drain immediately fail_queued_puts with FAIL_CANCELLED before waiting, ignores flush_ms and never flushes pending_publishes.",
+    "evidence": "python/kvs3/vllm_tier.py:1271-1275; crates/kvs3-engine/src/lib.rs:6629-6644,4814-4866; design RC-74/§3.3.",
+    "source_findings": [
+      "R20-F20"
+    ],
+    "source_claim_ids": [
+      "B5c-C20"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Rows in the Python segment/merge buffer at reset_prefix_cache/weight-switch can be cancelled before upload, and publishes completed just before drain may stay unpublished, recreating RC-74 partial write loss.",
+    "recommended_fix": "Don't cancel freshly flushed writes: flush publishes then drain with cancel_queued, or make drain wait for pending_publishes and honor flush_ms; test buffered rows survive drain.",
+    "verification": "Submit single-chunk stores, call drain_jobs immediately, poll completions asserting upload/publish occurred; verify flush_ms waits for pending publishes.",
+    "id": "C269",
+    "verdict": {
+      "claim_id": "C269",
+      "verdict": "PARTIAL",
+      "severity_assessment": "medium",
+      "fact_check": "Confirmed core: drain_jobs (vllm_tier.py:1271-1275) calls _flush_bucket for every pending class (submit_put_typed pushes to queue.puts) then immediately eng.drain(cancel_queued=True). Engine drain (lib.rs:6629-6644) does `let _ = flush_ms;` and synchronously calls fail_queued_puts (3778-3807), which completes everything still in queue.puts with FAIL_CANCELLED; freshly flushed rows are reported as `skipped`. Design §3.3 flush_ms=2000 semantics are unimplemented. Overstated: pending publishes are flushed by publish_loop every 50 ms and by close() (lib.rs:6810); drain does not wait for them, but they are not stranded.",
+      "corrected_claim": "drain_jobs flushes buffered rows into the PUT queue then immediately cancels queued PUTs, and engine drain ignores flush_ms; the publish-queue half of the claim is overstated since publish_loop/close flush pending publishes asynchronously.",
+      "evidence": "python/kvs3/vllm_tier.py:960-984,1271-1275; crates/kvs3-engine/src/lib.rs:6629-6644,3778-3807,4814-4866,6754,6810; design/data-plane.md:1980-1988",
+      "notes": "Reviewer ref 4814-4866 is publish_loop, not fail_queued_puts (actual 3778). CS-08 (P5) not claimed in handoff; cancelled rows are explicitly reported as skipped, so not silent loss."
+    }
+  }
+]

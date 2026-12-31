@@ -199,10 +199,18 @@ async fn finish_loaded(state: &Arc<KvcatState>, ns: &str, outcome: BootLoadOutco
             .put_ns(ns, load.clone(), Some(&state.ns_stat(ns)));
         let mut backoff = 1u64;
         loop {
-            match snapshot::persist_ns_full(state, ns, real_now_ms()).await {
+            let now = real_now_ms();
+            let res = match snapshot::rewrite_v2_truncated(state, ns, now).await {
+                Ok(()) => snapshot::persist_ns_full(state, ns, now).await,
+                Err(e) => Err(e),
+            };
+            match res {
                 Ok(()) => break,
                 Err(e) => {
-                    eprintln!("ns_truncated_persist_retry ns={ns} err={e}");
+                    crate::logging::emit_auto(
+                        "warn",
+                        format!("ns_truncated_persist_retry ns={ns} err={e}"),
+                    );
                     tokio::time::sleep(Duration::from_secs(backoff)).await;
                     backoff = (backoff * 2).min(30);
                 }
@@ -218,7 +226,7 @@ async fn finish_loaded(state: &Arc<KvcatState>, ns: &str, outcome: BootLoadOutco
             next_at_ms: 0,
             first_at_ms: first_at,
         };
-        eprintln!("ns_readonly ns={ns} reason={reason}");
+        crate::logging::emit_auto("warn", format!("ns_readonly ns={ns} reason={reason}"));
         state.boot.put_ns(ns, load, Some(&state.ns_stat(ns)));
     } else {
         // Build the first snapshot before transitioning to Ready (CP-02).
@@ -250,7 +258,10 @@ async fn load_ns_task(state: Arc<KvcatState>, ns: String, sem: Arc<tokio::sync::
                 return;
             }
             Err(BootLoadErr::Transient(e)) => {
-                eprintln!("ns_load_retry ns={ns} attempts={attempts} err={e}");
+                crate::logging::emit_auto(
+                    "warn",
+                    format!("ns_load_retry ns={ns} attempts={attempts} err={e}"),
+                );
                 let first_at = state
                     .boot
                     .ns
@@ -271,7 +282,7 @@ async fn load_ns_task(state: Arc<KvcatState>, ns: String, sem: Arc<tokio::sync::
                 backoff = (backoff * 2).min(30);
             }
             Err(BootLoadErr::Failed(e)) => {
-                eprintln!("ns_load_failed ns={ns} err={e}");
+                crate::logging::emit_auto("error", format!("ns_load_failed ns={ns} err={e}"));
                 state.mark_ns_failed(&ns, &e);
                 let load = NsLoad {
                     gate: Gate::Failed,
@@ -304,11 +315,17 @@ async fn load_ns_task(state: Arc<KvcatState>, ns: String, sem: Arc<tokio::sync::
                                 break;
                             }
                             Err(BootLoadErr::Failed(e2)) => {
-                                eprintln!("ns_load_failed ns={ns2} err={e2}");
+                                crate::logging::emit_auto(
+                                    "error",
+                                    format!("ns_load_failed ns={ns2} err={e2}"),
+                                );
                                 st2.mark_ns_failed(&ns2, &e2);
                             }
                             Err(BootLoadErr::Transient(e2)) => {
-                                eprintln!("ns_load_retry ns={ns2} err={e2}");
+                                crate::logging::emit_auto(
+                                    "warn",
+                                    format!("ns_load_retry ns={ns2} err={e2}"),
+                                );
                             }
                         }
                     }
@@ -340,7 +357,7 @@ pub async fn run_boot(state: Arc<KvcatState>) {
         {
             Ok(ns) => break ns,
             Err(e) => {
-                eprintln!("ns_load_retry list err={e}");
+                crate::logging::emit_auto("warn", format!("ns_load_retry list err={e}"));
                 tokio::time::sleep(Duration::from_secs(backoff)).await;
                 backoff = (backoff * 2).min(30);
             }
@@ -353,9 +370,15 @@ pub async fn run_boot(state: Arc<KvcatState>) {
             .boot
             .put_ns(ns, NsLoad::loading(now), Some(&state.ns_stat(ns)));
     }
-    println!("kvcat listed {} persisted namespace(s)", namespaces.len());
+    crate::logging::emit_auto(
+        "info",
+        format!("kvcat listed {} persisted namespace(s)", namespaces.len()),
+    );
     if let Err(e) = state.load_rules().await {
-        eprintln!("kvs3-kvcat warning: RULES load failed: {e}");
+        crate::logging::emit_auto(
+            "error",
+            format!("kvs3-kvcat warning: RULES load failed: {e}"),
+        );
     }
     let sem = Arc::new(tokio::sync::Semaphore::new(4));
     for ns in namespaces {
@@ -374,16 +397,16 @@ pub async fn run_boot(state: Arc<KvcatState>) {
         match state.try_load_epoch_if_present().await {
             Ok(Some(e)) => {
                 let (_, gen) = state.epoch_info();
-                println!("kvcat epoch {e} generation {gen}");
+                crate::logging::emit_auto("info", format!("kvcat epoch {e} generation {gen}"));
                 state.boot.set_epoch_ready(true);
                 return;
             }
             Err(e) => {
                 if e.contains("belongs to bucket") {
-                    eprintln!("epoch config error: {e}");
+                    crate::logging::emit_auto("error", format!("epoch config error: {e}"));
                     std::process::exit(78);
                 }
-                eprintln!("epoch load attempt failed: {e}");
+                crate::logging::emit_auto("error", format!("epoch load attempt failed: {e}"));
                 tokio::time::sleep(Duration::from_secs(epoch_backoff)).await;
                 epoch_backoff = (epoch_backoff * 2).min(30);
                 continue;
@@ -403,7 +426,10 @@ pub async fn run_boot(state: Arc<KvcatState>) {
         }
         if any_failed {
             if !warned_failed {
-                eprintln!("epoch first-create deferred: some namespace failed to load");
+                crate::logging::emit_auto(
+                    "error",
+                    "epoch first-create deferred: some namespace failed to load".to_string(),
+                );
                 warned_failed = true;
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -412,16 +438,16 @@ pub async fn run_boot(state: Arc<KvcatState>) {
         match state.load_epoch().await {
             Ok(e) => {
                 let (_, gen) = state.epoch_info();
-                println!("kvcat epoch {e} generation {gen}");
+                crate::logging::emit_auto("info", format!("kvcat epoch {e} generation {gen}"));
                 state.boot.set_epoch_ready(true);
                 return;
             }
             Err(e) => {
                 if e.contains("belongs to bucket") {
-                    eprintln!("epoch config error: {e}");
+                    crate::logging::emit_auto("error", format!("epoch config error: {e}"));
                     std::process::exit(78);
                 }
-                eprintln!("epoch load attempt failed: {e}");
+                crate::logging::emit_auto("error", format!("epoch load attempt failed: {e}"));
                 tokio::time::sleep(Duration::from_secs(epoch_backoff)).await;
                 epoch_backoff = (epoch_backoff * 2).min(30);
             }

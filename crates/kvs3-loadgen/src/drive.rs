@@ -27,6 +27,7 @@ struct Metrics {
     vis_us: Mutex<Vec<u32>>,
     claim_timeouts: AtomicU64,
     claim_total: AtomicU64,
+    claim_ok: AtomicU64,
     snap_ok: AtomicU64,
     snap_total: AtomicU64,
 }
@@ -39,6 +40,7 @@ impl Metrics {
             vis_us: Mutex::new(Vec::with_capacity(vis_cap)),
             claim_timeouts: AtomicU64::new(0),
             claim_total: AtomicU64::new(0),
+            claim_ok: AtomicU64::new(0),
             snap_ok: AtomicU64::new(0),
             snap_total: AtomicU64::new(0),
         }
@@ -136,6 +138,85 @@ fn sorted(m: &Mutex<Vec<u32>>) -> Vec<u32> {
     let mut v = m.lock().unwrap().clone();
     v.sort_unstable();
     v
+}
+
+fn environment_id() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        let record = kvs3_bench::hostcpu::build_fingerprint();
+        kvs3_bench::hostcpu::env_id(&record)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // Non-Linux builds still emit a schema-valid placeholder; Linux
+        // builds use the shared hoststat fingerprint.
+        "0000000000000000".to_string()
+    }
+}
+
+fn result_invalid_reasons(
+    claim_total: u64,
+    claim_ok: u64,
+    snap_total: u64,
+    snap_ok: u64,
+    build_id: &str,
+    artifact_sha256: &str,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if build_id.is_empty() || build_id == "unknown" {
+        out.push("missing_build_id".to_string());
+    }
+    if artifact_sha256.is_empty() || artifact_sha256.chars().all(|c| c == '0') {
+        out.push("missing_artifact_sha256".to_string());
+    } else if artifact_sha256.len() != 64 || !artifact_sha256.chars().all(|c| c.is_ascii_hexdigit())
+    {
+        out.push("invalid_artifact_sha256".to_string());
+    }
+    if claim_total == 0 {
+        out.push("no_claim_samples".to_string());
+    }
+    if claim_ok == 0 {
+        out.push("no_successful_claims".to_string());
+    }
+    if snap_total == 0 {
+        out.push("no_snapshot_samples".to_string());
+    }
+    let snap_success = if snap_total > 0 {
+        snap_ok as f64 / snap_total as f64
+    } else {
+        0.0
+    };
+    if snap_total > 0 && snap_success < 0.99 {
+        out.push("snapshot_success_ratio<0.99".to_string());
+    }
+    out
+}
+
+fn result_asserts(
+    claim_total: u64,
+    claim_ok: u64,
+    snap_total: u64,
+    snap_ok: u64,
+) -> Vec<serde_json::Value> {
+    let snap_success = if snap_total > 0 {
+        snap_ok as f64 / snap_total as f64
+    } else {
+        0.0
+    };
+    vec![
+        json!({"id": "drive-claim-samples", "op": ">=", "limit": 1.0, "pass": claim_total >= 1}),
+        json!({"id": "drive-claim-success", "op": ">=", "limit": 1.0, "pass": claim_ok >= 1}),
+        json!({"id": "drive-snapshot-success-ratio", "op": ">=", "limit": 0.99, "pass": snap_total > 0 && snap_success >= 0.99}),
+    ]
+}
+
+fn boot_id_for(instance: &str) -> String {
+    if let Some(rest) = instance.strip_prefix("loadgen-") {
+        if let Ok(idx) = rest.parse::<usize>() {
+            return format!("boot-{idx}");
+        }
+    }
+    format!("boot-{instance}")
 }
 
 fn json_headers(token: &Option<String>) -> BTreeMap<String, String> {
@@ -245,6 +326,7 @@ async fn startup_instance(ctx: Arc<RunCtx>, idx: usize, applied: Arc<AtomicU64>)
 async fn heartbeat_loop(
     ctx: Arc<RunCtx>,
     inst: String,
+    boot_id: String,
     applied: Arc<AtomicU64>,
     interval: Duration,
     phase: Duration,
@@ -261,6 +343,7 @@ async fn heartbeat_loop(
         let planned = next;
         let c = ctx.clone();
         let inst2 = inst.clone();
+        let boot_id2 = boot_id.clone();
         let applied2 = applied.clone();
         c.clone().spawn(async move {
             let hb = HeartbeatRequest {
@@ -271,6 +354,18 @@ async fn heartbeat_loop(
                 read_weight: 1.0,
                 write_weight: 1.0,
                 applied_seq: applied2.load(Ordering::Relaxed),
+                boot_id: boot_id2,
+                caps: Vec::new(),
+                hb_seq: 0,
+                timeline: 0,
+                read_used_bytes_per_s: 0.0,
+                read_backlog_bytes: 0,
+                put_backlog_bytes: 0,
+                tentative_waiters: 0,
+                get_permits_held: None,
+                get_permits_cap: None,
+                put_permits_held: None,
+                put_permits_cap: None,
             };
             let body = serde_json::to_vec(&hb).unwrap_or_default();
             let url = format!("{}/v1/instances/{}/heartbeat", c.kvcat, inst2);
@@ -419,6 +514,8 @@ async fn writer_job(ctx: Arc<RunCtx>, owner: String, start_idx: u64, count: u64,
         owner: owner.clone(),
         ttl_s: 60,
         keys: keys.clone(),
+        boot_id: boot_id_for(&owner),
+        est_ms: 0,
     };
     let body = serde_json::to_vec(&claim).unwrap_or_default();
     let url = format!("{}/v1/ns/{}/claim", ctx.kvcat, ctx.ns);
@@ -437,15 +534,18 @@ async fn writer_job(ctx: Arc<RunCtx>, owner: String, start_idx: u64, count: u64,
         ctx.metrics.claim_timeouts.fetch_add(1, Ordering::Relaxed);
     }
     let granted: Vec<u64> = match res {
-        Ok(r) if r.status == 200 => match serde_json::from_slice::<ClaimResponse>(&r.body) {
-            Ok(cr) => pairs
-                .iter()
-                .zip(cr.results.iter())
-                .filter(|(_, v)| v.as_str() == "granted")
-                .map(|((i, _), _)| *i)
-                .collect(),
-            Err(_) => Vec::new(),
-        },
+        Ok(r) if r.status == 200 => {
+            ctx.metrics.claim_ok.fetch_add(1, Ordering::Relaxed);
+            match serde_json::from_slice::<ClaimResponse>(&r.body) {
+                Ok(cr) => pairs
+                    .iter()
+                    .zip(cr.results.iter())
+                    .filter(|(_, v)| v.as_str() == "granted")
+                    .map(|((i, _), _)| *i)
+                    .collect(),
+                Err(_) => Vec::new(),
+            }
+        }
         _ => Vec::new(),
     };
     if granted.is_empty() {
@@ -708,11 +808,12 @@ pub async fn run(opts: DriveOpts) -> Result<serde_json::Value, String> {
             startup_instance(c.clone(), i, a1).await;
             let c1 = c.clone();
             let inst1 = inst_name.clone();
+            let boot1 = format!("boot-{i}");
             let c2 = c.clone();
             let inst2 = inst_name.clone();
             let c3 = c.clone();
             tokio::join!(
-                heartbeat_loop(c1, inst1, a2, hb_int, hb_phase),
+                heartbeat_loop(c1, inst1, boot1, a2, hb_int, hb_phase),
                 delta_loop(c2, inst2, a3, ac1, dl_phase),
                 report_loop(c3, inst_name, applied, ac2, rep_int, rp_phase)
             );
@@ -743,6 +844,7 @@ pub async fn run(opts: DriveOpts) -> Result<serde_json::Value, String> {
     let snap_sorted = sorted(&ctx.metrics.snap_us);
     let vis_sorted = sorted(&ctx.metrics.vis_us);
     let claim_total = ctx.metrics.claim_total.load(Ordering::Relaxed);
+    let claim_ok = ctx.metrics.claim_ok.load(Ordering::Relaxed);
     let snap_total = ctx.metrics.snap_total.load(Ordering::Relaxed);
     let snap_ok = ctx.metrics.snap_ok.load(Ordering::Relaxed);
     let timeouts = ctx.metrics.claim_timeouts.load(Ordering::Relaxed);
@@ -762,20 +864,41 @@ pub async fn run(opts: DriveOpts) -> Result<serde_json::Value, String> {
     };
     let startup_s = ctx.startup_max_us.load(Ordering::Relaxed) as f64 / 1_000_000.0;
     let rss = read_rss_peak(opts.rss_pid);
+    let build_id = std::env::var("KVS3_BUILD_ID")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| option_env!("KVS3_BUILD_ID").map(|s| s.to_string()))
+        .unwrap_or_else(|| "unknown".into());
+    let artifact_sha256 = std::env::var("KVS3_ARTIFACT_SHA256")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| option_env!("KVS3_ARTIFACT_SHA256").map(|s| s.to_string()))
+        .unwrap_or_else(|| "0".repeat(64));
+    let env_id = environment_id();
+    let invalid = result_invalid_reasons(
+        claim_total,
+        claim_ok,
+        snap_total,
+        snap_ok,
+        &build_id,
+        &artifact_sha256,
+    );
+    let valid = invalid.is_empty();
+    let asserts = result_asserts(claim_total, claim_ok, snap_total, snap_ok);
     let metric = |v: f64, unit: &str, better: &str, n: u64| json!({"value": v, "unit": unit, "better": better, "n": n});
     let result = json!({
         "schema": "kvs3-result/1",
         "scenario": opts.scenario,
         "gate": opts.gate,
         "path": opts.path,
-        "build_id": std::env::var("KVS3_BUILD_ID").unwrap_or_else(|_| "unknown".into()),
-        "artifact_sha256": std::env::var("KVS3_ARTIFACT_SHA256").unwrap_or_else(|_| "0".repeat(64)),
-        "env": "0000000000000000",
+        "build_id": build_id,
+        "artifact_sha256": artifact_sha256,
+        "env": env_id,
         "started_at": started_at,
         "warmup_s": 0.0,
         "measure_s": elapsed,
-        "valid": true,
-        "invalid": [],
+        "valid": valid,
+        "invalid": invalid,
         "metrics": {
             "claim_ms_p99": metric(claim_p99, "ms", "lower", claim_sorted.len() as u64),
             "claim_ms_p999": metric(claim_p999, "ms", "lower", claim_sorted.len() as u64),
@@ -786,7 +909,7 @@ pub async fn run(opts: DriveOpts) -> Result<serde_json::Value, String> {
             "rss_bytes_peak": metric(rss as f64, "B", "lower", 1),
             "startup_s": metric(startup_s, "s", "lower", instances.len() as u64),
         },
-        "asserts": []
+        "asserts": asserts
     });
     if let Some(out) = opts.out.as_deref() {
         std::fs::write(
@@ -885,7 +1008,20 @@ pub fn run_cli(args: &[String]) -> i32 {
     match rt.block_on(run(opts)) {
         Ok(v) => {
             println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
-            0
+            let valid = v.get("valid").and_then(|x| x.as_bool()).unwrap_or(false);
+            let asserts_ok = v
+                .get("asserts")
+                .and_then(|x| x.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .all(|a| a.get("pass").and_then(|p| p.as_bool()).unwrap_or(false))
+                })
+                .unwrap_or(true);
+            if valid && asserts_ok {
+                0
+            } else {
+                1
+            }
         }
         Err(e) => {
             eprintln!("drive: {e}");
@@ -911,5 +1047,56 @@ mod tests {
     fn utc_formatting() {
         assert_eq!(format_utc(0), "1970-01-01T00:00:00Z");
         assert_eq!(format_utc(1_700_000_000), "2023-11-14T22:13:20Z");
+    }
+
+    #[test]
+    fn dead_kvcat_run_is_invalid_and_asserts_fail() {
+        let build = "a".repeat(40);
+        let artifact = "b".repeat(64);
+        let dead = result_invalid_reasons(100, 0, 4, 0, &build, &artifact);
+        assert!(
+            dead.contains(&"no_successful_claims".to_string()),
+            "{dead:?}"
+        );
+        assert!(
+            dead.contains(&"snapshot_success_ratio<0.99".to_string()),
+            "{dead:?}"
+        );
+        let asserts = result_asserts(100, 0, 4, 0);
+        assert_eq!(asserts.len(), 3);
+        assert_eq!(asserts[1]["pass"], json!(false));
+        assert_eq!(asserts[2]["pass"], json!(false));
+
+        assert!(result_invalid_reasons(100, 100, 4, 4, &build, &artifact).is_empty());
+        let good = result_asserts(100, 100, 4, 4);
+        assert!(good.iter().all(|a| a["pass"] == json!(true)));
+    }
+
+    #[test]
+    fn zero_volume_and_missing_artifact_fields_are_invalid() {
+        let reasons = result_invalid_reasons(0, 0, 0, 0, "unknown", &"0".repeat(64));
+        for want in [
+            "missing_build_id",
+            "missing_artifact_sha256",
+            "no_claim_samples",
+            "no_successful_claims",
+            "no_snapshot_samples",
+        ] {
+            assert!(reasons.contains(&want.to_string()), "{reasons:?}");
+        }
+        let bad = result_invalid_reasons(1, 1, 1, 1, &"a".repeat(40), "xyz");
+        assert!(
+            bad.contains(&"invalid_artifact_sha256".to_string()),
+            "{bad:?}"
+        );
+    }
+
+    #[test]
+    fn environment_id_is_populated() {
+        let env = environment_id();
+        assert_eq!(env.len(), 16, "{env}");
+        assert!(env.chars().all(|c| c.is_ascii_hexdigit()), "{env}");
+        #[cfg(target_os = "linux")]
+        assert_ne!(env, "0000000000000000");
     }
 }

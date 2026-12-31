@@ -207,6 +207,9 @@ impl NsIo {
                         .await
                     {
                         Ok(r) => r,
+                        Err(StoreError::NotWriter) | Err(StoreError::Uncertain(_)) => {
+                            return Append::Unconfirmed;
+                        }
                         Err(_) => {
                             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                             delay_ms = (delay_ms * 2).min(2000);
@@ -216,6 +219,11 @@ impl NsIo {
                     if r.status == 200 {
                         return Append::Durable;
                     }
+                }
+                Err(StoreError::NotWriter) | Err(StoreError::Uncertain(_)) => {
+                    // Lease lost or outcome uncertain: never blind-retry a
+                    // possibly executed write; report Unconfirmed.
+                    return Append::Unconfirmed;
                 }
                 Err(_) => {
                     tokio::time::sleep(Duration::from_millis(delay_ms)).await;
@@ -273,7 +281,19 @@ impl NsIo {
         let mut last_seq = 0u64;
         while out.len() < max_segments {
             let key = self.paths.wal(id);
-            match self.get_bytes(&key).await {
+            let fetched = {
+                let mut attempt = 0u32;
+                loop {
+                    match self.get_bytes(&key).await {
+                        Err(e) if is_transient_store_error(&e) && attempt < 2 => {
+                            attempt += 1;
+                            tokio::time::sleep(Duration::from_millis(10 * attempt as u64)).await;
+                        }
+                        other => break other,
+                    }
+                }
+            };
+            match fetched {
                 Ok(Some(body)) => match super::codec::decode_wal_body(&body) {
                     Ok((h, recs, crc)) => {
                         if h.wal_id != id {
@@ -310,39 +330,41 @@ impl NsIo {
                     }
                 },
                 Ok(None) => {
-                    // If a later segment exists, this is a gap/damage. A
-                    // transient error on the look-ahead must not be treated as
-                    // a clean end (would silently drop later records).
-                    match self.get_bytes(&self.paths.wal(id + 1)).await {
-                        Ok(Some(_)) => {
-                            return (
-                                out,
-                                WalEnd::Damaged {
-                                    last_good: id.saturating_sub(1),
-                                    reason: "gap in WAL".into(),
-                                },
-                            );
-                        }
-                        Ok(None) => {
-                            return (
-                                out,
-                                WalEnd::Clean {
-                                    next_id: id,
-                                    prev_crc,
-                                    last_seq,
-                                },
-                            );
-                        }
-                        Err(e) => {
-                            return (
-                                out,
-                                WalEnd::Transient {
-                                    last_good: id.saturating_sub(1),
-                                    reason: e.to_string(),
-                                },
-                            );
+                    // If a later segment exists within the look-ahead window,
+                    // this is a gap/damage. A transient error on the look-ahead
+                    // must not be treated as a clean end.
+                    for ahead in 1..=64u64 {
+                        match self.get_bytes(&self.paths.wal(id + ahead)).await {
+                            Ok(Some(_)) => {
+                                return (
+                                    out,
+                                    WalEnd::Damaged {
+                                        last_good: id.saturating_sub(1),
+                                        reason: "gap in WAL".into(),
+                                    },
+                                );
+                            }
+                            Ok(None) => continue,
+                            Err(e) if is_transient_store_error(&e) => {
+                                return (
+                                    out,
+                                    WalEnd::Transient {
+                                        last_good: id.saturating_sub(1),
+                                        reason: e.to_string(),
+                                    },
+                                );
+                            }
+                            Err(_) => continue,
                         }
                     }
+                    return (
+                        out,
+                        WalEnd::Clean {
+                            next_id: id,
+                            prev_crc,
+                            last_seq,
+                        },
+                    );
                 }
                 Err(e) => {
                     if is_transient_store_error(&e) {

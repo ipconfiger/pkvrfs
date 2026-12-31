@@ -596,7 +596,10 @@ impl EndpointSet {
             let now = now_ms();
             now.saturating_sub(e.last_rx_ms.load(Ordering::Relaxed).max(start))
         };
-        if self.mode == Mode::On {
+        // Evaluate probes in both On and Observe: Observe still updates
+        // would_eject/congested metrics (eject() only counts there), while
+        // actual exclusion stays On-only (DP-06 observe parity).
+        if self.mode != Mode::Off {
             match r {
                 Ok(code) if code < 500 || code == 503 => {
                     e.cas(EpState::Suspect, EpState::Healthy);
@@ -677,6 +680,12 @@ impl EndpointSet {
         }
         let e = &self.eps[i];
         e.last_rx_ms.store(now, Ordering::Relaxed);
+        // Any received HTTP response breaks a consecutive connect-failure
+        // streak (DP-06: connect_fail_limit counts consecutive failures).
+        e.connect_fails.store(0, Ordering::Relaxed);
+        if let Ok(mut s) = e.nofb.lock() {
+            *s = (0, 0);
+        }
         if matches!(status, 500 | 502 | 504) {
             let n = e.server_errs.fetch_add(1, Ordering::AcqRel) + 1;
             if n >= self.timing.server_err_limit {
@@ -715,6 +724,11 @@ impl EndpointSet {
     #[cfg(test)]
     pub(crate) fn eject_gen_for_test(&self, i: usize) -> u32 {
         self.eps[i].eject_gen()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn eps_connect_fails_for_test(&self, i: usize) -> u32 {
+        self.eps[i].connect_fails.load(Ordering::Relaxed)
     }
 
     pub fn index_of(&self, authority: &str) -> Option<usize> {

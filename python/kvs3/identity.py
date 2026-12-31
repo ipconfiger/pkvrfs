@@ -156,7 +156,7 @@ class SecretFile:
         try:
             with open(self.path, "r", encoding="utf-8") as fh:
                 raw = fh.read()
-        except OSError:
+        except (OSError, UnicodeError):
             return None
         lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
         if not lines or len(lines) > self.MAX_LINES:
@@ -285,7 +285,7 @@ class TokenFile:
                 raise OSError("bad owner")
             with open(self.path, "r", encoding="utf-8") as fh:
                 parsed = self._parse(fh.read())
-        except OSError:
+        except (OSError, UnicodeError):
             parsed = None
         if parsed is None:
             if self.metrics is not None:

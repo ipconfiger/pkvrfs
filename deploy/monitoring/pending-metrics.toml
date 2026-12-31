@@ -1,60 +1,8 @@
 # Metrics referenced by EN-23 rules that are not exported yet by the current
-# Rust/Python tree (unowned files; handoff tracked here).  check_monitoring.py
-# accepts these with an explicit entry; each must be removed when exported.
+# Rust/Python tree.  check_monitoring.py requires every pending entry to declare
+# an ISO expiry date and fails once it has passed; each entry must be removed as
+# soon as the metric is exported.
 schema = 1
 
-[[pending]]
-metric = "kvs3_kvcat_lease_state"
-owner = "kvcat/AV-03"
-reason = "lease state gauge not rendered by kvcat metrics yet"
-work_item = "AV-03"
-
-[[pending]]
-metric = "kvs3_kvcat_delete_audit_mismatch_total"
-owner = "kvcat/CP-12"
-reason = "delete audit mismatch counter not exported yet"
-work_item = "CP-12"
-
-[[pending]]
-metric = "kvs3_kvcat_write_gate"
-owner = "kvcat/AV-05"
-reason = "write gate bitmask gauge not exported yet"
-work_item = "AV-05"
-
-[[pending]]
-metric = "kvs3_kvcat_gc_parked_keys"
-owner = "kvcat/CP-12"
-reason = "GC parked key gauge not exported yet"
-work_item = "CP-12"
-
-[[pending]]
-metric = "kvs3_kvcat_snapshot_requests_total"
-owner = "kvcat/CP-04"
-reason = "snapshot request outcome counter not exported yet"
-work_item = "CP-04"
-
-[[pending]]
-metric = "kvs3_kvcat_fencing_mode"
-owner = "kvcat/AV-03"
-reason = "fencing mode gauge not exported yet"
-work_item = "AV-03"
-
-[[pending]]
-metric = "kvs3_kvcat_wal_flush_seconds_count"
-owner = "kvcat/AV-07"
-reason = "WAL flush histogram not exported yet"
-work_item = "AV-07"
-
-
-[[pending]]
-metric = "kvs3_kvcat_config_clamped_total"
-owner = "kvcat/EN-22"
-reason = "kvcat config_clamped counter not exported yet (tier side exists)"
-work_item = "EN-22"
-
-[[pending]]
-metric = "kvs3_kvcat_log_dropped_total"
-owner = "kvcat/EN-22"
-reason = "kvcat structured-log dropped counter not exported yet"
-work_item = "EN-22"
-
+# All previously pending kvcat metrics are now exported (C261); no pending
+# entries remain.  Add a new entry only with an explicit owner and expiry.

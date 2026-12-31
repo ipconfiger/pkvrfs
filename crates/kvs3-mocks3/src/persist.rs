@@ -40,7 +40,8 @@ pub fn save_snapshot(dir: &Path, snap: &MemorySnapshot) -> Result<(), String> {
     fs::create_dir_all(&odir).map_err(|e| e.to_string())?;
     let mut keep: BTreeSet<PathBuf> = BTreeSet::new();
     let meta_path = odir.join(".meta.json");
-    let meta_tmp = odir.join(format!(".meta.tmp-{}", std::process::id()));
+    let meta_seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let meta_tmp = odir.join(format!(".meta.tmp-{}-{meta_seq}", std::process::id()));
     {
         let mut f = fs::File::create(&meta_tmp).map_err(|e| e.to_string())?;
         f.write_all(format!("{{\"seq\":{}}}", snap.seq).as_bytes())
@@ -197,5 +198,28 @@ mod tests {
         fs::write(&file, b"x").unwrap();
         assert!(save_snapshot(&file, &snap).is_err());
         let _ = fs::remove_file(&file);
+    }
+
+    #[test]
+    fn concurrent_saves_never_share_meta_temp_and_leave_valid_state() {
+        let dir = std::env::temp_dir().join(format!("mocks3-persist-race-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let snap = sample_snapshot();
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let dir = dir.clone();
+            let snap = snap.clone();
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..40 {
+                    save_snapshot(&dir, &snap).unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let loaded = load_snapshot(&dir).expect("meta and objects remain readable");
+        assert_eq!(loaded, snap);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

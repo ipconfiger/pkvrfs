@@ -33,6 +33,31 @@ def test_en24_1_coverage_ratchet_floor_and_drop():
     assert errors == []
 
 
+def test_en24_coverage_missing_report_fails_and_python_floor(tmp_path):
+    import subprocess
+    res = subprocess.run([sys.executable, str(ROOT / "ci" / "check_coverage.py")],
+                         capture_output=True, text=True)
+    assert res.returncode != 0, res.stdout + res.stderr
+    xml = tmp_path / "coverage.xml"
+    xml.write_text(
+        '<coverage lines-valid="100" lines-covered="90" line-rate="0.9" '
+        'branches-valid="100" branches-covered="80" branch-rate="0.8" />',
+        encoding="utf-8")
+    baselines = {"python": {"floor": 84.0}}
+    assert check_coverage.check_python(xml, baselines) == []
+    errs = check_coverage.check_python(xml, {"python": {"floor": 90.0}})
+    assert any("floor" in e for e in errs), errs
+    # Wired into CI: lint runs check_features/hot_icount, rust-test/coverage
+    # run cargo llvm-cov + check_coverage, py-unit checks the Python XML floor.
+    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert "cargo llvm-cov" in ci and "ci/check_coverage.py --report" in ci
+    assert "ci/check_coverage.py --python-report" in ci
+    assert "ci/check_features.py" in ci
+    assert "ci/hot_icount.py --check-exempt" in ci
+    assert "ci/perf_guard.py" in ci and "--changed-files" in ci and "--statuses" in ci
+    assert "ci/nightly_freshness.py" in ci
+
+
 def test_en24_2_file_size_check_allowlist_and_expiry(tmp_path):
     src = tmp_path / "crates" / "kvs3-engine" / "src" / "lib.rs"
     src.parent.mkdir(parents=True)

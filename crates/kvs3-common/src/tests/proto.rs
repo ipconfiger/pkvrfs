@@ -94,6 +94,8 @@ fn object_meta_serialization_shape() {
     let pr = PublishResponse {
         published: 1,
         skipped: 0,
+        seq: 7,
+        timeline: 3,
     };
     assert_eq!(pr.published, 1);
     let fr = FrontierCount {
@@ -119,6 +121,14 @@ fn object_meta_serialization_shape() {
         generation: "g".into(),
         read_link_bytes_per_s: 10.0,
         read_active_instances: 1,
+        weights_version: None,
+        read_offer_bytes_per_s: None,
+        read_readers: None,
+        get_permits: None,
+        put_permits: None,
+        timeline: 0,
+        durable_seq: 0,
+        leader: None,
     };
     assert!(hr.epoch_ok);
     let _ = AbsentReport {
@@ -186,10 +196,99 @@ fn delta_tentative_defaults_and_roundtrip() {
         tentative: vec![TentativeKey {
             key: "k".into(),
             ttl_ms: 1500,
+            owner16: String::new(),
+            eta_ms: 0,
+            rows: 1,
+            last16: String::new(),
+            last_eta_ms: 0,
         }],
+        timeline: 0,
     };
     let v = serde_json::to_value(&d).unwrap();
     assert_eq!(v["tentative"][0]["key"], json!("k"));
     assert_eq!(v["tentative"][0]["ttl_ms"], json!(1500));
     assert_eq!(d.clone(), serde_json::from_value(v).unwrap());
+}
+
+#[test]
+fn c075_proto_wire_roundtrip_and_legacy_defaults() {
+    use crate::proto::*;
+    // Segmented TentativeKey consumes all §3.4 fields; omitting them keeps
+    // legacy defaults (rows=1, eta unknown).
+    let jav = r#"{"results":["granted"]}"#;
+    let _: Value = serde_json::from_str(jav).unwrap();
+    let seg: TentativeKey = serde_json::from_str(
+        r#"{"key":"k","ttl_ms":5000,"owner16":"abcd","eta_ms":250,"rows":3,"last16":"0011223344556677","last_eta_ms":300}"#,
+    )
+    .unwrap();
+    assert_eq!(seg.owner16, "abcd");
+    assert_eq!(seg.rows, 3);
+    assert_eq!(seg.eta_ms, 250);
+    assert_eq!(seg.last16, "0011223344556677");
+    assert_eq!(seg.last_eta_ms, 300);
+    let old: TentativeKey = serde_json::from_str(r#"{"key":"k","ttl_ms":100}"#).unwrap();
+    assert_eq!(old.rows, 1);
+    assert_eq!(old.eta_ms, 0);
+    assert_eq!(old.owner16, "");
+
+    let delta = Delta {
+        seq: 9,
+        adds: vec![],
+        removes: vec![],
+        tentative: vec![seg],
+        timeline: 4,
+    };
+    let s = serde_json::to_string(&delta).unwrap();
+    let back: Delta = serde_json::from_str(&s).unwrap();
+    assert_eq!(back, delta);
+    assert_eq!(back.timeline, 4);
+
+    let pr = PublishResponse {
+        published: 1,
+        skipped: 2,
+        seq: 7,
+        timeline: 3,
+    };
+    let back: PublishResponse = serde_json::from_str(&serde_json::to_string(&pr).unwrap()).unwrap();
+    assert_eq!(back, pr);
+    let old_pr: PublishResponse = serde_json::from_str(r#"{"published":1,"skipped":0}"#).unwrap();
+    assert_eq!((old_pr.seq, old_pr.timeline), (0, 0));
+
+    let hb = HeartbeatResponse {
+        epoch_ok: true,
+        read_enabled: true,
+        write_enabled: true,
+        epoch: 1,
+        generation: "g".into(),
+        share_ttl_s: 5,
+        read_grant_bytes_per_s: 1.0,
+        write_grant_bytes_per_s: 2.0,
+        read_link_bytes_per_s: 3.0,
+        read_active_instances: 1,
+        weights_version: Some("v".into()),
+        read_offer_bytes_per_s: Some(4.0),
+        read_readers: Some(2),
+        get_permits: Some(3),
+        put_permits: Some(4),
+        timeline: 5,
+        durable_seq: 6,
+        leader: Some("l".into()),
+    };
+    let back: HeartbeatResponse =
+        serde_json::from_str(&serde_json::to_string(&hb).unwrap()).unwrap();
+    assert_eq!(back, hb);
+    let old_hb: HeartbeatResponse = serde_json::from_str(
+        r#"{"epoch_ok":true,"read_enabled":true,"write_enabled":true,"epoch":1,"generation":"g","share_ttl_s":5,"read_grant_bytes_per_s":1.0,"write_grant_bytes_per_s":2.0}"#,
+    )
+    .unwrap();
+    assert_eq!(old_hb.timeline, 0);
+    assert_eq!(old_hb.get_permits, None);
+
+    let rr: RetireResponse = serde_json::from_str(r#"{"tombstoned":2}"#).unwrap();
+    assert_eq!((rr.tombstoned, rr.seq, rr.durable), (2, 0, 0));
+    let cr: ClaimRequest =
+        serde_json::from_str(r#"{"owner":"o","ns":"n","keys":["k"],"boot_id":"b","est_ms":42}"#)
+            .unwrap();
+    assert_eq!(cr.boot_id, "b");
+    assert_eq!(cr.est_ms, 42);
 }

@@ -60,18 +60,7 @@ cooldown. Setting `adaptive_fallback=false` or `decline_threshold=0` disables th
 degradation/fallback does not shorten the safety wait for uncertain outcomes: deferred GET release
 and uncertain PUT abort still wait the full `transfer_timeout_ms + release_margin_ms` window.
 
-**Prefetch scratch cache:** on a lookup HIT, Python `RustFSKVTier` submits up to
-`read_policy.prefetch_window` (default 0 = off) next prefix chunks through the engine's
-`submit_prefetch` (older engines without the method safely skip it). The engine validates and
-fetches them over plain HTTP into an internal scratch cache (TTL 10 s, bounded to 64 entries / <!-- no-claim: 配置默认值/机制说明，非性能结论 -->
-256 MiB). The normal GET path consults it only after the slot, byte budget and object permit are
-secured: a Ready entry is copied once into the slot and counted as a normal get byte
-(`prefetch_hits`, not `zero_copy_*`); InFlight falls through to a normal S3 GET without waiting;
-stale/expired/wrong-namespace entries are discarded (`prefetch_drops`). This respects the vLLM
-tier API limit: lookup runs before vLLM assigns a primary slot and must never write the primary
-view/slot, so prefetch only warms scratch memory and cannot pre-reserve or fill a vLLM slot; the
-later GET hit is a copy, not zero-copy. Prefetch metrics are exported in `stats_map` as
-`prefetch_requests`, `prefetch_hits` and `prefetch_drops`.
+**Scratch prefetch removed:** DP-17 removed the scratch prefetch path. `read_policy.prefetch_window` is retained only as a compatibility key that must be `0` (nonzero is rejected); no prefetch request flow is implemented and `prefetch_requests` / `prefetch_hits` / `prefetch_drops` are not exported.
 
 **GET hot path and access reports:** the GET path collapses hot-path lock and allocation work:
 q_max lookup and budget fit share one budget lock, `ReadGuard` success settles inflight release
@@ -86,8 +75,8 @@ allocation; the 1 Hz report loop formats `kid` strings in batches. The report bu
 `temp` durability class lets disposable objects avoid that cost when operators configure a
 separate RustFS `temp_bucket` with single-replica/no-file-sync/short-lifecycle policy. Engine
 PUTs resolve durability per key from `write_policy.durability_by_class[PutJob.meta[i].class]`
-(default map `auto→temp`, `session→temp`, `shared→durable`; unknown/empty class falls back to
-`write_policy.durability`, and explicit `{}` disables class routing). The resolved durability
+(default map all-durable: `auto→durable`, `session→durable`, `shared→durable`; unknown/empty class
+falls back to `write_policy.durability`, and explicit `{}` disables class routing). The resolved durability
 drives the bucket (`temp_bucket` for temp when configured, else main), `kv-durability:` header,
 and published `ObjMeta.durability` (empty/`durable` is the legacy default; old JSON/deltas remain
 compatible). GET checks the main bucket first and falls back
@@ -98,7 +87,7 @@ stores `Obj.durability` (persisted/WAL-replayed), indexes Present Temp objects b
 `temp_grace_s` (durable keeps `grace_s`), groups DeleteObjects batches by physical bucket,
 selects the bucket in verify HEAD/GET, and reconciles both main and temp buckets (temp-bucket
 orphans are adopted, not deleted). `write_durability_temp` gauge is 1 when `durability=temp`
-or any `durability_by_class` value is temp (the default map contains temp, so it is 1 by
+or any `durability_by_class` value is temp (the default map is all-durable, so it is 0 by
 default). `put_temp_objects`/`put_durable_objects` count successful PUT keys/objects by
 resolved durability (a successful segment adds its key count to the group durability; a
 single HTTP/RDMA object adds 1). Without `temp_bucket`, temp objects stay in the main bucket and

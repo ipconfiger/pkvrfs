@@ -26,8 +26,8 @@ def _resolve_hmac_key(hmac_key: Optional[bytes]) -> Optional[bytes]:
     if hmac_key is not None:
         return hmac_key or None
     env = os.environ.get("KVS3_GATEWAY_HMAC_KEY")
-    if env:
-        return env.encode("utf-8")
+    if env and env.strip():
+        return env.strip().encode("utf-8")
     return None
 
 

@@ -24,7 +24,7 @@ from vllm.v1.kv_offload.tiering.base import (
     SecondaryTierRequestContext,
 )
 
-from . import _native, compat, identity, obslog, packed, registry
+from . import __version__, _native, compat, identity, obslog, packed, registry
 from .config import TierConfig
 from .features import Note
 from .hints import HintKeys, ReplayTable
@@ -215,7 +215,7 @@ class RustFSKVTier(SecondaryTierManager):
             logger.warning(
                 "kvs3: multi-group/sliding model detected; running miss-only unless allow_hybrid=true"
             )
-        obslog.install_logging()
+        obslog.install_logging(log_level=self._cfg.features.log_level)
         obslog.log_event(
             logger, "engine_start", logging.INFO,
             msg=(f"event=instance_identity instance_id={self._cfg.instance_id} "
@@ -242,6 +242,11 @@ class RustFSKVTier(SecondaryTierManager):
         )
         self._ns = Namespace.build(offloading_spec, self._cfg)
         self._metrics = Metrics()
+        build_id = getattr(_native, "__build_id__", "")
+        if callable(build_id):
+            build_id = build_id()
+        self._metrics.set_gauge(
+            "build_info", {"build_id": str(build_id or ""), "version": str(__version__)}, 1.0)
         for note in self._cfg.notes:
             if note.kind == "unknown":
                 self._metrics.inc("config_unknown_total")
@@ -313,6 +318,7 @@ class RustFSKVTier(SecondaryTierManager):
                 metrics=self._metrics,
                 weights_version_file=self._cfg.namespace.weights_version_file,
                 instance_id=self._cfg.instance_id,
+                boot_id=self._boot_id,
             )
             self._weights.start()
         self._req: dict[str, ReqState] = {}
@@ -487,11 +493,26 @@ class RustFSKVTier(SecondaryTierManager):
         self._unsub[st.req_id] = s
         self._unsub_total += s - old
 
+    def _pause_wait(self, p, now: float) -> None:
+        """Pause the wait clock without ending the wait (loads in flight).
+
+        Time spent loading the admitted prefix or waiting on an unrelated
+        condition must not be charged to the tentative wait budget.
+        """
+        if p.waiting and not p.wait_paused:
+            if now > p.wait_t0:
+                p.wait_used += now - p.wait_t0
+            p.wait_t0 = 0.0
+            p.wait_paused = True
+
     def _end_wait(self, st: ReqState, p, now: float, result: str) -> None:
-        if p.wait_t0:
-            waited = p.wait_used + (now - p.wait_t0)
+        if p.waiting:
+            elapsed = 0.0 if p.wait_paused else max(0.0, now - p.wait_t0)
+            waited = p.wait_used + elapsed
             p.wait_used = waited
             p.wait_t0 = 0.0
+            p.waiting = False
+            p.wait_paused = False
             self._metrics.observe("tentative_wait_seconds", None, waited)
             self._metrics.inc("tentative_total", {"result": result})
             if result == "timeout":
@@ -512,6 +533,7 @@ class RustFSKVTier(SecondaryTierManager):
                   blob: bytes, offs: bytes, now: float) -> int:
         """Return -1 to wait, otherwise the frontier index to register."""
         if p.wait_over or p.loads:
+            self._pause_wait(p, now)
             return hi
         probe = getattr(self._eng, "tentative_probe", None)
         if probe is not None:
@@ -521,7 +543,9 @@ class RustFSKVTier(SecondaryTierManager):
             rows, eta_ms = 0, -1
         if self._wait_cap == 0.0:
             return hi + max(rows, 1)
-        waited = p.wait_used + (now - p.wait_t0 if p.wait_t0 else 0.0)
+        waited = p.wait_used
+        if p.waiting and not p.wait_paused:
+            waited += max(0.0, now - p.wait_t0)
         total = hi - i + rows
         tpc = self._cfg.tokens_per_chunk
         L, c = total * tpc, i * tpc
@@ -542,7 +566,12 @@ class RustFSKVTier(SecondaryTierManager):
             )
             p.wait_over = waited > 0.0
             return hi if p.wait_over else hi + max(rows, 1)
-        if not p.wait_t0:
+        if not p.waiting:
+            p.waiting = True
+            p.wait_paused = False
+            p.wait_t0 = now
+        elif p.wait_paused:
+            p.wait_paused = False
             p.wait_t0 = now
         if p.first_hit_at == 0.0:
             p.first_hit_at = now
@@ -596,17 +625,20 @@ class RustFSKVTier(SecondaryTierManager):
 
     def _replan(self, ctx, st: ReqState, p, i: int) -> None:
         p.step, p.lo, p.hi, p.retry = self._step, i, i, -1
+        now = self._clock()
         inside = p.admit_lo <= i < p.admit_hi
         if i >= p.cut or (p.loads and not inside):
+            self._pause_wait(p, now)
             return
-        now = self._clock()
         if i == p.deny_idx and now < p.deny_until:
+            self._pause_wait(p, now)
             return
         blob, offs = st.packed_bytes(ctx, self._cfg)
         run, q, bw, flags = self._eng.admission_probe(blob, offs, i)
         run, q, bw, flags = int(run), int(q), float(bw), int(flags)
         if not (flags & 1) or (flags & 16):
             self._count_unready(flags)
+            self._pause_wait(p, now)
             return
         hi = i + run
         if st.max_load_rows is not None:
@@ -615,10 +647,12 @@ class RustFSKVTier(SecondaryTierManager):
         if inside:
             p.hi = min(hi, p.admit_hi)
             self._book(st, p, i, q, bw)
+            if p.loads:
+                self._pause_wait(p, now)
             return
         v = self._read.decide(hi - i, i, q + self._unsub_total, bw, now)
         if v.ok:
-            if p.wait_t0:
+            if p.waiting:
                 self._end_wait(st, p, now, "hit")
             p.admit_lo, p.admit_hi, p.hi = i, hi, hi
             self._book(st, p, i, q, bw)
@@ -642,7 +676,7 @@ class RustFSKVTier(SecondaryTierManager):
             miss = self._try_wait(st, p, i, hi, q, bw, blob, offs, now)
             if miss < 0:
                 return
-        elif p.wait_t0:
+        elif p.waiting:
             self._end_wait(st, p, now, "revoked")
         if hi > i:
             p.deny_idx, p.deny_until = i, now + 0.25
@@ -731,7 +765,7 @@ class RustFSKVTier(SecondaryTierManager):
                             {"decision": self._read.last_reason or "admission"},
                         )
                 if d:
-                    if st.plan.wait_t0:
+                    if st.plan.waiting:
                         self._end_wait(st, st.plan, self._clock(), "hit")
                     if st.plan.first_hit_at == 0.0:
                         tpc = self._cfg.tokens_per_chunk
@@ -741,7 +775,7 @@ class RustFSKVTier(SecondaryTierManager):
                     if st.v1_step != self._step:
                         st.v1_step, st.v1_retry = self._step, False
                     self._metrics.inc("lookup_decisions_total", {"decision": "hit"})
-                elif st.plan.wait_t0 and not (probe is not None and int(probe(key)) & 8):
+                elif st.plan.waiting and not (probe is not None and int(probe(key)) & 8):
                     self._end_wait(st, st.plan, self._clock(), "revoked")
             if not d and probe is not None and int(probe(key)) & 8:
                 res = self._v1_tentative(key, ctx, st, probe)
@@ -794,29 +828,63 @@ class RustFSKVTier(SecondaryTierManager):
             return
         try:
             keys_l = list(keys)
-            pos_map = positions if isinstance(positions, dict) else {}
             tpc = max(1, int(self._cfg.tokens_per_chunk))
-            for k in keys_l:
-                kb = bytes(k)
-                p = pos_map.get(k)
-                if p is None and hasattr(ctx, "get_offload_key_position"):
-                    p = ctx.get_offload_key_position(k)
-                if p is None:
+            pos_map = positions if isinstance(positions, dict) else None
+            seq_positions = None
+            if pos_map is None and isinstance(positions, (list, tuple)) \
+                    and len(positions) == len(keys_l):
+                seq_positions = list(positions)
+            # Collect aligned main keys by chain index. Unaligned positions
+            # (e.g. sub-block offsets) are ignored here just as
+            # compat.prefix_keys ignores them, so chain indices always agree
+            # with prefix indices and inferred positions.
+            entries: dict[int, bytes] = {}
+            for i, k in enumerate(keys_l):
+                if not isinstance(k, (bytes, bytearray, memoryview)):
                     continue
-                p = int(p)
+                kb = bytes(k)
+                if len(kb) != 36:
+                    continue
+                p = None
+                if pos_map is not None:
+                    p = pos_map.get(k, pos_map.get(kb))
+                elif seq_positions is not None:
+                    p = seq_positions[i]
+                elif hasattr(ctx, "get_offload_key_position"):
+                    p = ctx.get_offload_key_position(k)
+                if p is None or isinstance(p, bool):
+                    continue
+                try:
+                    p = int(p)
+                except (TypeError, ValueError):
+                    continue
                 if p <= 0 or p % tpc:
                     continue
                 idx = p // tpc - 1
-                if 0 <= idx < len(st.chain.keys) and st.chain.keys[idx] != kb:
-                    st.chain.truncate_at(idx)
-            ok = st.chain.extend(keys_l)
-            if not ok:
-                st.chain_synced = False
-                return
+                entries[idx] = kb
+            ordered: list[bytes] = []
+            for idx in sorted(entries):
+                if idx != len(ordered):
+                    # Gap: only the contiguous prefix starting at index 0 can
+                    # be represented without corrupting inferred positions.
+                    break
+                ordered.append(entries[idx])
+            if ordered != st.chain.keys:
+                common = 0
+                limit = min(len(ordered), len(st.chain.keys))
+                while common < limit and ordered[common] == st.chain.keys[common]:
+                    common += 1
+                st.chain.truncate_at(common)
+                if common < len(ordered):
+                    if not st.chain.extend(ordered[common:]):
+                        st.chain_synced = False
+                        return
             st.chain_synced = True
             st.plan = type(st.plan)(loads=st.plan.loads)
             st.disc_step = -1
+            st.present_batch = None
         except Exception:  # noqa: BLE001
+            st.chain_synced = False
             logger.debug("kvs3: on_request_keys failed", exc_info=True)
 
     @staticmethod
@@ -858,6 +926,9 @@ class RustFSKVTier(SecondaryTierManager):
             if p.bw > 0.0:
                 S = len(keys) * self._cfg.row_bytes
                 jrec.pred_s = (p.q + S) / p.bw + self._cfg.read_policy.t_fixed_s
+            # Loading the admitted prefix interrupts a tentative wait: pause
+            # the wait clock now so load time is not charged to the budget.
+            self._pause_wait(p, self._clock())
             p.loads += 1
             idx = st.index_of(ctx, keys[0], self._cfg) if keys else None
             if idx is not None:
@@ -1203,23 +1274,32 @@ class RustFSKVTier(SecondaryTierManager):
                 self._metrics.observe("service_seconds", {"op": "get"}, service_s)
             elif j.store_parts is not None:
                 codes = self._codes(c)
+                if len(codes) < len(j.keys):
+                    codes = codes + (FAIL_TRANSIENT,) * (len(j.keys) - len(codes))
                 off = 0
                 for part in j.store_parts:
                     end = off + part.n_keys
                     part_ok = [k for k, b in zip(j.keys[off:end], c_ok[off:end]) if b]
                     part_codes = codes[off:end]
+                    # Exists/skipped rows are ok=true with failures=7 (or
+                    # FAIL_SKIPPED) and transfer zero bytes; count only rows
+                    # actually written for transfer_bytes.
+                    written = sum(1 for x in part_codes if x == FAIL_OK)
                     self._record_store_result(
                         out, part.job_id, part_ok, part_codes, part.ctx,
                         outcome, total_s, service_s, queue_s, finished_at,
-                        len(part_ok) * self._cfg.row_bytes,
+                        written * self._cfg.row_bytes,
                     )
                     off = end
             else:
                 codes = self._codes(c)
-                bad_now = [k for k, x in zip(j.keys, codes) if x != FAIL_OK]
-                ok = [k for k, x in zip(j.keys, codes) if x == FAIL_OK]
-                if not bad_now and not ok:
+                # D3: KV events follow completion.ok flags. Already-present
+                # rows carry ok=true with failures=7 and must still be
+                # reported as stored, matching the coalesced path.
+                if len(c_ok) >= len(j.keys):
                     ok = [k for k, b in zip(j.keys, c_ok) if b]
+                else:
+                    ok = [k for k, x in zip(j.keys, codes) if x == FAIL_OK]
                 self._record_store_result(
                     out, c.job_id, ok, codes, j.ctx, outcome, total_s, service_s,
                     queue_s, finished_at, c.bytes,
@@ -1276,7 +1356,21 @@ class RustFSKVTier(SecondaryTierManager):
     def drain_jobs(self):
         for cls in list(self._pending_stores):
             self._flush_bucket(cls)
-        self._eng.drain(cancel_queued=True)
+        # CS-08: give buffered writes time to land before cancelling. Fenced
+        # or write-disabled engines flush nothing and pass 0.
+        flush_ms = 0
+        try:
+            writable = bool(self._eng.write_ready()) \
+                and self._cfg.namespace.weights_epoch != "fenced"
+        except Exception:  # noqa: BLE001
+            writable = False
+        if writable:
+            flush_ms = 2000
+        try:
+            self._eng.drain(cancel_queued=True, flush_ms=flush_ms)
+        except TypeError:
+            # Compatibility with older engine/fake drains lacking flush_ms.
+            self._eng.drain(cancel_queued=True)
         self._eng.await_releases()
         for ev in self._rel.values():
             ev.set()

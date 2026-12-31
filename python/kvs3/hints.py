@@ -7,6 +7,7 @@ import hmac
 import os
 import re
 import secrets
+import stat
 import threading
 import time
 from typing import Any, Optional
@@ -257,19 +258,24 @@ class HintKeys:
                 self._record_fail()
                 self._stamp = None
             return
+        if (not stat.S_ISREG(st.st_mode) or stat.S_IMODE(st.st_mode) != 0o600
+                or st.st_uid != os.geteuid()):
+            self._record_fail()
+            return
         stamp = (st.st_ino, st.st_mtime_ns, st.st_size)
         if stamp == self._stamp and self._keys:
             return
         try:
             with open(self._path, "r", encoding="utf-8") as fh:
-                lines = [ln.strip() for ln in fh.read().splitlines()]
-        except OSError:
+                raw = fh.read()
+        except (OSError, UnicodeError):
             self._record_fail()
             return
-        keys = tuple(ln.encode("utf-8") for ln in lines[:2] if ln)
-        if not keys:
+        lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+        if not lines or len(lines) > 2:
             self._record_fail()
             return
+        keys = tuple(ln.encode("utf-8") for ln in lines)
         with self._mu:
             self._keys = keys
             self._stamp = stamp
@@ -283,7 +289,10 @@ class HintKeys:
 
     def _run(self) -> None:
         while not self._stopped:
-            self._poll_once()
+            try:
+                self._poll_once()
+            except Exception:  # noqa: BLE001 - keep rotation thread alive
+                self._record_fail()
             self._evt.wait(1.0)
             self._evt.clear()
 

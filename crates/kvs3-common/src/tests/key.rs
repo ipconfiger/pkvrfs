@@ -58,8 +58,9 @@ fn invalid_key_ids() {
         Err(KeyError::InvalidKeyId(_))
     ));
     assert!(matches!(parse_key_id("zz-g1"), Err(KeyError::Hex(_))));
+    let bad_group = format!("{}-gx", "ab".repeat(32));
     assert!(matches!(
-        parse_key_id("ab-gx"),
+        parse_key_id(&bad_group),
         Err(KeyError::InvalidGroup(_))
     ));
     assert!(validate_key_id("abc-g1").is_err());
@@ -289,4 +290,46 @@ fn different_groups_different_objects() {
         object_key("nsx", &h, 0).unwrap(),
         object_key("nsx", &h, 1).unwrap()
     );
+}
+
+#[test]
+fn c074_canonical_key_id_and_ns_id_types() {
+    let h = hash(7);
+    let good = key_id(&h, 42).unwrap();
+    let kid = KeyId::parse_kid(&good).unwrap();
+    assert_eq!(kid.to_kid(), good);
+    let offload = OffloadKey {
+        block_hash: h.clone(),
+        group_idx: 42,
+    }
+    .to_bytes();
+    assert_eq!(KeyId::from_offload(&offload).unwrap(), kid);
+    assert_eq!(kid.as_bytes().len(), 36);
+    assert!(KeyId::from_offload(&offload[..35]).is_err());
+    assert!(KeyId::from_offload(&[0u8; 37]).is_err());
+    // Non-canonical forms are rejected: uppercase hex, short hash, leading
+    // zero group, plus sign, empty group.
+    let up = format!("{}-g1", "AB".repeat(32));
+    let lead = format!("{}-g01", "ab".repeat(32));
+    let plus = format!("{}-g+1", "ab".repeat(32));
+    let short = "ab-g1";
+    let empty_group = format!("{}-g", "ab".repeat(32));
+    for bad in [&up, &lead, &plus, &empty_group] {
+        assert!(parse_key_id(bad).is_err(), "{bad}");
+        assert!(KeyId::parse_kid(bad).is_err(), "{bad}");
+    }
+    assert!(parse_key_id(short).is_err());
+    assert!(validate_key_id(short).is_err());
+    assert!(validate_key_id("AB-g1").is_err());
+    // Namespace ids are strict 16 lowercase hex chars.
+    let ns = NsId::parse("3f9a000000000000").unwrap();
+    assert_eq!(ns.to_hex(), "3f9a000000000000");
+    assert_eq!(ns.as_bytes().len(), 8);
+    assert!(NsId::parse("3F9A000000000000").is_err());
+    assert!(NsId::parse("3f9a").is_err());
+    assert!(NsId::parse("3f9a00000000000").is_err());
+    // Malformed key strings never panic.
+    for s in ["", "-g0", "-g", "g0", "x".repeat(100).as_str(), &up] {
+        let _ = parse_key_id(s);
+    }
 }

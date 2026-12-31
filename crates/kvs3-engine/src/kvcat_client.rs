@@ -153,28 +153,6 @@ impl Default for HeartbeatExtFields {
     }
 }
 
-#[derive(Serialize)]
-struct HeartbeatBody<'a> {
-    #[serde(flatten)]
-    base: &'a HeartbeatRequest,
-    boot_id: &'a str,
-    caps: &'a [String],
-    hb_seq: u64,
-    timeline: u64,
-    read_used_bytes_per_s: f64,
-    read_backlog_bytes: u64,
-    put_backlog_bytes: u64,
-    tentative_waiters: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    get_permits_held: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    get_permits_cap: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    put_permits_held: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    put_permits_cap: Option<u32>,
-}
-
 #[derive(Deserialize)]
 struct HeartbeatWire {
     #[serde(flatten)]
@@ -453,7 +431,10 @@ impl KvcatClient {
         let Ok(new_tok) = Self::read_token_file(path) else {
             return false;
         };
-        let mut guard = self.token.write().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.token.write().unwrap_or_else(|e| {
+            kvs3_sync::lock::note_poison();
+            e.into_inner()
+        });
         if guard.as_deref() == Some(new_tok.as_str()) {
             return false;
         }
@@ -462,7 +443,13 @@ impl KvcatClient {
     }
 
     fn token_header_value(&self) -> Option<String> {
-        self.token.read().unwrap_or_else(|e| e.into_inner()).clone()
+        self.token
+            .read()
+            .unwrap_or_else(|e| {
+                kvs3_sync::lock::note_poison();
+                e.into_inner()
+            })
+            .clone()
     }
 
     async fn tls_request(
@@ -607,7 +594,10 @@ impl KvcatClient {
 
     /// AV-09: stable instance id sent as `X-KVS3-Instance` alongside Bearer.
     pub fn set_instance_id(&self, id: &str) {
-        *self.instance.write().unwrap_or_else(|e| e.into_inner()) = id.to_string();
+        *self.instance.write().unwrap_or_else(|e| {
+            kvs3_sync::lock::note_poison();
+            e.into_inner()
+        }) = id.to_string();
     }
 
     pub fn current_base(&self) -> &str {
@@ -682,7 +672,10 @@ impl KvcatClient {
             headers.insert("authorization".into(), format!("Bearer {tok}"));
         }
         {
-            let inst = self.instance.read().unwrap_or_else(|e| e.into_inner());
+            let inst = self.instance.read().unwrap_or_else(|e| {
+                kvs3_sync::lock::note_poison();
+                e.into_inner()
+            });
             if !inst.is_empty() {
                 headers.insert("x-kvs3-instance".into(), inst.clone());
             }
@@ -851,14 +844,37 @@ impl KvcatClient {
         self.snapshot_timeout(ns, self.timeout_ms).await
     }
 
+    /// Snapshot request with the negotiated CP-05 filter parameter. Only
+    /// request ?filter=bf16 after the server echoed the bf16 capability.
+    pub async fn snapshot_filter(
+        &self,
+        ns: &str,
+        filter_bf16: bool,
+    ) -> Result<DecodedSnapshot, String> {
+        self.snapshot_timeout_filter(ns, self.timeout_ms, filter_bf16)
+            .await
+    }
+
     pub async fn snapshot_timeout(
         &self,
         ns: &str,
         timeout_ms: u64,
     ) -> Result<DecodedSnapshot, String> {
-        let (status, bytes) = self
-            .raw_timeout("GET", &format!("/v1/ns/{ns}/snapshot"), None, timeout_ms)
-            .await?;
+        self.snapshot_timeout_filter(ns, timeout_ms, false).await
+    }
+
+    pub async fn snapshot_timeout_filter(
+        &self,
+        ns: &str,
+        timeout_ms: u64,
+        filter_bf16: bool,
+    ) -> Result<DecodedSnapshot, String> {
+        let path = if filter_bf16 {
+            format!("/v1/ns/{ns}/snapshot?filter=bf16")
+        } else {
+            format!("/v1/ns/{ns}/snapshot")
+        };
+        let (status, bytes) = self.raw_timeout("GET", &path, None, timeout_ms).await?;
         if status != 200 {
             return Err(format!("snapshot status {status}"));
         }
@@ -1146,22 +1162,20 @@ impl KvcatClient {
         req: &HeartbeatRequest,
         ext: &HeartbeatExtFields,
     ) -> Result<HeartbeatReply, String> {
-        let body = serde_json::to_vec(&HeartbeatBody {
-            base: req,
-            boot_id: &ext.boot_id,
-            caps: &ext.caps,
-            hb_seq: ext.hb_seq,
-            timeline: ext.timeline,
-            read_used_bytes_per_s: ext.read_used_bytes_per_s,
-            read_backlog_bytes: ext.read_backlog_bytes,
-            put_backlog_bytes: ext.put_backlog_bytes,
-            tentative_waiters: ext.tentative_waiters,
-            get_permits_held: ext.get_permits_held,
-            get_permits_cap: ext.get_permits_cap,
-            put_permits_held: ext.put_permits_held,
-            put_permits_cap: ext.put_permits_cap,
-        })
-        .map_err(|e| e.to_string())?;
+        let mut base = req.clone();
+        base.boot_id = ext.boot_id.clone();
+        base.caps = ext.caps.clone();
+        base.hb_seq = ext.hb_seq;
+        base.timeline = ext.timeline;
+        base.read_used_bytes_per_s = ext.read_used_bytes_per_s;
+        base.read_backlog_bytes = ext.read_backlog_bytes;
+        base.put_backlog_bytes = ext.put_backlog_bytes;
+        base.tentative_waiters = ext.tentative_waiters;
+        base.get_permits_held = ext.get_permits_held;
+        base.get_permits_cap = ext.get_permits_cap;
+        base.put_permits_held = ext.put_permits_held;
+        base.put_permits_cap = ext.put_permits_cap;
+        let body = serde_json::to_vec(&base).map_err(|e| e.to_string())?;
         let (status, bytes) = self
             .raw_bytes_timeout(
                 "POST",

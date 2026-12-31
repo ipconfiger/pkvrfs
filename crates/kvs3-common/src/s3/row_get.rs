@@ -131,6 +131,9 @@ pub struct RowSink<'a> {
     pub(crate) ident: Option<Ident>,
     hdr_xxh3: Option<[u8; 16]>,
     on_bytes: Option<Box<dyn Fn(usize) + Send + Sync>>,
+    /// Bytes that will be fetched a second time because a 200 response ignored
+    /// Range and restarted the row from offset 0 (DP-05 retry accounting).
+    duplicate_bytes: usize,
 }
 
 impl<'a> RowSink<'a> {
@@ -143,7 +146,13 @@ impl<'a> RowSink<'a> {
             ident: None,
             hdr_xxh3: None,
             on_bytes: None,
+            duplicate_bytes: 0,
         }
+    }
+
+    /// Bytes re-downloaded from offset 0 by a 200-ignore-Range response.
+    pub fn take_duplicate_bytes(&mut self) -> usize {
+        std::mem::take(&mut self.duplicate_bytes)
     }
 
     /// Install a whole-row progress callback (engine updates job rx/first-byte
@@ -507,7 +516,9 @@ impl S3Store {
             let head = build_head("GET", &encoded, "", &authority, &headers, None);
             let start_ms = now_ms();
             if let Err(e) = self.client.write_request(&mut stream, &head, None).await {
-                if from_pool && attempt == 0 && sink.filled == 0 {
+                // Transparent fresh-connection resend before any response byte
+                // arrived, even for a resumed (filled > 0) GET (DP-05 §6).
+                if from_pool && attempt == 0 {
                     continue;
                 }
                 let refused = e.to_string().to_ascii_lowercase().contains("refused");
@@ -546,7 +557,7 @@ impl S3Store {
                         return Err(GetErr::new(GetFail::Stalled { got: sink.filled }));
                     }
                     Ok(Err(e)) => {
-                        if from_pool && attempt == 0 && sink.filled == 0 {
+                        if from_pool && attempt == 0 {
                             continue;
                         }
                         let refused = e.to_string().to_ascii_lowercase().contains("refused");
@@ -757,13 +768,20 @@ impl S3Store {
                 if content_length != sink.expected_len {
                     return Err(GetErr::new(GetFail::Protocol("length")));
                 }
-                if sink.filled > 0 || sink.ident.is_some() {
-                    sink.reset(sink.expected_len);
-                }
+                // Compare identity before resetting: reset() clears ident, so
+                // checking afterwards would make Changed detection dead.
                 if let Some(prev) = sink.ident.as_ref() {
                     if prev != &ident {
                         return Err(GetErr::new(GetFail::Changed));
                     }
+                }
+                if sink.filled > 0 {
+                    // 200 ignored our Range: the prefix already received will
+                    // be fetched a second time, so charge it as duplicate.
+                    sink.duplicate_bytes = sink.duplicate_bytes.saturating_add(sink.filled);
+                }
+                if sink.filled > 0 || sink.ident.is_some() {
+                    sink.reset(sink.expected_len);
                 }
                 sink.ident = Some(ident.clone());
                 sink.hdr_xxh3 = Some(header_xxh3);

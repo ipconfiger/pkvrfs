@@ -123,13 +123,19 @@ impl Shared {
         }
     }
 
-    pub fn select_action(&self, method: &str, key: &str) -> Option<Action> {
+    pub fn select_action_detailed(&self, method: &str, key: &str) -> (Option<Action>, bool) {
         let hash = rules::hash_key_for(key);
-        let action = self.rules.select(method, key, &hash);
-        if action.is_some() {
-            self.stats.injected.fetch_add(1, Ordering::Relaxed);
+        match self.rules.select_detailed(method, key, &hash) {
+            Some((action, apply_then_error)) => {
+                self.stats.injected.fetch_add(1, Ordering::Relaxed);
+                (Some(action), apply_then_error)
+            }
+            None => (None, false),
         }
-        action
+    }
+
+    pub fn select_action(&self, method: &str, key: &str) -> Option<Action> {
+        self.select_action_detailed(method, key).0
     }
 }
 
@@ -166,6 +172,8 @@ impl Payload {
     }
 }
 
+/// RFC 3986 percent-decoding for S3 paths and query components.
+/// `+` is a literal plus (S3 encodes spaces as `%20`), not form-encoded space.
 fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -180,11 +188,7 @@ fn percent_decode(input: &str) -> String {
                 continue;
             }
         }
-        if bytes[i] == b'+' {
-            out.push(b' ');
-        } else {
-            out.push(bytes[i]);
-        }
+        out.push(bytes[i]);
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
@@ -959,7 +963,7 @@ fn parse_query(query: &str) -> BTreeMap<String, String> {
             continue;
         }
         let (k, v) = match part.split_once('=') {
-            Some((k, v)) => (percent_decode(k), v.to_string()),
+            Some((k, v)) => (percent_decode(k), percent_decode(v)),
             None => (percent_decode(part), String::new()),
         };
         out.insert(k, v);
@@ -1139,36 +1143,35 @@ async fn handle_memory_object(
                 .bytes_recv
                 .fetch_add(body.len() as u64, Ordering::Relaxed);
             let etag = format!("\"{}\"", &blake3::hash(&body).to_hex()[..32]);
-            let existing = shared.memory.lock().unwrap().get(key).cloned();
+            // Select a PUT fault before mutating: Error/Reset/Blackhole must
+            // not commit unless the rule explicitly sets apply_then_error.
+            let (action, apply_then_error) = if is_probe {
+                (None, false)
+            } else {
+                shared.select_action_detailed("PUT", key)
+            };
+            let pre_fail = matches!(
+                &action,
+                Some(Action::Error { .. }) | Some(Action::Reset { .. }) | Some(Action::Blackhole)
+            ) && !apply_then_error;
+            if pre_fail {
+                return send_payload(
+                    conn,
+                    shared,
+                    200,
+                    Vec::new(),
+                    Payload::Mem(Vec::new()),
+                    action,
+                    false,
+                    keep_alive,
+                )
+                .await;
+            }
             let if_none = head
                 .headers
                 .get("if-none-match")
                 .map(|v| v.trim().to_string());
             let if_match = head.headers.get("if-match").map(|v| v.trim().to_string());
-            if let Some(v) = &if_none {
-                if v == "*" && existing.is_some() {
-                    return send_simple_error(conn, shared, 412, "PreconditionFailed", keep_alive)
-                        .await;
-                }
-            }
-            if let Some(v) = &if_match {
-                match &existing {
-                    None => {
-                        return send_simple_error(conn, shared, 404, "NoSuchKey", keep_alive).await
-                    }
-                    Some(obj) if v != "*" && v.trim_matches('"') != obj.etag.trim_matches('"') => {
-                        return send_simple_error(
-                            conn,
-                            shared,
-                            412,
-                            "PreconditionFailed",
-                            keep_alive,
-                        )
-                        .await
-                    }
-                    _ => {}
-                }
-            }
             let mut meta = BTreeMap::new();
             for (k, v) in &head.headers {
                 if k.starts_with("x-amz-meta-") {
@@ -1179,19 +1182,45 @@ async fn handle_memory_object(
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            let obj = MemObj {
-                body,
-                etag: etag.clone(),
-                meta,
-                last_modified: "2026-01-01T00:00:00.000Z".to_string(),
+            // One memory guard spans existence check and insert so
+            // If-None-Match/If-Match writers have exactly one winner.
+            let cond_err = {
+                let mut mem = shared.memory.lock().unwrap();
+                let err = match &if_none {
+                    Some(v) if v == "*" && mem.get(key).is_some() => {
+                        Some((412u16, "PreconditionFailed"))
+                    }
+                    _ => match &if_match {
+                        Some(v) => match mem.get(key) {
+                            None => Some((404u16, "NoSuchKey")),
+                            Some(obj)
+                                if v != "*"
+                                    && v.trim_matches('"') != obj.etag.trim_matches('"') =>
+                            {
+                                Some((412u16, "PreconditionFailed"))
+                            }
+                            _ => None,
+                        },
+                        None => None,
+                    },
+                };
+                if err.is_none() {
+                    mem.insert(
+                        key.to_string(),
+                        MemObj {
+                            body,
+                            etag: etag.clone(),
+                            meta,
+                            last_modified: "2026-01-01T00:00:00.000Z".to_string(),
+                        },
+                    );
+                }
+                err
             };
-            shared.memory.lock().unwrap().insert(key.to_string(), obj);
+            if let Some((status, code)) = cond_err {
+                return send_simple_error(conn, shared, status, code, keep_alive).await;
+            }
             shared.stats.put.fetch_add(1, Ordering::Relaxed);
-            let action = if is_probe {
-                None
-            } else {
-                shared.select_action("PUT", key)
-            };
             send_payload(
                 conn,
                 shared,
@@ -1641,5 +1670,94 @@ mod tests {
         assert_eq!(st, 200);
         assert_eq!(h.get("content-length").map(String::as_str), Some("1024"));
         assert_eq!(truncated.len(), 100);
+    }
+
+    #[test]
+    fn parse_query_decodes_values_and_keeps_plus_literal() {
+        let p =
+            parse_query("list-type=2&prefix=kv%2Fns%2F&continuation-token=a%2Bb&max-keys=10&q=a+b");
+        assert_eq!(p.get("prefix").map(String::as_str), Some("kv/ns/"));
+        assert_eq!(p.get("continuation-token").map(String::as_str), Some("a+b"));
+        assert_eq!(p.get("max-keys").map(String::as_str), Some("10"));
+        assert_eq!(p.get("q").map(String::as_str), Some("a+b"));
+        assert_eq!(percent_decode("a+b%2Fc%20d"), "a+b/c d");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn encoded_list_prefix_matches_memory_objects() {
+        let (addr, _shared, _h) = start_server(1024).await;
+        for key in ["mem/ns/a", "mem/ns/b", "mem/other"] {
+            let put = format!(
+                "PUT /b/{key} HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx"
+            );
+            let (st, _, _) = request(addr, &put).await;
+            assert_eq!(st, 200);
+        }
+        let list = "GET /b?list-type=2&prefix=mem%2Fns%2F HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+        let (st, _, body) = request(addr, list).await;
+        assert_eq!(st, 200);
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("<Key>mem/ns/a</Key>"), "{text}");
+        assert!(text.contains("<Key>mem/ns/b</Key>"), "{text}");
+        assert!(!text.contains("<Key>mem/other</Key>"), "{text}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn memory_table_if_none_match_has_one_winner() {
+        let (addr, shared, _h) = start_server(1024).await;
+        let mut tasks = Vec::new();
+        for _ in 0..64 {
+            tasks.push(tokio::spawn(async move {
+                let req = "PUT /b/concurrent-key HTTP/1.1\r\nHost: x\r\nIf-None-Match: *\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx";
+                request(addr, req).await.0
+            }));
+        }
+        let mut ok = 0;
+        let mut precondition = 0;
+        for t in tasks {
+            match t.await.unwrap() {
+                200 => ok += 1,
+                412 => precondition += 1,
+                other => panic!("unexpected status {other}"),
+            }
+        }
+        assert_eq!(ok, 1);
+        assert_eq!(precondition, 63);
+        assert_eq!(shared.memory.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn put_faults_skip_commit_unless_apply_then_error() {
+        let (addr, _shared, _h) = start_server(1024).await;
+        let rules = r#"{"rules":[{"id":"pe","match":{"key_prefix":"mem/err/","method":"PUT"},"action":{"type":"error","status":503,"code":"SlowDown"}}]}"#;
+        let post = format!(
+            "POST /_peer/rules HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            rules.len(),
+            rules
+        );
+        assert_eq!(request(addr, &post).await.0, 200);
+        let put = "PUT /b/mem/err/x HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx";
+        assert_eq!(request(addr, put).await.0, 503);
+        let clear = "DELETE /_peer/rules HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        assert_eq!(request(addr, clear).await.0, 200);
+        let get = "GET /b/mem/err/x HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+        assert_eq!(request(addr, get).await.0, 404);
+        let cond = "PUT /b/mem/err/x HTTP/1.1\r\nHost: x\r\nIf-None-Match: *\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx";
+        assert_eq!(request(addr, cond).await.0, 200);
+
+        // apply_then_error must commit before returning the error.
+        let rules = r#"{"rules":[{"id":"ate","match":{"key_prefix":"mem/ate/","method":"PUT"},"apply_then_error":true,"action":{"type":"error","status":500,"code":"InternalError"}}]}"#;
+        let post = format!(
+            "POST /_peer/rules HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            rules.len(),
+            rules
+        );
+        assert_eq!(request(addr, &post).await.0, 200);
+        let put = "PUT /b/mem/ate/x HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx";
+        assert_eq!(request(addr, put).await.0, 500);
+        let get = "GET /b/mem/ate/x HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+        let (st, _, body) = request(addr, get).await;
+        assert_eq!(st, 200);
+        assert_eq!(body, b"x");
     }
 }

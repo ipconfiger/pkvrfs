@@ -5,6 +5,7 @@ import argparse
 import fcntl
 import os
 import re
+import secrets
 import sys
 import time
 from typing import Any, Callable, Optional
@@ -232,15 +233,35 @@ def prepare_serve(argv: list[str], *, env: Any = None,
     if state_dir is None:
         state_dir = default_state_dir(envd)
     eid = envd.get("KVS3_ENGINE_ID", "")
+    hold_compat = bool(hold_marker) and os.path.exists(hold_marker)
+    skip_cleanup = False
     if not ENGINE_ID_RE.match(eid):
-        if os.path.exists(hold_marker):
-            eid = eid or f"vllm-{os.getpid()}"
+        if hold_compat:
+            # Explicit hold container started via docker exec: warn, use a
+            # random valid engine id and skip stale-shm cleanup.
+            if eid:
+                print(
+                    f"kvs3 serve: hold compatibility: invalid KVS3_ENGINE_ID {eid!r} "
+                    "replaced with a random id",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    "kvs3 serve: hold compatibility: KVS3_ENGINE_ID missing; "
+                    "using a random engine id and skipping cleanup",
+                    file=sys.stderr,
+                )
+            eid = f"vllm-{secrets.token_hex(8)}"
+            skip_cleanup = True
         else:
             return 78, None
     lock_fd: Optional[int] = None
     try:
         lock_fd = acquire_engine_lock(eid, shm)
-        freed = sweep_stale_shm(eid, shm)
+        if skip_cleanup:
+            freed = 0
+        else:
+            freed = sweep_stale_shm(eid, shm)
     except BlockingIOError as exc:
         print(f"kvs3 serve: previous instance still running: {exc}", file=sys.stderr)
         return 75, None
@@ -372,6 +393,19 @@ def main(argv: Optional[list[str]] = None, **kwargs: Any) -> int:
         print(" ".join(vllm_argv))
         return 0
     env = os.environ
+    log_path = env.get("KVS3_VLLM_LOG")
+    hold_marker = kwargs.get("hold_marker", "/run/kvs3-serve/hold")
+    if log_path and hold_marker and os.path.exists(hold_marker):
+        # docker exec -d discards stdout; keep a log for kvs3 check.
+        try:
+            fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+            try:
+                os.dup2(fd, 1)
+                os.dup2(fd, 2)
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
     os.execvpe(vllm_argv[0], vllm_argv, env)
     return 0
 

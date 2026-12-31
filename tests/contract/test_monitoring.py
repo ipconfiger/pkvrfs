@@ -53,6 +53,86 @@ def test_en23_3_dashboards_and_rollout_gates():
     assert 'gate: "rollback"' in gates
 
 
+def test_en23_read_retries_alert_uses_emitted_series_and_matching_labels():
+    import datetime as dt
+    cfg = gen_slo_rules.load_cfg(ROOT / "deploy" / "monitoring" / "slo.toml")
+    alert = next(a for a in cfg["alert"] if a["name"] == "Kvs3ReadRetries")
+    expr = alert["expr"]
+    assert "get_retries_total" in expr
+    assert "requests_total" not in expr
+    assert "request_seconds_count" in expr
+    assert 'op="get"' in expr
+    # Both sides are aggregated so the binary comparison matches on an empty
+    # label set instead of failing to match {reason} against {op,result}.
+    assert expr.count("sum(") >= 2
+    assert "reason=" not in expr
+    # The denominator is genuinely emitted by the tier for GET requests.
+    tier = (ROOT / "python" / "kvs3" / "vllm_tier.py").read_text(encoding="utf-8")
+    assert '_metrics.observe("request_seconds", {"op": "get"}' in tier
+    engine = (ROOT / "crates" / "kvs3-engine" / "src" / "lib.rs").read_text(encoding="utf-8")
+    assert "get_retries_total:" in engine
+    metrics = check_monitoring._tier_metrics(ROOT)
+    assert "vllm:kv_offload_rustfs_get_retries_total" in metrics
+    assert "vllm:kv_offload_rustfs_request_seconds_count" in metrics
+    # Original broken comparison (no sum, mismatched labels) is rejected by the
+    # label-matcher check.
+    labels = check_monitoring._tier_metric_labels(ROOT)
+    errors = check_monitoring.check_label_matchers(
+        "alerts.yml",
+        'rate(vllm:kv_offload_rustfs_get_retries_total{op="get"}[5m])',
+        labels,
+    )
+    assert any("get_retries_total" in e and "op" in e for e in errors), errors
+    assert check_monitoring.check_label_matchers(
+        "alerts.yml",
+        'sum(rate(vllm:kv_offload_rustfs_request_seconds_count{op="get"}[5m]))',
+        labels,
+    ) == []
+
+
+def test_en23_pending_metrics_require_unexpired_dates():
+    import datetime as dt
+    today = dt.date(2026, 12, 30)
+    pending = (ROOT / "deploy" / "monitoring" / "pending-metrics.toml").read_text(encoding="utf-8")
+    import tomllib
+    doc = tomllib.loads(pending)
+    assert "expires" in pending or not doc.get("pending", [])
+    for entry in doc.get("pending", []):
+        assert entry.get("expires"), entry["metric"]
+        assert dt.date.fromisoformat(entry["expires"]) >= today
+    # Missing/expired expiry is an error, and pending cannot back an SLO.
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "deploy" / "monitoring").mkdir(parents=True)
+        (root / "python" / "kvs3").mkdir(parents=True)
+        (root / "crates" / "kvs3-engine" / "src").mkdir(parents=True)
+        (root / "ci").mkdir()
+        # Minimal copies of the files check() reads.
+        for rel in ("deploy/monitoring/slo.toml", "deploy/monitoring/pending-metrics.toml",
+                    "deploy/monitoring/rules.yml", "deploy/monitoring/alerts.yml",
+                    "deploy/monitoring/rollout-gates.yml", "deploy/monitoring/external-metrics.txt",
+                    "python/kvs3/metrics.py", "crates/kvs3-engine/src/lib.rs",
+                    "crates/kvs3-kvcat/src/state.rs", "crates/kvs3-kvcat/src/metrics.rs",
+                    "ci/gen_slo_rules.py", "docs/ops-runbook.md"):
+            src = ROOT / rel
+            if src.is_file():
+                dst = root / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
+        # Missing expires -> error.
+        (root / "deploy" / "monitoring" / "pending-metrics.toml").write_text(
+            'schema = 1\n[[pending]]\nmetric = "kvs3_kvcat_lease_state"\n', encoding="utf-8")
+        errors = check_monitoring.check(root, today)
+        assert any("expires" in e for e in errors), errors
+        # Expired entry -> error.
+        (root / "deploy" / "monitoring" / "pending-metrics.toml").write_text(
+            'schema = 1\n[[pending]]\nmetric = "kvs3_kvcat_lease_state"\n'
+            'expires = "2026-01-01"\n', encoding="utf-8")
+        errors = check_monitoring.check(root, today)
+        assert any("expired" in e for e in errors), errors
+
+
 def test_en23_5_runbook_anchors_have_three_sections():
     cfg = gen_slo_rules.load_cfg(ROOT / "deploy" / "monitoring" / "slo.toml")
     anchors = {s["runbook"] for s in cfg["slo"]}

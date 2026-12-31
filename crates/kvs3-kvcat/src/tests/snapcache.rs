@@ -7,6 +7,7 @@ fn d(seq: u64, adds: usize) -> Delta {
         adds: Vec::new(),
         removes: (0..adds).map(|i| format!("k{seq}-{i}")).collect(),
         tentative: Vec::new(),
+        timeline: 0,
     }
 }
 

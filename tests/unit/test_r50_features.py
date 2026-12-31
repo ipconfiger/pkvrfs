@@ -239,6 +239,23 @@ def test_features_markdown_cli(capsys):
     assert "| 键 |" in out and "`read_exec`" in out
 
 
+def test_check_features_docs_matches_real_config_reference(tmp_path):
+    import importlib.util
+    root = Path(__file__).resolve().parents[2]
+    spec = importlib.util.spec_from_file_location(
+        "check_features_real", root / "ci" / "check_features.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    real_docs = root / "docs" / "config-reference.md"
+    assert mod.check_docs(real_docs) == []
+    # A tampered copy of the real reference is detected.
+    text = real_docs.read_text(encoding="utf-8")
+    tampered = tmp_path / "config-reference.md"
+    tampered.write_text(text.replace("| `read_exec`", "| `read_exec_bogus`", 1),
+                        encoding="utf-8")
+    assert mod.check_docs(tampered)
+
+
 def test_check_features_registry_docs_tamper(tmp_path):
     import importlib.util
     root = Path(__file__).resolve().parents[2]

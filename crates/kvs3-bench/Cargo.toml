@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+kvs3-common = { path = "../kvs3-common" }
+kvs3-kvcat = { path = "../kvs3-kvcat" }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

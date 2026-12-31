@@ -154,6 +154,13 @@ jobs:
           set -euo pipefail
           python3 ci/check_prebuilt.py --dir out-a --build-id "${GITHUB_SHA}" --version "$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
           deploy/docker/build-image.sh --prebuilt out-a --no-save --test-image
+          [ -f dist/kvs3-image-manifest.json ]
+      - name: Upload image digest manifest
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: kvs3-image-manifest
+          path: dist/kvs3-image-manifest.json
+          if-no-files-found: error
 
   attest:
     needs: [compare, image]
@@ -192,33 +199,85 @@ jobs:
           set -euo pipefail
           mkdir -p release
           tar -xpf incoming/release-artifacts-a.tar -C release
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: kvs3-image-manifest
+          path: incoming-image
       - name: Assemble SBOM and provenance
         run: |
           set -euo pipefail
           mkdir -p release/sbom
+          image_manifest="incoming-image/kvs3-image-manifest.json"
+          [ -f "$image_manifest" ] || { echo "missing image manifest $image_manifest" >&2; exit 1; }
+          image_digest="$(python3 - "$image_manifest" <<'PY'
+          import json, sys
+          doc = json.load(open(sys.argv[1]))
+          digest = doc.get("push_digest") or doc.get("image_digest") or doc.get("image_id") or ""
+          if not isinstance(digest, str) or not digest.startswith("sha256:") or len(digest) != 71:
+              sys.exit(f"invalid image digest in image manifest: {digest!r}")
+          print(digest)
+          PY
+          )"
           cargo metadata --locked --format-version 1 > out-metadata.json
-          for pkg in kvs3-kvcat kvs3-mocks3; do
-            python3 ci/check_sbom.py generate out-metadata.json --package "$pkg" \
-              --build-id "${GITHUB_SHA}" --out "release/sbom/${pkg}.cdx.json"
-          done
-          python3 - <<'PY'
-          import json, os
+          wheel_path="$(find release/wheel -maxdepth 1 -type f -name 'kvs3-*.whl' | head -1)"
+          [ -n "$wheel_path" ] || { echo "missing wheel in release bundle" >&2; exit 1; }
+          python3 ci/check_sbom.py generate out-metadata.json --package kvs3-kvcat \
+            --build-id "${GITHUB_SHA}" \
+            --subject-sha256 "$(sha256sum release/bin/kvcat | awk '{print $1}')" \
+            --out release/sbom/kvcat.cdx.json
+          python3 ci/check_sbom.py generate out-metadata.json --package kvs3-mocks3 \
+            --build-id "${GITHUB_SHA}" \
+            --subject-sha256 "$(sha256sum release/bin/mocks3 | awk '{print $1}')" \
+            --out release/sbom/mocks3.cdx.json
+          python3 ci/check_sbom.py generate out-metadata.json --package kvs3-engine \
+            --build-id "${GITHUB_SHA}" \
+            --subject-sha256 "$(sha256sum "$wheel_path" | awk '{print $1}')" \
+            --out release/sbom/wheel.cdx.json
+          python3 - "$image_digest" "${GITHUB_SHA}" <<'PY'
+          import json, os, sys
           from pathlib import Path
-          Path("release/provenance.json").write_text(json.dumps({
-              "build_id": os.environ["GITHUB_SHA"],
+          image_digest, build_id = sys.argv[1], sys.argv[2]
+          root = Path("release")
+          manifest_path = root / "MANIFEST.json"
+          manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+          if manifest.get("build_id") != build_id:
+              sys.exit(f"artifact MANIFEST build_id {manifest.get('build_id')!r} != {build_id!r}")
+          epoch = manifest.get("epoch")
+          if not isinstance(epoch, int) or isinstance(epoch, bool):
+              sys.exit("artifact MANIFEST missing integer epoch")
+          manifest["image_digest"] = image_digest
+          manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+          files = manifest.get("files") or {}
+          subjects = []
+          for rel, meta in sorted(files.items()):
+              if not isinstance(meta, dict) or not meta.get("sha256"):
+                  sys.exit(f"artifact MANIFEST entry {rel!r} lacks sha256")
+              subjects.append({"name": rel, "digest": {"sha256": meta["sha256"]}})
+          for need in ("bin/kvcat", "bin/mocks3"):
+              if need not in files:
+                  sys.exit(f"artifact MANIFEST missing {need}")
+          if not any(k.startswith("wheel/") for k in files):
+              sys.exit("artifact MANIFEST missing wheel/")
+          (root / "provenance.json").write_text(json.dumps({
+              "build_id": build_id,
               "repository": os.environ.get("GITHUB_REPOSITORY", ""),
               "workflow": "release.yml",
               "ref": os.environ.get("GITHUB_REF", ""),
-          }, indent=2) + "\n")
+              "image_digest": image_digest,
+              "subject": subjects,
+          }, indent=2) + "\n", encoding="utf-8")
+          (root / "IMAGE_DIGEST").write_text(image_digest + "\n", encoding="utf-8")
           PY
           python3 scripts/generate_legal.py --metadata out-metadata.json --out release/NOTICE
           (cd release && find . -type f ! -name SHA256SUMS ! -name 'SHA256SUMS.*' | sed 's#^\./##' | sort | xargs sha256sum > SHA256SUMS)
-      - name: Keyless sign SHA256SUMS
+      - name: Keyless sign SHA256SUMS and image digest
         run: |
           set -euo pipefail
           command -v cosign >/dev/null 2>&1 || { echo "cosign is required for release signing; aborting" >&2; exit 1; }
           cosign sign-blob --yes --output-signature release/SHA256SUMS.sig \
             --output-certificate release/SHA256SUMS.pem release/SHA256SUMS
+          cosign sign-blob --yes --output-signature release/IMAGE_DIGEST.sig \
+            --output-certificate release/IMAGE_DIGEST.pem release/IMAGE_DIGEST
       - name: Package signed release bundle with modes
         run: |
           set -euo pipefail

@@ -1,6 +1,7 @@
 """Additional EN-18/EN-29/EN-21 fixture and handoff contract tests."""
 from __future__ import annotations
 
+import json
 import sys
 import tomllib
 from pathlib import Path
@@ -85,14 +86,45 @@ def test_en21_nixl_symbols_match_engine_readonly_and_rules():
     assert "cdylib" in cargo and "kvs3-nixl-stub" in cargo
 
 
-def test_handoff_notes_cover_unowned_items_and_no_fabricated_evidence():
+def test_handoff_notes_match_artifacts_and_evidence_validates_when_present():
+    import datetime as dt
+    import check_claims
+
     handoff = (ROOT / "docs" / "handoff-r5.md").read_text(encoding="utf-8")
     for needle in ("EN-22", "EN-20", "EN-19", "EN-15", "EN-12", "EN-25", "EN-28",
                    "EN-30", "EN-31", "NIXL", "failpoint", "kvs3-sim"):
         assert needle in handoff, needle
-    claims = (ROOT / "proof" / "claims.toml").read_text(encoding="utf-8")
-    assert 'status = "proven"' not in claims
-    assert not list((ROOT / "proof" / "ga").glob("*/DECISION.md"))
+    implemented = handoff.split("## Implemented in the closure waves", 1)[1].split("## ", 1)[0]
+    open_section = handoff.split("## Open / not implemented in this tree", 1)[1].split("## ", 1)[0]
+    for needle in ("EN-20", "EN-21", "EN-24", "EN-29", "EN-33", "kvs3-sim", "chaos"):
+        assert needle in open_section, needle
+    assert "kvs3-sim dry-run harness" not in implemented
+    # Artifact-backed disclosures: validate the artifact when it exists instead of
+    # asserting it never appears (future implementation must not turn this red).
+    sim_crate = ROOT / "crates" / "kvs3-sim"
+    if sim_crate.exists():
+        sim_cargo = tomllib.loads(
+            (sim_crate / "Cargo.toml").read_text(encoding="utf-8"))
+        assert sim_cargo.get("package", {}).get("name") == "kvs3-sim"
+    soak_runner = ROOT / "tests" / "support" / "soak" / "run.py"
+    if soak_runner.exists():
+        assert soak_runner.read_text(encoding="utf-8").strip()
+    for roll in (ROOT / "proof" / "conditional").glob("*/ROLL.json"):
+        doc = json.loads(roll.read_text(encoding="utf-8"))
+        assert isinstance(doc, dict) and "rollback" in doc, roll
+    # Claims registry is validated by content (proven entries must carry valid
+    # evidence); it is not kept green by forbidding future proof.
+    claims_doc = tomllib.loads((ROOT / "proof" / "claims.toml").read_text(encoding="utf-8"))
+    errors, _warnings = check_claims.validate_claims(claims_doc, ROOT, dt.date.today())
+    assert errors == [], errors
+    # GA decision artifacts: validate the documented layout when present
+    # instead of asserting they never exist.
+    for decision in (ROOT / "proof" / "ga").glob("*/DECISION.md"):
+        gdir = decision.parent
+        for rel in ("INDEX.json", "gates.json", "release.json", "open-issues.md",
+                    "soak", "drills"):
+            assert (gdir / rel).exists(), f"{gdir.name} DECISION.md without {rel}"
+        assert decision.read_text(encoding="utf-8").strip()
     # EN-19 snapshot pending is documented explicitly.
     readme = (ROOT / "tests" / "vllm_contract" / "symbols" / "README.md").read_text(encoding="utf-8")
     assert "pending" in readme.lower() and "--export" in readme

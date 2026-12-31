@@ -30,7 +30,7 @@ rollback.
 | `kvcat-meta/{bucket}/_probe/{nonce16}` | meta | — | Get, Put, Delete |
 | `kvcat-meta/{bucket}/v1-frozen/{ns16}/*` | meta | — | Get, Put, Delete |
 | `seg2/...` | data | not granted until R5.5 | not granted until R5.5 |
-| `seg/*` (v1) | — | not granted | not granted |
+| `seg/*` (v1) | data | Put, Delete (opt-in `features.segment_v1_unsafe`) | — |
 
 Both accounts retain unconditional `ListBucket` on data buckets (so a missing
 object returns 404 rather than 403); only kvcat has `ListBucket` on the

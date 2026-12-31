@@ -1,0 +1,1239 @@
+[
+  {
+    "title": "One congestion event repeatedly shrinks ReadWindow up to five times over 1 s",
+    "severity": "medium",
+    "category": "congestion window (DP-06)",
+    "area": "v2 read executor window tick",
+    "claim": "tick_window calls ReadWindow::congested whenever the ticker passes congested or overloaded(now) is true. overloaded(now) remains true for 1000 ms after one Congested event, while window debounce is only 200 ms, so a single event multiplies the window by 0.7 up to five times.",
+    "evidence": "read_exec.rs:972-985,920-925,539-544; ticker at 1520-1527; endpoints.rs:688-691 emits one Congested per 503.",
+    "source_findings": [
+      "R01-F2"
+    ],
+    "source_claim_ids": [
+      "B1a-C02"
+    ],
+    "merge_reason": "singleton",
+    "impact": "One 503 can collapse the GET permit limit from 32 to about 5 within 1 s, throttling throughput and returning permits unnecessarily; recovery takes longer, breaking DP-06/KPI-44 expectations.",
+    "recommended_fix": "Pass only a fresh per-tick congestion event into tick_window or guard each event so it causes at most one 0.7 cut; do not reuse the 1 s overload window for repeated cuts.",
+    "verification": "Unit test ReadWindow/ticker with one Congested event across 1 s of ticks: current code cuts about five times; expected one 0.7 cut.",
+    "id": "C002",
+    "verdict": {
+      "claim_id": "C002",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "tick_window (read_exec.rs:972-985) calls w.congested(now) when `congested || overloaded(now)`; overloaded stays true for 1000 ms after one Congested (921-925); ReadWindow::congested (539-544) only debounces 200 ms. Ticker calls it every ~20 ms (1520-1527), so one 503 yields 5-6 cuts: 32 -> 22.4 -> 15.7 -> 11.0 -> 7.7 -> 5.4 (->3.8 if a tick lands <=1000 ms). Gate limit follows (984). Design intends one cut per signal.",
+      "corrected_claim": "One Congested event is re-applied via the 1 s overloaded() window, cutting the window by 0.7 every 200 ms (5-6 times) instead of once; GET permits drop 32 -> ~5 for >1 s.",
+      "evidence": "read_exec.rs:972-985, 921-925, 539-544, 1520-1527; config.rs:469-470 (default 32 lanes); gate.rs:60-67 set_limit; design data-plane.md:941-946",
+      "notes": "Arithmetic: 32*0.7^5=5.38. Ticks only run while jobs are live (1447-1455), but any job arriving within 1 s still gets cut."
+    }
+  },
+  {
+    "title": "Retry budget charges resumed bytes as duplicates and omits row<bad and time checks",
+    "severity": "medium",
+    "category": "retry/resume semantics (DP-05)",
+    "area": "v2 retry accounting",
+    "claim": "get_object sets dup=sink.filled() for Reset/Stalled retries even though the next request is a Range resume with zero duplicate bytes, inflating retry_bytes. may_retry also lacks the row<bad and remaining-time>=bytes/B conditions from DP-05 section 5.",
+    "evidence": "read_exec.rs:1295-1306,944-970; data-plane.md DP-05 section 5 lines 754-756.",
+    "source_findings": [
+      "R01-F6"
+    ],
+    "source_claim_ids": [
+      "B1a-C06"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Large resumed rows exhaust the 2% job-byte budget and get retry_denied despite zero duplication; rows after the first bad row or with too little remaining time still retry, wasting capacity.",
+    "recommended_fix": "Charge duplicates only when bytes are really re-downloaded (non-resume), charge zero for 206 resumes, and pass row index plus remaining deadline/B to may_retry.",
+    "verification": "Receive 19 MiB then reset, next response 206: assert retry_bytes==0 (currently 19 MiB); assert row after bad and near-deadline denied.",
+    "id": "C006",
+    "verdict": {
+      "claim_id": "C006",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "get_object sets dup=sink.filled() for Reset/Stalled retries (read_exec.rs:1295-1300) although the next request is a Range resume (row_get.rs:494-499) that re-downloads nothing when 206 is returned; may_retry (944-970) checks only byte/count budgets, overload, and end/abort, with no row<bad or remaining-time>=bytes/B condition. Design (data-plane.md:754-756) says resume duplicates are 0 and lists all three conditions.",
+      "corrected_claim": "Resumed (206) retries are charged sink.filled() as duplicate bytes against the max(2 rows, 2% job) budget, and may_retry omits the row<bad and remaining-time conditions of DP-05 §5.",
+      "evidence": "read_exec.rs:1295-1312, 944-970; row_get.rs:494-499, 707-716; data-plane.md:754-756",
+      "notes": "Small jobs (budget=2 rows) exhaust after 2-3 resumed retries despite zero duplication."
+    }
+  },
+  {
+    "title": "submit accepts jobs while EXEC_BREAKER/EXEC_EP_DOWN are set; AllDown not set under core lock",
+    "severity": "high",
+    "category": "lifecycle/concurrency (DP-03/DP-06)",
+    "area": "v2 submit and AllDown lifecycle",
+    "claim": "submit refuses only when CLOSED, DRAIN, or FAILED bits are set, omitting EXEC_BREAKER and EXEC_EP_DOWN. Ticker ends jobs only on live-snapshot bit transitions, while AllDown stores only an atomic hook flag. Jobs submitted while breaker open or all endpoints down are accepted, never dispatched, and never ended by transition handling.",
+    "evidence": "read_exec.rs:687-707,1479-1497,571-573,736; data-plane.md:363 and 917.",
+    "source_findings": [
+      "R01-F7"
+    ],
+    "source_claim_ids": [
+      "B1a-C07"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Such jobs hold SlotGuard bits and active count, receive no GET, and end by Infeasible or deadline with timeout outcomes instead of immediate cancellation/unhealthy, blocking vLLM slots.",
+    "recommended_fix": "Refuse submit for any exec bit, and have AllDown/Usable events set/clear EXEC_EP_DOWN under the core lock while atomically snapshotting and ending live jobs.",
+    "verification": "Simulate breaker open or AllDown then submit: current accepts and holds slots until deadline; expected immediate FAIL_CANCELLED with no slot held.",
+    "id": "C007",
+    "verdict": {
+      "claim_id": "C007",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "submit refuses only on EXEC_CLOSED|EXEC_DRAIN|EXEC_FAILED (read_exec.rs:689-691); EXEC_BREAKER/EXEC_EP_DOWN omitted, while next_row refuses to issue under NO_ISSUE (729-731). Ticker ends jobs only on bit transitions using a live snapshot taken earlier (1458, 1478-1497); AllDown hook only stores an atomic flag (572). Such jobs sit until feasibility/deadline. Mitigation: is_read_ready gates the Python path (lib.rs:2121-2131), so exposure is the race window plus direct callers. Design requires refusal on any bit and AllDown under core lock.",
+      "corrected_claim": "Jobs submitted while EXEC_BREAKER/EXEC_EP_DOWN are already set are accepted, hold slots, are never dispatched, and end only by Infeasible/deadline (QueueExpired); read_ready gating limits this mostly to a race window.",
+      "evidence": "read_exec.rs:689-691, 729-731, 1458, 1478-1497, 572-573; lib.rs:5467-5473, 2121-2131; data-plane.md:361-363, 917",
+      "notes": "Downgraded from high: vLLM-side read_ready prevents the common case."
+    }
+  },
+  {
+    "title": "Remaining-byte accounting counts cancelled unissued rows of halted jobs, inflating ahead and demand",
+    "severity": "medium",
+    "category": "scheduling/admission accounting (DP-04/DP-08)",
+    "area": "v2 remaining bytes / heartbeat demand",
+    "claim": "Remaining bytes are computed as len-done in prio, ticker ahead, bytes_ahead, and demand. After halt, unissued rows keep FAIL_CANCELLED and never settle, so done never counts them; halted or ended jobs keep reporting nearly full remaining bytes while in-flight rows drain, though DP-04 counts only in-flight bytes for stopped jobs.",
+    "evidence": "read_exec.rs:882-883,897-898,1579,1591,1606,1632,1637,1038-1041; job_state.rs:61-74 settle behavior; data-plane.md:595.",
+    "source_findings": [
+      "R01-F9"
+    ],
+    "source_claim_ids": [
+      "B1a-C09"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Heartbeat demand and admission bytes_ahead report megabytes that will never be fetched, distorting kvcat permit/backlog allocation and inflating ahead for lower-priority jobs, potentially causing spurious Halt/Abort.",
+    "recommended_fix": "Use (stop-done)*row or in-flight bytes for remaining scheduling/ahead/demand; ended or hard-aborted jobs contribute zero and halted jobs only in-flight bytes.",
+    "verification": "Fail row 0 of 2048-row job with one row in flight: assert demand and bytes_ahead exclude post-stop rows and another job's decide is unaffected.",
+    "id": "C009",
+    "verdict": {
+      "claim_id": "C009",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "Remaining bytes use len-done in prio (read_exec.rs:388-391), bytes_ahead (874-885), demand (890-900) and ticker ahead accumulation (1579,1591,1606,1632,1637). done counts only settled rows (job_state.rs:94-116); unissued rows after halt keep FAIL_CANCELLED and never settle, so a halted job draining in-flight rows still reports nearly full bytes. Design says ahead for halted jobs counts only in-flight bytes (data-plane.md:595). decide() handles halted correctly, but the ahead it receives does not.",
+      "corrected_claim": "Between halt and final settle, halted jobs contribute len-done bytes (not in-flight bytes) to prio, ahead, bytes_ahead and demand, inflating lower-priority decisions and heartbeat demand.",
+      "evidence": "read_exec.rs:388-391, 874-885, 890-900, 1579-1637; job_state.rs:94-116; data-plane.md:595",
+      "notes": "Window bounded by in-flight drain time (can be seconds for large rows on slow links)."
+    }
+  },
+  {
+    "title": "DP-07 50 ms fallback permanently pins fleet_limit to 2 during catalog outage",
+    "severity": "medium",
+    "category": "permit/heartbeat interaction (DP-07)",
+    "area": "engine heartbeat permits / ReadExec fallback",
+    "claim": "read_pending_since_ms is cleared only on heartbeat Ok; Err neither updates last_permit_ms nor clears pending. The ticker 50 ms fallback condition stays true forever after a failure, and for readers<=28 sets fleet_limit=min(2,lanes).max(1) every 20 ms, overwriting the intended 5 s degraded clamp.",
+    "evidence": "lib.rs:4336-4337,4484-4511,5473-5478; read_exec.rs:1503-1519.",
+    "source_findings": [
+      "R01-F10"
+    ],
+    "source_claim_ids": [
+      "B1a-C10"
+    ],
+    "merge_reason": "singleton",
+    "impact": "During a >5 s kvcat outage on small fleets, the degraded limit clamp(56/readers,2,max_inflight_reads) is replaced by 2 permits every tick, throttling reads for the whole outage.",
+    "recommended_fix": "On heartbeat Err clear or advance pending and last_permit_ms, or gate the 50 ms fallback on no-reply/unreachable state so the degraded clamp persists; add Err-path test.",
+    "verification": "Simulate kvcat Err with readers=1 and max_inflight_reads=32; after 5 s assert fleet limit is 32; current is 2.",
+    "id": "C010",
+    "verdict": {
+      "claim_id": "C010",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "read_pending_since_ms and last_permit_ms are updated only on heartbeat Ok (lib.rs:4336-4337); the Err path (4484-4511) sets the degraded clamp but leaves pending set. A submit sets pending (5473-5478). Ticker's 50 ms fallback (read_exec.rs:1503-1519) then stays true and, for readers<=28, overwrites fleet_limit with min(2,lanes) every 20 ms, beating the clamp(56/readers,2,max_inflight_reads) set in the Err path.",
+      "corrected_claim": "After any submit followed by heartbeat failures, the 50 ms fallback condition stays true for the whole outage and pins fleet_limit to 2 for readers<=28, overriding the 5 s degraded clamp.",
+      "evidence": "lib.rs:4336-4337, 4484-4511, 5473-5478; read_exec.rs:1503-1519",
+      "notes": "Applies while jobs are live (ticker idles otherwise)."
+    }
+  },
+  {
+    "title": "DP-08 BwEstimator samples always rejected on HEAD kvcat because offer=None never falls back to grant",
+    "severity": "medium",
+    "category": "bandwidth estimator/admission (DP-08)",
+    "area": "v2 finish sample construction / BwEstimator",
+    "claim": "finish passes Sample offer from b.offer, which stays 0 on HEAD/legacy kvcat replies lacking read_offer_bytes_per_s. BwEstimator::observe rejects offer below 0.9*link, though design requires using grant>=0.9*link when HEAD kvcat supplies no offer, so no sample is ever valid and cap never adapts.",
+    "evidence": "read_exec.rs:794-817; budget.rs:285-298,42-50; kvcat_client.rs:107-110; tests/read_exec.rs:1003-1036; data-plane.md:1059-1070.",
+    "source_findings": [
+      "R01-F11"
+    ],
+    "source_claim_ids": [
+      "B1a-C11"
+    ],
+    "merge_reason": "singleton",
+    "impact": "With admission_bw=v2 and HEAD/legacy kvcat, BwEstimator.cap remains at link and cannot recover after slow links, overestimating bandwidth and failing DP-08 KPI-07/90 s recovery.",
+    "recommended_fix": "Use fresh b.offer when present, otherwise fall back to b.grant for sample validity, reject stale offers, and test HEAD kvcat with grant>=0.9*link.",
+    "verification": "With offer=None and grant>=0.9*link, 8+ valid rows: current ignores sample; expected cap changes.",
+    "id": "C011",
+    "verdict": {
+      "claim_id": "C011",
+      "verdict": "PARTIAL",
+      "severity_assessment": "medium",
+      "fact_check": "finish passes offer=b.offer (read_exec.rs:806); observe() rejects offer<0.9*link (budget.rs:42-50) with no grant fallback; b.offer is set only when kvcat supplies read_offer_bytes_per_s (budget.rs:285-300), else stays 0.0 (160). So legacy kvcat without the field yields zero valid samples. However, kvcat at HEAD does send read_offer_bytes_per_s: Some(arb.read_offer) (kvs3-kvcat state.rs:3651), so 'always rejected on HEAD kvcat' is false; multi-reader offers <0.9*link are rejected by design.",
+      "corrected_claim": "With a legacy kvcat that omits read_offer_bytes_per_s (offer=None), Sample.offer=0 and every BwEstimator sample is rejected; the design's grant>=0.9*link fallback is missing. Not triggered by HEAD-to-HEAD kvcat.",
+      "evidence": "read_exec.rs:794-817 (806); budget.rs:42-50, 160, 285-300; kvcat_client.rs:187,1069; kvs3-kvcat/src/state.rs:3651; data-plane.md:1059-1070",
+      "notes": "grep read_offer_bytes_per_s confirms kvcat populates it at HEAD."
+    }
+  },
+  {
+    "title": "DP-08 Sample.blocked hardcoded 0 and rate timed from row issue, admitting throttled samples",
+    "severity": "medium",
+    "category": "bandwidth estimator (DP-08)",
+    "area": "v2 finish sample rate/blocked calculation",
+    "claim": "finish sets blocked=0.0 and secs from first row issue, computing rate as j.rx/secs where rx includes failed/reset attempt bytes. Design defines blocked as fraction of job time limited below max_inflight_reads and rate from first body byte to end, rejecting blocked>=0.05; throttled jobs therefore lower the cap. ALSO: ReadExec::finish always builds Sample with blocked: 0.0 and computes rate as rx/elapsed from first-row dispatch time, so permit/retry/abort waits lower the rate; budget.rs gates validity on blocked<0.05 but never sees nonzero; cap() grows exploration only after 40s, not 30s.",
+    "evidence": "read_exec.rs:794-817; budget.rs:42-50,1-15; data-plane.md:1055-1068. | crates/kvs3-engine/src/read_exec.rs:794-817,755-764; crates/kvs3-engine/src/budget.rs:42-50,59-75.",
+    "source_findings": [
+      "R01-F12",
+      "R20-F16"
+    ],
+    "source_claim_ids": [
+      "B1a-C12",
+      "B5c-C16"
+    ],
+    "merge_reason": "Same BwEstimator sample construction: blocked hardcoded zero and elapsed timed from row issue.",
+    "impact": "Jobs throttled by shrunk congestion window or fleet permits report low rate with blocked=0 and lower BwEstimator.cap to 1.15x throttle rate, causing overly conservative admission for 40-90 s. | Congestion-stalled jobs produce low-rate 'valid' samples that shrink cap_est for 40-50s and suppress cold admission; partial/aborted jobs with >=8 ok rows count, contradicting ADR-04 validity rules.",
+    "recommended_fix": "Track per-job blocked-time ratio and first-byte time; compute rate from bytes between first body byte and finish; reject samples when blocked>=0.05. | Measure blocked/queue time and bytes over service-active time; exclude jobs blocked >=5% or aborted before completion; raise at valid_ms+30_000; add tests for blocked samples and growth.",
+    "verification": "max_inflight_reads=4 with kvcat permit=2, 8+ rows: assert cap does not drop; current drops it. Also test 100 ms first-byte delay. | Test BwEstimator ignores blocked>=0.05 samples; verify cap changes after 30s; integration test draining permits does not lower cap.",
+    "id": "C012",
+    "verdict": {
+      "claim_id": "C012",
+      "verdict": "PARTIAL",
+      "severity_assessment": "medium",
+      "fact_check": "finish builds Sample with blocked:0.0 and rate=rx/secs where secs runs from `started` (first row issue) to finish (read_exec.rs:794-817); observe() rejects blocked>=0.05 but never sees nonzero (budget.rs:42-50). Design requires measured blocked fraction and rate from first body byte (data-plane.md:1056-1057). The sub-claim that cap() should grow after 30 s is wrong: design code uses valid_ms+40_000 and text says raises at 40..80 s (data-plane.md:1046-1048); only the doc comment says 30 s.",
+      "corrected_claim": "Sample.blocked is hardcoded 0.0 and rate is timed from first row dispatch (includes permit waits), so throttled jobs produce low-rate 'valid' samples that lower cap; the 40 s raise schedule matches design and is not a defect.",
+      "evidence": "read_exec.rs:794-817; budget.rs:42-50, 52-66; data-plane.md:1046-1048, 1056-1057",
+      "notes": "Also: rows>=8 ok_rows qualifies partial/aborted jobs (no all-ok check)."
+    }
+  },
+  {
+    "title": "row_get/http1 stale pooled-connection defects: no liveness peek, resume retry blocked, dead ident check",
+    "severity": "medium",
+    "category": "HTTP pool/resume protocol (DP-05)",
+    "area": "common http1 pool and row_get resume",
+    "claim": "pop_pooled omits the MSG_PEEK/FIONREAD liveness probe. get_row allows transparent fresh-connection retry only when sink.filled==0, so a resumed GET on a stale pooled connection fails and consumes retry budget. On 200-ignore-Range, sink.reset clears ident before comparing it, making Changed detection unreachable.",
+    "evidence": "http1.rs:167-186; row_get.rs:509-527,728-742,494-505; data-plane.md:719-730,763-767.",
+    "source_findings": [
+      "R01-F13"
+    ],
+    "source_claim_ids": [
+      "B1a-C13"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Stale pooled connections are used without liveness filtering; with get_retries=0 a resumed row fails on a healthy endpoint, and changed ETags on 200 responses are silently accepted instead of returning Changed.",
+    "recommended_fix": "Probe pooled streams with nonblocking MSG_PEEK/FIONREAD; allow one fresh retry when no response bytes arrived regardless of filled; compare ident before resetting sink in 200 branch.",
+    "verification": "Stale pool plus resume with get_retries=0 must transparently reconnect and hit 206; 200 with changed ETag after filled>0 must return Changed (DP05-U2).",
+    "id": "C013",
+    "verdict": {
+      "claim_id": "C013",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "pop_pooled checks only idle age (http1.rs:167-186); no MSG_PEEK/FIONREAD anywhere in crates. get_row retries transparently on a fresh connection only when `from_pool && attempt==0 && sink.filled==0` (row_get.rs:510,522), so a resumed GET (filled>0) on a stale pooled socket returns an error and consumes retry budget (or fails with get_retries=0). In the 200 branch sink.reset clears ident (733-734) before the ident comparison (735-739), so Changed is unreachable there. Design requires peek liveness and transparent resend before any response byte.",
+      "corrected_claim": "No pooled-connection liveness peek; transparent fresh-connection resend is limited to filled==0 so resumes on stale sockets fail; 200-ignore-Range path resets ident before comparison, making Changed detection dead.",
+      "evidence": "http1.rs:167-186; row_get.rs:494-499, 505-532, 728-740; data-plane.md:764-766",
+      "notes": "grep MSG_PEEK|FIONREAD returns nothing."
+    }
+  },
+  {
+    "title": "read_exec engine tests are false-green and far below DP-04/DP-05 matrix",
+    "severity": "medium",
+    "category": "test quality/evidence gap",
+    "area": "engine test suite / handoff claims",
+    "claim": "dp05_resume_after_reset never resumes: the first request returns HTTP 500 with an empty body, so filled stays 0 and no Range/If-Match/206 path runs. dp04_decide_table ends with unasserted decide call. Many DP03/04/05 matrix tests are absent, while docs/handoff-r5.md claims local gates cover all code-level P1-P3 items.",
+    "evidence": "tests/read_exec.rs:399-410,610-629,139-155; docs/handoff-r5.md:1-30.",
+    "source_findings": [
+      "R01-F15"
+    ],
+    "source_claim_ids": [
+      "B1a-C15"
+    ],
+    "merge_reason": "singleton",
+    "impact": "High-severity defects in 503 overload, rate metering, resume budget/ident, and no-first-byte accounting pass CI because tests disable endpoint_health, use tiny rows/empty errors, or omit assertions; handoff overstates coverage.",
+    "recommended_fix": "Add partial-body truncation handler asserting Range/If-Match and retry_bytes; add DP04 model/stop/feasibility/first-byte, DP05 budget/overload/503, and DP03 cancel/drain tests; assert decide.",
+    "verification": "Run proposed tests against current code: expect failures for observe-mode 503, slow-link meter, resume retry_bytes, and truncated resume.",
+    "id": "C015",
+    "verdict": {
+      "claim_id": "C015",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "row_server_handler's truncate branch returns status 500 with empty body (tests/read_exec.rs:399-410), so dp05_resume_after_reset (610-629) never receives bytes, never sends Range/If-Match, and only asserts FAIL_OK and retries==1; it uses endpoint_health=off. dp04_decide_table ends with unasserted `let _ = decide(&p, &v3)` (139-155). No DP04-E*/DP05-E*/DP06-E* engine integration tests exist (only unit tests plus a handful of v2 tests). docs/handoff-r5.md:3 claims all code-level P1-P3 items are checked by local gates.",
+      "corrected_claim": "The resume test is false-green (500/empty body, endpoint_health=off), the decide table test lacks a final assertion, DP-04/05/06 matrix tests are absent, and handoff-r5.md overstates gate coverage.",
+      "evidence": "crates/kvs3-engine/src/tests/read_exec.rs:399-410, 610-629, 139-155; docs/handoff-r5.md:3; dp_common.rs:257-276",
+      "notes": "grep dp04_/dp05_/dp06_ finds only the listed tests."
+    }
+  },
+  {
+    "title": "RDMA pre-send connect failures marked uncertain, blocking endpoint failover and quarantining slots",
+    "severity": "high",
+    "category": "error-classification/availability",
+    "area": "common http1 RDMA outcome classification / engine failover",
+    "claim": "classify_rdma_outcome marks every error with RDMA headers attached uncertain, including TCP connect refusal or timeout before request headers were sent. get_into_rdma returns immediately without trying other endpoints, and the engine adds an RDMA release token, quarantining the slot for T+margin. ALSO: classify_rdma_outcome sets uncertain=true for any RDMA-attempted error except VerifyHeader/LengthMismatch; a TCP connect failure/timeout from HttpClient::acquire maps to StoreError::Http('connect failed: ...') and is reported uncertain even though no request bytes were sent, blocking multi-endpoint failover in get_into_rdma when rdma is Some.",
+    "evidence": "http1.rs:1502-1515,2057-2076,235-246; get.rs:698-712,743-753,1646-1650,1768-1772; protocol.md:17; tests/mod.rs:3125-3142 locks in opposite. | crates/kvs3-common/src/s3/http1.rs:1487-1516 classify_rdma_outcome, 2057-2077 get_into_rdma returns uncertain immediately, acquire/connect mapping; crates/kvs3-common/src/s3/mod.rs:144-158 GetIntoOutcome uncertain doc; http_err_to_store maps HttpError::Connect to StoreError::Http; design data-plane.md:2145+ DP-20 NotSent=>Done.",
+    "source_findings": [
+      "R02-F2",
+      "R06-F13"
+    ],
+    "source_claim_ids": [
+      "B1a-C19",
+      "B2-C27"
+    ],
+    "merge_reason": "Same RDMA classifier marks pre-send connect failures uncertain, blocking failover.",
+    "impact": "A dead first endpoint blocks failover to a healthy second endpoint and fails the key; a never-sent request quarantines slots and keys for transfer_timeout plus margin (about 65 s) and inflates rdma_uncertain. | With RDMA enabled and chosen endpoint refusing TCP/connect timeout, engine fetch_one treats slot as uncertain and applies deferred slot isolation/uncertain metrics instead of failing over immediately; slots withheld longer and healthy endpoint not tried until next retry.",
+    "recommended_fix": "Track whether the request was actually sent or classify connect failures as certain; pre-send failures must fail over without a release token, reserving uncertain for post-send failures. | Distinguish pre-send Connect errors from post-send in StoreError/classification, return uncertain=false (NotSent/Done) for connect failures, allow failover for NotSent.",
+    "verification": "Two endpoints where first refuses and second serves: expect success on second with release_token==0; single unreachable endpoint should yield uncertain==0 and no token. | get_into_rdma with rdma=Some to refused port: current uncertain==true and no second endpoint attempt; after fix uncertain==false and failover/isolation matches design.",
+    "id": "C019",
+    "verdict": {
+      "claim_id": "C019",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "classify_rdma_outcome Err branch sets uncertain = rdma_attempted && !(VerifyHeader|LengthMismatch); HttpError::Connect -> http_err_to_store falls to StoreError::Http, so pre-send connect refusal/timeout is uncertain. get_into_rdma returns on outcome.uncertain before trying other endpoints. Engine then registers a release token (transfer_timeout_ms 60s + release_margin_ms 5s) and counts rdma_uncertain. Test subcase 3 asserts a token for a refused (never-sent) connection.",
+      "corrected_claim": "With RDMA headers attached, a pre-send connect failure is classified uncertain: no endpoint failover, FAIL_TRANSIENT, release token quarantining the slot ~65s. Connect error text is 'timeout connecting to ..'/'Connection refused', not 'connect failed:'.",
+      "evidence": "crates/kvs3-common/src/s3/http1.rs:225-246 (connect/acquire), 1468-1485 (http_err_to_store fallback), 1487-1516 (classify), 2057-2077 (get_into_rdma); crates/kvs3-engine/src/get.rs:128-137, 743-753, 1646-1650; lib.rs:1798-1811; tests/mod.rs:3125-3142; docs/protocol.md:17; data-plane.md:2149",
+      "notes": "Verified via sed/grep. Downgraded from high: EndpointSet marks the endpoint bad (note_store_err), read-exec row retry and adaptive fallback (5 failures -> HTTP degrade) bound blast radius; outcome is transient failure, not data loss. No code change since review; HEAD c207e92 clean."
+    }
+  },
+  {
+    "title": "Plain S3 501 or error decline without x-amz-rdma-reply is uncertain with no plain-HTTP retry",
+    "severity": "medium",
+    "category": "protocol/RDMA-fallback",
+    "area": "common http1 RDMA decline and engine fallback",
+    "claim": "rdma_declined is set only when a non-200 response includes an x-amz-rdma-reply header. An HTTP 501 or S3 error decline to an RDMA-headed GET without that header becomes uncertain (status>=500) and is not retried once over plain HTTP, contrary to protocol and deploy docs.",
+    "evidence": "http1.rs:864-875,1492-1499,2072-2076; get.rs:597-605; protocol.md:16; install-deploy.md:364.",
+    "source_findings": [
+      "R02-F3"
+    ],
+    "source_claim_ids": [
+      "B1a-C20"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Servers or proxies rejecting unknown RDMA headers with generic 501 fail transient, issue a release token, and count an uncertain RDMA outcome despite no transfer occurring, without documented fallback.",
+    "recommended_fix": "Treat explicit decline responses such as 501/NotImplemented/S3 decline codes as rdma_declined and retry once plain HTTP without uncertainty; map status/code explicitly.",
+    "verification": "RDMA GET receives 501 S3 XML then valid plain GET: expect two requests, FAIL_OK, no release token; current sends one and fails uncertain.",
+    "id": "C020",
+    "verdict": {
+      "claim_id": "C020",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "perform_into sets rdma_declined = rdma_requested && rdma_reply_raw.is_some() (869), so a non-200 without x-amz-rdma-reply yields rdma_declined=false; classify_rdma_outcome then marks status>=500 uncertain (1493) and get_into_rdma returns it. Engine only retries plain HTTP when r.rdma_declined (get.rs:597-605). install-deploy.md:364 says '501/decline -> retry plain HTTP'. Existing test always sends the x-amz-rdma-reply header.",
+      "corrected_claim": "A plain 501/S3 error to an RDMA-headed GET lacking x-amz-rdma-reply is classified uncertain (FAIL_TRANSIENT, release token ~65s, rdma_uncertain++) and never retried over plain HTTP, contrary to install-deploy.md:364.",
+      "evidence": "crates/kvs3-common/src/s3/http1.rs:864-875, 1487-1499, 2072-2076; crates/kvs3-engine/src/get.rs:597-605, 128-137; crates/kvs3-engine/src/tests/mod.rs:3020-3062 (header always present); docs/install-deploy.md:364; docs/protocol.md:16",
+      "notes": "Verified via sed/grep. protocol.md:16 wording ('x-amz-rdma-reply: 501 or S3 error') is ambiguous, but install-deploy.md:364 is explicit. Requires a non-conforming intermediary; adaptive fallback (decline_threshold=5) degrades to HTTP after 5 consecutive uncertain outcomes but re-probes every 30s, so failures and 65s slot quarantines persist cyclically."
+    }
+  },
+  {
+    "title": "read_response applies max_body to error responses, hiding probe 404 body as TooLarge/NoReply",
+    "severity": "high",
+    "category": "endpoint-recovery/compatibility",
+    "area": "common http1 read_response / probe_endpoint",
+    "claim": "read_response rejects any Content-Length above max_body before checking status. probe_endpoint passes max_body=64 for recovery GET and expects Ok(404) to trigger PUT-then-GET, but a normal S3/mocks3 404 XML body over 64 bytes becomes TooLarge mapped to NoReply, so the PUT probe is never sent. ALSO: probe_endpoint sends GET probes with max_body=64; read_response returns HttpError::TooLarge whenever Content-Length exceeds max_body regardless of status, and get_once maps non-StoreError::Http errors to ProbeErr::NoReply, so a 404 XML body >64B never reaches the `if r.status==404` PUT-then-GET fallback and a missing probe object cannot be recreated.",
+    "evidence": "http1.rs:1348-1353,1770-1778,1780-1812; mocks3 rustfs_rules.rs:144 SAMPLE_404_BODY; endpoints.rs:480-499,726-732. | crates/kvs3-common/src/s3/http1.rs:1770-1779 probe GET request_parts_inner(...,false,64) and Err->ProbeErr::NoReply; 1780-1811 404 PUT fallback; 1348-1352 TooLarge when expected>max_body; crates/kvs3-mocks3/src/rustfs_rules.rs:50-58 error XML >64B; design data-plane.md:904 requires 404->PUT->GET.",
+    "source_findings": [
+      "R02-F4",
+      "R06-F1"
+    ],
+    "source_claim_ids": [
+      "B1a-C21",
+      "B2-C15"
+    ],
+    "merge_reason": "Same probe 404 body >64B rejected as TooLarge, making PUT fallback unreachable.",
+    "impact": "Recovery probes for a missing probe object fail as no reply, leaving endpoints ejected or flapping; small max_body callers lose real status and error code on 4xx/5xx XML responses. | When probe PUT fails or probe object deleted, ejected endpoint's signed GET recovery returns NoReply forever; missing-probe PUT fallback never executes, permanently breaking recovery (violates DP-06 <=5s and DP06-E3/E11); PUT error responses >64B also misclassified NoReply.",
+    "recommended_fix": "Do not apply TooLarge to non-2xx responses: read bounded error bodies and return status, or give probe_endpoint larger max_body while keeping success-body limit. | Pass larger error-body cap (e.g. 64KiB) or apply small body cap only to 200 bodies, and map status-bearing responses instead of body-size errors; add realistic S3 404 XML tests.",
+    "verification": "GET 404 with SAMPLE_404_BODY then 200 16-byte after PUT; probe_endpoint(authority,true) should return Ok(200) with PUT observed; current returns NoReply. | Stub server returns 404 with ~150B NoSuchKey XML on GET, 200 on PUT, 200+16B on GET: current returns Err(NoReply) without PUT; after fix Ok(200).",
+    "id": "C021",
+    "verdict": {
+      "claim_id": "C021",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "read_response rejects Content-Length>max_body before any status check; TooLarge maps to StoreError::TooLarge and probe_endpoint's catch-all turns it into ProbeErr::NoReply, so a real S3 404 XML body (>64B) never reaches the 404/PUT fallback. Line refs verified accurate.",
+      "corrected_claim": "GET recovery probe (max_body=64) turns any 404 with XML body >64B (always true for S3/mocks3, ~190B) into NoReply; the PUT-then-GET fallback in probe_endpoint is unreachable against real S3.",
+      "evidence": "crates/kvs3-common/src/s3/http1.rs:1351-1353 (TooLarge before status), :1475 (TooLarge->StoreError::TooLarge), :1770-1779 (probe GET max_body=64, Err(_)->NoReply), :1780 (404 branch unreachable); crates/kvs3-mocks3/src/rustfs_rules.rs:144 SAMPLE_404_BODY (~190B); design data-plane.md:904.",
+      "notes": "Verified by code reading (sed/grep at HEAD c207e92); no test exercises probe_endpoint GET+404. Severity lowered from high: default endpoint_health=observe never ejects (endpoints.rs:400-403), so recovery probes only run with endpoint_health=on; probe object is normally PUT at startup (lib.rs:3647 background_probe_put), so impact is confined to missing-probe-object cases."
+    }
+  },
+  {
+    "title": "Legacy error classification contradicts R5: MAC mismatch reported corrupt and non-5xx errors feed breaker",
+    "severity": "medium",
+    "category": "error-classification",
+    "area": "engine legacy GET classification and breaker",
+    "claim": "Legacy fetch_one_inner maps VerifyHeader(mac) to FAIL_CORRUPT and reports absent key as corrupt, while R5 and v2 map MAC failures to LOCAL with per-key cooldown and no corrupt report. Legacy also records breaker errors for connect, timeout, 403/404, protocol, length, and all non-200 statuses, not only final 5xx/408/429.",
+    "evidence": "get.rs:714-753,756-843; read_exec.rs:1342-1359; R5_DEV_PLAN.md:427-436; data-plane.md:956-958.",
+    "source_findings": [
+      "R02-F7"
+    ],
+    "source_claim_ids": [
+      "B1a-C24"
+    ],
+    "merge_reason": "singleton",
+    "impact": "MAC rotation or mismatch can report healthy objects as corrupt and trigger verify/tombstone workflows; local transport or config failures can supply enough breaker errors to open the read breaker for 30 s, causing global read outage.",
+    "recommended_fix": "Share v2 row outcome classification: MAC failures return FAIL_LOCAL with key cooldown and no corrupt report; record breaker errors only for final 5xx/408/429 per DP-06.",
+    "verification": "Bad MAC yields FAIL_LOCAL and empty corrupt report; 20+ connect or 403/404 failures leave read breaker Closed. Current fails both.",
+    "id": "C024",
+    "verdict": {
+      "claim_id": "C024",
+      "verdict": "PARTIAL",
+      "severity_assessment": "medium",
+      "fact_check": "Core is true: legacy maps VerifyHeader(mac) to FAIL_CORRUPT and queue_corrupt, and records breaker errors for timeout, connect/other Err, protocol/length errors, 401/403 and every non-200 status. Two details are overstated: 404 NoSuchKey does NOT record a breaker error (only non-NoSuchKey 404s), and v2 applies no per-key cooldown for 'mac' (only 'parent').",
+      "corrected_claim": "Legacy fetch_one_inner treats MAC mismatch as CORRUPT with corrupt report and feeds the breaker with timeout/connect/protocol/401/403/non-NoSuchKey-404/other non-200 errors; v2 maps 'mac' to LOCAL without corrupt report (no cooldown), and records breaker errors only for 408/429/5xx.",
+      "evidence": "crates/kvs3-engine/src/get.rs:700-753 (Err arms, VerifyHeader->mark_absent_raw_key(corrupt=true)+FAIL_CORRUPT at 733-741), :756-768 (NoSuchKey 404 -> FAIL_NOT_FOUND, no breaker), :774,795,810,824,840 (record_error); read_exec.rs:1325-1334 (v2 breaker only 408|429|5xx), :1341-1353 ('mac'->local, no cooldown); lib.rs:1940-1962 queue_corrupt; data-plane.md:956-958; R5_DEV_PLAN.md:427-436.",
+      "notes": "Verified by sed/grep at HEAD. Breaker opens at >=20 samples and >5% error rate for 30s (breaker.rs:170-190, config.rs:85-87). Legacy is the default read path (features.read_exec default 'v1', python/kvs3/features.py:103), so severity medium stands."
+    }
+  },
+  {
+    "title": "401/403 credential refresh rebuilds S3Store/HttpClient/EndpointSet per key without single-flight",
+    "severity": "medium",
+    "category": "resource/lifecycle",
+    "area": "engine credential refresh / S3Store lifecycle",
+    "claim": "refresh_s3_credentials calls build_s3, creating a new S3Store, HttpClient pool, and EndpointSet with prober, and replaces ctrl.s3 for every concurrent 401/403 with no single-flight or 5 s throttle. Old recovery tasks are not shut down, and the temp-bucket retry uses the stale pre-refresh s3 Arc. ALSO: S3Store stores immutable Credentials with no set_credentials/CredState; engine refresh_s3_credentials always calls build_s3, creating a new S3Store with fresh HttpClient pool and fresh EndpointSet (all endpoints Healthy) with no single-flight or >=5s cooldown, and every 401/403 call site invokes refresh directly.",
+    "evidence": "get.rs:616-633,643-693; lib.rs:2764-2806; endpoints.rs:456-499; data-plane.md:963. | crates/kvs3-common/src/s3/http1.rs:1626-1638 immutable creds/comment; crates/kvs3-engine/src/lib.rs:2764-2788 build_s3 installs fresh probes/set, 2795-2805 refresh creates fresh store unconditionally; get.rs:623,675; put.rs:465,1007; read_exec.rs:1265; design data-plane.md:963,1009-1010 DP06-E7.",
+    "source_findings": [
+      "R02-F9",
+      "R06-F11"
+    ],
+    "source_claim_ids": [
+      "B1a-C26",
+      "B2-C25"
+    ],
+    "merge_reason": "Same credential refresh rebuilds S3Store, pool, and EndpointSet without single-flight.",
+    "impact": "On auth outages, concurrent keys reload credentials, replace pools, lose ejection state, and spawn duplicate or leaked recovery tasks; temp-bucket retry with old credentials adds a failed round trip and second refresh. | 403 burst triggers many independent credential file reads and S3Store rebuilds, resetting endpoint ejection state and discarding pooled connections; violates DP06-E7 (one reread, pool preserved) and amplifies auth incident into connection churn/failed healthy-endpoint state.",
+    "recommended_fix": "Keep S3Store/EndpointSet/pool long-lived and swap only an Arc<CredState> with single-flight and >=5 s throttle; pass refreshed store to temp retry; shutdown retired endpoint sets. | Implement long-lived S3Store with Arc<CredState>/set_credentials and generation, rotate sign_key with credentials, make engine refresh single-flight with >=5s cooldown, preserve EndpointSet/pool across credential changes.",
+    "verification": "Fire 32 concurrent 401/403 GETs: assert one credential reload, reused pool, and old recovery task exits; current shows N new stores. Temp retry uses old store. | Engine test with 100 concurrent 403 responses (stub returns 403 once) should observe one credential reload/rebuild and preserved endpoint/pool state; current rebuilds per caller.",
+    "id": "C025",
+    "verdict": {
+      "claim_id": "C025",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "S3Store holds immutable Credentials; refresh_s3_credentials unconditionally calls build_s3, which creates a new HttpClient pool, a new EndpointSet (all Healthy) with prober, and replaces ctrl.s3. Each 401/403 call site invokes it directly with only a per-request flag; no single-flight or 5s throttle. Legacy temp-bucket retry uses the pre-refresh s3 Arc. Shutdown is never called on the retired store's EndpointSet.",
+      "corrected_claim": "Every 401/403 (GET legacy/v2, PUT) triggers a full S3Store/HttpClient/EndpointSet rebuild with credentials file reread, no coalescing; ejection state and pooled connections are discarded; a retired store's recovery task is never stopped (leaks only if an endpoint was Ejected at refresh time); legacy temp-bucket retry uses stale store.",
+      "evidence": "crates/kvs3-engine/src/lib.rs:2764-2788 (build_s3 -> S3Store::with_http_config + install_endpoint_health), :2795-2805 (refresh, unconditional); crates/kvs3-common/src/s3/http1.rs:1626-1638 (creds immutable, comment 'credential reload builds a new store'), :1651-1660 (new HttpClient); call sites get.rs:623,675; put.rs:465,1007; read_exec.rs:1265; get.rs:647-660 (temp retry uses stale s3); endpoints.rs:275-278 shutdown has no caller for S3Store sets (only exec set at lib.rs:6854); data-plane.md:963, DP06-E7.",
+      "notes": "Verified by grep of refresh_s3_credentials callers and EndpointSet::shutdown callers at HEAD. No test covers DP06-E7/E10. Design explicitly requires single-flight with >=5s spacing and long-lived pool (data-plane.md:963). Severity medium: default-path behavior on every auth blip; churn plus loss of ejection state in endpoint_health=on mode."
+    }
+  },
+  {
+    "title": "Segment v1 PUT/delete permissions absent and 403 hidden as silent fallback",
+    "severity": "medium",
+    "category": "compatibility/deploy",
+    "area": "B1b/IAM-segment",
+    "claim": "Engine writes and best-effort deletes seg/... objects for segment packing, but seg-v1 grants no engine/kvcat permissions; segment 401/403 failures silently fall back to per-key PUTs without record_config_error.",
+    "evidence": "put.rs:366-373,447-452 segment PUT; put.rs:530-536 orphan accounting and best-effort delete; put.rs:459-473 401/403 without record_config_error vs put.rs:1077-1079; ci/keyspace.toml:146-152 seg-v1 engine=[]; instance-policy.json:1-47 no seg Allow/DeleteObject; docs/install-deploy.md:352.",
+    "source_findings": [
+      "R03-F2"
+    ],
+    "source_claim_ids": [
+      "B1b-C02"
+    ],
+    "merge_reason": "singleton",
+    "impact": "With documented opt-in, segment PUTs 403 and every job silently falls back; attempt/physical bytes double, orphan bytes are charged for a segment never created, and config_error_count stays 0, hiding misconfiguration.",
+    "recommended_fix": "Grant PutObject/DeleteObject on seg/* when segment_v1_unsafe is enabled and regenerate policies/matrix; call record_config_error on segment 4xx/403.",
+    "verification": "Run segment PUT with max_chunks=2 and unsafe flag under rendered policy; assert segment PUT 200, failed-segment delete 2xx, forced 403 increments config_errors and is not counted as orphan bytes.",
+    "id": "C028",
+    "verdict": {
+      "claim_id": "C028",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "All core assertions verified at HEAD c207e92. Engine PUTs seg/ objects (put.rs:450) and best-effort DeleteObjects (put.rs:535); seg-v1 has engine=[] (ci/keyspace.toml:151), rendered instance-policy.json has no seg/* or DeleteObject and tests/iam/matrix.json locks engine Put/Delete on seg-v1 as expected:false. Segment 401/403 arm (put.rs:459-473) never calls record_config_error (only per-key path put.rs:1078/1137). Fallback accounts orphan bytes unconditionally (put.rs:534). Nuance: 'silently' is slightly overstated: a log_raw line (put.rs:531) and put_seg_fallbacks metric exist; only config_error_count stays 0.",
+      "corrected_claim": "Engine writes seg/* and issues best-effort DeleteObjects when segment packing is enabled, but seg-v1 grants no engine permissions (keyspace.toml engine=[]; rendered instance-policy.json lacks seg/* PutObject and any DeleteObject, and tests/iam/matrix.json asserts this). On segment 401/403 the engine logs and increments put_seg_fallbacks, counts orphan bytes for a never-created object, then falls back to per-key PUTs without record_config_error; startup probe (kv/_kvs3_probe) cannot detect it.",
+      "evidence": "crates/kvs3-engine/src/put.rs:367 segment_object_key; :447 add_put_attempt; :450 current_s3.put(seg_key); :459-473 401/403 arm (no record_config_error); :531 log_raw; :533 inc_put_seg_fallback; :534 add_put_orphan_bytes(total_bytes); :535 delete_object_best_effort -> s3.delete_objects (:253-262); :1078/:1137 record_config_error (per-key only). ci/keyspace.toml:146-153 seg-v1 engine=[]/kvcat=[]. deploy/iam/instance-policy.json (47 lines, no seg/*, no DeleteObject); deploy/rustfs/iam-init.sh:8,138 default template. tests/iam/matrix.json engine Put/Delete seg-v1 expected:false. docs/install-deploy.md:291 ('不授权 seg/*'), :352 (segment opt-in, no IAM note). crates/kvs3-engine/src/lib.rs:3650-3662 probe PUT only kv/_kvs3_probe. crates/kvs3-engine/src/tests/mod.rs:5788 put_segment_500_falls_back_to_per_key_puts asserts put_attempts=3, attempt_bytes=32, put_physical_wa=2.0, orphan_bytes=16.",
+      "notes": "Non-grant is deliberate and documented (deploy/iam/README.md:33, deploy/README.md:22) yet inconsistent with shipped write path; fix must change ci/keyspace.toml and regenerate via ci/gen_iam.py plus matrix.json. No test covers segment 401/403 or config_error_count after fallback (only 500/timeout at mod.rs:5788/5852). Docs gap: install-deploy.md:352 omits features.segment_v1_unsafe=true required by python/kvs3/config.py:694-698. In production, credential refresh makes 2 segment attempts before fallback (attempt bytes ~3x). Severity medium: opt-in unsafe flag, lossless fallback, but feature is 100% ineffective under shipped least-privilege policy and invisible to config_error_count."
+    }
+  },
+  {
+    "title": "Claim TTL derives from put_timeout_ms, not expandable DP-14 job deadline",
+    "severity": "medium",
+    "category": "data-integrity/concurrency",
+    "area": "B1b/claim-TTL",
+    "claim": "Claim TTL is fixed to max(CLAIM_TTL_S, put_timeout_ms/1000+10), so default 20s timeout yields 60s even when write_partial_grant sets a job deadline up to 120s, violating DP-14 ttl_s=clamp(D+10,60,600).",
+    "evidence": "put.rs:1375 claim_ttl_s; config.rs:13 CLAIM_TTL_S=60; lib.rs:5569-5584 partial-grant deadline clamp 20s-120s; put.rs:1689/1706,1466/1492 send ttl_s; data-plane.md:1563; claims.rs:74,243-251 expiry/re-claim; state.rs:2860-2869 publish conflict skip.",
+    "source_findings": [
+      "R03-F3"
+    ],
+    "source_claim_ids": [
+      "B1b-C03"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Long partial-grant uploads lose the kvcat claim after 60s; another instance can claim the keys, the first publish is skipped due to conflict_owner, yet engine reports FAIL_OK/bytes_put and local own_write, leaving the S3 object uncatalogued until re-upload/reconcile.",
+    "recommended_fix": "Derive ttl_s from actual job deadline duration D as clamp(D+10,60,600), or pass deadline into run_put_job_inner; test a 120s partial-grant job sends ttl_s=130.",
+    "verification": "Engine test with write_partial_grant=true and ~120s deadline captures /claim ttl_s>=120; or simulate >60s and verify a second owner cannot claim during upload.",
+    "id": "C029",
+    "verdict": {
+      "claim_id": "C029",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "Tried to refute via TTL refresh/extension, deadline-derived TTL, or alternate claim paths; none exist. claim_ttl_s at put.rs:1375 ignores job_deadline (captured 1367, used only for timeouts). Default put_timeout_ms=20000 yields max(60,30)=60. Partial-grant deadline clamps to [20,120]s. kvcat expires at now+ttl and frees keys for re-claim; publish skips on foreign live claim. DP-14 spec mandates ttl_s=clamp(D+10,60,600). All reviewer line refs accurate (lib.rs block ends 5585).",
+      "corrected_claim": "Claim TTL is hard-derived as max(60, put_timeout_ms/1000+10) (=60s by default), not from the DP-14 job deadline D; when write_partial_grant is enabled and D>50s, ttl_s < D+10 as DP-14 requires. Rows still uploading past 60s can lose their claim to a competing writer whose claim then causes publish skip (state.rs:2868), while engine reports FAIL_OK/bytes_put and own_write. No test covers TTL-from-deadline.",
+      "evidence": "put.rs:1375 claim_ttl_s; put.rs:1367 job_deadline (unused for TTL); put.rs:1487-1494,1701-1712 send claim_ttl_s; config.rs:13 CLAIM_TTL_S=60; config.rs:482 put_timeout_ms=20000; lib.rs:5569-5585 deadline clamp(20,120); data-plane.md:1563 ttl_s=clamp(D+10,60,600); claims.rs:74 exp_ms; claims.rs:243-257 expire-then-reclaim; claims.rs:551-557 conflict_owner; state.rs:2868 publish skip; put.rs:1589-1597,1640 FAIL_OK/own_write.",
+      "notes": "Gated: write_partial_grant defaults false (config.rs:425, features.py:112); claim_mode default sync (config.rs:97). Impact requires D>50s, actual upload >60s (window=max_inflight_puts, put.rs:1215), AND a competing writer claiming the same key after expiry; own expired claim does not block publish. Default sync mode publishes rows as they finish (put.rs:1226), so only late rows at risk. grep finds no claim extend/renew/heartbeat path in engine or kvcat."
+    }
+  },
+  {
+    "title": "Advisory claim mode not converted to sync under write_partial_grant; 1s timeout discards prefix",
+    "severity": "medium",
+    "category": "implementation-vs-design",
+    "area": "B1b/claim-advisory",
+    "claim": "With write_partial_grant=true and claim_mode=advisory, run_put_job_inner still takes the advisory branch: one 1s claim attempt, no retry, and with allow_unclaimed_writes=false discards uploaded rows and marks the whole job FAIL_SKIPPED, contrary to DP-14.",
+    "evidence": "put.rs:1465 advisory branch independent of write_partial_grant; put.rs:1478-1501 single claim with claim_wait min(remaining,1000ms), no retry; put.rs:1553-1568 FAIL_SKIPPED/release all; put.rs:1620-1631 orphan cleanup; data-plane.md:1553,1565-1575.",
+    "source_findings": [
+      "R03-F4"
+    ],
+    "source_claim_ids": [
+      "B1b-C04"
+    ],
+    "merge_reason": "singleton",
+    "impact": "A transient >1s claim RPC or 5xx causes the engine to discard the entire budget-granted prefix after spending upload bandwidth, defeating DP-14's requirement that claim timeout must not drop the job.",
+    "recommended_fix": "Route advisory to the sync claim/retry path when write_partial_grant is enabled (with design warning), or add claim_retry before discarding uploads; add DP14-E2 tests for both modes.",
+    "verification": "Test claim_mode=advisory, write_partial_grant=true, 1.5s claim delay; assert claim retried and rows written/published instead of all FAIL_SKIPPED with orphan bytes.",
+    "id": "C030",
+    "verdict": {
+      "claim_id": "C030",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "Verified at HEAD c207e92. run_put_job routes partial-grant jobs into run_put_job_inner with prepaid_budget, but the advisory branch is gated solely on claim_mode==\"advisory\" (put.rs:1465); no advisory-to-sync conversion or warn-once exists anywhere in the engine. The advisory claim is a single tokio::spawn with timeout min(remaining,1000ms) (put.rs:1479-1501) calling kvcat_client.rs:862 claim_with_trace, which issues one HTTP request with no internal retry. On None with allow_unclaimed_writes=false (default, config.rs:172) all rows become FAIL_SKIPPED/ok=false (put.rs:1542-1567) and cleanup_discarded_uploads deletes them counting put_orphan_bytes (put.rs:1620-1630). The sync path alone has DP-14 retry (put.rs:1692). data-plane.md:1553 requires advisory to run as sync under this path; DP14-E2 (data-plane.md:1615) has no test in either mode; the only partial-grant test (read_exec.rs:1082) uses sync.",
+      "corrected_claim": "With write_partial_grant=true and claim_mode=advisory, run_put_job_inner takes the advisory branch (put.rs:1465) regardless of prepaid budget: one claim attempt capped at 1s with no retry (put.rs:1479-1501); with allow_unclaimed_writes=false (default) every row is marked FAIL_SKIPPED and uploaded objects are deleted as orphans (put.rs:1542-1567, 1620-1630). DP-14 (data-plane.md:1553) says advisory must execute as sync with a one-time warning under this path; this is unimplemented and untested.",
+      "evidence": "crates/kvs3-engine/src/put.rs:1465 (advisory gate), :1479-1501 (single 1s claim), :1542-1567 (FAIL_SKIPPED/release all), :1620-1630 (cleanup_discarded_uploads), :1692 (sync-only retry); crates/kvs3-engine/src/kvcat_client.rs:862-897 (claim_with_trace, one request); crates/kvs3-engine/src/config.rs:96-98,172 (defaults sync/false); dev-docs/review_r5/design/data-plane.md:1553,1565-1575,1615 (DP-14, DP14-E2); crates/kvs3-engine/src/tests/read_exec.rs:1082 (partial-grant test uses sync).",
+      "notes": "Reviewer line numbers are accurate except orphan cleanup is at 1620-1630 (cited 1620-1631). Existing test mod.rs:3761 advisory_claim_failure_aborts_uploads_and_releases codifies the no-retry abort for advisory without partial grant; adding retry would not break it (server returns 500 on every attempt). Latent under defaults (claim_mode=sync, write_partial_grant=false; features.toml flip=R5.2), so medium severity is appropriate: real job loss on a transient >1s claim or 5xx, but only when an operator enables advisory mode together with the feature."
+    }
+  },
+  {
+    "title": "DP-14 prefix-hole semantics missing: rows after busy/tombstoned/failed row still uploaded",
+    "severity": "medium",
+    "category": "implementation-vs-design",
+    "area": "B1b/partial-grant-holes",
+    "claim": "The sync partial-grant path lacks DP-14 hole tracking/batching: a Busy/Tombstoned claim fails without recording a hole and later granted keys, and later windows after a mid-prefix upload failure, still upload and publish contrary to stepped batches stopping at the first hole.",
+    "evidence": "put.rs:1781-1837 pushes every Granted index, sets FAIL_SKIPPED for Busy/Tombstoned/Unknown without hole; put.rs:1188-1245, perform_uploads keeps launching windows; data-plane.md:1529-1551,1550 DP14-E4; read_exec.rs:1082-1140 happy path only.",
+    "source_findings": [
+      "R03-F5"
+    ],
+    "source_claim_ids": [
+      "B1b-C05"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Later parentless chunks still consume S3/HTTP and create unconsumable catalog entries, adding orphan/GC load; no store_truncated cause=hole event; behavioral regression against DP-14 when partial grant is enabled.",
+    "recommended_fix": "Implement a stepped/batched loop or hole flag when building upload_indices/tasks, skip rows after the first hole (including tombstoned/failed uploads), emit store_truncated cause=hole, and add a DP14-E4 test.",
+    "verification": "Test rows 0..48 with row 40 failing or Tombstoned; assert no PUT/publish for rows >40 and refund equals unwritten rows.",
+    "id": "C031",
+    "verdict": {
+      "claim_id": "C031",
+      "verdict": "PARTIAL",
+      "severity_assessment": "medium",
+      "fact_check": "Sync path (put.rs:1802-1815) maps Busy/Tombstoned/Unknown to FAIL_SKIPPED and keeps pushing later Granted indices; perform_uploads (put.rs:1207-1245) launches every window regardless of earlier failures; no hole flag or store_truncated event exists. However DP-14 (data-plane.md:1543) explicitly says busy is NOT a hole (code 7, refund); only tombstoned and final upload failure are holes.",
+      "corrected_claim": "With write_partial_grant=true, the sync path lacks DP-14 hole semantics: rows after a Tombstoned claim or a failed upload still upload and publish (design requires stopping at the first tombstoned/failed row, finishing already-started uploads). Busy correctly does not stop later rows. No store_truncated cause=hole event is emitted.",
+      "evidence": "put.rs:1802-1815 (Busy|Tombstoned|Unknown => FAIL_SKIPPED, continue), :1834 upload_indices.push; perform_uploads put.rs:1207-1245 window refill; data-plane.md:1541-1543 (busy 不算洞; tombstoned/失败算洞), DP14-E4 at :1616 (claim cites 1529-1551/1550, wrong lines).",
+      "notes": "grep store_truncated: only python/kvs3/obslog.py:19,51 schema. Feature write_partial_grant default false (config.rs:425)."
+    }
+  },
+  {
+    "title": "DP-14 busy/unclaimed/claim_retries/put_rate metrics and store_truncated logs missing",
+    "severity": "medium",
+    "category": "observability/implementation-vs-design",
+    "area": "B1b/metrics",
+    "claim": "EngineMetrics defines write_rows_busy/write_rows_unclaimed with match arms, but no code increments them; claim_retries, put_rate_bytes_per_s and store_truncated logs are absent despite DP-14 requiring them.",
+    "evidence": "metrics.rs:56-57,292-303 fields/arms; put.rs:1802-1815,1608-1614 handle Busy/Tombstoned/Unknown/None without write_rows; put.rs:1738-1768,1553-1568 no unclaimed call; grep finds zero claim_retries/put_rate_bytes_per_s/store_truncated; data-plane.md:1603-1604.",
+    "source_findings": [
+      "R03-F10"
+    ],
+    "source_claim_ids": [
+      "B1b-C10"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Operators cannot observe claim contention/retries or distinguish claim failure from budget truncation; gauges always 0 and DP-14 KPI evidence incomplete.",
+    "recommended_fix": "Increment write_rows busy/unclaimed on those paths, add claim_retries and put_rate_bytes_per_s counters, emit event=store_truncated logs, and add metric assertions in tests.",
+    "verification": "Engine tests returning busy/tombstoned and a claim timeout with allow_unclaimed_writes assert nonzero busy/unclaimed and stats contain claim_retries/put_rate_bytes_per_s.",
+    "id": "C036",
+    "verdict": {
+      "claim_id": "C036",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "EngineMetrics defines write_rows_busy/unclaimed with match arms, but every call site passes only \"budget\" or \"exists\"; Busy/Tombstoned/Unknown and claim-failed paths never label rows busy/unclaimed. grep finds no claim_retries or put_rate_bytes_per_s anywhere, and store_truncated appears only in python/kvs3/obslog.py's event schema, never emitted.",
+      "corrected_claim": "write_rows_total{busy,unclaimed} are never incremented, claim_retries/put_rate_bytes_per_s counters do not exist, and no store_truncated event is emitted, contrary to DP-14 metrics/log spec.",
+      "evidence": "metrics.rs:56-57 fields, :297-298 arms; write_rows call sites: lib.rs:643 (note_put result labels), :5561; put.rs:1320,1347,1439 (budget), :1524,1606,1799,1830 (exists); put.rs:1802-1815 and :1733-1766 no busy/unclaimed label; obslog.py:19,51.",
+      "notes": "grep -rn 'claim_retries\\|put_rate_bytes_per_s\\|store_truncated' crates python deploy ci -> only obslog.py schema + metrics.rs fields + a test asserting busy==0."
+    }
+  },
+  {
+    "title": "Readiness bitmap race in set_block_bit and direct block-bit writers bypass hot bits",
+    "severity": "high",
+    "category": "concurrency/readiness",
+    "area": "B1b/readiness",
+    "claim": "With hot_ready=true, concurrent set_block_bit calls do fetch_or/and on block then separately update HOT_MISS_ONLY, allowing interleaving to leave block!=0 while hot reports readable; direct block/write_block writers bypass hot bits.",
+    "evidence": "lib.rs:1564-1580 separate block and HOT_MISS_ONLY atomics; direct writers lib.rs:2997-3000,3047,3015-3028,3134-3136,3152-3156; data-plane.md:1638-1643 warns of exact interleaving; tests/read_exec.rs:867-946 single-threaded only.",
+    "source_findings": [
+      "R04-F1"
+    ],
+    "source_claim_ids": [
+      "B1b-C14"
+    ],
+    "merge_reason": "singleton",
+    "impact": "is_read_ready/is_write_ready and admission_probe can report ready while a block reason is set (fingerprint/weights mismatch, fenced, descriptor rejection), serving blocked state; cleared refresh can stay MISS-only until timer tick.",
+    "recommended_fix": "Serialize block+hot updates under a small lock (or single authoritative lock as designed), route all writers through set_block_bit, update HOT bits atomically; add DP15-L2 loom including no-lock negative.",
+    "verification": "Loom/TSan test concurrently clearing one block bit and setting another with hot_ready=true asserts !is_read_ready when block!=0; hot_ready test register paths without refresh_hot.",
+    "id": "C040",
+    "verdict": {
+      "claim_id": "C040",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "set_block_bit updates block via fetch_or/and and then separately updates HOT_MISS_ONLY based on its own stale view (lib.rs:1564-1579); a clear of the last bit interleaved with a set of another bit can leave block!=0 with MISS_ONLY cleared, and is_read_ready (hot path) then reports ready. Direct writers (register/409/temp-bucket paths) touch block/write_block without updating hot; only the 1s timer_loop refresh_hot repairs them. Only relevant when hot_ready=true (default false).",
+      "corrected_claim": "With hot_ready=true, set_block_bit's two-step atomic update can leave block!=0 while hot lacks MISS_ONLY, and direct block/write_block writers bypass hot bits; design requires a single small lock.",
+      "evidence": "lib.rs:1564-1579 set_block_bit; is_read_ready hot path :2161-2166; direct writers lib.rs:2997-3000, :3047, :3015-3028, :3134-3136, :3153-3156; timer_loop refresh_hot :4942; design data-plane.md:1638-1643; test tests/read_exec.rs:867-946 single-threaded with refresh_hot each step.",
+      "notes": "Code inspection; race is the exact interleaving the design warns about. Severity limited by feature flag default off."
+    }
+  },
+  {
+    "title": "Poisoned locks never enter FAILED and AV-06 test asserts opposite",
+    "severity": "high",
+    "category": "failure-handling",
+    "area": "B1b/lifecycle",
+    "claim": "All engine lock poison sites call note_poison() then continue with the inner value, but none call EngineInner::fail()/set EXEC_FAILED; the test asserts read_ready remains true after poisoning control.",
+    "evidence": "kvs3-sync/src/lock.rs:14-27 note_poison only increments POISONED_TOTAL, 38-40,80-98; lib.rs:1284-1287,1483-1486,2135-2138 poison sites; fail called only lib.rs:5384,5403 and supervise give_up; tests/read_exec.rs:832-841 asserts read_ready; data-plane.md:1391-1393 requires FAILED.",
+    "source_findings": [
+      "R04-F2"
+    ],
+    "source_claim_ids": [
+      "B1b-C15"
+    ],
+    "merge_reason": "singleton",
+    "impact": "A panic holding a mutex can leave multi-step control/queue/presence/budget state half-updated while the engine keeps serving instead of degrading MISS-only, violating AV-06/KPI-47 and risking corrupt state; test codifies wrong behavior.",
+    "recommended_fix": "On poison recovery mark engine FAILED (EXEC_FAILED, ready=false, engine_failed log, refresh hot) or use a poison type invoking fail; count get_mut/into_inner consistently; update av06 test to assert !read_ready/EXEC_FAILED.",
+    "verification": "Poison control/queue/budget then call read_ready/write_ready/submit_get; assert EXEC_FAILED set, ready=false, no Python exception, MISS/LOCAL completion.",
+    "id": "C041",
+    "verdict": {
+      "claim_id": "C041",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "note_poison only increments POISONED_TOTAL (lock.rs:14-16) and every engine poison site continues with into_inner(); EngineInner::fail() is called only from the FFI guard (lib.rs:5384, 5403) and supervise give_up (lib.rs:3545). The AV-06 test asserts read_ready() stays true after poisoning the control lock (read_exec.rs:833-841), contrary to the design requiring FAILED.",
+      "corrected_claim": "Lock poisoning never enters EXEC_FAILED; the engine keeps serving with possibly half-updated state, and the AV-06 test codifies the wrong behaviour.",
+      "evidence": "kvs3-sync/src/lock.rs:14-27 note_poison/lock_or_recover; lib.rs:1268-1272 fail(); callers lib.rs:5384,5403,3545; POISONED_TOTAL only read in stats lib.rs:2579; tests/read_exec.rs:832-841 assert!(engine2.read_ready()); design data-plane.md:1391-1393.",
+      "notes": "grep POISONED_TOTAL/fail callers. Severity: FFI-thread panics still reach FAILED via guard; only background-task panics leave poison without FAILED."
+    }
+  },
+  {
+    "title": "Engine has no Drop implementation; prefault/RDMA lifetime unbounded on destruction",
+    "severity": "high",
+    "category": "resource/lifecycle",
+    "area": "B1b/lifecycle",
+    "claim": "Engine has no Drop impl; dropping a live Engine without close detaches the prefault std::thread and drops the tokio Runtime without bounded shutdown/RDMA isolation, while prefault holds Arc<SlotRegion> with a raw vLLM pointer.",
+    "evidence": "lib.rs:5364-5370 Engine {inner,runtime,lifecycle} no Drop; prefault_handle lib.rs:1254, spawn 5917-5929; joined only close lib.rs:6842-6853; slots.rs:356-370 spawn_prefault raw pointer; slots.rs:27-47 SlotRegion base *mut u8; data-plane.md:1468 AV06-E6/E7.",
+    "source_findings": [
+      "R04-F5"
+    ],
+    "source_claim_ids": [
+      "B1b-C18"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Direct destruction (GC, shutdown exception, test teardown) leaves the prefault thread using a vLLM buffer after primary release (use-after-free/crash) and drops the runtime without waiting for IO threads touching slots.",
+    "recommended_fix": "Implement Engine Drop: mark closed, stop/join prefault, end active jobs, wait/leak RDMA isolation as required, clear slots, bounded runtime shutdown_timeout; never shutdown_background for live IO; add ASan tests.",
+    "verification": "Under ASan with prefault+RDMA, drop Engine during active reads and release the view; assert bounded return, no sanitizer report, prefault exits.",
+    "id": "C044",
+    "verdict": {
+      "claim_id": "C044",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "Engine has no Drop impl (only CompletionDebt/RowLease do). Dropping a started Engine without close() drops the tokio runtime (IO threads vanish) but leaves the kvs3-prefault std::thread running with its Arc<SlotRegion> raw pointer: observed still alive 2.5s after drop; prefault_stop is only set in close(). Design mandates a bounded Drop for Engine.",
+      "corrected_claim": "Engine lacks the designed Drop: direct destruction leaves the prefault thread alive on the vLLM buffer and tears down the runtime without the specified bounded shutdown/RDMA isolation handling.",
+      "evidence": "lib.rs:5363-5370 struct Engine (no impl Drop anywhere in lib.rs/slots.rs/read_exec.rs); prefault_handle lib.rs:1254, spawn :5912-5929; stop/join only in close lib.rs:6840-6851; slots.rs:27-47 SlotRegion base *mut u8, :356-371 spawn_prefault; design data-plane.md:1468.",
+      "notes": "Python repro (wheel from 7888cbd, unchanged code): after `del eng`, drop took 3ms, kvs3-io threads 0, kvs3-prefault threads still 1 after 2.5s. prefault feature default false; python shutdown() calls close(), hence medium."
+    }
+  },
+  {
+    "title": "start() failure path leaks prefault/executor state and can panic uncaught",
+    "severity": "high",
+    "category": "lifecycle/rollback",
+    "area": "B1b/lifecycle",
+    "claim": "When start's startup_probe='fail' initial_init fails after spawning prefault/executor/dispatcher, error path clears slot_region/rdma/rt_handle and calls shutdown_background() but never stops/joins prefault_handle or resets exec/slots; retry overwrites handle; spawn_prefault uses expect inside unguarded start.",
+    "evidence": "lib.rs:5909-5931 spawns exec/read_exec/prefault/dispatcher; 5932-5947 failure path no prefault stop/join/reset; 5951-5955 runtime stored on success; slots.rs:361-370 spawn_prefault .expect; data-plane.md:1432-1460 AV06-E5.",
+    "source_findings": [
+      "R04-F6"
+    ],
+    "source_claim_ids": [
+      "B1b-C19"
+    ],
+    "merge_reason": "singleton",
+    "impact": "A failed start leaves prefault live on the old raw region; freeing the view or retrying start causes use-after-free and a second prefault thread; abandoned old-runtime lanes/dispatcher can overlap the retry's executor.",
+    "recommended_fix": "Implement start undo: stop/join prefault on any failure (or spawn after init commits), reset exec slots/bits/active and wait for spawned tasks/runtime shutdown, clear fields, guard FFI spawn_prefault failure.",
+    "verification": "Force initial_init failure with prefault=true, release/replace buffer and retry start; assert old prefault joined, only one thread exists, no ASan report.",
+    "id": "C045",
+    "verdict": {
+      "claim_id": "C045",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "With startup_probe='fail', start spawns executor/prefault/dispatcher before initial_init; on failure it clears rt_handle/slot_region/rdma and shutdown_background() but never sets prefault_stop or joins prefault_handle. Reproduced: each failed start (prefault=true) leaves another live kvs3-prefault thread (1, 2, 3 after three attempts) until close(). spawn_prefault uses .expect and start() is not wrapped in guard().",
+      "corrected_claim": "A failed start() leaks the prefault thread (and leaves exec/executor state) and a retry spawns another; only close() stops them.",
+      "evidence": "lib.rs:5912-5929 spawn executor/prefault/dispatcher; :5931-5946 failure path (no prefault_stop/join); :5926 prefault_handle overwritten on retry; slots.rs:361-370 `.expect(\"spawn prefault thread\")`; design data-plane.md:1434-1436 (undo) / AV06-E5 :1502.",
+      "notes": "Python repro with dist/r5 wheel (start unchanged at HEAD): startup_probe='fail', features.prefault=true; three failed starts -> prefault thread count 1,2,3; close() -> 0. Lane-overlap part of the claim is speculative (shutdown_background drops tasks)."
+    }
+  },
+  {
+    "title": "Engine FAILED state incomplete: ready stays 1, hot bits unrefreshed, live jobs not wound up",
+    "severity": "medium",
+    "category": "failure-handling",
+    "area": "B1b/lifecycle",
+    "claim": "EngineInner::fail() only logs, counts a panic under 'ffi', sets EXEC_FAILED and increments config_error; it does not set ready=false, refresh the hot bitmap, or end/halt live read jobs, so stats ready stays 1 after FAILED/close.",
+    "evidence": "lib.rs:1268-1273 fail body; lib.rs:2645-2652 stats ready; refresh_hot only at lib.rs:3334,4942,6674,6702,6727,6864 none in fail/close; end_all only drain/close lib.rs:6643,6773; data-plane.md:1393 requires ready metric 0/halt jobs.",
+    "source_findings": [
+      "R04-F7"
+    ],
+    "source_claim_ids": [
+      "B1b-C20"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Metrics report ready=1 after a panic or close; hot_ready probes stay true up to ~1s; in-flight v2 jobs continue until their hard deadline (up to 50s).",
+    "recommended_fix": "In fail(): store ready=false, set EXEC_FAILED, call exec.end_all per policy and refresh_hot(); close also sets ready=false and refreshes so loops observe FAILED/closed.",
+    "verification": "Trigger guard panic and close with hot_ready true/false; immediately assert read_ready/write_ready false, stats ready==0, active v2 jobs finish promptly.",
+    "id": "C046",
+    "verdict": {
+      "claim_id": "C046",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "fail() (lib.rs:1268-1272) only note_panic(\"ffi\"), sets EXEC_FAILED, metrics.config_error(), logs engine_failed. No ready.store(false), no refresh_hot(), no exec.end_all(). stats_map 'ready' reads self.ready (2646-2648), stays 1 after FAILED and after close (close never clears ready). hot bitmap is refreshed only by timer_loop every 1s (4887-4942); with features.hot_ready=true read_ready stays true <=1s after FAILED; default false (config.rs:426) so slow path (2120-2131) returns false immediately.",
+      "corrected_claim": "EngineInner::fail() sets EXEC_FAILED and logs but does not clear ready, refresh hot, or end live jobs; stats.ready stays 1 after FAILED/close; hot_ready probes stale up to ~1s when features.hot_ready=true (default false).",
+      "evidence": "crates/kvs3-engine/src/lib.rs:1268-1272 fail(); 2042-2112 refresh_hot; 2120-2131 is_read_ready_slow; 2162-2166 hot read; 2646-2648 stats ready; 4887-4942 timer_loop; 6754-6884 close(); dev-docs/review_r5/design/data-plane.md:1393.",
+      "notes": "grep refresh_hot: 3334,4942,6674,6702,6727,6864 — 6864 IS inside close(), so close does refresh hot (claim's evidence string wrong there); fail() does not. EXEC_FAILED only stops issuing new rows (read_exec.rs:33,635,689); live jobs run to deadline."
+    }
+  },
+  {
+    "title": "Critical background loops and executor tasks unsupervised; supervise mk() panic escapes",
+    "severity": "medium",
+    "category": "concurrency/supervision",
+    "area": "B1b/supervision",
+    "claim": "Only seven spawn_loops loops use supervise; dispatcher_loop, background_init, switch retry task, and read_exec lanes/ticker are raw spawned, and supervise::supervised evaluates mk() outside catch_unwind, so panics silently kill critical state instead of restart/FAILED. ALSO: supervised calls Contain::new(AssertUnwindSafe(mk())) before catch_unwind is polled, so a panic from the mk factory closure itself is not caught, does not call note_panic/give_up, and silently terminates the supervised task, contradicting AV-06 which wraps mk() inside the catch_unwind future.",
+    "evidence": "lib.rs:3526-3634 supervised loops; 5931 dispatcher, 5949 background_init raw; 3469 switch retry sets switch_in_flight true at 3466 clears 3522/3485; read_exec.rs:1642-1660 raw lanes/ticker; supervise.rs:138-142 mk outside catch_unwind; fail logs ffi at lib.rs:1268-1272; data-plane.md:1393-1410 AV-06. | crates/kvs3-common/src/supervise.rs:138-142 `let r = Contain::new(std::panic::AssertUnwindSafe(mk())).catch_unwind().await;` evaluates mk() before entering poll; design data-plane.md AV-06 snippet uses AssertUnwindSafe(async { mk().await }); no test for panic in mk; engine spawns loops via this function (engine/lib.rs:3551-3617).",
+    "source_findings": [
+      "R04-F10",
+      "R07-F13"
+    ],
+    "source_claim_ids": [
+      "B1b-C23",
+      "B2-C38"
+    ],
+    "merge_reason": "Same supervised mk() evaluation outside catch_unwind lets factory panic escape.",
+    "impact": "A panicking dispatcher kills scheduling; a lane panic reduces concurrency; a ticker panic removes deadlines; a switch panic leaves switch_in_flight true and permanently fenced; mk/raw panics uncounted by component. | If factory closure panics (state/config bug or future change), background loop disappears without panic metrics/give_up/FAILED transition, optionally without restarting, violating AV-06 'background loops do not silently disappear' invariant.",
+    "recommended_fix": "Supervise dispatcher_loop, background_init, switch task, lanes, ticker with catch_unwind and give_up policies; evaluate mk inside catch_unwind; pass component names; add AV06-E3 fault tests. | Wrap factory call inside caught future e.g. Contain::new(AssertUnwindSafe(async { mk().await })).catch_unwind().await, and add test where mk panics asserting note_panic recorded and supervisor restarts or calls give_up.",
+    "verification": "Inject a panic once in delta/dispatcher/ticker/switch and assert restart/progress; three times in 5min in a loop assert Engine FAILED with named panics_total component. | Unit test mk panicking immediately: current spawned task ends with panic/JoinError and panic_total unchanged; after fix panic contained, counted and give_up/restart invoked.",
+    "id": "C048",
+    "verdict": {
+      "claim_id": "C048",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "spawn_loops supervises 7 loops (delta/heartbeat/report/switch/timer/publish/frontier, lib.rs:3550-3617). dispatcher_loop (5931), background_init (5949), switch retry task (3469), and executor lanes/ticker (read_exec.rs:1654-1659) are raw handle.spawn. supervised() evaluates mk() eagerly in Contain::new(AssertUnwindSafe(mk())) (supervise.rs:140) before catch_unwind is polled, so a mk() panic escapes without note_panic/give_up. Design AV-06 wraps mk() inside the caught future.",
+      "corrected_claim": "Same as claim; note mk() escape is latent at HEAD because all supplied mk closures are trivial clone+async-block constructors.",
+      "evidence": "crates/kvs3-common/src/supervise.rs:138-142; crates/kvs3-engine/src/lib.rs:3541-3634, 3466-3469, 5931, 5949; crates/kvs3-engine/src/read_exec.rs:1409-1429, 1642-1660; data-plane.md:1395-1410.",
+      "notes": "Live risk is unsupervised dispatcher/ticker/switch panics (switch_in_flight stuck true at 3466). lane() wraps only fetch_row in catch_unwind. No test for mk panic (no supervise test file in kvs3-common/src/tests)."
+    }
+  },
+  {
+    "title": "FFI panic boundary incomplete; CompletionDebt can double-complete on post-accept panic",
+    "severity": "medium",
+    "category": "FFI/panic-safety",
+    "area": "B1b/ffi",
+    "claim": "Several pymethods lack guard/catch_unwind (start, stats, verify_nonehash, packed presence/absorb, prefetch, log_event, new); start has a panicking expect; poll loses drained completions on panic; submit paths pay CompletionDebt only after enqueue so post-accept panic can double-complete.",
+    "evidence": "lib.rs:5705-5960 unguarded start (spawn_prefault expect slots.rs:370); 6039-6211 packed; 6385-6429 prefetch; 6522-6530 poll drain; 6544-6593 verify_nonehash; 6742-6748 stats; debt.pay 5472-5480,5626-5638; data-plane.md:1376-1386 AV-06.",
+    "source_findings": [
+      "R04-F11"
+    ],
+    "source_claim_ids": [
+      "B1b-C24"
+    ],
+    "merge_reason": "singleton",
+    "impact": "A Rust panic in an unwrapped pymethod becomes PyO3 PanicException(BaseException) uncatchable by vLLM except Exception, violating EngineCore survival; poll loses completions; duplicate completions break accounting.",
+    "recommended_fix": "Wrap every pymethod in guard/guard_checked, restore poll drained items on unwind, make CompletionDebt owned by an insert guard at the exact accept point; add AV06-E1/E2 fault tests.",
+    "verification": "Inject panics in each pymethod and submit acceptance points; assert no PyO3 PanicException, FAILED/MISS, exactly one completion per job.",
+    "id": "C049",
+    "verdict": {
+      "claim_id": "C049",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "Unguarded pymethods: new (5708), start (5811; slots.rs:370 expect), present_flags_packed/maybe_present_for_write_packed/is_absent_packed (6039-6092), contiguous_present_packed/mark_absent_packed/note_frontier_packed (6164-6210), submit_prefetch (6385), clear_prefetch, log_event, verify_nonehash (6544), stats (6742). poll drains queue inside guard (6522-6529): panic after drain loses items (design says guard restores them). CompletionDebt::pay() runs after exec.submit (5478-5484), so a post-accept panic double-completes.",
+      "corrected_claim": "Same as claim; the double-complete window is narrow (between exec.submit and debt.pay) but structurally present.",
+      "evidence": "crates/kvs3-engine/src/lib.rs:565-620 CompletionDebt; 5478-5484 pay after submit; 6522-6529 poll; unguarded methods listed above; crates/kvs3-engine/src/slots.rs:370; data-plane.md:1376-1386.",
+      "notes": "PyO3 0.23 (Cargo.toml:45) converts unwrapped panics to PanicException(BaseException). Code reading only."
+    }
+  },
+  {
+    "title": "register_rejected_total emitted and counted twice per reason",
+    "severity": "medium",
+    "category": "metrics-correctness",
+    "area": "engine metrics (stats_map + python metrics)",
+    "claim": "stats_map inserts both register_rejected_total:<reason> and register_rejected:<reason>, and _fill_real_stats maps both prefixes to the same register_rejected_total{reason} counter, doubling the value every scrape.",
+    "evidence": "crates/kvs3-engine/src/lib.rs:2641-2644 inserts both keys with same count; python/kvs3/metrics.py:299-309 handles both 'register_rejected_total:' and 'register_rejected:' prefixes by increase_counter('register_rejected_total', ...). Engine value 6 yielded 24 across two flushes (6 * 2 aliases * 2 flushes).",
+    "source_findings": [
+      "R05-F2"
+    ],
+    "source_claim_ids": [
+      "B2-C02"
+    ],
+    "merge_reason": "singleton",
+    "impact": "register_rejected_total{reason} is at least 2x real rejection count even after cumulative delta fix; rejection alerts/ops counts misleading.",
+    "recommended_fix": "Remove legacy register_rejected:<reason> key from stats_map (or alias branch from _fill_real_stats) and assert one reason produces exactly one counter update.",
+    "verification": "Feed a single register_rejected reason into _fill_real_stats once and assert increase_counter is called once with exact value.",
+    "id": "C052",
+    "verdict": {
+      "claim_id": "C052",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "stats_map inserts register_rejected_total:<reason> and register_rejected:<reason> with the same count (lib.rs:2641-2644). _fill_real_stats maps both prefixes to register_rejected_total{reason} (metrics.py:299-309). Reproduced: value 6.0 -> 12.0 after one flush, 24.0 after two.",
+      "corrected_claim": "Same as claim.",
+      "evidence": "crates/kvs3-engine/src/lib.rs:2640-2644; python/kvs3/metrics.py:299-309.",
+      "notes": "Same python3 stub run as C051."
+    }
+  },
+  {
+    "title": "EN-14 descriptor/frame contract unimplemented: engine_metric_descs wrong shape, Emitter dead/broken",
+    "severity": "high",
+    "category": "implementation-vs-design",
+    "area": "engine metrics (native descriptors + Python Emitter)",
+    "claim": "Rust engine_metric_descs returns 9 (name,kind) 2-tuples instead of designed 4-tuples (name,kind,labels,help) and no stats_frame/drain_samples/frame_loop exists; _engine_metric_defs silently discards all descriptors and Emitter throws ValueError on real native descriptors. ALSO: Rust engine_metric_descs returns Vec<(String,String)> (name,kind), while Python _engine_metric_defs unpacks 4-tuples and silently skips every descriptor; Emitter.__init__ unpacks 4-tuples unguarded and raises ValueError (swallowed by vllm_tier). Engine also lacks stats_frame/drain_samples, so EN-14 frame path is nonfunctional. ALSO: Rust engine_metric_descs returns 9 (name,kind) 2-tuples while Python Emitter/_engine_metric_defs unpack 4-tuples; Rust Engine lacks stats_frame and drain_samples, so vllm_tier._get_stats never constructs Emitter in native deployments; tests use a fake Engine masking it.",
+    "evidence": "crates/kvs3-engine/src/lib.rs:6889-6904 returns 9 Vec<(String,String)> entries (prefault_blocks kind mismatch vs python/kvs3/metrics.py:66-69 gauge); python/kvs3/metrics.py:216-236 unpacks 4 values and catches (TypeError,ValueError) continue so _engine_metric_defs() returns []; metrics.py:483-504 Emitter unpacks 4 values uncaught; python/kvs3/vllm_tier.py:1378-1390 only uses Emitter if hasattr(eng,'stats_frame') and swallows construction exceptions; native dir(Engine) has only stats. Design dev-docs/review_r5/design/tier-policy.md:1220-1251,1325-1346; _native.engine_metric_descs() returned 9 2-tuples. | crates/kvs3-engine/src/lib.rs:6889-6904; python/kvs3/metrics.py:216-236,488-502; vllm_tier.py:1378-1385; tests use fake 4-tuples (test_r51_tier.py:250-265). | crates/kvs3-engine/src/lib.rs:6889-6904; python/kvs3/metrics.py:219-230,490-514; python/kvs3/vllm_tier.py:1378-1385; tests/unit/test_r51_tier.py:250-266.",
+    "source_findings": [
+      "R05-F3",
+      "R14-F10",
+      "R20-F13"
+    ],
+    "source_claim_ids": [
+      "B2-C03",
+      "B4b-C10",
+      "B5c-C13"
+    ],
+    "merge_reason": "Same EN-14 metric descriptor shape mismatch and missing frame FFI.",
+    "impact": "EN-14 native frame path, descriptor-driven definition merging and object/control-plane latency samples unreachable; Emitter default construction with real native module throws ValueError; descriptor kind/name drift undetected by gates despite handoff claiming EN-14 implemented. | Engine descriptor metadata never reaches vLLM definitions and Emitter cannot initialize against real module; combined with missing stats_frame, EN-14 sample emission is absent. | New engine metrics/histograms and per-step samples are not exported to vLLM in production (Emitter permanently disabled); EN-14/DP-16 observability is false-green.",
+    "recommended_fix": "Either implement designed single-source DESCS/DESC + stats_frame/drain_samples/frame_loop/Ring with 4-tuples from module-level engine_metric_descs, or align Python/docs/tests to actual stats() path and repair/remove Emitter; add arity/length/kind equivalence tests. | Unify descriptor ABI: return 4-tuples from Rust or accept both shapes in Python without silent drops; add test importing real _native.engine_metric_descs(). | Implement stats_frame()/drain_samples() on Engine and return 4-tuples (name, kind, labels, help); add contract test against real _native, not a fake engine.",
+    "verification": "Test calls _native.engine_metric_descs(), constructs Emitter with default descs against stub engine exposing stats_frame, asserts no exception and descriptor name/kind matches vllm_metric_definitions/frame index. | Print _native.engine_metric_descs()[:1] and metrics._engine_metric_defs(); currently 2-tuple and []; Emitter(descs=...) raises ValueError. | In installed-wheel test call _native.engine_metric_descs(), construct Emitter with Engine; assert nonempty descs, stats_frame/drain_samples exist, samples decode.",
+    "id": "C053",
+    "verdict": {
+      "claim_id": "C053",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "engine_metric_descs returns Vec<(String,String)> with 9 entries (lib.rs:6891-6904); runtime confirmed 9 2-tuples. _engine_metric_defs unpacks 4 values and silently continues on ValueError (metrics.py:219-230) -> []. Emitter.__init__ default descs unpacks 4 unguarded (metrics.py:490-494) -> ValueError (reproduced), swallowed by vllm_tier._get_stats (1378-1385). Engine lacks stats_frame/drain_samples (runtime dir confirmed), so Emitter is never constructed natively. Tests use fake 4-tuples/fake engine (test_r51_tier.py:245-266).",
+      "corrected_claim": "Same as claim; severity medium because the stats() fallback still exports metrics (subject to C051) while the EN-14 frame/sample path is dead.",
+      "evidence": "crates/kvs3-engine/src/lib.rs:6889-6904, 6916-6925; python/kvs3/metrics.py:216-236, 483-508; python/kvs3/vllm_tier.py:1378-1385; tests/unit/test_r51_tier.py:245-266.",
+      "notes": "Imported built python/kvs3/_native.abi3.so: _engine_metric_defs()==[], Emitter(object, Metrics(), None) raises ValueError 'not enough values to unpack (expected 4, got 2)'. Also prefault_blocks kind drift (Rust counter vs Python gauge, metrics.py:66-67)."
+    }
+  },
+  {
+    "title": "EN-22 logger is synchronous/blocking with global mutex, log_dropped counts suppression, log_level ignored, kvcat prints bypass it",
+    "severity": "high",
+    "category": "observability/logging",
+    "area": "common/obs + kvcat logging + features.log_level",
+    "claim": "obs::log_event performs a process-global Mutex<HashMap> rate-limit update, allocations and synchronous eprintln! on the calling thread with no bounded queue/writer thread; LOG_DROPPED_TOTAL is incremented for rate-limit suppression instead of queue-full/write failure; features.log_level is never read; and kvcat retains 102 direct eprintln!/println! production sites bypassing the structured logger. ALSO: features.log_level is registered as consumer 'both' and documented, but no Python or Rust code reads it; FeaturesCfg lacks log_level and obslog.install_logging takes no config.",
+    "evidence": "crates/kvs3-common/src/obs.rs:77-102 global ratelimit().lock() and LOG_DROPPED_TOTAL.fetch_add on suppression (94), obs.rs:83 level not filtered, obs.rs:107-144 builds String and eprintln! on caller (144), no writer thread/try_send; docs/ops-runbook.md:291-293 describes queue-full/output-failure semantics; deploy/monitoring/slo.toml:236 alert increase(log_dropped_total[5m])>0; design EN-22 delivery.md:672-730; python/kvs3/features.py:117 and docs/config-reference.md:231 document features.log_level, no Rust consumer; kvcat grep eprintln!/println! production = 102 (main.rs:88,133,371; snapshot.rs:190,430; boot.rs:204,242); R5_DEV_PLAN EN-22 acceptance production eprintln=0 and blocked pipe 60s no throughput impact. | features.py:117; config-reference.md:232; obslog.py:208-228 no level handling; config.rs:360-378 FeaturesCfg lacks log_level; delivery.md:798 requires default info/clamping; grep log_level only in features.py/ci/docs.",
+    "source_findings": [
+      "R05-F5",
+      "R05-F13",
+      "R07-F5",
+      "R13-F6"
+    ],
+    "source_claim_ids": [
+      "B2-C05",
+      "B4a-C20"
+    ],
+    "merge_reason": "Same registered log_level feature has no consumer in Python or Rust.",
+    "impact": "Blocked/slow stderr/journal stalls tokio worker or FFI caller threads in write(2), stalling data-plane I/O; error storms serialize threads on global mutex with per-call allocations; ordinary suppressed repeats falsely trigger Kvs3LogDropped while actual blocked writes are never counted; features.log_level has no effect; kvcat messages lack structured/correlated schema and rate limiting. | Setting features.log_level=debug/error is accepted and emitted but silently ignored; EN-22 logging control and registry contract unimplemented.",
+    "recommended_fix": "Implement EN-22 bounded non-blocking queue + dedicated writer thread (or equivalent try_send writer), move formatting/rate limiting off caller path, separate suppressed counts from actual dropped-line counts, honor log_level/clamping, convert kvcat prints to typed events, update alert/runbook semantics, and add full-pipe/burst/log_level tests. | Implement log-level resolution in tier obslog and engine/kvcat (and generated FeaturesCfg) or remove/disable feature; add filtering test.",
+    "verification": "Unit test 8 threads x 100k events asserts callers don't block and dropped counts only actual queue-full/write failures; integration with full stderr pipe asserts throughput and drop metric; test log_level='error' suppresses info in Rust/Python; grep confirms no production eprintln/println in kvcat and log_level is read. | grep log_level outside features/ci/docs empty; TierConfig log_level='debug' leaves logger level unchanged.",
+    "id": "C055",
+    "verdict": {
+      "claim_id": "C055",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "obs::log_event takes a process-global Mutex<HashMap> (obs.rs:86), allocates Strings, and eprintln!s synchronously on the caller (144); no writer thread/queue. LOG_DROPPED_TOTAL is incremented for rate-limit suppression (94) while runbook (docs/ops-runbook.md:291-293) and alert (deploy/monitoring/slo.toml:236) define it as queue-full/write failure. level is emitted but never filters (83,110). features.log_level exists only in features.py:117 and config-reference.md:232; FeaturesCfg (config.rs:360-378) lacks it. kvcat: 102 eprintln!/println! sites, all production (main.rs 53, snapshot.rs 26, boot.rs 15, gc.rs 4, state.rs 4).",
+      "corrected_claim": "Same as claim.",
+      "evidence": "crates/kvs3-common/src/obs.rs:77-105, 144; crates/kvs3-engine/src/config.rs:360-378; python/kvs3/features.py:117; docs/ops-runbook.md:291-293; deploy/monitoring/slo.toml:236; crates/kvs3-kvcat/src/{main,snapshot,boot,gc,state}.rs.",
+      "notes": "grep counts; kvcat main/boot have no cfg(test) mods, snapshot.rs cfg(test) at 2018 with 0 prints after. R5_DEV_PLAN.md:1059 EN-22 acceptance: production eprintln=0."
+    }
+  },
+  {
+    "title": "log_raw collapses engine logs to generic event 'log' empty ctx; req16/S3/job correlation and event catalogue missing",
+    "severity": "high",
+    "category": "observability/trace",
+    "area": "common/obs log_raw + engine log call sites",
+    "claim": "log_raw always emits event='log' with LogCtx::default(), making the rate-limit key ('log','') so only one unrelated engine log_raw line per second is emitted; call sites never pass required events or correlation fields (req16/job_id/key16/ep/status/s3_request_id), and submit_get_packed accepts req16 then discards it (`let _ = req16;`) while Python never passes it.",
+    "evidence": "crates/kvs3-common/src/obs.rs:168-171 log_raw builds LogCtx::default() and log_event('log','info',...); obs.rs:83-104 rate key (event, ctx.ep) suppresses within 1000ms; engine sites e.g. lib.rs:1856-1858,1858,1990,3058,3195; get.rs:563,619-622; put.rs:530,613,635; logging.rs:4 reexports log_raw; lib.rs:6334-6348 submit_get_packed declares req16 and discards it; python/kvs3/vllm_tier.py:887-890 omits req16; no Rust FailureNote/S3 request-id capture; design EN-22 event catalogue/fields dev-docs/review_r5/design/delivery.md:748-798.",
+    "source_findings": [
+      "R05-F6",
+      "R07-F3"
+    ],
+    "source_claim_ids": [
+      "B2-C06"
+    ],
+    "merge_reason": "singleton",
+    "impact": "During startup/error storms only first log_raw line per second survives and others are silently dropped; independent failures and job/S3 correlation chains cannot be traced (kvs3 logs --req cannot link failed load to engine/S3); documented events (load_done/get_failed/store_failed/report_failed/s3_auth_rejected) never appear; log_dropped_total only gives global count with no per-event breakdown.",
+    "recommended_fix": "Replace log_raw sites with event-specific log_event calls carrying typed LogCtx (req16, job_id, key16, ep, status, s3_request_id) and FailureNote capture; pass/retain req16 through Python->Rust submit path; if legacy fallback retained, include stable event/category in rate key; add traceability and two-distinct-message tests.",
+    "verification": "Call log_raw('first') then log_raw('second') within 1s: only first printed. Inject GET 500 and assert line has event=get_failed/load_done, matching req16, job_id and s3_request_id; assert log_dropped_total does not increase for two distinct events in same second.",
+    "id": "C056",
+    "verdict": {
+      "claim_id": "C056",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "log_raw (obs.rs:168-171) uses event 'log' and LogCtx::default(), so the rate key is ('log','') (obs.rs:90): one engine log_raw line per second process-wide; all others suppressed and counted as dropped. 61 log_raw call sites in engine (lib.rs 42, put.rs 14, get.rs 2...); only logging::log_event callers are fail() and Engine::log_event. submit_get_packed declares req16 then `let _ = req16;` (lib.rs:6348); Python omits req16 (vllm_tier.py:887-890). No FailureNote/S3 request-id correlation.",
+      "corrected_claim": "Same as claim.",
+      "evidence": "crates/kvs3-common/src/obs.rs:90-94, 168-171; crates/kvs3-engine/src/lib.rs:1272, 6161, 6334-6348; python/kvs3/vllm_tier.py:884-890.",
+      "notes": "Rate key excludes msg, so distinct messages share one budget. Observability-only impact -> medium."
+    }
+  },
+  {
+    "title": "EN-22 Python->Rust log bridge dead: _native.log_event unexported and Engine::log_event discards kv",
+    "severity": "high",
+    "category": "observability/logging",
+    "area": "Python obslog + Rust pymodule binding",
+    "claim": "obslog looks up module-level _native.log_event, but the extension only exposes Engine.log_event (a pymethod requiring &self that does `let _ = kv`) and no module-level log_event in #[pymodule], so install_logging() returns False and Python events fall back to plain logging while factory-monkeypatched tests hide the mismatch. ALSO: obslog._native_log_event and install_logging require module-level _native.log_event, but pyo3 exports only Engine/Completion and functions; log_event is only an Engine method (which discards kv). install_logging(force=False) returns False, so vllm_tier installs no ObsLogHandler/fallback.",
+    "evidence": "python/kvs3/obslog.py:141-153 getattr(_native,'log_event',None) calling fn(event,level,msg=...,req16=...,kv=...); obslog.py:214-229 install_logging returns False when absent; crates/kvs3-engine/src/lib.rs:6150-6162 Engine pymethod log_event ignores kv; lib.rs:6916-6927 #[pymodule] registers only __build_id__,__version__,validate_config,engine_metric_descs; runtime hasattr(_native,'log_event') False, hasattr(Engine,'log_event') True, install_logging() False; tests/unit/test_r53_tools.py:202-219,259-266 monkeypatch fake _native exposing static log_event. | python/kvs3/obslog.py:141-153,214-229; vllm_tier.py:215; crates/kvs3-engine/src/lib.rs:6150-6162,6916-6925; dir(_native) lacks log_event.",
+    "source_findings": [
+      "R05-F7",
+      "R07-F2",
+      "R14-F3"
+    ],
+    "source_claim_ids": [
+      "B2-C07",
+      "B4b-C03"
+    ],
+    "merge_reason": "Same missing module-level _native.log_event leaves Python log bridge dead.",
+    "impact": "Python EN-22 events (engine_start, tier_layout, config_note, admission_deny, tentative_timeout, ffi_contract_broken, etc.) never enter shared JSON logger with kv/rate limiting; no handler installed; even Engine.log_event discards kv; tests falsely green. | Python structured events (engine_start, tier_layout, config_note, admission_deny, hints) never reach Rust logger/rate limiter; INFO events may drop via lastResort.",
+    "recommended_fix": "Expose real module-level #[pyfunction] log_event(event, level, msg='', req16='', kv=None) serializing kv via kvs3_common::obs, register in _native, fix/remove Engine::log_event kv discard, update obslog to use real API, and test the actual compiled module or assert symbol presence rather than fake monkeypatch. | Add module-level #[pyfunction] log_event mapping kv to Rust obs logger and register it; ensure fallback if EN-22 requires; test real _native, not fake.",
+    "verification": "Rebuild wheel and assert hasattr(kvs3._native,'log_event') True and obslog.install_logging() True; emit and verify JSON line with event/kv/req16; run ObsLogHandler test against real module. | hasattr(_native,'log_event') prints False; Engine has log_event; vllm_tier init attaches no ObsLogHandler.",
+    "id": "C057",
+    "verdict": {
+      "claim_id": "C057",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "obslog._native_log_event and install_logging require module-level _native.log_event (obslog.py:141-153, 214-229). #[pymodule] registers only Engine, Completion, __build_id__, __version__, validate_config, engine_metric_descs (lib.rs:6916-6925). log_event exists only as an Engine method that does `let _ = kv;` (6152-6161). Runtime: hasattr(_native,'log_event') False; install_logging() False; vllm_tier.py:215 calls install_logging() without force. Tests monkeypatch a fake _native (test_r53_tools.py:202-219, 259-266).",
+      "corrected_claim": "Same as claim.",
+      "evidence": "python/kvs3/obslog.py:141-153, 214-229; python/kvs3/vllm_tier.py:215; crates/kvs3-engine/src/lib.rs:6152-6161, 6916-6925; tests/unit/test_r53_tools.py:202-219.",
+      "notes": "Verified against built python/kvs3/_native.abi3.so (dir: Completion, Engine, engine_metric_descs, validate_config)."
+    }
+  },
+  {
+    "title": "obs JSON line truncation panics on UTF-8 boundary and emits invalid/oversized JSON",
+    "severity": "high",
+    "category": "logging-correctness",
+    "area": "common/obs JSON encoding",
+    "claim": "log_event truncates the assembled JSON String at byte 3072 with String::truncate and appends '}', which panics when byte 3072 is not a UTF-8 char boundary and for ASCII yields invalid JSON that can be 3073 bytes despite the <=3072-byte contract. ALSO: PyO3 Engine::log_event ignores its kv argument and calls logging::log_event with an empty kv slice, dropping EN-22 structured fields; obs::log_event truncates at byte 3072 with String::truncate, panicking if that byte is not a UTF-8 char boundary.",
+    "evidence": "crates/kvs3-common/src/obs.rs:107-143 builds line from esc(msg,256) and up to 12 kv pairs (esc(v,64), key 32) where esc counts characters not bytes (58-72), then 138-142 line.truncate(3072) and push('}'); standalone probe linking kvs3_common with Unicode (U+00E9) ctx/kv reproduced panic at shift=0/2/3; design EN22-6 dev-docs/review_r5/design/delivery.md:720-746. | crates/kvs3-engine/src/lib.rs:6152-6162; crates/kvs3-engine/src/logging.rs:16-25; crates/kvs3-common/src/obs.rs:138-143.",
+    "source_findings": [
+      "R05-F10",
+      "R07-F4",
+      "R20-F15"
+    ],
+    "source_claim_ids": [
+      "B2-C08",
+      "B5c-C15"
+    ],
+    "merge_reason": "Same UTF-8 boundary truncation panic in obs JSON logger.",
+    "impact": "Any >3072-byte log line can panic inside logging on caller thread (possibly aborting or losing diagnostics on error paths); non-panicking cases produce malformed or >3 KiB lines that JSON log collectors drop/misparse; existing test parses neither JSON nor bound. | admission_deny/tentative_timeout/weights_verdict lose all structured kv fields over the native log bridge; >3KiB JSON lines with multibyte values can panic the logging/background call path.",
+    "recommended_fix": "Use byte-budget-aware JSON encoder truncating individual msg/kv fields on char boundaries before assembly, close all JSON constructs, guarantee final length including braces <=3072, never call String::truncate at arbitrary offset; add serde_json parse and byte-length tests with multibyte inputs. | Convert Python dict to bounded (&str,&str) pairs (whitelist/truncate) before obs::log_event; truncate on a char boundary via is_char_boundary.",
+    "verification": "Unit test with 256-char multibyte msg and 12 max-length Unicode kv entries: assert len<=3072, valid JSON via serde_json::from_str, and no panic including UTF-8 boundary crossing byte 3072. | Call _native.log_event with kv dict and capture stderr to assert fields appear; property-test obs::log_event with multibyte strings >3KiB.",
+    "id": "C058",
+    "verdict": {
+      "claim_id": "C058",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "obs.rs:138-142: if line.len()>3072 then String::truncate(3072) (panics on non-char-boundary) and push('}') if needed. esc() limits chars not bytes (58-72), so multibyte msg/kv can exceed 3072 bytes. Standalone probe linking obs.rs with U+00E9 fields: shifts 0,2,4,6,8 -> panic at obs.rs:139:14; shifts 1,3,5,7 -> 3073-byte line, invalid JSON ('Unterminated string'). Engine::log_event discards kv (lib.rs:6159). Existing test parses neither JSON nor bound (tests/obs.rs:13-29).",
+      "corrected_claim": "Same as claim.",
+      "evidence": "crates/kvs3-common/src/obs.rs:58-72, 106-144; crates/kvs3-engine/src/lib.rs:6152-6161; crates/kvs3-common/src/tests/obs.rs:13-29.",
+      "notes": "rustc probe compiled from a copy of obs.rs in /tmp/opencode (removed afterwards); panic and 3073-byte invalid line both reproduced."
+    }
+  },
+  {
+    "title": "R5.1/DP-15 metrics missing or label-mismatched (object_seconds, admit_bandwidth_bytes_per_s, read_permits, control_lock_hot, publish_queue_len)",
+    "severity": "medium",
+    "category": "implementation-vs-design",
+    "area": "metrics definitions/emission paths",
+    "claim": "Metrics defined/accepted in the table are never emitted in real paths: object_seconds has no observation, admit_bandwidth_bytes_per_s and read_permits are never set (engine emits read_permits_in_use/read_permits_cwnd), and design-mandated kind labels/control_lock_hot/publish_queue_len are absent.",
+    "evidence": "python/kvs3/metrics.py:37 object_seconds, 77 admit_bandwidth_bytes_per_s (no kind label), 78 read_permits (no labels/never set), 443-448 only Emitter sample series; no grep observation/set in python or engine; vllm_tier.py:955-958,1196-1198 only request/queue/service_seconds; crates/kvs3-engine/src/lib.rs:2585-2586 read_permits_in_use/read_permits_cwnd; design R5_DEV_PLAN.md:575, tier-policy.md:1268/1336, data-plane.md:1706.",
+    "source_findings": [
+      "R05-F8"
+    ],
+    "source_claim_ids": [
+      "B2-C10"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Dashboards/acceptance checks for these series have no data; read_permits contract split across non-standard names; object/control-plane latency unmeasurable; DP-15 lock/queue diagnostics absent.",
+    "recommended_fix": "Emit object_seconds from GET/PUT execution (or finish Ring/Emitter), set admit_bandwidth_bytes_per_s{kind} from probe/grant/offer, expose read_permits{kind=granted|in_use|cwnd} under designed name (or update design/docs/tests), add control_lock_hot/publish_queue_len if DP-15 claimed closed.",
+    "verification": "Drive real engine GET/PUT and probe then assert designed Prometheus series/labels exist; test every R5_DEV_PLAN tier metric has emission path and matching label set.",
+    "id": "C060",
+    "verdict": {
+      "claim_id": "C060",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "object_seconds appears only in _METRIC_DEFS (metrics.py:37) and _SAMPLE_SERIES (443-448), which requires Engine.drain_samples (absent). admit_bandwidth_bytes_per_s (77) and read_permits (78) are defined but never set in python/ or crates/; engine exports read_permits_in_use/read_permits_cwnd gauges (lib.rs:2585-2586). control_lock_hot and publish_queue_len exist nowhere in code (design data-plane.md:1706). R5_DEV_PLAN.md:575 requires admit_bandwidth_bytes_per_s{kind} and read_permits{kind}; tier-policy.md:1336 lists object_seconds/read_permits for R5.1.",
+      "corrected_claim": "Same as claim.",
+      "evidence": "python/kvs3/metrics.py:37, 77-78, 443-448; python/kvs3/vllm_tier.py:955-958, 1196-1198; crates/kvs3-engine/src/lib.rs:2585-2586; dev-docs/review_r5/R5_DEV_PLAN.md:575.",
+      "notes": "Repo-wide grep for the metric names; no emission site found."
+    }
+  },
+  {
+    "title": "Metric-registry consistency tests are false-green and miss actual metric defects",
+    "severity": "medium",
+    "category": "test-quality",
+    "area": "tests for metrics/contract/EN-14",
+    "claim": "The consistency test feeds every stats_map key value 1.0 into _fill_real_stats and only asserts at least one call, never checking names/labels, duplicate emission, cumulative deltas or reachability; contract tests assert every definition appears in render_prometheus (which prints zero lines for all definitions), and designed expected_metrics.toml is absent.",
+    "evidence": "tests/unit/test_metrics_defs.py:128-164 builds {k:1.0 for k in keys} and asserts stats.calls only; tests/unit/test_r51_tier.py:231-287 uses synthetic descs/fake stats_frame; tests/contract/test_contract_mock.py:242-252 asserts full_name in render_prometheus, while python/kvs3/metrics.py:424-437 emits '# TYPE' and '0' lines regardless of emission; design tier-policy.md:1331-1365 requires tests/vllm_contract/expected_metrics.toml and EN14-1/2/3/5 contract checks; file does not exist.",
+    "source_findings": [
+      "R05-F12"
+    ],
+    "source_claim_ids": [
+      "B2-C12"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Gate stays green while cumulative counters overcount, register_rejected double-counts, native descriptors are incompatible, and metrics are never emitted; observability regressions not caught before release.",
+    "recommended_fix": "Add tests calling _get_stats twice asserting exact deltas/one update per series, asserting unique stats_map key->metric+label mappings, comparing native engine_metric_descs to MetricDef/frame, verifying real emission paths, and adding expected_metrics.toml contract checks.",
+    "verification": "Confirm duplicate register_rejected increments and two-flush cumulative values fail new tests; run native descriptor/frame equivalence and promtool monitoring tests.",
+    "id": "C062",
+    "verdict": {
+      "claim_id": "C062",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "test_all_engine_stats_keys_are_registered feeds {k:1.0} and only asserts stats.calls truthy (unregistered names do raise via assert in _fill_real_stats, but labels/deltas/duplicates are unchecked). test_ct12 asserts names appear in render_prometheus, which always prints '# TYPE' and '0' lines. expected_metrics.toml is absent. Additionally engine_metric_descs() returns 2-tuples while Python unpacks 4, so _engine_metric_defs()==[] and Emitter init raises; the delta Emitter is dead and the cumulative fallback path (full counters re-added each emit; register_rejected double-counted via two prefixes) is always used.",
+      "corrected_claim": "Metric consistency tests only check that stats_map keys do not raise and that names appear in a renderer that prints every definition; deltas/labels/duplicates/emission are untested, expected_metrics.toml is missing, and the native descriptor mismatch (2-tuple vs 4-tuple) and cumulative overcounting go undetected.",
+      "evidence": "tests/unit/test_metrics_defs.py:128-164; tests/contract/test_contract_mock.py:242-252; tests/unit/test_r51_tier.py:231; python/kvs3/metrics.py:216-233,278-333,424-437,485-500; crates/kvs3-engine/src/lib.rs:2641-2643,6892-6903; dev-docs/review_r5/design/tier-policy.md:1331-1370",
+      "notes": "PYTHONPATH=python python3.12: _native.engine_metric_descs()[0] is a 2-tuple; metrics._engine_metric_defs() == []; Engine has no stats_frame (module built 2026-12-29, source matches HEAD)."
+    }
+  },
+  {
+    "title": "Observe mode skips would_eject and Congested for silent/idle probe failures",
+    "severity": "medium",
+    "category": "endpoint-health / observability / test-quality",
+    "area": "common/s3 EndpointSet run_idle_probe/on_idle",
+    "claim": "run_idle_probe wraps probe-result handling in `if self.mode == Mode::On`; in Observe it increments probe_total but never evaluates result, never calls eject (so would_eject stays 0), and never emits Congested; on_idle also only sets Suspect under On.",
+    "evidence": "crates/kvs3-common/src/s3/endpoints.rs:567-570 probe_total and On-only Suspect, 599-622 On-only match/no Observe handling, 392-403 eject Observe branch unreachable from run_idle_probe; design data-plane.md:966 DP-06 #8.",
+    "source_findings": [
+      "R06-F4"
+    ],
+    "source_claim_ids": [
+      "B2-C18"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Observe-mode validation gate (GN-03/GN-06) blind to stalled-connection/silent-probe blackholes: would_eject remains 0 and Congested uncounted, false-green before flipping endpoint_health on in R5.1.",
+    "recommended_fix": "Evaluate probe outcomes in Observe to update would_eject/congested metrics (and optionally state) without ejecting/excluding, or make eject state-independent Observe counting reachable; keep actual ejection On-only.",
+    "verification": "Unit test Mode::Observe prober Err(NoReply), run idle probe, assert would_eject==1 and Congested counted; current leaves both 0.",
+    "id": "C065",
+    "verdict": {
+      "claim_id": "C065",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "run_idle_probe awaits the probe then wraps the whole result match in `if self.mode == Mode::On`; in Observe nothing is evaluated, so eject() (whose Observe branch increments would_eject) is never reached from probe results and Congested is not counted. on_idle increments probe_total and only transitions Healthy->Suspect under On. Design DP-06 #8 requires observe mode to compute state and metrics as usual and record would_eject.",
+      "corrected_claim": "In Observe mode run_idle_probe never evaluates probe outcomes, so silent/idle-probe would_eject and Congested are never recorded.",
+      "evidence": "crates/kvs3-common/src/s3/endpoints.rs:392-403,546-584 (567-571),586-622; dev-docs/review_r5/design/data-plane.md:966",
+      "notes": "would_eject remains reachable in Observe via on_status/on_connect_fail/on_no_first_byte (dp_common.rs dp06_observe test), just not via idle probes."
+    }
+  },
+  {
+    "title": "on_status never resets connect_fails, allowing non-consecutive connect failures to eject",
+    "severity": "medium",
+    "category": "endpoint-health / state-machine",
+    "area": "common/s3 EndpointSet::on_status + http1 send paths",
+    "claim": "EndpointSet::on_status resets server_errs on non-5xx but not connect_fails; S3Store send_raw_opts records every response via on_status not on_rx/on_success, so two connect timeouts + successful response + one timeout reach connect_fail_limit=3 and eject despite non-consecutive failures.",
+    "evidence": "crates/kvs3-common/src/s3/endpoints.rs:674-692 on_status resets server_errs only, 535 on_rx resets connect_fails, 702 on_success resets; http1.rs:1924-1925 send_raw_opts calls on_status for any status, 2060-2066 get_into_rdma on_success only status<500, 2178-2179 get_range_into on_status on success.",
+    "source_findings": [
+      "R06-F5"
+    ],
+    "source_claim_ids": [
+      "B2-C19"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Intermittent endpoint with failed connects interleaved with healthy HEAD/LIST/PUT responses ejected too early, causing unnecessary read outages and AllDown events; design defines connect_fails as consecutive.",
+    "recommended_fix": "Reset connect_fails on any received HTTP response in on_status and consider routing response liveness consistently through on_rx/on_success.",
+    "verification": "Sequence on_rx(0,1000); twice on_connect_fail(0,1500,false); on_status(0,200,1600); on_connect_fail(0,2100,false): current eject, fixed Healthy with connect_fails==1.",
+    "id": "C066",
+    "verdict": {
+      "claim_id": "C066",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "on_status stores last_rx_ms and resets server_errs on non-500/502/504 but never touches connect_fails; only on_rx (535) and reset_counts via on_success reset it. send_raw_opts (HEAD/LIST/PUT/POST) reports every response via on_status only, so connect timeouts separated by successful responses accumulate to connect_fail_limit and eject. Design data-plane.md:824 defines connect_fails as consecutive failures.",
+      "corrected_claim": "on_status does not reset connect_fails, so non-consecutive connect failures on paths that only report via on_status (send_raw_opts) still eject.",
+      "evidence": "crates/kvs3-common/src/s3/endpoints.rs:673-692,533-543,700-711,628-640; crates/kvs3-common/src/s3/http1.rs:1904-1938 (1924-1925),2060-2065,2178-2179",
+      "notes": "Traced: on_rx(1000); 2x on_connect_fail(1500,false); on_status(200,1600); on_connect_fail(2100,false) -> connect_fails=3 -> eject. Connect timeouts only count after >=dead_after silence, which narrows the trigger."
+    }
+  },
+  {
+    "title": "put_conditional still exists with silent default and weak fallback, contrary to AV-02",
+    "severity": "medium",
+    "category": "conditional-put / design gap / data-integrity",
+    "area": "common/s3 ObjectStore conditional PUT + kvcat state",
+    "claim": "ObjectStore::put_conditional retains a default implementation discarding if_match and doing normal put; S3Store::put_conditional ignores if_absent and CallOpts, MemoryStore's is non-atomic check-then-write, and kvcat conditional_put_epoch falls back to put_conditional on Unsupported, turning put_if_absent into unconditional PUT when if_match=None.",
+    "evidence": "crates/kvs3-common/src/s3/mod.rs:262-269 contradictory docs, 295-305 default put_conditional; http1.rs:2592-2620 S3Store impl; memory.rs:333-353 read-then-lock put; crates/kvs3-kvcat/src/state.rs:3853-3862 Unsupported fallback; design fleet.md:511-560 requires deleting put_conditional and no silent degradation.",
+    "source_findings": [
+      "R06-F6"
+    ],
+    "source_claim_ids": [
+      "B2-C20"
+    ],
+    "merge_reason": "singleton",
+    "impact": "On any store returning Unsupported, epoch creation can silently overwrite existing epoch file instead of Unsupported/degraded; MemoryStore check/write race; default is trap for future ObjectStore impls; legacy test exercises weak API.",
+    "recommended_fix": "Delete put_conditional and its default; make state.rs treat Unsupported as degraded/error (no unconditional PUT); remove/replace legacy MemoryStore test; make put_if_match/put_if_absent mandatory.",
+    "verification": "Fake ObjectStore returning Unsupported for put_if_absent shows state.rs fallback calling put_conditional(None) -> unconditional PUT; after fix returns degraded/error and sends no PUT; concurrent test demonstrates multiple winners on old put_conditional.",
+    "id": "C067",
+    "verdict": {
+      "claim_id": "C067",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "ObjectStore::put_conditional still exists with a default that drops if_match and performs an unconditional put (docs above it contradict this). S3Store::put_conditional honours if_match when Some but has no if_absent/CallOpts; MemoryStore::put_conditional is get_sync then put (non-atomic). kvcat state.rs falls back on StoreError::Unsupported from put_if_absent to put_conditional(if_match=None), i.e. an unconditional PUT. Design fleet.md AV-02 requires deleting put_conditional.",
+      "corrected_claim": "put_conditional remains with a silent-degradation default and kvcat's Unsupported fallback turns put_if_absent into an unconditional PUT; MemoryStore's version is a non-atomic check-then-write.",
+      "evidence": "crates/kvs3-common/src/s3/mod.rs:262-269,295-303; http1.rs:2592-2620; memory.rs:333-353; crates/kvs3-kvcat/src/state.rs:3830-3862; crates/kvs3-kvcat/src/lease.rs:291-302; crates/kvs3-common/src/tests/s3_memory.rs:97-115",
+      "notes": "Latent for known stores (S3/Memory/Leased implement put_if_absent and never return Unsupported); only a new ObjectStore impl would trigger the fallback."
+    }
+  },
+  {
+    "title": "AV-04 presigned delete expiry unimplemented: sign_window unused, no presign_query, delete_objects lacks CallOpts",
+    "severity": "high",
+    "category": "SigV4 / design gap / data-integrity",
+    "area": "common/s3 sigv4 + ObjectStore delete",
+    "claim": "CallOpts::sign_window exists but no production code reads it; sigv4.rs has no query-string presigner/verifier (no X-Amz-Expires/X-Amz-Signature), ObjectStore::delete_objects has no CallOpts parameter, and S3Store::delete_objects always uses header-signed call_bucket_fast, so the AV-04 10-second expiring presigned delete window cannot be set or verified (MemoryStore/mocks3 also unchecked).",
+    "evidence": "crates/kvs3-common/src/s3/mod.rs:19-20 sign_window field, 307-311 delete_objects signature; http1.rs:2659-2693 delete uses call_bucket_fast header signing; sigv4.rs:613+ verify_request only parses Authorization header; design fleet.md:811,839 requires presign_query/delete_objects opts/mocks3 expiry; handoff claims AV-04 implemented.",
+    "source_findings": [
+      "R06-F7"
+    ],
+    "source_claim_ids": [
+      "B2-C21"
+    ],
+    "merge_reason": "singleton",
+    "impact": "A paused old kvcat primary resuming after 20s takeover quarantine has no signature expiry bound on DELETE/POST and can delete objects rewritten by new primary, violating KPI-42/AV-04 safety model.",
+    "recommended_fix": "Implement SigV4 query presigning/verification with expiry, add CallOpts to delete_objects and LeasedStore, enforce expiry in mocks3 and MemoryStore, pass sign_window from LeasedStore::delete_objects.",
+    "verification": "grep sign_window/presign_query/X-Amz-Expires shows none used; unit test presigned POST ?delete with 10s window: valid passes, expired returns 403 and does not delete.",
+    "id": "C068",
+    "verdict": {
+      "claim_id": "C068",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "CallOpts.sign_window is declared and defaulted to None but nothing reads it; sigv4.rs has no query-string presigner/verifier (verify_request requires an Authorization header; no X-Amz-Expires/X-Amz-Signature anywhere). ObjectStore::delete_objects takes no CallOpts and S3Store uses header-signed call_bucket_fast POST ?delete. AV-04 writer_epoch/quarantine exist, but the 10 s presigned-delete expiry (fleet.md (7)) is unimplemented.",
+      "corrected_claim": "AV-04 presigned-delete expiry is unimplemented: sign_window unused, no presign_query, delete_objects has no CallOpts and is header-signed.",
+      "evidence": "crates/kvs3-common/src/s3/mod.rs:19-28,307-311; http1.rs:2659-2693; sigv4.rs:613-680; dev-docs/review_r5/design/fleet.md:811,839",
+      "notes": "grep sign_window|presign|X-Amz-Expires across crates: only the field definition and `sign_window: None` initialisers. Severity lowered to medium: 20 s takeover quarantine already mitigates the common case; the residual is a >20 s pause between lease check and DELETE."
+    }
+  },
+  {
+    "title": "Multi-endpoint failover skips HTTP error statuses for HEAD/LIST/PUT and legacy get_into",
+    "severity": "medium",
+    "category": "retries / error-mapping / design gap",
+    "area": "common/s3 send_raw_opts + get_into_rdma",
+    "claim": "send_raw_opts returns Ok(resp) immediately for any HTTP status so its failover loop only fails over on transport errors; get_into_rdma similarly returns when outcome.result.is_ok() (true for non-200 IntoResponse statuses when RDMA not uncertain), whereas DP-06 #7 allows GET/HEAD/LIST to switch endpoints after any failure. ALSO: S3Store read_timeout equals get_timeout_ms with total_timeout=None, while fetch_one sets an outer fetch_deadline of min(job deadline, now+get_timeout_ms) wrapping get_into_rdma. The inner timeout starts after connect/write, so the outer timeout fires first, dropping get_into_rdma before endpoint failover. Segment uses the same outer timeout; Ok responses including 5xx/408/429 return without failover.",
+    "evidence": "crates/kvs3-common/src/s3/http1.rs:1904-1938 loop/Ok(resp) return at 1932, 2072-2083 get_into_rdma returns on result.is_ok at 2078, 1487-1516 classify_rdma_outcome, 1228-1240 perform_range returns HttpError::HttpStatus non-200/206; design data-plane.md:964. | lib.rs:2752-2758; get.rs:584-596,90-101,1164-1167; http1.rs:2057-2080,2146-2176; data-plane.md:964-965.",
+    "source_findings": [
+      "R06-F9",
+      "R02-F8"
+    ],
+    "source_claim_ids": [
+      "B2-C23",
+      "B1a-C25"
+    ],
+    "merge_reason": "Same failover logic returns OK for HTTP error statuses and skips endpoint switch.",
+    "impact": "With two endpoints where one returns 500/404/403 and is not yet ejected, HEAD/LIST/PUT and legacy get_into return that error without trying healthy endpoint; inconsistent with ranged GET and stated failover contract; increases time-to-error and surfaces avoidable 404/5xx. | A first endpoint that accepts TCP then blackholes always fails the job at the object timeout without contacting a healthy endpoint; 5xx/408/429 responses also never try another endpoint or get_retries, truncating jobs.",
+    "recommended_fix": "Fail over on retryable HTTP statuses for GET/HEAD/LIST (and legacy get_into non-200 when not RDMA-uncertain) with per-call status rules; avoid changing conditional PUT/delete semantics silently. | Keep per-attempt/read timeout strictly below remaining object deadline or enforce deadline inside get_into_rdma/get_range_into so timeout returns and fails over; treat 408/429/5xx as endpoint-retryable.",
+    "verification": "Two stub endpoints (first 500/404, second 200): current sends only first; after fix second used. | Endpoint 1 accepts and never replies, endpoint 2 valid: assert endpoint 2 receives request before get_timeout_ms and GET succeeds; current sends one request and times out.",
+    "id": "C069",
+    "verdict": {
+      "claim_id": "C069",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "send_raw_opts returns Ok(resp) for any status and fails over only on transport errors; get_into_rdma returns when result.is_ok() (any status unless RDMA-uncertain); get.rs maps 5xx/408/429 to FAIL_TRANSIENT with no failover or get_retries. Ranged get_range_into does fail over on non-200/206 (HttpError::HttpStatus at http1.rs:1163-1165). Engine sets read_timeout=get_timeout_ms, total_timeout=None; fetch_one wraps get_into_rdma in timeout_at(now+get_timeout_ms) started before connect/write, so an accept-then-blackhole endpoint hits the outer deadline first and the job fails without trying other endpoints.",
+      "corrected_claim": "HEAD/LIST/PUT and legacy get_into never fail over on HTTP error statuses; the outer fetch deadline (get_timeout_ms) preempts inner read timeouts so blackholed endpoints are never skipped on get_into (segment path passes the same timeout as inner and outer).",
+      "evidence": "crates/kvs3-common/src/s3/http1.rs:1904-1938,2057-2083,1487-1516,1163-1165,2146-2200; crates/kvs3-engine/src/lib.rs:2752-2758; get.rs:90-101,584-596,815-827,1164-1167; data-plane.md:964",
+      "notes": "Reviewer's ref '1228-1240 perform_range' is actually 1163-1165; substance holds. get.rs contains no note_retry/may_retry calls."
+    }
+  },
+  {
+    "title": "SE-02 canonical key validation absent: parse_key_id permissive, strict_parse bypass, no KeyId/NsId types",
+    "severity": "high",
+    "category": "security/API-validation",
+    "area": "common/key validation + kvcat validate_key_strict",
+    "claim": "kvs3-common has no KeyId/NsId strong types; parse_key_id accepts uppercase hex, leading-zero/plus group numbers and short hashes; validate_key_id accepts short hashes; kvcat validate_key_strict returns Ok unconditionally when strict_parse=false and when true only calls parse_key_id without canonical re-encoding, allowing non-canonical key ids into the directory in either mode. ALSO: validate_key_strict returns Ok immediately when strict_parse=false (default); claim/publish/state don't validate key canonicality, row len, class/durability enums or seg/mac; no strict_would_reject_total metric exists. ALSO: validate_key_strict uses permissive parse_key_id instead of canonical KeyId::parse_kid, accepts all keys when strict_parse=false rather than skipping invalid ones, and never emits strict_would_reject_total.",
+    "evidence": "crates/kvs3-common/src/key.rs:127-143 hex::decode (uppercase) and u32::parse (leading zeros/'+') only nonempty hash; key.rs:544-553 compare key_id(parse) with any nonempty hash (validate_key_id('ab-g1') Ok); no KeyId/NsId struct despite design catalog.md SE-02/R5_DEV_PLAN §3.3; crates/kvs3-kvcat/src/api.rs:504-515 validate_key_strict Ok if !strict_parse else parse_key_id; no strict_would_reject_total metric; called at api.rs:542-545,623-629. | api.rs:504-516; features.rs:319; state.rs:853-867,2860-2879. | api.rs:504-516; key.rs:127-147; kernel.rs:17-30 canonical parser unused; no strict_would_reject_total.",
+    "source_findings": [
+      "R07-F6",
+      "R08-F18",
+      "R10-F6"
+    ],
+    "source_claim_ids": [
+      "B2-C31",
+      "B3a-C18",
+      "B3b-C06"
+    ],
+    "merge_reason": "Same permissive/noncanonical key validation and strict_parse no-op allow bad keys.",
+    "impact": "Data-token client can publish/claim arbitrary key strings (empty key, short hashes like ab-g1, uppercase/leading-zero ids) into kvcat state; strict_parse=false default accepts all, strict_parse=true still accepts non-canonical forms; violates SE-02 invariant, leaves entries engine canonical key ids cannot match/deletable_row_key cannot delete, enabling state pollution/leaks and inconsistent GC/reconcile. | Default config admits arbitrary keys and attacker-controlled len/class/durability into directory; len corrupts present_bytes/tomb_bytes and GC accounting; poisoned entries. | Non-canonical keys such as AA-g1 or ab-g01 enter the catalog even in strict mode; non-strict invalid elements are accepted, violating SE-02/T2.",
+    "recommended_fix": "Implement SE-02 KeyId([u8;36])/NsId([u8;8]) and strict parse_kid (64 lowercase hex + '-g' + canonical decimal u32), from_offload requiring exactly 36 bytes; use before locks in kvcat; in non-strict mode skip invalid elements and increment strict_would_reject_total instead of inserting; add malformed-key property/fuzz tests both modes. | Validate all items at state boundary in both modes; strict returns 400 unchanged, non-strict skips invalid and increments strict_would_reject_total; enforce row_bytes/enums/seg/mac. | Enforce 64 lowercase hex plus canonical group; return 400 in strict mode, skip invalid elements and increment strict_would_reject_total otherwise.",
+    "verification": "Unit-test parse_key_id('AB-g01')/validate_key_id('ab-g1') currently Ok; run kvcat claim/publish with 'ab-g1' under strict_parse false/true inspect NsState; grep confirms no KeyId/NsId or strict_would_reject_total. | Default config publish/claim key 'foo', len=u32::MAX, unknown class; assert no entry and metric increments; strict_parse=true returns 400 unchanged. | Claim/publish AA-g1, ab-g01, short-g1 under strict_parse=true should 400; check metric.",
+    "id": "C074",
+    "verdict": {
+      "claim_id": "C074",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "parse_key_id uses hex::decode (accepts uppercase) and u32 parse (accepts leading zeros and '+') with any non-empty hash length; validate_key_id re-encodes but key_id does not enforce 32 bytes, so 'ab-g1' passes. validate_key_strict returns Ok unconditionally when strict_parse=false (default) and, when true, only calls parse_key_id, so 'AA-g1'/'ab-g01' are accepted. claim/publish handlers and publish_with_seq validate nothing else (len/class/durability/seg). No strict_would_reject_total metric. A canonical KeyId exists in kvcat kernel.rs but is unused here; NsId does not exist and kvs3-common has neither.",
+      "corrected_claim": "Key validation is permissive: parse_key_id/validate_key_id accept uppercase, non-canonical group and short hashes; validate_key_strict is a no-op by default and non-canonical in strict mode; no strict_would_reject_total; publish/claim skip len/enum validation. (KeyId exists in kvcat kernel.rs, unused; none in kvs3-common.)",
+      "evidence": "crates/kvs3-common/src/key.rs:63-68,127-143,544-553; crates/kvs3-kvcat/src/api.rs:504-515,542-545,623-629; state.rs:2846-2880; crates/kvs3-kvcat/src/kernel.rs:6-30; features.rs:194,319",
+      "notes": "grep 'struct KeyId|struct NsId|strict_would_reject': only kernel.rs KeyId. Title's 'no KeyId/NsId types' is slightly overstated (kvcat has KeyId, unused; NsId absent). Severity medium: requires an authenticated data-token client."
+    }
+  },
+  {
+    "title": "proto.rs lags §3.4 wire fields and engine drops segmented tentative rows/ETA from kvcat deltas",
+    "severity": "high",
+    "category": "wire-protocol",
+    "area": "common/proto + engine presence tentative handling",
+    "claim": "Common proto types omit required §3.4 fields (TentativeKey owner16/eta_ms/rows/last16/last_eta_ms, Delta.timeline, PublishResponse seq/timeline, Heartbeat extension fields, RetireResponse seq/durable, ClaimRequest boot_id/est_ms), while kvcat sends segmented tentative entries when instance supplied and engine deserializes only key/ttl_ms and stores ttl as expiry/ETA, under-reporting tentative rows and returning claim TTL instead of transfer ETA.",
+    "evidence": "crates/kvs3-common/src/proto.rs:94-100 TentativeKey key+ttl_ms only, 102-113 Delta no timeline, 154-158 PublishResponse lacks seq/timeline, 243-279 Heartbeat lacks caps/boot_id/hb_seq/timeline/permits/durable_seq/offer, 294-297 RetireResponse lacks seq/durable, 121-127 ClaimRequest lacks boot_id/est_ms; kvcat claims.rs:140-151 TentativeSeg, api.rs:448-455 segmented when instance present, state.rs:2711-2719; engine lib.rs:4041-4044 sends instance, 3977-3980 maps only (key,ttl_ms); presence.rs:503-518 stores now+ttl, 576-584 returns exp-now as ETA.",
+    "source_findings": [
+      "R07-F7"
+    ],
+    "source_claim_ids": [
+      "B2-C32"
+    ],
+    "merge_reason": "singleton",
+    "impact": "For contiguous in-flight write run of N rows kvcat sends one TentativeSeg (key=first, rows=N, eta_ms/last_eta_ms); engine knows only first key (tentative_probe stops after 1 instead of N) and treats claim TTL (up to 60s) as transfer ETA; DP-10 tentative wait/ETA results, peer hints and newer wire tests wrong; other common consumers cannot see seq/timeline/retire/claim extension data.",
+    "recommended_fix": "Add all §3.4 optional/default fields to proto.rs and use in engine/kvcat; extend Presence tentative entries with rows/last16/eta_ms and expand segmented entries during delta application; add wire round-trip and segmented tentative_probe tests.",
+    "verification": "Deserialize kvcat TentativeSeg JSON via proto::TentativeKey shows rows/eta_ms/owner16/last16 dropped; Presence entry rows=3 eta_ms=250 tentative_probe over 3 keys returns (1, ttl-derived ETA) instead of (3,250); test Delta/PublishResponse/HeartbeatResponse JSON round-trip.",
+    "id": "C075",
+    "verdict": {
+      "claim_id": "C075",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "Common proto types lack the listed fields: TentativeKey{key,ttl_ms}, Delta without timeline, PublishResponse{published,skipped}, HeartbeatRequest/Response without caps/boot_id/hb_seq/timeline/permits/durable_seq/offer, RetireResponse{tombstoned}, ClaimRequest without boot_id/est_ms. kvcat DeltaWire carries timeline and TentativeSeg{key,ttl_ms,owner16,eta_ms,rows,last16,last_eta_ms}; the engine sends its instance id, maps only (key,ttl_ms) into presence (expiry=now+ttl) and returns exp-now as ETA, so rows/eta are dropped.",
+      "corrected_claim": "proto.rs lags the kvcat wire: segmented tentative rows/ETA, timeline, seq and extension fields are silently dropped by the engine's serde structs.",
+      "evidence": "crates/kvs3-common/src/proto.rs:94-113,121-127,154-158,243-279,294-297; crates/kvs3-kvcat/src/claims.rs:140-151,500-540; state.rs:1534-1546,2666-2720; crates/kvs3-engine/src/lib.rs:3977-3980,4041-4044; presence.rs:503-518,576-584",
+      "notes": "serde ignores unknown fields (no deny_unknown_fields), so extra kvcat fields are discarded without error on the engine side."
+    }
+  },
+  {
+    "title": "Loom build broken (non-const loom AtomicU64 in static) and gate/publish have no loom models",
+    "severity": "high",
+    "category": "test-quality/verification",
+    "area": "kvs3-sync lock.rs + gate/publish loom tests",
+    "claim": "`RUSTFLAGS='--cfg loom' cargo test -p kvs3-sync --release --lib --locked` fails at crates/kvs3-sync/src/lock.rs:10 because under cfg(loom) shim AtomicU64 is loom::sync::atomic::AtomicU64 whose new() is not const for a static; additionally all gate.rs/publish.rs tests are cfg(not(loom)), so loom covers only job_state/slot_lease, not DP-07 PermitGate or DP-15 PublishQueue models. ALSO: Nightly loom covers only JobState/SlotLease; missing PermitGate DP07-L1, PublishQueue DP15-L1, readiness bitmap DP15-L2 and relaxed-settle DP03-L2 models; missing AV-06 tests for concurrent start/close, poison->FAILED, per-FFI panic, Drop/prefault/RDMA; the test close helper swallows BaseException.",
+    "evidence": "crates/kvs3-sync/src/lock.rs:1 imports shim::atomic::{AtomicU64,Ordering}, line 10 `pub static POISONED_TOTAL: AtomicU64 = AtomicU64::new(0);`; shim.rs:8-12 reexports loom atomics under cfg(loom); running nightly loom command produced E0015 'cannot call non-const AtomicU64::new in statics' at lock.rs:10 and unused-import warnings for gate/publish tests; design fleet.md DP-07 PermitGate loom model, data-plane.md DP-15-L1 publish/requeue/interleave loom model, .github/workflows/nightly-robust.yml runs loom command. | kvs3-sync/src/tests/gate.rs:18-86 all not(loom); publish.rs:3-48 non-loom only; nightly-robust.yml:17-25 only kvs3-sync loom/planted_early_release; rust-test.txt:535-543 only non-loom; read_exec.rs:819-842 asserts poison stays ready; 867-946 single-threaded bitmap; tests/engine/test_engine.py:15-19 swallows BaseException; design fleet.md:370 data-plane.md:504,1717-1718.",
+    "source_findings": [
+      "R07-F12",
+      "R04-F13"
+    ],
+    "source_claim_ids": [
+      "B2-C37",
+      "B1b-C26"
+    ],
+    "merge_reason": "Same loom models missing or build broken for gate/publish coverage.",
+    "impact": "Loom verification job red at compile time so model-checked concurrency claims never run; even after build fix gate/publish can regress undetected; false verification for DP-03/DP-07/DP-15/AV-06. | Races and lifecycle leaks above pass CI green: single-thread bitmap tests refresh every toggle, no loom exercises gate/publish/readiness, and close panics/leaks are hidden by BaseException swallowing.",
+    "recommended_fix": "Use std::sync::atomic::AtomicU64 with std Ordering for process-wide diagnostic counter even under loom (or cfg-gate appropriately) so crate compiles under --cfg loom; add #[cfg(loom)] models/tests for PermitGate acquire/guard-drop/cancel/set_limit and PublishQueue push/pop_batch/requeue; run exact nightly command in CI locally. | Add loom models and planted negative variants for PermitGate, PublishQueue, block/hot readiness and settle; add AV06-E1..E7 engine tests; stop swallowing BaseException in test close helpers.",
+    "verification": "Run loom command at HEAD fails E0015 lock.rs:10; after fix grep gate.rs/publish.rs shows zero cfg(loom) tests. | CI loom runs new models/negative variants and fails on planted defects; lifecycle/fault tests fail on current code.",
+    "id": "C080",
+    "verdict": {
+      "claim_id": "C080",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "Under --cfg loom, shim re-exports loom atomics and lock.rs:10 `static POISONED_TOTAL: AtomicU64 = AtomicU64::new(0)` fails E0015; the exact nightly command does not compile. Only job_state.rs and slot_lease.rs have cfg(loom) tests; gate.rs/publish.rs tests are cfg(not(loom)). No PermitGate/PublishQueue/readiness models or planted settle variant. AV-06 has one test; test_engine.py:15-19 swallows BaseException.",
+      "corrected_claim": "Nightly loom job is broken at compile time and, even if fixed, models only JobState/SlotLease; PermitGate, PublishQueue, readiness bitmap and relaxed-settle models plus AV06-E4/E6/E7/U1-style tests are absent, and the python close helper hides close() panics.",
+      "evidence": "crates/kvs3-sync/src/lock.rs:7,10; shim.rs:6-11; tests/gate.rs:18,42,71; tests/publish.rs:3,34; tests/job_state.rs:168-170; tests/slot_lease.rs:92-96; .github/workflows/nightly-robust.yml:17-25; tests/engine/test_engine.py:15-19; crates/kvs3-engine/src/tests/read_exec.rs:819-842",
+      "notes": "Ran CARGO_TARGET_DIR=/tmp/opencode/loom-target RUSTFLAGS=--cfg loom cargo test -p kvs3-sync --release --lib --locked: E0015 at lock.rs:10 plus unused-import warnings in tests/gate.rs and tests/publish.rs. grep 'planted_' shows only planted_early_release; no supervise/concurrent start-close tests found."
+    }
+  },
+  {
+    "title": "Capability advertisement omits bf16/seg2_read and advertises unimplemented mac_v2",
+    "severity": "medium",
+    "category": "protocol/completeness",
+    "area": "engine registration/capabilities",
+    "claim": "Register sends snap_fuzzy/timeline/permits/publish_replay and heartbeat adds mac_v2; bf16 and seg2_read are never advertised even if configured, mac_v2 is advertised despite no engine MAC v2 implementation, and the engine never requests ?filter=bf16, leaving CP-05 server-side bf16 dead code.",
+    "evidence": "crates/kvs3-engine/src/lib.rs:3085-3090,4240-4247; python/kvs3/features.py:118-123; design §3.4/§3.6.",
+    "source_findings": [
+      "R20-F19"
+    ],
+    "source_claim_ids": [
+      "B5c-C19"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Capability negotiation wrong both ways: kvcat cannot gate seg2/bf16 on real capability, peers may assume nonexistent MAC v2 support; enabling filter_bf16 has no usable client path.",
+    "recommended_fix": "Derive caps from resolved features and actual implementation; advertise only implemented capabilities; implement bf16 snapshot client decode/request if CP-05 claimed; add contract test.",
+    "verification": "Inspect RegisterRequest/HeartbeatRequest caps per feature; request snapshot?filter=bf16 and verify engine decodes it.",
+    "id": "C268",
+    "verdict": {
+      "claim_id": "C268",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "RegisterRequest.caps (lib.rs:3085-3090) = snap_fuzzy, timeline, permits, publish_replay; heartbeat chars (4240-4245) add mac_v2 unconditionally. No bf16 or seg2_read/seg2_write cap is ever sent. The engine has no MAC v2 implementation: `mac_v2` occurs only as a config field (config.rs:374) and the heartbeat string. kvcat honours `?filter=bf16` only when filter_bf16=true (api.rs:334-338), but the engine's snapshot GET is plain `/v1/ns/{ns}/snapshot` (kvcat_client.rs:784) and the engine has no bf16 decoder, so the server path is unreachable.",
+      "corrected_claim": "Engine advertises a fixed cap set (plus unconditional, unimplemented mac_v2) and never advertises bf16/seg2_read nor requests ?filter=bf16, leaving kvcat's CP-05 bf16 path dead.",
+      "evidence": "crates/kvs3-engine/src/lib.rs:3085-3090,4240-4245; crates/kvs3-engine/src/config.rs:374; crates/kvs3-engine/src/kvcat_client.rs:784; crates/kvs3-kvcat/src/api.rs:334-338; design/catalog.md:578",
+      "notes": "grep 'bf16|filter=' in engine src -> no request path; grep mac_v2 in engine -> config field + cap string only."
+    }
+  }
+]

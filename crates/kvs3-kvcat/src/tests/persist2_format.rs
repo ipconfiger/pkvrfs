@@ -19,6 +19,7 @@ fn objrec_exact_roundtrip_layout() {
         tomb_at_s: 12,
         seg_ref: 5,
         seg_row: 3,
+        ..Default::default()
     };
     let b = r.encode();
     assert_eq!(b.len(), 128);
@@ -47,4 +48,46 @@ fn manifest_writer_history_and_keys() {
     assert!(wal2_key("m", "b", "n", 7).ends_with("/wal/0000000000000007.kw"));
     assert!(checkpoint_key("m", "b", "n", 2, 7, 9)
         .ends_with("/ckpt/02/0000000000000007-0000000000000009.kc"));
+}
+
+#[test]
+fn manifest_validate_rejects_empty_partial_future_and_bad_shards() {
+    let empty: Manifest = serde_json::from_str("{}").unwrap();
+    assert!(empty.validate().is_err(), "{{}} must not validate");
+    let only_fmt: Manifest = serde_json::from_str(r#"{"format":2}"#).unwrap();
+    assert!(only_fmt.validate().is_err());
+
+    let good = Manifest {
+        bucket: "b".into(),
+        ns: "n".into(),
+        shards: vec![ShardRec::default(); 256],
+        ..Manifest::default()
+    };
+    assert!(good.validate().is_ok());
+    let mut min2 = good.clone();
+    min2.min_reader = 2;
+    assert!(min2.validate().is_err());
+    let mut feat = good.clone();
+    feat.features.push("future".into());
+    assert!(feat.validate().is_err());
+    let mut bad_role = good.clone();
+    bad_role.role = "weird".into();
+    assert!(bad_role.validate().is_err());
+    let mut bad_life = good.clone();
+    bad_life.life = "zombie".into();
+    assert!(bad_life.validate().is_err());
+    let mut bad_shards = good.clone();
+    bad_shards.shards.push(ShardRec::default());
+    assert!(
+        bad_shards.validate().is_err(),
+        "257 shards must be rejected"
+    );
+    let mut bad_hist = good.clone();
+    for i in 0..20 {
+        bad_hist.history.push(HistoryEntry { t: i, f: 0 });
+    }
+    assert!(bad_hist.validate().is_err());
+    let mut bad_prev = good;
+    bad_prev.prev = vec![1, 2, 3, 4, 5];
+    assert!(bad_prev.validate().is_err());
 }

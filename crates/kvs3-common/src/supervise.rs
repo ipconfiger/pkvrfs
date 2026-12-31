@@ -137,7 +137,9 @@ pub async fn supervised<F, Fut, G>(
     let mut rng = SplitMix64(seed);
     loop {
         let t0 = tokio::time::Instant::now();
-        let r = Contain::new(std::panic::AssertUnwindSafe(mk()))
+        // Evaluate the factory inside the contained future as well: mk() itself
+        // may panic, and AV-06 requires that panic to be counted and retried.
+        let r = Contain::new(std::panic::AssertUnwindSafe(async { mk().await }))
             .catch_unwind()
             .await;
         if stop.load(Ordering::Relaxed) {

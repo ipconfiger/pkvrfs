@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
@@ -10,7 +10,7 @@ use kvs3_common::proto::ObjMeta;
 use kvs3_common::s3::GetObject;
 
 use crate::deleter::{delete_checked, KeyOutcome};
-use crate::state::{KvcatState, ObjState};
+use crate::state::{Durability, KvcatState, ObjState};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReconcileReport {
@@ -88,6 +88,8 @@ pub async fn reconcile_ns(
 ) -> Result<ReconcileReport, String> {
     use futures::StreamExt;
     const HEAD_CONCURRENCY: usize = 8;
+    const SHARD_COUNT: u8 = 16;
+    const ABSENT_GRACE_MS: u64 = 15 * 60 * 1000;
     let t0 = Instant::now();
     let was_truncated = state
         .namespaces
@@ -101,11 +103,11 @@ pub async fn reconcile_ns(
         .clone()
         .ok_or_else(|| "no object store".to_string())?;
     let main_bucket = state.cfg.s3_bucket.clone();
-    let prefix = format!("kv/{ns}/");
     let mut report = ReconcileReport::default();
-    // Reconcile both the main bucket and (when configured and distinct) the
-    // temp bucket. Temp-bucket objects are only adopted into state; orphan
-    // isolation/deletion remains main-bucket only.
+    let pages_per_s = state.cfg.parsed_features.reconcile_pages_per_s.max(1) as u64;
+    let mut page_credit: i64 = 64;
+    let page_interval_ms = (1000 / pages_per_s).max(1);
+    let started_cutoff = now_ms.saturating_sub(ABSENT_GRACE_MS);
     let mut buckets: Vec<(String, bool)> = vec![(main_bucket.clone(), false)];
     if let Some(tb) = state.cfg.temp_bucket.as_deref() {
         let tb = tb.trim();
@@ -114,133 +116,224 @@ pub async fn reconcile_ns(
         }
     }
     for (bucket, is_temp_bucket) in buckets {
-        let mut token: Option<String> = None;
-        loop {
-            let res = state
-                .s3_timeout(store.list(&bucket, Some(&prefix), Some(1000), token.as_deref()))
-                .await
-                .map_err(|e| e.to_string())?;
-            if res.status != 200 {
-                return Err(format!("list status {}", res.status));
-            }
-            report.scanned += res.keys.len() as u64;
-            // Check all page entries for already-known keys under a single
-            // namespaces read lock instead of locking per entry.
-            let unknown: Vec<(String, String)> = {
-                let map = state.namespaces.read().unwrap();
-                let st = map.get(ns);
-                let mut unknown = Vec::new();
-                for entry in &res.keys {
-                    let obj_key = &entry.key;
-                    let Ok((got_ns, _, _)) = parse_object_key(obj_key) else {
-                        report.isolated += 1;
-                        continue;
-                    };
-                    if got_ns != ns || got_ns.starts_with('_') {
-                        report.isolated += 1;
-                        continue;
-                    }
-                    if deletable_row_key(ns, obj_key).is_err() {
-                        report.isolated += 1;
-                        continue;
-                    }
-                    let k_id = key_id_from_object_key(obj_key).unwrap_or_else(|| obj_key.clone());
-                    let already_known = st
-                        .and_then(|st| st.objs.get(&k_id))
-                        .map(|o| matches!(o.state, ObjState::Present | ObjState::Tomb { .. }))
-                        .unwrap_or(false);
-                    if !already_known {
-                        unknown.push((k_id, obj_key.clone()));
-                    }
+        let mut shard: u8 = 0;
+        while shard < SHARD_COUNT {
+            let prefix = format!("kv/{ns}/{shard:x}");
+            let mut seen: HashSet<String> = HashSet::new();
+            let mut token: Option<String> = None;
+            loop {
+                if page_credit <= 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(page_interval_ms)).await;
+                } else {
+                    page_credit -= 1;
                 }
-                unknown
-            };
-            if !unknown.is_empty() {
-                let ns_name = ns.to_string();
-                let results: Vec<(String, String, HeadOutcome)> = futures::stream::iter(unknown)
-                    .map(|(k_id, obj_key)| {
-                        let store = store.clone();
-                        let bucket = bucket.clone();
-                        let ns_name = ns_name.clone();
-                        async move {
-                            let outcome =
-                                match state.s3_timeout(store.head(&bucket, &obj_key)).await {
-                                    Err(e) => HeadOutcome::Error(e.to_string()),
-                                    Ok(head) if head.status == 404 => HeadOutcome::Missing,
-                                    Ok(head) if head.status != 200 => HeadOutcome::Transient,
-                                    Ok(head) => match parse_adopt_meta(&ns_name, &obj_key, &head) {
-                                        Some(mut meta) => {
-                                            if is_temp_bucket {
-                                                meta.durability = "temp".into();
-                                            }
-                                            HeadOutcome::Adopt(meta)
-                                        }
-                                        None => HeadOutcome::Invalid,
-                                    },
-                                };
-                            (k_id, obj_key, outcome)
-                        }
-                    })
-                    .buffer_unordered(HEAD_CONCURRENCY)
-                    .collect()
-                    .await;
-                let mut adopt_candidates: Vec<ObjMeta> = Vec::new();
-                let mut orphan_keys: Vec<String> = Vec::new();
-                for (k_id, obj_key, outcome) in results {
-                    match outcome {
-                        HeadOutcome::Error(e) => return Err(e),
-                        HeadOutcome::Missing => {
-                            // CP-13: HEAD 404 is ignored, never blindly deleted.
-                            if was_truncated && !is_temp_bucket {
-                                report.isolated += 1;
-                            }
-                        }
-                        HeadOutcome::Transient => report.isolated += 1,
-                        HeadOutcome::Invalid => {
-                            if is_temp_bucket || was_truncated {
-                                report.isolated += 1;
-                            } else if deletable_row_key(ns, &obj_key).is_ok() {
-                                // CP-12/CP-13: invalid metadata becomes Tomb(Orphan)
-                                // handled by the delete state machine (grace +
-                                // intent + generation recheck), never a blind
-                                // batch delete from earlier HEAD observations.
-                                report.isolated += 1;
-                                orphan_keys.push(k_id.clone());
-                            } else {
-                                report.isolated += 1;
-                            }
-                        }
-                        HeadOutcome::Adopt(meta) => adopt_candidates.push(meta),
-                    }
+                let res = state
+                    .s3_timeout(store.list(&bucket, Some(&prefix), Some(1000), token.as_deref()))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if res.status != 200 {
+                    return Err(format!("list status {}", res.status));
                 }
-                if !adopt_candidates.is_empty() || !orphan_keys.is_empty() {
-                    state.ensure_ns(ns);
-                    let mut map = state.namespaces.write().unwrap();
-                    if let Some(st) = map.get_mut(ns) {
-                        for meta in adopt_candidates {
-                            let active_claim = st
-                                .claims
-                                .get(&meta.key)
-                                .map(|c| c.exp_ms > now_ms)
+                report.scanned += res.keys.len() as u64;
+                let unknown: Vec<(String, String)> = {
+                    let map = state.namespaces.read().unwrap();
+                    let st = map.get(ns);
+                    let mut unknown = Vec::new();
+                    for entry in &res.keys {
+                        let obj_key = &entry.key;
+                        let Ok((got_ns, _, _)) = parse_object_key(obj_key) else {
+                            report.isolated += 1;
+                            continue;
+                        };
+                        if got_ns != ns || got_ns.starts_with('_') {
+                            report.isolated += 1;
+                            continue;
+                        }
+                        if deletable_row_key(ns, obj_key).is_err() {
+                            report.isolated += 1;
+                            continue;
+                        }
+                        let k_id =
+                            key_id_from_object_key(obj_key).unwrap_or_else(|| obj_key.clone());
+                        seen.insert(k_id.clone());
+                        let known = st.and_then(|st| st.objs.get(&k_id));
+                        let restore_tomb = was_truncated
+                            && !is_temp_bucket
+                            && known
+                                .map(|o| match o.state {
+                                    ObjState::Tomb { at_ms } => {
+                                        entry.last_modified.map(|lm| lm > at_ms).unwrap_or(true)
+                                    }
+                                    _ => false,
+                                })
                                 .unwrap_or(false);
-                            if active_claim {
+                        let already_known = known
+                            .map(|o| matches!(o.state, ObjState::Present | ObjState::Tomb { .. }))
+                            .unwrap_or(false);
+                        if !already_known || restore_tomb {
+                            unknown.push((k_id, obj_key.clone()));
+                        }
+                    }
+                    unknown
+                };
+                if !unknown.is_empty() {
+                    let ns_name = ns.to_string();
+                    let results: Vec<(String, String, HeadOutcome)> =
+                        futures::stream::iter(unknown)
+                            .map(|(k_id, obj_key)| {
+                                let store = store.clone();
+                                let bucket = bucket.clone();
+                                let ns_name = ns_name.clone();
+                                async move {
+                                    let outcome = match state
+                                        .s3_timeout(store.head(&bucket, &obj_key))
+                                        .await
+                                    {
+                                        Err(e) => HeadOutcome::Error(e.to_string()),
+                                        Ok(head) if head.status == 404 => HeadOutcome::Missing,
+                                        Ok(head) if head.status != 200 => HeadOutcome::Transient,
+                                        Ok(head) => {
+                                            match parse_adopt_meta(&ns_name, &obj_key, &head) {
+                                                Some(mut meta) => {
+                                                    if is_temp_bucket {
+                                                        meta.durability = "temp".into();
+                                                    }
+                                                    HeadOutcome::Adopt(meta)
+                                                }
+                                                None => HeadOutcome::Invalid,
+                                            }
+                                        }
+                                    };
+                                    (k_id, obj_key, outcome)
+                                }
+                            })
+                            .buffer_unordered(HEAD_CONCURRENCY)
+                            .collect()
+                            .await;
+                    let mut adopt_candidates: Vec<ObjMeta> = Vec::new();
+                    let mut orphan_keys: Vec<String> = Vec::new();
+                    for (k_id, obj_key, outcome) in results {
+                        match outcome {
+                            HeadOutcome::Error(e) => return Err(e),
+                            HeadOutcome::Missing => {
+                                if was_truncated && !is_temp_bucket {
+                                    report.isolated += 1;
+                                }
+                            }
+                            HeadOutcome::Transient => report.isolated += 1,
+                            HeadOutcome::Invalid => {
+                                if is_temp_bucket || was_truncated {
+                                    report.isolated += 1;
+                                } else if deletable_row_key(ns, &obj_key).is_ok() {
+                                    report.isolated += 1;
+                                    orphan_keys.push(k_id.clone());
+                                } else {
+                                    report.isolated += 1;
+                                }
+                            }
+                            HeadOutcome::Adopt(meta) => adopt_candidates.push(meta),
+                        }
+                    }
+                    if !adopt_candidates.is_empty() || !orphan_keys.is_empty() {
+                        state.ensure_ns(ns);
+                        let mut map = state.namespaces.write().unwrap();
+                        if let Some(st) = map.get_mut(ns) {
+                            for meta in adopt_candidates {
+                                let active_claim = st
+                                    .claims
+                                    .get(&meta.key)
+                                    .map(|c| c.exp_ms > now_ms)
+                                    .unwrap_or(false);
+                                if active_claim {
+                                    continue;
+                                }
+                                let is_restore = st
+                                    .objs
+                                    .get(&meta.key)
+                                    .map(|o| matches!(o.state, ObjState::Tomb { .. }))
+                                    .unwrap_or(false);
+                                if st.insert_present(&meta.key, &meta, now_ms, now_ms) || is_restore
+                                {
+                                    report.adopted += 1;
+                                }
+                            }
+                            for k_id in orphan_keys {
+                                st.insert_orphan_tomb(&k_id, now_ms);
+                            }
+                        }
+                    }
+                }
+                match res.next_token {
+                    Some(t) => token = Some(t),
+                    None => break,
+                }
+            }
+            if !is_temp_bucket {
+                let mut absent: Vec<crate::state::PendingVerify> = Vec::new();
+                {
+                    let map = state.namespaces.read().unwrap();
+                    if let Some(st) = map.get(ns) {
+                        for (k, o) in &st.objs {
+                            if !matches!(o.state, ObjState::Present)
+                                || o.t_store > started_cutoff
+                                || seen.contains(k)
+                            {
                                 continue;
                             }
-                            if st.insert_present(&meta.key, &meta, now_ms, now_ms) {
-                                report.adopted += 1;
+                            // Only this shard's keys belong to this reverse
+                            // check; other shards are checked when listed.
+                            let key_shard = k
+                                .as_bytes()
+                                .first()
+                                .and_then(|b| (*b as char).to_digit(16))
+                                .map(|d| d as u8);
+                            if key_shard != Some(shard) {
+                                continue;
+                            }
+                            let eff = o.durability.bucket(&state.cfg);
+                            if eff != bucket {
+                                continue;
+                            }
+                            if kvs3_common::key::parse_key_id(k).is_ok()
+                                && (o.durability == Durability::Temp) == is_temp_bucket
+                            {
+                                absent.push(crate::state::PendingVerify {
+                                    ns: ns.to_string(),
+                                    key: k.clone(),
+                                    corrupt: false,
+                                    reason: "404".to_string(),
+                                    instance: String::new(),
+                                    at_ms: now_ms,
+                                    attempts: 0,
+                                    gen: o.gen,
+                                });
                             }
                         }
-                        for k_id in orphan_keys {
-                            st.insert_orphan_tomb(&k_id, now_ms);
+                    }
+                }
+                if !absent.is_empty() {
+                    let mut q = state.pending_verify.lock().unwrap();
+                    for item in absent {
+                        let id = (item.ns.clone(), item.key.clone());
+                        if q.len() < state.cfg.verify_max_queue || q.contains_key(&id) {
+                            q.entry(id).or_insert(item);
                         }
                     }
                 }
             }
-            match res.next_token {
-                Some(t) => token = Some(t),
-                None => break,
-            }
+            shard += 1;
         }
+    }
+
+    // Reached only after every shard in every bucket listed successfully;
+    // earlier errors propagate and leave the truncated flag to retry next pass.
+    if was_truncated {
+        let mut map = state.namespaces.write().unwrap();
+        if let Some(st) = map.get_mut(ns) {
+            st.truncated = None;
+        }
+        drop(map);
+        state.mark_dirty(ns, now_ms);
     }
 
     if state.cfg.parsed_features.segment_v1_unsafe && !was_truncated {
@@ -250,12 +343,6 @@ pub async fn reconcile_ns(
         let map = state.namespaces.read().unwrap();
         let p: u64 = map.values().map(|s| s.present_count()).sum();
         state.metrics.objects.store(p, Ordering::Relaxed);
-    }
-    // Truncated namespaces stay marked until an operator confirms recovery
-    // (POST /v1/admin/ns/{ns}/restore) or a rebuild; GC/reconcile deletes stay
-    // blocked for this namespace in the meantime.
-    if was_truncated {
-        state.mark_dirty(ns, now_ms);
     }
     state.metrics.reconcile_seconds.observe(t0.elapsed());
     Ok(report)

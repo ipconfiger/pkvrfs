@@ -15,14 +15,13 @@ pub const CATALOG_DOWN_STOP_WRITE_S: u64 = 600;
 pub const GRACE_G_S: u64 = 60;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct NamespaceFields {
     pub model_fp: String,
     pub hash_algo: String,
     pub weights_epoch: String,
     pub weights_version_file: Option<String>,
     pub tenant_partition: Option<String>,
-    pub none_hash_fp: Option<String>,
 }
 
 /// Default maximum byte size of one packed segment object (256 MiB).
@@ -31,7 +30,7 @@ pub const SEGMENT_MAX_BYTES_DEFAULT: u64 = 268_435_456;
 pub const SEGMENT_GAP_MAX_ROWS_DEFAULT: u32 = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct IoCfg {
     pub threads: usize,
     pub cpu_list: Option<String>,
@@ -56,15 +55,15 @@ pub struct IoCfg {
 impl Default for IoCfg {
     fn default() -> Self {
         Self {
-            threads: 0,
+            threads: 10,
             cpu_list: None,
-            connections: 0,
-            max_inflight_reads: 0,
-            max_inflight_puts: 0,
-            get_timeout_ms: 0,
-            put_timeout_ms: 0,
-            link_bytes_per_s: 0,
-            fleet_size: 0,
+            connections: 48,
+            max_inflight_reads: 32,
+            max_inflight_puts: 3,
+            get_timeout_ms: 5000,
+            put_timeout_ms: 20000,
+            link_bytes_per_s: 11_500_000_000,
+            fleet_size: 1,
             segment_max_chunks: 0,
             segment_max_bytes: SEGMENT_MAX_BYTES_DEFAULT,
             segment_gap_max_rows: SEGMENT_GAP_MAX_ROWS_DEFAULT,
@@ -73,7 +72,7 @@ impl Default for IoCfg {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct BreakerCfg {
     pub error_rate: f64,
     pub p99_s: f64,
@@ -101,18 +100,17 @@ fn default_durability() -> String {
     "durable".to_string()
 }
 
-/// Default KV class -> durability mapping. `auto` and `session` are treated as
-/// disposable temp KV, while `shared` KV keeps durable semantics.
+/// Default KV class -> durability mapping (CS-04 all-durable default).
 pub fn default_durability_by_class() -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
-    map.insert("auto".to_string(), "temp".to_string());
-    map.insert("session".to_string(), "temp".to_string());
+    map.insert("auto".to_string(), "durable".to_string());
+    map.insert("session".to_string(), "durable".to_string());
     map.insert("shared".to_string(), "durable".to_string());
     map
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct WritePolicyCfg {
     pub admission: String,
     pub min_store_prompt_tokens: u64,
@@ -162,13 +160,13 @@ impl WritePolicyCfg {
 impl Default for WritePolicyCfg {
     fn default() -> Self {
         Self {
-            admission: String::new(),
-            min_store_prompt_tokens: 0,
-            frontier_window_tokens: 0,
+            admission: "second_hit".to_string(),
+            min_store_prompt_tokens: 2048,
+            frontier_window_tokens: 32768,
             session_decode_blocks: false,
-            prefix_closed: false,
-            static_rate_bytes_s: 0,
-            max_pending_bytes: 0,
+            prefix_closed: true,
+            static_rate_bytes_s: 125_000_000,
+            max_pending_bytes: 8_589_934_592,
             allow_unclaimed_writes: false,
             write_burst_bytes: 0,
             enforce_write_budget: true,
@@ -250,10 +248,21 @@ where
     String::deserialize(deserializer).map(Some)
 }
 
+/// Python tier-only backpressure block retained for strict config parsing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackpressureCfg {
+    pub backpressure_cls: String,
+    pub policy_cls: String,
+    pub high_water_s: f64,
+    pub low_water_s: f64,
+    pub failure_threshold: Option<u64>,
+}
+
 /// RDMA transport configuration. Disabled by default so existing deployments
 /// keep using the plain HTTP path.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct RdmaConfig {
     /// Explicit transport mode: "http" | "get" | "rdma" (alias "all",
     /// case-insensitive). Resolution overrides enabled/put_enabled when set.
@@ -303,7 +312,7 @@ impl Default for RdmaConfig {
 /// Read policy thresholds/coefficients (data-plane DP-03/DP-04). Mirrors the
 /// JSON sent by the Python tier.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(deny_unknown_fields)]
 pub struct PrefillCostCfg {
     pub a_s_per_tok: f64,
     pub b_s_per_tok2: f64,
@@ -319,7 +328,7 @@ impl Default for PrefillCostCfg {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ReadPolicyCfg {
     pub mode: String,
     pub gamma: f64,
@@ -337,7 +346,7 @@ pub struct ReadPolicyCfg {
 impl Default for ReadPolicyCfg {
     fn default() -> Self {
         Self {
-            mode: String::new(),
+            mode: "ttft".to_string(),
             gamma: 0.85,
             min_load_tokens: 2048,
             deadline_beta: 1.0,
@@ -371,10 +380,44 @@ pub struct FeaturesCfg {
     pub seg2_read: Option<bool>,
     pub seg2_write: Option<bool>,
     pub rdma: Option<String>,
+    pub rdma_capi_path: Option<String>,
+    pub rdma_server_timeout_s: Option<u32>,
     pub mac_v2: Option<String>,
+    pub mac_key_prev_file: Option<String>,
+    pub segment_v1_unsafe: Option<bool>,
+    pub rdma_unsafe: Option<bool>,
+    pub prefetch_unsafe: Option<bool>,
+    pub fenced_unversioned_unsafe: Option<bool>,
+    pub fp_verify: Option<String>,
     pub catalog_urls: Option<Vec<String>>,
     pub control_tls: Option<String>,
     pub control_tls_ca: Option<String>,
+    pub log_level: Option<String>,
+}
+
+impl FeaturesCfg {
+    pub fn segment_v1_unsafe(&self) -> bool {
+        self.segment_v1_unsafe.unwrap_or(false)
+    }
+    pub fn rdma_unsafe(&self) -> bool {
+        self.rdma_unsafe.unwrap_or(false)
+    }
+    pub fn fenced_unversioned_unsafe(&self) -> bool {
+        self.fenced_unversioned_unsafe.unwrap_or(false)
+    }
+    /// CS-01 default is "on".
+    pub fn fp_verify(&self) -> &str {
+        self.fp_verify.as_deref().unwrap_or("on")
+    }
+    pub fn rdma_capi_path(&self) -> &str {
+        self.rdma_capi_path.as_deref().unwrap_or("")
+    }
+    pub fn rdma_server_timeout_s(&self) -> u32 {
+        self.rdma_server_timeout_s.unwrap_or(10).clamp(1, 60)
+    }
+    pub fn mac_key_prev_file(&self) -> &str {
+        self.mac_key_prev_file.as_deref().unwrap_or("")
+    }
 }
 
 /// Resolved, read-only feature decisions used on hot paths.
@@ -411,6 +454,8 @@ impl Feat {
             Some("off") => "off",
             _ => "observe",
         };
+        let seg2_read = f.seg2_read.unwrap_or(false) && read_v2;
+        let seg2_write = seg2_read && f.seg2_write.unwrap_or(false);
         Self {
             read_v2,
             read_stop,
@@ -418,21 +463,31 @@ impl Feat {
             endpoint_on: endpoint_mode == "on",
             endpoint_observe: endpoint_mode == "observe",
             get_retries: f.get_retries.unwrap_or(0).min(3),
-            tentative_wait_ms: f.tentative_wait_ms.unwrap_or(300) as u64,
+            tentative_wait_ms: f.tentative_wait_ms.unwrap_or(300).min(2000) as u64,
             rcv_lowat: f.rcv_lowat.unwrap_or(false),
             prefault: f.prefault.unwrap_or(false),
             cpu_auto_numa: f.cpu_auto_numa.unwrap_or(false),
             write_partial_grant: f.write_partial_grant.unwrap_or(false),
             hot_ready: f.hot_ready.unwrap_or(false),
-            seg2_read: f.seg2_read.unwrap_or(false),
-            seg2_write: f.seg2_read.unwrap_or(false) && f.seg2_write.unwrap_or(false),
+            seg2_read,
+            seg2_write,
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct EngineConfig {
+    #[serde(rename = "type")]
+    pub config_type: Option<String>,
+    pub module_path: Option<String>,
+    pub locality: Option<String>,
+    pub access_mode: String,
+    pub enable_kv_events: bool,
+    pub backpressure: Option<BackpressureCfg>,
+    pub trust_client_hints: Option<String>,
+    pub gateway_hmac_key_file: Option<String>,
+    pub allow_hybrid: bool,
     pub endpoints: Vec<String>,
     pub bucket: String,
     pub region: String,
@@ -442,7 +497,6 @@ pub struct EngineConfig {
     pub catalog_meta_bucket: String,
     pub catalog_url: String,
     pub startup_probe: String,
-    pub access_mode: String,
     pub namespace: NamespaceFields,
     pub io: IoCfg,
     pub breaker: BreakerCfg,
@@ -452,48 +506,304 @@ pub struct EngineConfig {
     pub instance_id: String,
     pub row_bytes: usize,
     pub mla_single_copy: bool,
-    #[serde(default)]
     pub rdma: RdmaConfig,
-    #[serde(default)]
     pub read_policy: ReadPolicyCfg,
-    #[serde(default)]
     pub features: FeaturesCfg,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            config_type: None,
+            module_path: None,
+            locality: None,
+            access_mode: "readwrite".to_string(),
+            enable_kv_events: false,
+            backpressure: None,
+            trust_client_hints: None,
+            gateway_hmac_key_file: None,
+            allow_hybrid: false,
+            endpoints: Vec::new(),
+            bucket: String::new(),
+            region: "us-east-1".to_string(),
+            credentials_file: None,
+            mac_key_file: None,
+            catalog_token_file: None,
+            catalog_meta_bucket: "kvcat-meta".to_string(),
+            catalog_url: String::new(),
+            startup_probe: "warn".to_string(),
+            namespace: NamespaceFields::default(),
+            io: IoCfg::default(),
+            breaker: BreakerCfg::default(),
+            write_policy: WritePolicyCfg::default(),
+            tokens_per_chunk: 0,
+            tp_size: 1,
+            instance_id: String::new(),
+            row_bytes: 0,
+            mla_single_copy: false,
+            rdma: RdmaConfig::default(),
+            read_policy: ReadPolicyCfg::default(),
+            features: FeaturesCfg::default(),
+        }
+    }
 }
 
 impl EngineConfig {
     pub fn parse(json: &str, row_bytes: usize) -> Result<Self, String> {
-        let mut cfg: EngineConfig = serde_json::from_str(json).map_err(|e| e.to_string())?;
-        if cfg.io.threads == 0 {
-            cfg.io.threads = 10;
+        let raw: Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+        if !raw.is_object() {
+            return Err("config: expected object".into());
         }
-        if cfg.io.max_inflight_reads == 0 {
-            cfg.io.max_inflight_reads = 32;
+        // Python TierConfig.parse requires prefill_cost whenever read_policy is
+        // present and requires both cost keys when prefill_cost is present.
+        if let Some(rp) = raw.get("read_policy").and_then(Value::as_object) {
+            let pc = rp
+                .get("prefill_cost")
+                .and_then(Value::as_object)
+                .ok_or_else(|| "read_policy.prefill_cost: is required".to_string())?;
+            for k in ["a_s_per_tok", "b_s_per_tok2"] {
+                if !pc.contains_key(k) {
+                    return Err(format!("read_policy.prefill_cost.{k}: is required"));
+                }
+            }
         }
-        if cfg.io.max_inflight_puts == 0 {
-            cfg.io.max_inflight_puts = 3;
+        let mut cfg: EngineConfig = serde_json::from_value(raw).map_err(|e| e.to_string())?;
+
+        // Python tier-only compatibility fields (validated if present).
+        if let Some(t) = cfg.config_type.as_deref() {
+            if t != "RustFSKVTier" {
+                return Err(format!("type: must be RustFSKVTier (got {t:?})"));
+            }
         }
-        if cfg.io.connections == 0 {
-            cfg.io.connections = 48;
+        if let Some(m) = cfg.module_path.as_deref() {
+            if m != "kvs3.vllm_tier" {
+                return Err(format!("module_path: must be kvs3.vllm_tier (got {m:?})"));
+            }
         }
-        if cfg.io.get_timeout_ms == 0 {
-            cfg.io.get_timeout_ms = 5000;
+        if let Some(l) = cfg.locality.as_deref() {
+            if !matches!(l, "LOCAL" | "REMOTE") {
+                return Err(format!("locality: must be LOCAL or REMOTE (got {l:?})"));
+            }
         }
-        if cfg.io.put_timeout_ms == 0 {
-            cfg.io.put_timeout_ms = 20000;
+        if !matches!(cfg.access_mode.as_str(), "read" | "write" | "readwrite") {
+            return Err(format!(
+                "access_mode: must be read, write or readwrite (got {:?})",
+                cfg.access_mode
+            ));
         }
-        if cfg.io.link_bytes_per_s == 0 {
-            cfg.io.link_bytes_per_s = 11_500_000_000;
+        if let Some(bp) = &cfg.backpressure {
+            if bp.backpressure_cls != "EMABackpressureDetector" {
+                return Err(
+                    "backpressure.backpressure_cls: must be EMABackpressureDetector".into(),
+                );
+            }
+            if bp.policy_cls != "ThrottledDropPolicy" {
+                return Err("backpressure.policy_cls: must be ThrottledDropPolicy".into());
+            }
+            if !bp.high_water_s.is_finite() || bp.high_water_s <= 0.0 {
+                return Err("backpressure.high_water_s: must be > 0".into());
+            }
+            if !bp.low_water_s.is_finite()
+                || bp.low_water_s < 0.0
+                || bp.low_water_s > bp.high_water_s
+            {
+                return Err("backpressure.low_water_s: must be <= high_water_s".into());
+            }
+            if bp.failure_threshold == Some(0) {
+                return Err("backpressure.failure_threshold: must be >= 1".into());
+            }
         }
-        if cfg.io.fleet_size == 0 {
-            cfg.io.fleet_size = 1;
+        if let Some(t) = cfg.trust_client_hints.as_deref() {
+            if !matches!(t, "signed" | "all" | "none") {
+                return Err("trust_client_hints: must be signed, all or none".into());
+            }
         }
-        if cfg.io.segment_max_bytes == 0 {
-            cfg.io.segment_max_bytes = SEGMENT_MAX_BYTES_DEFAULT;
+        if let Some(p) = cfg.gateway_hmac_key_file.as_deref() {
+            if p.is_empty() {
+                return Err("gateway_hmac_key_file: must be a non-empty string or null".into());
+            }
         }
-        if cfg.write_policy.static_rate_bytes_s == 0 {
-            cfg.write_policy.static_rate_bytes_s = 125_000_000;
+
+        // Python-generated engine values default to non-empty endpoints; the
+        // reviewer-visible bug was accepting endpoints=[].
+        if cfg.endpoints.is_empty() {
+            return Err("endpoints: must be a non-empty list".into());
         }
-        match cfg.write_policy.claim_mode.as_str() {
+        for (i, ep) in cfg.endpoints.iter().enumerate() {
+            if !valid_endpoint(ep) {
+                return Err(format!(
+                    "endpoints[{i}]: must look like http://host[:port] without path (TLS/https is not supported): {ep:?}"
+                ));
+            }
+        }
+        if !valid_bucket(&cfg.bucket) {
+            return Err(format!("bucket: invalid S3 bucket name ({:?})", cfg.bucket));
+        }
+        if cfg.region.is_empty() {
+            return Err("region: must be a non-empty string".into());
+        }
+        for (name, val) in [
+            ("credentials_file", &cfg.credentials_file),
+            ("mac_key_file", &cfg.mac_key_file),
+            ("catalog_token_file", &cfg.catalog_token_file),
+        ] {
+            if let Some(v) = val.as_deref() {
+                if v.is_empty() {
+                    return Err(format!("{name}: must be a non-empty string or null"));
+                }
+            }
+        }
+        if !valid_catalog_url(&cfg.catalog_url) {
+            return Err(format!(
+                "catalog_url: must look like http:// or https:// host:port without trailing slash ({:?})",
+                cfg.catalog_url
+            ));
+        }
+        if !matches!(cfg.startup_probe.as_str(), "warn" | "fail") {
+            return Err("startup_probe: must be warn or fail".into());
+        }
+        if !valid_bucket(&cfg.catalog_meta_bucket) {
+            return Err("catalog_meta_bucket: invalid S3 bucket name".into());
+        }
+
+        // namespace: reject unknown keys via serde; validate known fields.
+        if cfg.namespace.model_fp.is_empty() {
+            return Err("namespace.model_fp: is required".into());
+        }
+        if cfg.namespace.hash_algo != "sha256_cbor" {
+            return Err("namespace.hash_algo: must be sha256_cbor".into());
+        }
+        if !matches!(cfg.namespace.weights_epoch.as_str(), "static" | "fenced") {
+            return Err("namespace.weights_epoch: must be static or fenced".into());
+        }
+        if let Some(wvf) = cfg.namespace.weights_version_file.as_deref() {
+            if wvf.is_empty() {
+                return Err(
+                    "namespace.weights_version_file: must be a non-empty string or null".into(),
+                );
+            }
+        }
+
+        // io ranges mirror Python TierConfig.parse. Omitted fields use the
+        // Python defaults from IoCfg::default; explicit zeros are rejected
+        // (except segment_max_bytes=0 which Python normalizes).
+        let io = &mut cfg.io;
+        if io.threads < 1 || io.threads > 64 {
+            return Err(format!(
+                "io.threads: out of range [1, 64] (got {})",
+                io.threads
+            ));
+        }
+        if io.connections < 1 || io.connections > 4096 {
+            return Err(format!(
+                "io.connections: out of range [1, 4096] (got {})",
+                io.connections
+            ));
+        }
+        if io.max_inflight_reads < 1 || io.max_inflight_reads > 256 {
+            return Err(format!(
+                "io.max_inflight_reads: out of range [1, 256] (got {})",
+                io.max_inflight_reads
+            ));
+        }
+        if io.max_inflight_puts < 1 {
+            return Err("io.max_inflight_puts: out of range >= 1".into());
+        }
+        if !(100..=60000).contains(&io.get_timeout_ms) {
+            return Err(format!(
+                "io.get_timeout_ms: out of range [100, 60000] (got {})",
+                io.get_timeout_ms
+            ));
+        }
+        if !(100..=120000).contains(&io.put_timeout_ms) {
+            return Err(format!(
+                "io.put_timeout_ms: out of range [100, 120000] (got {})",
+                io.put_timeout_ms
+            ));
+        }
+        if io.link_bytes_per_s < 1 {
+            return Err("io.link_bytes_per_s: out of range >= 1".into());
+        }
+        if io.fleet_size < 1 {
+            return Err("io.fleet_size: out of range >= 1".into());
+        }
+        if io.segment_max_bytes == 0 {
+            io.segment_max_bytes = SEGMENT_MAX_BYTES_DEFAULT;
+        }
+        if let Some(spec) = io.cpu_list.as_deref() {
+            match parse_cpu_count(spec) {
+                Some(n) if n >= io.threads => {}
+                Some(_) => {
+                    return Err("io.cpu_list: must contain at least io.threads cores".into());
+                }
+                None => return Err(format!("io.cpu_list: invalid cpu list ({spec:?})")),
+            }
+        }
+        let puts_limit = io.max_inflight_puts.min(28 / io.fleet_size).max(1);
+        io.max_inflight_puts = puts_limit;
+
+        // breaker ranges.
+        let br = &cfg.breaker;
+        if !br.error_rate.is_finite() || !(0.0..=1.0).contains(&br.error_rate) {
+            return Err("breaker.error_rate: out of range [0.0, 1.0]".into());
+        }
+        if !br.p99_s.is_finite() || br.p99_s <= 0.0 {
+            return Err("breaker.p99_s: must be > 0".into());
+        }
+        if !br.open_s.is_finite() || br.open_s <= 0.0 {
+            return Err("breaker.open_s: must be > 0".into());
+        }
+
+        // read_policy ranges (Python clamps gamma to 0.95*beta).
+        let rp = &mut cfg.read_policy;
+        if !matches!(rp.mode.as_str(), "ttft" | "throughput") {
+            return Err("read_policy.mode: must be ttft or throughput".into());
+        }
+        if !rp.gamma.is_finite() || rp.gamma < 0.8 {
+            return Err("read_policy.gamma: out of range >= 0.8".into());
+        }
+        if !rp.deadline_beta.is_finite() || rp.deadline_beta <= 0.0 {
+            return Err("read_policy.deadline_beta: must be > 0".into());
+        }
+        let gamma_cap = 0.95 * rp.deadline_beta;
+        if rp.gamma > gamma_cap {
+            rp.gamma = gamma_cap;
+        }
+        if rp.deadline_cap_ms < 1 || rp.deadline_cap_ms > 50_000 {
+            return Err("read_policy.deadline_cap_ms: must be in [1, 50000]".into());
+        }
+        if rp.deadline_floor_ms > rp.deadline_cap_ms {
+            return Err("read_policy.deadline_floor_ms: must be <= deadline_cap_ms".into());
+        }
+        if !rp.ttft_budget_s.is_finite() || rp.ttft_budget_s <= 0.0 {
+            return Err("read_policy.ttft_budget_s: must be > 0".into());
+        }
+        if !rp.t_fixed_s.is_finite() || rp.t_fixed_s < 0.0 {
+            return Err("read_policy.t_fixed_s: out of range >= 0".into());
+        }
+        if !rp.h2d_bytes_per_s_per_gpu.is_finite() || rp.h2d_bytes_per_s_per_gpu < 1.0 {
+            return Err("read_policy.h2d_bytes_per_s_per_gpu: out of range >= 1".into());
+        }
+        if rp.prefetch_window != 0 {
+            return Err(
+                "read_policy.prefetch_window: scratch prefetch was removed (DP-17); the key is kept for compatibility and must be 0"
+                    .into(),
+            );
+        }
+        if !rp.prefill_cost.a_s_per_tok.is_finite()
+            || rp.prefill_cost.a_s_per_tok < 0.0
+            || !rp.prefill_cost.b_s_per_tok2.is_finite()
+            || rp.prefill_cost.b_s_per_tok2 < 0.0
+        {
+            return Err("read_policy.prefill_cost: values must be >= 0".into());
+        }
+
+        // write_policy ranges/validation.
+        let wp = &mut cfg.write_policy;
+        if !matches!(wp.admission.as_str(), "second_hit" | "always") {
+            return Err("write_policy.admission: must be second_hit or always".into());
+        }
+        match wp.claim_mode.as_str() {
             "sync" | "advisory" => {}
             other => {
                 return Err(format!(
@@ -501,7 +811,7 @@ impl EngineConfig {
                 ));
             }
         }
-        match cfg.write_policy.durability.as_str() {
+        match wp.durability.as_str() {
             "durable" | "temp" => {}
             other => {
                 return Err(format!(
@@ -509,7 +819,7 @@ impl EngineConfig {
                 ));
             }
         }
-        for (class, durability) in &cfg.write_policy.durability_by_class {
+        for (class, durability) in &wp.durability_by_class {
             if !matches!(class.as_str(), "auto" | "session" | "shared") {
                 return Err(format!(
                     "write_policy.durability_by_class key must be auto, session or shared (got \"{class}\")"
@@ -521,78 +831,18 @@ impl EngineConfig {
                 ));
             }
         }
-        cfg.write_policy.temp_bucket = cfg
-            .write_policy
+        if wp.static_rate_bytes_s < 1 {
+            return Err("write_policy.static_rate_bytes_s: out of range >= 1".into());
+        }
+        wp.temp_bucket = wp
             .temp_bucket
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        // max_pending_bytes == 0 means "unlimited" (Python and engine agree;
-        // R2-15). Keep 0 unchanged.
-        if cfg.row_bytes == 0 {
-            cfg.row_bytes = row_bytes;
-        }
-        if cfg.tp_size == 0 {
-            cfg.tp_size = 1;
-        }
-        if cfg.region.is_empty() {
-            cfg.region = "us-east-1".into();
-        }
-        if cfg.startup_probe.is_empty() {
-            cfg.startup_probe = "warn".into();
-        }
-        if cfg.catalog_meta_bucket.is_empty() {
-            cfg.catalog_meta_bucket = "kvcat-meta".into();
-        }
-        let tls_on = match cfg.features.control_tls.as_deref() {
-            None | Some("off") => false,
-            Some("on") => true,
-            Some(other) => {
-                crate::logging::log_raw(format!(
-                    "kvs3-engine: unknown features.control_tls '{other}', treating as off"
-                ));
-                false
-            }
-        };
-        let allowed_url =
-            |u: &str| u.starts_with("http://") || (tls_on && u.starts_with("https://"));
-        if !cfg.catalog_url.is_empty() && !allowed_url(&cfg.catalog_url) {
-            if cfg.catalog_url.starts_with("https://") {
-                return Err(
-                    "catalog_url uses https:// but features.control_tls is off; set control_tls=on"
-                        .into(),
-                );
-            }
-            return Err("catalog_url must use http:// or https://".into());
-        }
-        if let Some(urls) = &cfg.features.catalog_urls {
-            if urls.len() > 8 {
-                return Err("features.catalog_urls allows at most 8 endpoints".into());
-            }
-            let mut seen = std::collections::BTreeSet::new();
-            for u in urls {
-                if !allowed_url(u) {
-                    return Err(format!(
-                        "features.catalog_urls entry {u} requires http:// or https:// with control_tls=on"
-                    ));
-                }
-                if !seen.insert(u.trim_end_matches('/').to_string()) {
-                    return Err(format!("features.catalog_urls duplicate endpoint: {u}"));
-                }
-            }
-        }
-        if tls_on {
-            if let Some(ca) = cfg.features.control_tls_ca.as_deref() {
-                if !ca.trim().is_empty() && std::fs::read(ca).is_err() {
-                    return Err(format!("features.control_tls_ca {ca} is not readable"));
-                }
-            }
-        }
-        if cfg.endpoints.iter().any(|e| !e.starts_with("http://")) {
-            return Err("endpoints must all use http:// (TLS is not supported)".into());
-        }
-        if cfg.rdma.transfer_timeout_ms == 0 {
+
+        // rdma validation + mode resolution.
+        if cfg.rdma.transfer_timeout_ms < 1 {
             return Err("rdma.transfer_timeout_ms must be >= 1".into());
         }
         if let Some(name) = &cfg.rdma.agent_name {
@@ -605,10 +855,6 @@ impl EngineConfig {
                 );
             }
         }
-        // Resolve the effective transport mode: explicit mode wins over the
-        // legacy enabled/put_enabled flags, then KVS3_TRANSPORT_MODE overrides
-        // both. Invalid values fail parse/startup rather than silently falling
-        // back to HTTP.
         let mut mode = match cfg.rdma.mode.as_deref() {
             Some(m) => TransportMode::parse_config(m).map_err(|e| format!("rdma.mode: {e}"))?,
             None => {
@@ -630,19 +876,165 @@ impl EngineConfig {
         }
         cfg.rdma.resolved_mode = mode;
         cfg.rdma.mode = Some(mode.as_str().to_string());
-        if cfg.read_policy.deadline_floor_ms == 0 {
-            cfg.read_policy.deadline_floor_ms = 300;
+
+        // Derive runtime layout fields (Python to_json emits derived keys; the
+        // constructor row_bytes argument remains the fallback for callers that
+        // omit the derived key).
+        if cfg.row_bytes == 0 {
+            cfg.row_bytes = row_bytes;
         }
-        if cfg.read_policy.deadline_cap_ms == 0 {
-            cfg.read_policy.deadline_cap_ms = 20_000;
+        if cfg.tp_size == 0 {
+            return Err("tp_size: out of range >= 1".into());
         }
-        if cfg.read_policy.h2d_bytes_per_s_per_gpu <= 0.0 {
-            cfg.read_policy.h2d_bytes_per_s_per_gpu = 25_000_000_000.0;
+        if cfg.tokens_per_chunk == 0 {
+            cfg.tokens_per_chunk = 1;
         }
-        // Breaker::p99_s remains parseable but is ignored when endpoint health
-        // is enforced (DP-06, ADR-06); keep the value for the default path.
+
+        let tls_on = match cfg.features.control_tls.as_deref() {
+            None | Some("off") => false,
+            Some("on") => true,
+            Some(other) => {
+                crate::logging::log_raw(format!(
+                    "kvs3-engine: unknown features.control_tls '{other}', treating as off"
+                ));
+                false
+            }
+        };
+        let allowed_url = |u: &str| {
+            (u.starts_with("http://") || (tls_on && u.starts_with("https://")))
+                && valid_catalog_url(u)
+        };
+        if !allowed_url(&cfg.catalog_url) {
+            if cfg.catalog_url.starts_with("https://") && !tls_on {
+                return Err(
+                    "catalog_url uses https:// but features.control_tls is off; set control_tls=on"
+                        .into(),
+                );
+            }
+            return Err("catalog_url must use http:// or https:// host:port".into());
+        }
+        if let Some(urls) = &cfg.features.catalog_urls {
+            if urls.len() > 8 {
+                return Err("features.catalog_urls allows at most 8 endpoints".into());
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            for u in urls {
+                if !allowed_url(u) {
+                    return Err(format!(
+                        "features.catalog_urls entry {u} requires http:// or https:// host:port with control_tls=on"
+                    ));
+                }
+                if !seen.insert(u.trim_end_matches('/').to_string()) {
+                    return Err(format!("features.catalog_urls duplicate endpoint: {u}"));
+                }
+            }
+        }
+        if tls_on {
+            if let Some(ca) = cfg.features.control_tls_ca.as_deref() {
+                if !ca.trim().is_empty() && std::fs::read(ca).is_err() {
+                    return Err(format!("features.control_tls_ca {ca} is not readable"));
+                }
+            }
+        }
+        if let Some(v) = cfg.features.mac_v2.as_deref() {
+            if !matches!(v, "off" | "write" | "require") {
+                crate::logging::log_raw(format!(
+                    "kvs3-engine: unknown features.mac_v2 '{v}', using off"
+                ));
+            } else if v != "off"
+                && cfg.mac_key_file.is_none()
+                && std::env::var_os("KVS3_MAC_KEY").is_none()
+            {
+                return Err(
+                    "features.mac_v2: write/require requires mac_key_file or KVS3_MAC_KEY".into(),
+                );
+            }
+        }
+        if let Some(level) = cfg.features.log_level.as_deref() {
+            if !matches!(level, "debug" | "info" | "warn" | "error") {
+                crate::logging::log_raw(format!(
+                    "kvs3-engine: unknown features.log_level '{level}', using info"
+                ));
+            }
+        }
+        let fp_verify = cfg.features.fp_verify();
+        if !matches!(fp_verify, "off" | "on" | "strict") {
+            return Err("features.fp_verify: must be off, on or strict".into());
+        }
+        if cfg.namespace.weights_epoch == "fenced" && fp_verify == "off" {
+            return Err(
+                "features.fp_verify: off is not allowed with namespace.weights_epoch=fenced".into(),
+            );
+        }
         Ok(cfg)
     }
+}
+
+fn valid_endpoint(ep: &str) -> bool {
+    let Some(rest) = ep.strip_prefix("http://") else {
+        return false;
+    };
+    !rest.is_empty() && !rest.contains('/') && !rest.chars().any(char::is_whitespace)
+}
+
+fn valid_catalog_url(u: &str) -> bool {
+    let rest = u
+        .strip_prefix("http://")
+        .or_else(|| u.strip_prefix("https://"))
+        .unwrap_or("");
+    if rest.is_empty() || rest.contains('/') || rest.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let Some((host, port)) = rest.rsplit_once(':') else {
+        return false;
+    };
+    !host.is_empty() && !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn valid_bucket(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() < 3 || b.len() > 63 {
+        return false;
+    }
+    let ok_edge = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
+    if !ok_edge(b[0]) || !ok_edge(b[b.len() - 1]) {
+        return false;
+    }
+    b[1..b.len() - 1]
+        .iter()
+        .all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+}
+
+fn parse_cpu_count(spec: &str) -> Option<usize> {
+    if spec.trim().is_empty() {
+        return None;
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for part in spec.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            return None;
+        }
+        if let Some((a, b)) = part.split_once('-') {
+            if !a.bytes().all(|c| c.is_ascii_digit()) || !b.bytes().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            let lo: usize = a.parse().ok()?;
+            let hi: usize = b.parse().ok()?;
+            if lo > hi || hi - lo > 100_000 {
+                return None;
+            }
+            for c in lo..=hi {
+                seen.insert(c);
+            }
+        } else {
+            if !part.bytes().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            seen.insert(part.parse::<usize>().ok()?);
+        }
+    }
+    Some(seen.len())
 }
 
 /// Namespace info parsed from the JSON produced by Python Namespace.to_json().

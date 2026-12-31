@@ -25,6 +25,9 @@ class World:
         self.dry_run = dry_run
         self.commands: list[Command] = []
         self.cleanup_commands: list[list[str]] = []
+        # Observations populated by a scenario load_fn or a deterministic
+        # short/dry-run simulation and consumed by Runner check evaluation.
+        self.telemetry: dict = {}
 
     def run(self, argv: list[str], undo: list[str] | None = None,
             ignore_failure: bool = False) -> None:

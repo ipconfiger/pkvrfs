@@ -315,6 +315,13 @@ fn check_strict_ns(st: &Shared, ns: &str) -> Result<(), Response> {
     Ok(())
 }
 
+fn ensure_write_ns(st: &Shared, ns: &str, now: u64) -> Result<(), Response> {
+    if !st.state.try_ensure_ns_rotated(ns, now) {
+        return Err(json_error(409, "ns_limit", "namespace limit reached"));
+    }
+    Ok(())
+}
+
 async fn snapshot(
     State(st): State<Shared>,
     Path(ns): Path<String>,
@@ -339,6 +346,50 @@ async fn snapshot(
         return r;
     }
     let now = real_now_ms();
+    if !st.state.knows_ns(&ns) {
+        // SE-02 §4: unknown namespaces do not create directory entries on read
+        // routes; return an empty snapshot (seq=0) without touching state.
+        let newer_than = q
+            .get("newer_than")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+        if newer_than > 0 {
+            st.state.metrics.snapshot_request(&ns, "not_modified");
+            return StatusCode::NOT_MODIFIED.into_response();
+        }
+        let want_bf16 = q.get("filter").map(|s| s.as_str()) == Some("bf16")
+            && st.state.cfg.parsed_features.filter_bf16
+            && q.get("format").map(|s| s.as_str()) != Some("json");
+        if want_bf16 {
+            let timeline = st.state.timeline.load(Ordering::Relaxed);
+            if let Ok(empty) = crate::bf16::Bf16::build(&[]) {
+                let bytes = crate::bf16::encode_snapshot_bf16(&ns, 0, 0, now, timeline, &empty);
+                let mut resp = Response::new(axum::body::Body::from(bytes));
+                resp.headers_mut()
+                    .insert("content-type", "application/octet-stream".parse().unwrap());
+                st.state.metrics.snapshot_request(&ns, "ok");
+                return resp;
+            }
+        }
+        if q.get("format").map(|s| s.as_str()) == Some("json") {
+            let snap = Snapshot {
+                ns: ns.clone(),
+                seq: 0,
+                keys: 0,
+                filter: None,
+                built_at_ms: now,
+            };
+            st.state.metrics.snapshot_request(&ns, "ok");
+            return Json(snap).into_response();
+        }
+        let bytes = kvs3_common::snapfmt::encode_snapshot_binary_parts(&ns, 0, 0, now, None)
+            .unwrap_or_default();
+        let mut resp = Response::new(axum::body::Body::from(bytes));
+        resp.headers_mut()
+            .insert("content-type", "application/octet-stream".parse().unwrap());
+        st.state.metrics.snapshot_request(&ns, "ok");
+        return resp;
+    }
     st.state.ensure_ns_rotated(&ns, now);
     let newer_than = q
         .get("newer_than")
@@ -347,6 +398,7 @@ async fn snapshot(
     if newer_than > 0 {
         if let Some(c) = st.state.snapshot_cache_hit(&ns) {
             if c.seq <= newer_than {
+                st.state.metrics.snapshot_request(&ns, "not_modified");
                 return StatusCode::NOT_MODIFIED.into_response();
             }
         }
@@ -360,9 +412,13 @@ async fn snapshot(
                 let mut resp = Response::new(axum::body::Body::from(binary));
                 resp.headers_mut()
                     .insert("content-type", "application/octet-stream".parse().unwrap());
+                st.state.metrics.snapshot_request(&ns, "ok");
                 resp
             }
-            Err(e) => json_error(503, "snapshot_failed", &e),
+            Err(e) => {
+                st.state.metrics.snapshot_request(&ns, "stale");
+                json_error(503, "snapshot_failed", &e)
+            }
         };
     }
     if q.get("format").map(|s| s.as_str()) == Some("json") {
@@ -371,9 +427,13 @@ async fn snapshot(
                 let mut resp = Response::new(axum::body::Body::from(bytes));
                 resp.headers_mut()
                     .insert("content-type", "application/json".parse().unwrap());
+                st.state.metrics.snapshot_request(&ns, "ok");
                 resp
             }
-            Err(e) => json_error(503, "snapshot_failed", &e),
+            Err(e) => {
+                st.state.metrics.snapshot_request(&ns, "stale");
+                json_error(503, "snapshot_failed", &e)
+            }
         }
     } else {
         match st.state.snapshot_binary(&ns, now).await {
@@ -382,9 +442,13 @@ async fn snapshot(
                 let mut resp = Response::new(axum::body::Body::from(binary));
                 resp.headers_mut()
                     .insert("content-type", "application/octet-stream".parse().unwrap());
+                st.state.metrics.snapshot_request(&ns, "ok");
                 resp
             }
-            Err(e) => json_error(503, "snapshot_failed", &e),
+            Err(e) => {
+                st.state.metrics.snapshot_request(&ns, "stale");
+                json_error(503, "snapshot_failed", &e)
+            }
         }
     }
 }
@@ -436,7 +500,6 @@ async fn delta(
         return r;
     }
     let now = real_now_ms();
-    st.state.ensure_ns_rotated(&ns, now);
     let since = match parse_u64_param(&q, "since", "invalid_since") {
         Ok(Some(v)) => v,
         Ok(None) => 0,
@@ -458,6 +521,27 @@ async fn delta(
         .unwrap_or(0)
         .min(1000);
     let cur_tl = st.state.timeline.load(Ordering::Relaxed);
+    if !st.state.knows_ns(&ns) {
+        if since == 0 {
+            return Json(crate::state::DeltaWire {
+                timeline: cur_tl,
+                seq: 0,
+                adds: Vec::new(),
+                removes: Vec::new(),
+                tentative: Vec::new(),
+            })
+            .into_response();
+        }
+        return (
+            StatusCode::GONE,
+            Json(TooFarBehind {
+                error: "too_far_behind".to_string(),
+                oldest_seq: 0,
+            }),
+        )
+            .into_response();
+    }
+    st.state.ensure_ns_rotated(&ns, now);
     if timeline_q != 0 && timeline_q != cur_tl {
         let safe = st.state.safe_seq_for(timeline_q);
         let safe_bounded = safe.min(u64::MAX - 1);
@@ -531,18 +615,57 @@ struct ClaimExt {
     est_ms: u64,
 }
 
-fn validate_key_strict(st: &Shared, key: &str, parent_ok: bool) -> Result<(), Response> {
-    if !st.state.cfg.parsed_features.strict_parse {
-        return Ok(());
+fn canonical_key_ok(key: &str, parent_ok: bool) -> bool {
+    if parent_ok && (key == "-" || key.is_empty()) {
+        return true;
     }
-    if parent_ok && (key == "-" || kvs3_common::key::parse_key_id(key).is_ok()) {
-        return Ok(());
-    }
-    if kvs3_common::key::parse_key_id(key).is_ok() {
-        Ok(())
+    kvs3_common::key::KeyId::parse_kid(key).is_ok()
+}
+
+/// SE-02 boundary validation: strict_parse returns 400 unchanged; non-strict
+/// skips invalid elements and counts strict_would_reject_total{route}.
+fn reject_element(st: &Shared, route: &str, reason: &'static str) -> Option<Response> {
+    if st.state.cfg.parsed_features.strict_parse {
+        Some(json_error(400, "invalid_request", reason))
     } else {
-        Err(json_error(400, "invalid_key", "non-canonical key id"))
+        st.state.metrics.strict_would_reject(route);
+        None
     }
+}
+
+fn meta_issue(st: &Shared, ns: &str, o: &kvs3_common::proto::ObjMeta) -> Option<&'static str> {
+    if !canonical_key_ok(&o.key, false) {
+        return Some("non-canonical key id");
+    }
+    if !canonical_key_ok(&o.parent, true) {
+        return Some("non-canonical parent key id");
+    }
+    if o.len == 0 || o.len > (1 << 30) {
+        return Some("bad object len");
+    }
+    let row_bytes = st
+        .state
+        .ns_meta
+        .read()
+        .unwrap()
+        .get(ns)
+        .map(|m| m.row_bytes.load(std::sync::atomic::Ordering::Relaxed))
+        .unwrap_or(0);
+    if row_bytes > 0 && o.len as u64 != row_bytes {
+        return Some("object len does not match ns row_bytes");
+    }
+    if !matches!(o.class.as_str(), "auto" | "session" | "shared") {
+        return Some("unknown object class");
+    }
+    if !matches!(o.durability.as_str(), "" | "durable" | "temp") {
+        return Some("unknown object durability");
+    }
+    if !st.state.cfg.parsed_features.segment_v1_unsafe
+        && (!o.seg.is_empty() || o.seg_off != 0 || !o.mac.is_empty())
+    {
+        return Some("seg/seg_off/mac must be empty");
+    }
+    None
 }
 
 async fn claim(
@@ -573,14 +696,27 @@ async fn claim(
     if req.keys.len() > 65_536 {
         return json_error(400, "too_many_keys", "claim supports at most 65536 keys");
     }
+    let mut valid_keys: Vec<String> = Vec::with_capacity(req.keys.len());
+    let mut slots: Vec<Option<String>> = Vec::with_capacity(req.keys.len());
     for k in &req.keys {
-        if let Err(r) = validate_key_strict(&st, k, false) {
-            return r;
+        if canonical_key_ok(k, false) {
+            valid_keys.push(k.clone());
+            slots.push(None);
+        } else {
+            if let Some(r) = reject_element(&st, "/v1/ns/{ns}/claim", "non-canonical key id") {
+                return r;
+            }
+            slots.push(Some("skipped".to_string()));
         }
     }
-    st.state.ensure_ns_rotated(&ns, real_now_ms());
-    let results = if st.state.write_gate_bits() != 0 {
-        vec!["busy".to_string(); req.keys.len()]
+    if let Err(r) = check_strict_ns(&st, &ns) {
+        return r;
+    }
+    if let Err(r) = ensure_write_ns(&st, &ns, real_now_ms()) {
+        return r;
+    }
+    let valid_results = if st.state.write_gate_bits() != 0 {
+        vec!["busy".to_string(); valid_keys.len()]
     } else {
         st.state.claim_full(
             &ns,
@@ -588,10 +724,15 @@ async fn claim(
             &ext.boot_id,
             req.ttl_s,
             ext.est_ms,
-            &req.keys,
+            &valid_keys,
             real_now_ms(),
         )
     };
+    let mut it = valid_results.into_iter();
+    let results: Vec<String> = slots
+        .into_iter()
+        .map(|s| s.unwrap_or_else(|| it.next().unwrap_or_else(|| "skipped".to_string())))
+        .collect();
     Json(ClaimResponse { results }).into_response()
 }
 
@@ -615,8 +756,23 @@ async fn release_claim(
     if let Err(r) = verify_identity(&principal, Some(&req.owner)) {
         return r;
     }
-    st.state.ensure_ns_rotated(&ns, real_now_ms());
-    let released = st.state.release_claims(&ns, &req.owner, &req.keys);
+    let mut valid_keys = Vec::with_capacity(req.keys.len());
+    for k in &req.keys {
+        if canonical_key_ok(k, false) {
+            valid_keys.push(k.clone());
+        } else if let Some(r) =
+            reject_element(&st, "/v1/ns/{ns}/claim/release", "non-canonical key id")
+        {
+            return r;
+        }
+    }
+    if let Err(r) = check_strict_ns(&st, &ns) {
+        return r;
+    }
+    if let Err(r) = ensure_write_ns(&st, &ns, real_now_ms()) {
+        return r;
+    }
+    let released = st.state.release_claims(&ns, &req.owner, &valid_keys);
     Json(ReleaseResponse { released }).into_response()
 }
 
@@ -663,19 +819,30 @@ async fn publish(
             "publish supports at most 4096 objects",
         );
     }
+    let mut valid_objs: Vec<kvs3_common::proto::ObjMeta> = Vec::with_capacity(req.objs.len());
+    let mut skipped_invalid = 0u64;
     for o in &req.objs {
-        if let Err(r) = validate_key_strict(&st, &o.key, false) {
-            return r;
-        }
-        if !o.parent.is_empty() {
-            if let Err(r) = validate_key_strict(&st, &o.parent, true) {
+        if let Some(reason) = meta_issue(&st, &ns, o) {
+            if let Some(r) = reject_element(&st, "/v1/ns/{ns}/publish", reason) {
                 return r;
             }
+            skipped_invalid += 1;
+        } else {
+            valid_objs.push(o.clone());
         }
     }
     let now = real_now_ms();
-    st.state.ensure_ns_rotated(&ns, now);
-    let (published, skipped, seq) = st.state.publish_with_seq(&ns, &req.owner, &req.objs, now);
+    if let Err(r) = check_strict_ns(&st, &ns) {
+        return r;
+    }
+    if let Err(r) = ensure_write_ns(&st, &ns, now) {
+        return r;
+    }
+    let (published, skipped, seq) = st.state.publish_with_seq(&ns, &req.owner, &valid_objs, now);
+    let skipped = skipped + skipped_invalid;
+    if published > 0 {
+        let _ = crate::snapshot::flush_v2_journal_ns(&st.state, &ns, now).await;
+    }
     let timeline = st.state.timeline.load(Ordering::Relaxed);
     Json(crate::state::PublishReply {
         published,
@@ -703,7 +870,18 @@ async fn segmap(
     if let Err(e) = st.state.boot.check_read(&ns) {
         return gate_error(e);
     }
-    let entries = st.state.segmap(&ns, &req.keys);
+    if let Err(r) = check_strict_ns(&st, &ns) {
+        return r;
+    }
+    let mut valid_keys = Vec::with_capacity(req.keys.len());
+    for k in &req.keys {
+        if canonical_key_ok(k, false) {
+            valid_keys.push(k.clone());
+        } else if let Some(r) = reject_element(&st, "/v1/ns/{ns}/segmap", "non-canonical key id") {
+            return r;
+        }
+    }
+    let entries = st.state.segmap(&ns, &valid_keys);
     Json(SegMapResponse { entries }).into_response()
 }
 
@@ -724,10 +902,52 @@ async fn report(
     if let Err(e) = st.state.boot.check_read(&ns) {
         return gate_error(e);
     }
+    if let Err(r) = check_strict_ns(&st, &ns) {
+        return r;
+    }
     if let Err(r) = verify_identity(&principal, Some(&req.instance)) {
         return r;
     }
-    Json(st.state.report(&ns, &req, real_now_ms())).into_response()
+    let mut filtered = req.clone();
+    let mut had_invalid = false;
+    let strict = st.state.cfg.parsed_features.strict_parse;
+    filtered.access.retain(|k| {
+        if canonical_key_ok(k, false) {
+            true
+        } else {
+            if !strict {
+                st.state.metrics.strict_would_reject("/v1/ns/{ns}/report");
+            }
+            had_invalid = true;
+            false
+        }
+    });
+    filtered.absent.retain(|a| {
+        if canonical_key_ok(&a.key, false) {
+            true
+        } else {
+            if !strict {
+                st.state.metrics.strict_would_reject("/v1/ns/{ns}/report");
+            }
+            had_invalid = true;
+            false
+        }
+    });
+    filtered.corrupt.retain(|a| {
+        if canonical_key_ok(&a.key, false) {
+            true
+        } else {
+            if !strict {
+                st.state.metrics.strict_would_reject("/v1/ns/{ns}/report");
+            }
+            had_invalid = true;
+            false
+        }
+    });
+    if had_invalid && st.state.cfg.parsed_features.strict_parse {
+        return json_error(400, "invalid_request", "non-canonical key id");
+    }
+    Json(st.state.report(&ns, &filtered, real_now_ms())).into_response()
 }
 
 async fn register(
@@ -1160,13 +1380,39 @@ async fn gc_retry(State(st): State<Shared>, headers: HeaderMap) -> Response {
         Some(p) => p,
         None => return overload_resp(&st, "admin"),
     };
-    // Re-schedule any poisoned GC retries by clearing the in-memory retry
-    // state; GC will retry due tombstones on its next tick.
+    // CP-12: clear all backoff and re-insert retry keys into the due indexes
+    // so the next GC tick actually retries them (clearing only the map would
+    // leave tombstones parked at a future Tomb.at_ms).
+    let now = real_now_ms();
+    let max_grace = st
+        .state
+        .cfg
+        .grace_s
+        .max(st.state.cfg.temp_grace_s)
+        .saturating_mul(1000);
+    let due_at = now.saturating_sub(max_grace.saturating_add(1));
     let mut cleared = 0u64;
     let mut map = st.state.namespaces.write().unwrap();
     for s in map.values_mut() {
-        cleared += s.gc_retry.len() as u64;
-        s.gc_retry.clear();
+        let retries: Vec<(String, crate::state::GcRetryState)> = s.gc_retry.drain().collect();
+        for (key, prev) in retries {
+            cleared += 1;
+            if prev.next_at_ms > 0 {
+                s.gc_retry_due.remove(&(prev.next_at_ms, key.clone()));
+            }
+            if let Some(o) = s.objs.get(&key) {
+                if let crate::state::ObjState::Tomb { at_ms } = o.state {
+                    let dur = o.durability;
+                    s.due_remove_for(&key, at_ms, dur);
+                    if let Some(o) = s.objs.get_mut(&key) {
+                        if let crate::state::ObjState::Tomb { at_ms: a } = &mut o.state {
+                            *a = due_at;
+                        }
+                    }
+                    s.due_insert_for(&key, due_at, dur);
+                }
+            }
+        }
         s.gc_retry_due.clear();
     }
     Json(json!({"status": "ok", "retried": cleared})).into_response()

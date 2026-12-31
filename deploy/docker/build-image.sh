@@ -321,11 +321,15 @@ if [ "$SMOKE" = "1" ]; then
 fi
 
 PUSH_DIGEST=""
+IMAGE_DIGEST="$IMAGE_ID"
 if [ "$PUSH" = "1" ]; then
   log "pushing $TAG"
   docker push "$TAG"
-  IMAGE_ID="$(docker image inspect --format '{{index .RepoDigests 0}}' "$TAG")"
-  PUSH_DIGEST="$IMAGE_ID"
+  repo_digest="$(docker image inspect --format '{{index .RepoDigests 0}}' "$TAG")"
+  PUSH_DIGEST="${repo_digest##*@}"
+  [[ "$PUSH_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || die "unexpected pushed digest for $TAG: $repo_digest"
+  # Prefer the registry digest once pushed; keep image_id as the local image id.
+  IMAGE_DIGEST="$PUSH_DIGEST"
 fi
 
 SAVE_SHA=""
@@ -341,7 +345,8 @@ mkdir -p "$(dirname "$MANIFEST")"
 cat > "$MANIFEST" <<EOF
 {
   "image": "$TAG",
-  "image_id": "$(docker image inspect --format '{{.Id}}' "$TAG")",
+  "image_id": "$IMAGE_ID",
+  "image_digest": "$IMAGE_DIGEST",
   "base_image": "$BASE_IMAGE",
   "base_digest": "$BASE_DIGEST",
   "platform": "$PLATFORM",

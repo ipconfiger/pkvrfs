@@ -89,12 +89,16 @@ def check(
     statuses: list[dict[str, Any]],
     patch_id: str,
     labels: Iterable[str] = (),
+    freshness_stale: Iterable[str] = (),
 ) -> tuple[bool, str]:
     hits = touches_perf(changed, patterns)
     if not hits:
         return True, "not a perf-path PR"
     if "perf-exempt" in set(labels):
         return True, "perf-exempt label present (requires code-owner approval in review)"
+    stale = [str(x) for x in freshness_stale if str(x).strip()]
+    if stale:
+        return False, "nightly gate freshness stale: " + "; ".join(stale[:5])
     if not patch_id:
         return False, "missing perf-path patch-id for " + ", ".join(hits[:5])
     matches = has_valid_status(statuses, patch_id)
@@ -114,13 +118,27 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--statuses", help="JSON list of commit statuses")
     p.add_argument("--patch-id", default="")
     p.add_argument("--labels", default="", help="comma-separated PR labels")
+    p.add_argument("--freshness", default=None,
+                   help="JSON status file from nightly_freshness.py (stale list)")
+    p.add_argument("--out-json", default=None,
+                   help="write machine-readable perf gate verdict")
+    p.add_argument("--not-pr", action="store_true", help="record a non-PR run")
     p.add_argument("--test", action="store_true")
     args = p.parse_args(argv)
     if args.test:
         print(check(["crates/kvs3-engine/src/get.rs"], ["crates/kvs3-engine/src/"], [], "abc")[0])
         return 0
+    if args.not_pr:
+        meta = {"schema": "kvs3-perf-gate/1", "applicable": False,
+                "ok": True, "message": "not a pull_request", "hits": []}
+        if args.out_json:
+            out = Path(args.out_json)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+        print(meta["message"])
+        return 0
     if not args.changed_files or not args.statuses:
-        p.error("--changed-files and --statuses are required unless --test is set")
+        p.error("--changed-files and --statuses are required unless --test/--not-pr is set")
     changed_path = Path(args.changed_files)
     raw = changed_path.read_text(encoding="utf-8") if changed_path.is_file() else args.changed_files
     try:
@@ -130,7 +148,26 @@ def main(argv: list[str] | None = None) -> int:
         changed = [ln.strip() for ln in raw.splitlines() if ln.strip()]
     statuses = json.loads(Path(args.statuses).read_text(encoding="utf-8"))
     labels = [x.strip() for x in args.labels.split(",") if x.strip()]
-    ok, msg = check(changed, load_perf_paths(Path(args.paths)), statuses, args.patch_id, labels)
+    stale: list[str] = []
+    if args.freshness and Path(args.freshness).is_file():
+        try:
+            fdoc = json.loads(Path(args.freshness).read_text(encoding="utf-8"))
+            stale = [str(x) for x in (fdoc.get("stale") or [])]
+        except json.JSONDecodeError:
+            stale = ["freshness status unreadable"]
+    patterns = load_perf_paths(Path(args.paths))
+    ok, msg = check(changed, patterns, statuses, args.patch_id, labels, stale)
+    if args.out_json:
+        meta = {
+            "schema": "kvs3-perf-gate/1",
+            "applicable": bool(touches_perf(changed, patterns)),
+            "ok": bool(ok),
+            "message": msg,
+            "hits": touches_perf(changed, patterns),
+        }
+        out = Path(args.out_json)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
     print(msg)
     return 0 if ok else 1
 

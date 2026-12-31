@@ -23,10 +23,16 @@ jobs:
   lint:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+      statuses: read
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
           persist-credentials: false
+          fetch-depth: 0
       - id: setup
         uses: ./.github/actions/setup
         with:
@@ -91,6 +97,10 @@ jobs:
         run: |
           python ci/gen_slo_rules.py --check
           python ci/check_monitoring.py
+      - name: Validate feature registry and docs (GP-04)
+        run: python ci/check_features.py
+      - name: Validate hot icount exemptions (GP-09)
+        run: python ci/hot_icount.py --check-exempt
       - name: EN-24 file-size and unused public function checks
         run: |
           python ci/check_file_size.py
@@ -102,6 +112,51 @@ jobs:
           python ci/gen_support_matrix.py
       - name: Gate config and version consistency
         run: python ci/gate.py --check-config
+      - name: Nightly gate freshness (EN-10)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          python3 ci/nightly_freshness.py --collect-gh \
+            --repo "${{ github.repository }}" --out out/freshness.json
+          python3 ci/nightly_freshness.py --freshness out/freshness.json \
+            --status-file out/freshness-status.json
+      - name: Performance-path PR gate (EN-10)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            git fetch --quiet --no-tags origin \
+              "${{ github.event.pull_request.base.sha }}" \
+              "${{ github.event.pull_request.head.sha }}" || true
+            python3 ci/perf_meta.py collect \
+              --repo "${{ github.repository }}" \
+              --pr "${{ github.event.pull_request.number }}" \
+              --base-sha "${{ github.event.pull_request.base.sha }}" \
+              --head-sha "${{ github.event.pull_request.head.sha }}" \
+              --outdir out
+            python3 ci/perf_guard.py \
+              --changed-files out/perf-changed.txt \
+              --statuses out/perf-statuses.json \
+              --patch-id "$(cat out/perf-patch-id.txt)" \
+              --labels "$(cat out/perf-labels.txt)" \
+              --freshness out/freshness-status.json \
+              --out-json out/perf-gate.json
+          else
+            python3 ci/perf_guard.py --not-pr --out-json out/perf-gate.json
+          fi
+      - name: Upload lint gate metadata
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: result-lint
+          path: |
+            out/perf-gate.json
+            out/freshness-status.json
+          if-no-files-found: ignore
       - name: Gate self-test
         run: python ci/gate.py --self-test
 
@@ -148,6 +203,31 @@ jobs:
           name: result-rust-test
           path: out
           if-no-files-found: ignore
+
+  rust-coverage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+      - id: setup
+        uses: ./.github/actions/setup
+        with:
+          no_cache: "${{ inputs.no_cache || false }}"
+          nextest: "true"
+      - name: Install pinned cargo-llvm-cov (EN-24)
+        uses: taiki-e/install-action@7623a79cdfecb99d681017af368ca353d9f49bb5
+        with:
+          tool: cargo-llvm-cov@${{ steps.setup.outputs.llvm-cov-version }}
+      - name: Run workspace coverage and ratchet check
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          rustup component add llvm-tools-preview --toolchain "${{ steps.setup.outputs.rust-version }}" || true
+          cargo llvm-cov nextest --workspace --profile ci --locked --no-report
+          cargo llvm-cov report --json --summary-only > out/coverage.json
+          python3 ci/check_coverage.py --report out/coverage.json
 
   artifacts:
     runs-on: ubuntu-24.04
@@ -246,6 +326,10 @@ jobs:
           "${{ steps.py314.outputs.python-path }}" -m pytest tests/unit \
             --junitxml=out/unit-py314.xml \
             --cov=kvs3 --cov-branch --cov-report=xml:out/coverage.xml
+      - name: Check Python coverage floor (EN-24)
+        run: |
+          set -euo pipefail
+          python3 ci/check_coverage.py --python-report out/coverage.xml
       - name: Upload unit reports
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -398,7 +482,7 @@ jobs:
 
   gate:
     if: always()
-    needs: [lint, rust-test, artifacts, py-unit, py-integration, e2e-smoke, fuzz-smoke]
+    needs: [lint, rust-test, rust-coverage, artifacts, py-unit, py-integration, e2e-smoke, fuzz-smoke]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

@@ -280,7 +280,7 @@ def test_lookup_full_flow_and_metrics(monkeypatch, creds_file):
     eng.contiguous_map = {k1: False}
     tier._cfg.read_policy.min_load_tokens = 100
     assert tier.lookup(k1, ctx4) == LookupResult.MISS
-    assert ("lookup_decisions_total", (("decision", "small"),)) in tier._metrics.counters
+    assert ("lookup_decisions_total", (("decision", "absent"),)) in tier._metrics.counters
 
     # Cut position monotonic: pos >= cut misses, before cut cached HIT unaffected.
     ctx5 = make_req_ctx("r5", positions={k1: 4, k2: 8, k3: 12})

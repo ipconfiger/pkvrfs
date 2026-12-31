@@ -8,6 +8,16 @@
         "s3:GetObject"
       ],
       "Resource": [
+        "arn:aws:s3:::kvcat-meta/kvcat-meta/*/snap-latest"
+      ]
+    },
+    {
+      "Sid": "Allow_meta-v2-snap",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject"
+      ],
+      "Resource": [
         "arn:aws:s3:::kvcat-meta/kvcat-meta/kv-*/*/snap-latest"
       ]
     },
@@ -31,6 +41,17 @@
       ],
       "Resource": [
         "arn:aws:s3:::kv-*/kv/*"
+      ]
+    },
+    {
+      "Sid": "Allow_seg-v1",
+      "Effect": "Allow",
+      "Action": [
+        "s3:DeleteObject",
+        "s3:PutObject"
+      ],
+      "Resource": [
+        "arn:aws:s3:::kv-*/seg/*"
       ]
     },
     {

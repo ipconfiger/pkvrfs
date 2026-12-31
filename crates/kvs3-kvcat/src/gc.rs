@@ -200,14 +200,50 @@ async fn verify_one(
     expected: Option<(u32, String)>,
     timeout_ms: u64,
 ) -> Option<bool> {
+    use crate::verify::{verify_kind, VerifyKind};
     let ms = timeout_ms.max(1);
+    let kind = verify_kind(&item.reason);
+    match kind {
+        VerifyKind::Never => {
+            // mac/unknown reasons never confirm corruption (CS-03 §1).
+            return Some(false);
+        }
+        VerifyKind::Body => {
+            let Some((exp_len, exp_xx)) = expected else {
+                return Some(false);
+            };
+            let g =
+                tokio::time::timeout(Duration::from_millis(ms), store.get(&bucket, &obj_key)).await;
+            return match g {
+                Ok(Ok(resp)) if resp.status == 200 => {
+                    let len_bad = resp.body.len() as u32 != exp_len;
+                    let xx_bad = !exp_xx.is_empty() && xxh3_hex(&resp.body) != exp_xx;
+                    Some(len_bad || xx_bad)
+                }
+                Ok(Ok(resp)) if resp.status == 404 => Some(true),
+                _ => None,
+            };
+        }
+        VerifyKind::Head => {}
+    }
     let head = tokio::time::timeout(Duration::from_millis(ms), store.head(&bucket, &obj_key)).await;
     let h = match head {
         Ok(Ok(h)) => h,
         _ => return None,
     };
     if h.status == 404 {
-        return Some(true);
+        // Any HEAD 404 confirmation requires the bucket to be listable
+        // (max-keys=1): a missing/unauthorized bucket must never tombstone
+        // objects (CS-03 T4).
+        let listed = tokio::time::timeout(
+            Duration::from_millis(ms),
+            store.list(&bucket, None, Some(1), None),
+        )
+        .await;
+        return match listed {
+            Ok(Ok(r)) if r.status == 200 => Some(true),
+            _ => None,
+        };
     }
     if h.status != 200 {
         return None;
@@ -219,31 +255,39 @@ async fn verify_one(
     let Some((exp_len, exp_xx)) = expected else {
         return Some(false);
     };
-    // Prefer HEAD metadata: only GET when the headers disagree or are unavailable.
     let hdr_len = h
         .headers
         .get("content-length")
         .and_then(|v| v.parse::<u32>().ok());
     let hdr_xx = h.headers.get("x-amz-meta-kv-xxh3").map(|s| s.as_str());
-    let meta_usable = hdr_len.is_some() && hdr_xx.map(|s| !s.is_empty()).unwrap_or(false);
-    if meta_usable {
-        let len_match = hdr_len == Some(exp_len);
-        let xx_match = hdr_xx
-            .map(|s| exp_xx.is_empty() || s.eq_ignore_ascii_case(&exp_xx))
-            .unwrap_or(false);
-        if len_match && xx_match {
-            return Some(false);
+    match item.reason.as_str() {
+        "len" | "ns" | "key" => {
+            if item.reason == "len" {
+                Some(hdr_len != Some(exp_len))
+            } else {
+                let want = if item.reason == "ns" {
+                    Some(item.ns.as_str())
+                } else {
+                    Some(item.key.as_str())
+                };
+                let got = h
+                    .headers
+                    .get(if item.reason == "ns" {
+                        "x-amz-meta-kv-ns"
+                    } else {
+                        "x-amz-meta-kv-key"
+                    })
+                    .map(|s| s.as_str());
+                Some(got != want)
+            }
         }
-    }
-    let g = tokio::time::timeout(Duration::from_millis(ms), store.get(&bucket, &obj_key)).await;
-    match g {
-        Ok(Ok(resp)) if resp.status == 200 => {
-            let len_bad = resp.body.len() as u32 != exp_len;
-            let xx_bad = !exp_xx.is_empty() && xxh3_hex(&resp.body) != exp_xx;
-            Some(len_bad || xx_bad)
+        _ => {
+            let len_match = hdr_len == Some(exp_len);
+            let xx_match = hdr_xx
+                .map(|s| exp_xx.is_empty() || s.eq_ignore_ascii_case(&exp_xx))
+                .unwrap_or(false);
+            Some(!(len_match && xx_match))
         }
-        Ok(Ok(resp)) if resp.status == 404 => Some(true),
-        _ => None,
     }
 }
 
@@ -313,18 +357,45 @@ pub async fn verify_pending_tombstones(state: &KvcatState, now_ms: u64) -> (u64,
         let outcome = results[idx].flatten();
         match outcome {
             Some(true) => {
+                let why = if item.reason == "404" || !item.corrupt {
+                    "absent"
+                } else {
+                    "corrupt"
+                };
                 let mut map = state.namespaces.write().unwrap();
-                let tomb = map
-                    .get_mut(&item.ns)
-                    .map(|st| st.tombstone(&item.key, now_ms))
-                    .unwrap_or(false);
-                if tomb {
+                let mut applied = false;
+                if let Some(st) = map.get_mut(&item.ns) {
+                    if let Some(o) = st.objs.get(&item.key) {
+                        // CS-03 §3: generation recheck; stale verdicts are dropped.
+                        if o.gen == item.gen {
+                            if matches!(o.state, ObjState::Present) {
+                                applied = st.tombstone_reason(&item.key, now_ms, why);
+                            } else if matches!(o.state, ObjState::Tomb { .. }) {
+                                if let Some(o) = st.objs.get_mut(&item.key) {
+                                    o.tomb_reason = why.to_string();
+                                }
+                                applied = true;
+                            }
+                        }
+                    }
+                }
+                drop(map);
+                if applied {
                     state.mark_dirty(&item.ns, now_ms);
                     state
                         .metrics
                         .verify_confirmed_total
                         .fetch_add(1, Ordering::Relaxed);
                     confirmed += 1;
+                }
+                if !item.instance.is_empty() {
+                    let newly = state.note_reporter_verdict(&item.instance, false, now_ms);
+                    if newly {
+                        crate::logging::emit_auto(
+                            "error",
+                            format!("reporter_isolated{{instance={},rejected=0}}", item.instance),
+                        );
+                    }
                 }
             }
             Some(false) => {
@@ -333,6 +404,15 @@ pub async fn verify_pending_tombstones(state: &KvcatState, now_ms: u64) -> (u64,
                     .verify_rejected_total
                     .fetch_add(1, Ordering::Relaxed);
                 rejected += 1;
+                if !item.instance.is_empty() {
+                    let newly = state.note_reporter_verdict(&item.instance, true, now_ms);
+                    if newly {
+                        crate::logging::emit_auto(
+                            "error",
+                            format!("reporter_isolated{{instance={},rejected=1}}", item.instance),
+                        );
+                    }
+                }
             }
             None => {
                 let attempts = item.attempts.saturating_add(1);
@@ -427,9 +507,12 @@ async fn reclaim_namespaces(state: &KvcatState, now_ms: u64) -> u64 {
                 .iter()
                 .all(|o| matches!(o, KeyOutcome::Deleted | KeyOutcome::Missing));
             if !all_gone {
-                eprintln!(
-                    "kvs3-kvcat warning: reclaim ns {ns} meta delete incomplete: {:?}",
-                    outcomes
+                crate::logging::emit_auto(
+                    "warn",
+                    format!(
+                        "kvs3-kvcat warning: reclaim ns {ns} meta delete incomplete: {:?}",
+                        outcomes
+                    ),
                 );
                 continue;
             }
@@ -513,9 +596,12 @@ pub async fn gc_tick(state: &KvcatState, now_ms: u64) -> GcReport {
     };
     if (usage - report.accounted_ratio).abs() > 0.05 {
         report.cross_check_warning = true;
-        eprintln!(
-            "kvs3-kvcat warning: usage {usage:.3} differs from accounted {:+.3} by >5%",
-            report.accounted_ratio
+        crate::logging::emit_auto(
+            "warn",
+            format!(
+                "kvs3-kvcat warning: usage {usage:.3} differs from accounted {:+.3} by >5%",
+                report.accounted_ratio
+            ),
         );
     }
     state
@@ -554,7 +640,7 @@ pub async fn gc_tick(state: &KvcatState, now_ms: u64) -> GcReport {
     let max_tombs = state.cfg.gc_max_tombstones_per_tick.max(1);
     let mut freed = 0.0f64;
     let mut tombstoned = 0u64;
-    let mut per_ns: HashMap<String, Vec<String>> = HashMap::new();
+    let mut delta_ns: Vec<String> = Vec::new();
     // Temp durability TTL expiry: tombstone expired Present Temp objects from
     // the per-namespace temp_index (bounded per tick, no full objs scan).
     let temp_ttl_ms = state.cfg.temp_ttl_s.saturating_mul(1000);
@@ -574,13 +660,14 @@ pub async fn gc_tick(state: &KvcatState, now_ms: u64) -> GcReport {
                 if last == 0 || now_ms.saturating_sub(last) >= 3_600_000 {
                     warn.insert(ns.clone(), now_ms);
                     drop(warn);
-                    eprintln!(
+                    crate::logging::emit_auto("warn", format!(
                         "kvs3-kvcat warning: TTL_DELETE_RATE ns={ns} configured_ttl_s={} effective_ttl_s={eff_ttl_s} row_bytes={row_bytes}",
                         state.cfg.temp_ttl_s
-                    );
+                    ));
                 }
             }
             let cutoff = now_ms.saturating_sub(eff_ttl_s.saturating_mul(1000));
+            let mut removes: Vec<String> = Vec::new();
             while remaining > 0 {
                 let Some((t_store, key)) = st.temp_index.first().cloned() else {
                     break;
@@ -588,17 +675,24 @@ pub async fn gc_tick(state: &KvcatState, now_ms: u64) -> GcReport {
                 if t_store > cutoff {
                     break;
                 }
-                match st.apply_tombstone(&key, now_ms) {
+                match st.apply_tombstone_reason(&key, now_ms, "ttl") {
                     Some(len) => {
                         freed += len as f64 * ec;
                         tombstoned += 1;
                         remaining -= 1;
-                        per_ns.entry(ns.clone()).or_default().push(key);
+                        removes.push(key);
                     }
                     None => {
                         st.temp_index.remove(&(t_store, key));
                     }
                 }
+            }
+            // Emit the tombstone delta under the same namespaces write lock
+            // as the state change so a concurrent publish can never interleave
+            // an add between the tombstone and its remove delta (C083).
+            if !removes.is_empty() {
+                st.append_delta(vec![], removes);
+                delta_ns.push(ns.clone());
             }
             if remaining == 0 {
                 break;
@@ -610,6 +704,7 @@ pub async fn gc_tick(state: &KvcatState, now_ms: u64) -> GcReport {
         let mut exhausted = false;
         {
             let mut map = state.namespaces.write().unwrap();
+            let mut lru_removes: HashMap<String, Vec<String>> = HashMap::new();
             while freed + 1e-9 < need && evict_tombstoned < max_tombs as u64 {
                 let mut best: Option<(String, (u8, u64, String))> = None;
                 for (ns, st) in map.iter() {
@@ -634,7 +729,7 @@ pub async fn gc_tick(state: &KvcatState, now_ms: u64) -> GcReport {
                     break;
                 };
                 let len = match map.get_mut(&ns) {
-                    Some(st) => st.apply_tombstone(&key, now_ms),
+                    Some(st) => st.apply_tombstone_reason(&key, now_ms, "lru"),
                     None => None,
                 };
                 match len {
@@ -642,7 +737,7 @@ pub async fn gc_tick(state: &KvcatState, now_ms: u64) -> GcReport {
                         freed += len as f64 * ec;
                         tombstoned += 1;
                         evict_tombstoned += 1;
-                        per_ns.entry(ns).or_default().push(key);
+                        lru_removes.entry(ns).or_default().push(key);
                     }
                     None => {
                         if let Some(st) = map.get_mut(&ns) {
@@ -651,24 +746,22 @@ pub async fn gc_tick(state: &KvcatState, now_ms: u64) -> GcReport {
                     }
                 }
             }
+            // Emit LRU tombstone deltas in the same write-lock scope (C083).
+            for (ns, removes) in lru_removes {
+                if let Some(st) = map.get_mut(&ns) {
+                    st.append_delta(vec![], removes);
+                    delta_ns.push(ns);
+                }
+            }
         }
         if exhausted && evict_tombstoned < max_tombs as u64 {
             evicting = false;
         }
     }
-    if !per_ns.is_empty() {
-        let dirty_names: Vec<String> = per_ns.keys().cloned().collect();
-        {
-            let mut map = state.namespaces.write().unwrap();
-            for (ns, removes) in per_ns {
-                if let Some(st) = map.get_mut(&ns) {
-                    st.append_delta(vec![], removes);
-                }
-            }
-        }
-        for ns in dirty_names {
-            state.mark_dirty(&ns, now_ms);
-        }
+    delta_ns.sort();
+    delta_ns.dedup();
+    for ns in delta_ns {
+        state.mark_dirty(&ns, now_ms);
     }
     report.tombstoned = tombstoned;
     if tombstoned > 0 {
@@ -706,7 +799,16 @@ pub async fn gc_tick(state: &KvcatState, now_ms: u64) -> GcReport {
         // retry-due entries whose backoff elapsed).
         let map = state.namespaces.read().unwrap();
         let mut backlog = 0u64;
+        let mut parked = 0u64;
         for st in map.values() {
+            for r in st.gc_retry.values() {
+                if r.failures > 0
+                    && r.first_at_ms > 0
+                    && now_ms.saturating_sub(r.first_at_ms) >= crate::delete::PARK_AFTER_MS
+                {
+                    parked += 1;
+                }
+            }
             if st.truncated.is_some() {
                 continue;
             }
@@ -745,6 +847,16 @@ pub async fn gc_tick(state: &KvcatState, now_ms: u64) -> GcReport {
             .metrics
             .gc_due_backlog
             .store(backlog, Ordering::Relaxed);
+        state
+            .metrics
+            .gc_parked_keys
+            .store(parked, Ordering::Relaxed);
+        if state.cfg.parsed_features.delete_mode == "audit" && backlog > 0 {
+            state
+                .metrics
+                .delete_audit_mismatch_total
+                .fetch_add(backlog, Ordering::Relaxed);
+        }
         report.due_backlog = backlog;
     }
     {
@@ -914,7 +1026,10 @@ pub async fn gc_tick(state: &KvcatState, now_ms: u64) -> GcReport {
                 }
                 if !newly.is_empty() {
                     if let Err(e) = persist_delete_intents(state, &ns, &newly, now_ms).await {
-                        eprintln!("gc_delete_intent_persist_failed ns={ns} detail={e}");
+                        crate::logging::emit_auto(
+                            "error",
+                            format!("gc_delete_intent_persist_failed ns={ns} detail={e}"),
+                        );
                         state
                             .metrics
                             .gc_delete_errors_total
@@ -976,7 +1091,10 @@ pub async fn gc_tick(state: &KvcatState, now_ms: u64) -> GcReport {
                             .delete_key_rejected_total
                             .fetch_add(1, Ordering::Relaxed);
                         let k16: String = k.chars().take(16).collect();
-                        eprintln!("delete_key_rejected{{ns={ns},key16={k16}}}");
+                        crate::logging::emit_auto(
+                            "error",
+                            format!("delete_key_rejected{{ns={ns},key16={k16}}}"),
+                        );
                     };
                     let (bucket, dkey) = if !seg.is_empty() {
                         // Old segment rows only clear directory metadata unless
@@ -1061,7 +1179,7 @@ pub async fn gc_tick(state: &KvcatState, now_ms: u64) -> GcReport {
                                 && obj.gen == gen
                             {
                                 let len = obj.len;
-                                if st.purge(k) {
+                                if st.purge_at(k, now_ms) {
                                     report.purged += 1;
                                     purged += 1;
                                     purged_phys.push(len as f64 * ec);
@@ -1138,6 +1256,15 @@ pub async fn gc_tick(state: &KvcatState, now_ms: u64) -> GcReport {
             for (bi, outcomes, elapsed) in results {
                 let batch = &batches[bi];
                 state.metrics.gc_delete_seconds.observe(elapsed);
+                for o in &outcomes {
+                    let result = match o {
+                        KeyOutcome::Deleted => "deleted",
+                        KeyOutcome::Missing => "missing",
+                        KeyOutcome::Denied(_) => "denied",
+                        KeyOutcome::Unknown => "unknown",
+                    };
+                    state.metrics.gc_delete_result(result);
+                }
                 let all_unknown = !outcomes.is_empty()
                     && outcomes.iter().all(|o| matches!(o, KeyOutcome::Unknown));
                 if all_unknown {
@@ -1160,7 +1287,7 @@ pub async fn gc_tick(state: &KvcatState, now_ms: u64) -> GcReport {
                                 let (ns, keys_vec) = &due_groups[gi];
                                 let k = &keys_vec[ki];
                                 if let Some(st) = map.get_mut(ns) {
-                                    if st.gc_record_delete_failure(k, now_ms) {
+                                    if st.gc_record_delete_failure_kind(k, now_ms, false) {
                                         poisoned += 1;
                                     }
                                 }
@@ -1199,7 +1326,7 @@ pub async fn gc_tick(state: &KvcatState, now_ms: u64) -> GcReport {
                                                 o.deleting = false;
                                             }
                                         }
-                                        if st.gc_record_delete_failure(k, now_ms) {
+                                        if st.gc_record_delete_failure_kind(k, now_ms, denied) {
                                             poisoned += 1;
                                         }
                                     }
@@ -1216,7 +1343,7 @@ pub async fn gc_tick(state: &KvcatState, now_ms: u64) -> GcReport {
                                             && obj.gen == gen
                                         {
                                             let len = obj.len;
-                                            if st.purge(k) {
+                                            if st.purge_at(k, now_ms) {
                                                 report.purged += 1;
                                                 purged += 1;
                                                 purged_phys.push(len as f64 * ec);

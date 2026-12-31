@@ -15,7 +15,8 @@ fn usage() {
          \x20 drive [--kvcat URL] [--s3 URL] [--instances N] [--duration-s S] [--scale K]\n\
          \x20 record [--upstream URL] [--listen HOST:PORT] [--out FILE] [--duration-s S]\n\
          \x20 compare --baseline A.json --candidate B.json [--out FILE]\n\
-         \x20 audit [--s3 URL] [--meta-bucket B] [--bucket B] [--ns NS] [--window-s S]"
+         \x20 audit [--s3 URL] [--meta-bucket B] [--bucket B] [--ns NS] [--window-s S]\n\
+         \x20       [--access-key K] [--secret-key S] [--session-token T]  (or AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY)"
     );
 }
 

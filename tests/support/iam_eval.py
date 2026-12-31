@@ -99,7 +99,8 @@ KEY_FAMILIES = [
     _key_family("seg2", "data",
                 f"seg2/{NS16}/00/00/1700000000000-{INST16}-00000000-1.seg"),
     _key_family("seg-v1", "data",
-                f"seg/{NS16}/00/00/1.seg"),
+                f"seg/{NS16}/00/00/1700000000000-{INST16}-00000000-1.seg",
+                engine=("Put", "Delete")),
 ]
 
 

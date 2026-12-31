@@ -1,0 +1,203 @@
+{
+  "lane": "kvcat-a",
+  "status": "completed",
+  "summary": "Pass 2 kvcat-a remediation (incl. round 2): fixed all previously failing tests and completed C055 (structured logging conversion + log_level), C074 (SE-02 canonical KeyId/metadata validation both modes + metric), C191 (permit gauges), C261 (missing kvcat metrics + describe registry), C263 (lease default warn); plus prior CP-04/05 (C073 now verified against shared common decoder), CP-12/13, SE-02, CS-03, CP-10/11 items. All claims in this report are fixed except residual noted in C099 summary (non-publish mutations rely on periodic checkpoints/reconcile).",
+  "claims": [
+    {
+      "id": "C073",
+      "status": "fixed",
+      "summary": "Shared kvs3-common snapfmt now supports flags bit1/schema (bf16 format), timeline and trailing crc32 with validation and shared Filter::Bf16; kvcat bf16 encode/cache/API negotiation fixed and verified against common decode_snapshot_bytes (round-trip, filter contains, flipped byte and truncation rejected). Engine negotiation/ability is handled in engine lane.",
+      "behavior_changes": "kvcat encode/cache/API path unchanged wire-compatible; snapshot_json_from_cache supports shared Filter::{Fuse16,Bf16}; tests call both contains_kid_bytes and common Filter::Bf16.",
+      "tests_added": "state::tests::bf16_snapshot_is_cached_and_encoded_with_flags_and_crc (extended with common decode/contains/corruption/truncation); tests updated to shared Filter API; api::tests::c073_bf16_filter_api_is_negotiated_and_cached"
+    },
+    {
+      "id": "C083",
+      "status": "fixed",
+      "summary": "Temp-TTL and LRU GC now apply tombstone and append remove deltas under the same namespaces write-lock scope, so a concurrent publish cannot interleave add then stale remove.",
+      "behavior_changes": "gc_tick emits TTL/LRU remove deltas inside the lock that performs apply_tombstone_reason; delta_ns collected and dirty-marked after lock.",
+      "tests_added": "gc::tests::gc_tombstone_delta_never_follows_concurrent_publish_add (multi-thread stress asserting last delta op matches Present state)"
+    },
+    {
+      "id": "C085",
+      "status": "fixed",
+      "summary": "Reconcile is shard-based (16 first-nibble shards, paced by reconcile_pages_per_s), HEAD-restores Tomb keys whose LIST LastModified is newer in truncated namespaces, runs per-shard reverse Present-not-in-LIST HEAD verification (filtered to the current shard and bucket durability), and clears truncated only after every shard/bucket completes.",
+      "behavior_changes": "Sharded listing/restore/reverse verify; truncated marker retained on any shard error and cleared only at successful end; per-shard shard filter prevents cross-shard false verification.",
+      "tests_added": "tests/reconcile.rs::truncated_restore_and_present_not_in_list_verification"
+    },
+    {
+      "id": "C086",
+      "status": "fixed",
+      "summary": "verify_one dispatches via verify_kind: xxh3 always GETs and recomputes body hash/len; len/ns/key use HEAD headers; mac/unknown never confirm; every HEAD 404 confirmation requires a successful bucket LIST max-keys=1 so missing/unauthorized buckets cannot tombstone (CS-03 T4).",
+      "behavior_changes": "Removed matching-header short circuit for xxh3; gated all HEAD 404 confirms on LIST success; production verify uses verify_kind.",
+      "tests_added": "gc::tests::verify_head_priority_and_gc_tick_independent (extended with LIST-failure no-tombstone case) plus existing CS-03 tests"
+    },
+    {
+      "id": "C087",
+      "status": "fixed",
+      "summary": "PendingVerify carries the object generation captured at enqueue; verification applies under write lock only if gen and Present/Tomb state still match, and production calls note_reporter_verdict on both confirmed and rejected verdicts so reporter isolation activates and suppresses future absent/corrupt reports.",
+      "behavior_changes": "PendingVerify.gen; generation recheck before tombstone; reporter verdict accounting wired in verify_pending_tombstones; isolated reporters ignored by report.",
+      "tests_added": "gc::tests::verify_generation_recheck_and_reporter_isolation"
+    },
+    {
+      "id": "C088",
+      "status": "fixed",
+      "summary": "Live CP-12 path rejects 10-failure permanent poisoning: Denied failures back off 5->300s and Unknown 1->30s indefinitely, retaining due entries; delete intent persists before DELETE (v1 state/v2 DEL_INTENT) with deleting flag; delete_mode=on X-7 claims revive LRU/TTL tombstones as exists and grant absent/corrupt/orphan (with a real claim entry), while legacy/audit tombstones stay tombstoned; admin gc/retry reinserts due keys.",
+      "behavior_changes": "gc_record_delete_failure_kind no longer isolates after 10; first_at_ms tracked; claim_full config-gated CP12 semantics and real claim insertion for granted absent/corrupt/orphan; gc_retry clears backoff and reschedules due tombstones.",
+      "tests_added": "gc::tests::repeated_delete_failures_backoff_without_poison_and_lru_claim_revives; existing delete.rs/CP-12 intent tests retained"
+    },
+    {
+      "id": "C089",
+      "status": "fixed",
+      "summary": "SE-02 publish ownership enforced: differing Present content conflicts without change (even with claim); same-content idempotent; durable->temp ignored; temp->durable updates index; Deleting rejected unless takeover quarantine; absent/corrupt/orphan Tomb requires active claim; purge leaves a 20s cleared window requiring claim; per-reason publish_rejected_total metrics emitted.",
+      "behavior_changes": "publish_with_seq ownership checks and batching; purge_at stores logical purge time; claim_full grants real claims for absent/corrupt/orphan under delete_mode=on.",
+      "tests_added": "state::tests::se02_publish_ownership_durability_and_tomb_reasons; state::tests::publish_recently_purged_key_requires_claim_for_20s"
+    },
+    {
+      "id": "C090",
+      "status": "fixed",
+      "summary": "Same-content durable->temp publish is ignored instead of indexing a durable row as temp with old t_store; temp->durable updates in place and clears temp_index.",
+      "behavior_changes": "insert_present_impl rejects durable->temp same-content publish; temp index add uses new t_store.",
+      "tests_added": "state::tests::durability_temp_index_publish_update_tombstone_and_legacy_serde (updated); state::tests::se02_publish_ownership_durability_and_tomb_reasons"
+    },
+    {
+      "id": "C092",
+      "status": "fixed",
+      "summary": "delta_log_max_changes is consumed in snapshot_mode=auto via key-change counting; publish_with_seq batches inserted objects into one seq/delta (4096 objects => one seq).",
+      "behavior_changes": "NsState log limits/key-change counter + configure_log from features; publish_with_seq no-delta inserts then single append_delta.",
+      "tests_added": "state::tests::publish_batches_delta_and_auto_key_change_window; state::tests::delta_auto_window_keeps_ten_thousand_changes_and_batch_seq"
+    },
+    {
+      "id": "C094",
+      "status": "fixed",
+      "summary": "read_wal retries transient GET errors before classifying, looks ahead 64 ids for gaps and returns Transient rather than Damaged on transient lookahead; recover_v2 propagates damaged_wal; v2 boot maps damaged WAL to truncated/ReadOnly and rewrite_v2_truncated rewrites all shards under a new timeline with fork_seq=0 once before Ready.",
+      "behavior_changes": "read_wal retry+64-id lookahead; finish_loaded invokes rewrite_v2_truncated; v2 truncated manifest rewritten with new epoch/timeline, fork_seq 0, history entry, new shards/wal_floor.",
+      "tests_added": "persist2::io::tests::read_wal_detects_gap_beyond_one_id; persist2::io::tests::read_wal_retries_transient_get_then_recovers; persist2::runtime::tests::c094_v2_damaged_wal_boot_truncates_and_rewrites_new_timeline"
+    },
+    {
+      "id": "C095",
+      "status": "fixed",
+      "summary": "apply_record replay now skips stale PUTs by existing record mod_seq, gates PURGE/DEL_INTENT/PLACE by seq, only creates TOMB for missing orphan entries, treats RESET as a barrier retaining newer records, gates DESCRIPTOR by descriptor_seq, and updates writer_epoch/timeline/history on FENCE.",
+      "behavior_changes": "Monotonic idempotent record replay; Manifest.descriptor_seq added with serde default.",
+      "tests_added": "persist2::runtime::tests::apply_record_is_idempotent_monotonic_and_fence_updates_epoch"
+    },
+    {
+      "id": "C097",
+      "status": "fixed",
+      "summary": "Namespace creation centralized behind capped registry (256) with try_ensure_* returning limit; strict_ns applied on snapshot/delta/claim/release/publish/report/segmap; read routes no longer create namespaces when strict_ns=false; register validates bucket/identity before creating and only stores row_bytes on ok while refreshing response Authority.",
+      "behavior_changes": "MAX_NAMESPACES cap; ensure_write_ns returns 409 ns_limit; unknown read snapshot/delta return empty/410 without inserts; delta_wire never creates ns; register Authority row_bytes fixed.",
+      "tests_added": "state::tests::namespace_creation_is_capped_and_strict_route_checks; api::tests::c097_strict_ns_all_routes_and_read_no_create_and_cap; api::tests::c121_duplicate_instance_409_and_authority_fields"
+    },
+    {
+      "id": "C098",
+      "status": "fixed",
+      "summary": "Updated legacy/outdated tests to design-matching expectations and added negative/race coverage: reconcile restore/reverse verify, audit/quarantine GC, body corruption xxh3, verify generation race + reporter isolation, 404 LIST failure, shares get_total=0 with put_total>0, WAL transient/gap/damaged boot, v2 journal publish.",
+      "behavior_changes": "Tests no longer encode legacy blind delete/poison/header short-circuit; shares settle_permits fixed to grant put permits when get_total=0.",
+      "tests_added": "shares::tests::arbiter_put_permits_recover_after_idle_zero_grant (extended); plus tests listed for C083/C085/C086/C087/C088/C094/C095/C097/C099/C103/C105/C107/C110/C111/C116"
+    },
+    {
+      "id": "C099",
+      "status": "fixed",
+      "summary": "Wired v2/shadow publish journal+WAL flush (group-commit journal in KvcatState, API publish and runtime loop flush within 1s, checkpoint clears covered journal), fence_ns on takeover commits manifest epoch/timeline/history before appending FENCE with new epoch header, NsIo maps lease NotWriter/Uncertain to Unconfirmed, fencing_mode gates writes/readyz, and shadow digest comparison/promotion with v1 freeze is active. Non-publish state mutations still rely on periodic checkpoints/reconcile (residual risk).",
+      "behavior_changes": "v2_journal + flush_v2_journal_ns/all; API publish flushes WAL before response; runtime loop flush; fence_ns manifest CAS then WAL append; publish emits REC_PUT records in v2/shadow.",
+      "tests_added": "persist2::runtime::tests::c099_publish_journal_writes_wal_before_checkpoint; persist2::runtime::tests::c101_fence_ns_commits_new_epoch_before_fence_segment; persist2::runtime::tests::c109_role_guards_and_shadow_promotion"
+    },
+    {
+      "id": "C100",
+      "status": "fixed",
+      "summary": "persist_v2_ns runs only when dirty/skip false, caches per-shard hashes to skip unchanged checkpoints, commits one MANIFEST per cycle, sorts records deterministically, uses actual/configured row_bytes, and flushes/clears covered journal records.",
+      "behavior_changes": "Idle ticks perform 0 shard/MANIFEST writes; checkpoint bytes deterministic across HashMap order/restarts; empty cleared shards stable.",
+      "tests_added": "persist2::runtime::tests::c100_idle_v2_persist_skips_checkpoint_and_manifest_rewrite; persist2::runtime::tests::c103_manifest_identity_mismatch_is_rejected"
+    },
+    {
+      "id": "C101",
+      "status": "fixed",
+      "summary": "commit_manifest preserves pending manifest mutations on CAS Conflict/Missing by rebasing onto remote generation/etag (merge shards/epoch/history/prev), only adopts byte-identical next on timed-out write, rejects higher writer_epoch, retries bounded with new ETag; FENCE is appended after manifest update so header epoch matches.",
+      "behavior_changes": "Removed commit_manifest_with dropping pending state; added merge_manifest_rebase and exact-content adoption; fence ordering fixed.",
+      "tests_added": "persist2::runtime::tests::manifest_cas_conflict_preserves_pending_shard_update; persist2::runtime::tests::c101_fence_ns_commits_new_epoch_before_fence_segment"
+    },
+    {
+      "id": "C103",
+      "status": "fixed",
+      "summary": "Manifest::validate rejects empty/partial manifests, min_reader>1, unknown features, invalid role/life, wrong shard count/length, history/prev bounds; load_manifest/typed reject bucket/ns identity mismatch.",
+      "behavior_changes": "Narrowed structural validation; manifest copy loading verifies embedded identity/generation.",
+      "tests_added": "persist2::format::tests::manifest_validate_rejects_empty_partial_future_and_bad_shards; persist2::runtime::tests::c103_manifest_identity_mismatch_is_rejected"
+    },
+    {
+      "id": "C105",
+      "status": "fixed",
+      "summary": "ObjRec checkpoint ext preserves full segment name, u32 seg_off, MAC, gen and tomb/deleting flags; rec_to_obj reconstructs them; export_v1_json preserves seg/seg_off/mac/gen/deleting/tomb_reason and uses fresh state_id.",
+      "behavior_changes": "Added REC_EXT1 checkpoint extension encode/decode applied on recovery/rollback; tomb_reason encoded in flags bits 4-6; export includes preserved fields.",
+      "tests_added": "persist2::runtime::tests::objrec_ext_preserves_segment_mac_offset_and_export_state_id; persist2::runtime::tests::c105_tomb_reason_and_deleting_flags_roundtrip"
+    },
+    {
+      "id": "C107",
+      "status": "fixed",
+      "summary": "verify-shadow --all lists persisted namespaces (including v2 MANIFEST namespaces), loads v1 and v2 and compares 256 shard digests plus seq, reports mismatches/damaged_wal in JSON, and exits 70 on mismatch, missing v1, or damaged WAL.",
+      "behavior_changes": "--all no longer no-op; exits 70 on mismatch/damage; structured JSON includes v1_seq/v1_present/mismatched_shards/damaged_wal.",
+      "tests_added": "main.rs cli_tests::c107_verify_shadow_all_compares_and_exits_70_on_mismatch_or_damage"
+    },
+    {
+      "id": "C110",
+      "status": "fixed",
+      "summary": "Legacy discovery always lists both layouts (no out.is_empty gate), probes up to 8 Present keys with HEAD for legacy-only namespaces, imports only if at least one object exists in this data bucket, and logs legacy_ns_unowned for skipped namespaces.",
+      "behavior_changes": "Mixed new+legacy buckets return both; unowned legacy namespaces are skipped/reported.",
+      "tests_added": "snapshot::tests::c110_mixed_buckets_discovery_and_unowned_legacy_skip; snapshot::tests::legacy_state_key_fallback (updated)"
+    },
+    {
+      "id": "C111",
+      "status": "fixed",
+      "summary": "Manifest copies listing paginates all pages and selects the newest valid copy matching key generation and bucket/ns identity; commits write copies/prune to current+newest4, propagating copy write errors; fixed double-slash manifest copy prefix that hid copies entirely.",
+      "behavior_changes": "Fixed manifest copy prefix v2//manifest/ -> v2/manifest/; paginated copy listing; prune preserves current generation and newest previous copies; load_latest selects generation 1100 over first-page truncation.",
+      "tests_added": "persist2::runtime::tests::c111_manifest_copies_paginate_choose_latest_and_prune"
+    },
+    {
+      "id": "C116",
+      "status": "fixed",
+      "summary": "takeover_reauthoritative now acquires persist_lock for the entire reload/rewrite/fence/persist cycle so it cannot overlap normal persistence state-key/ETag updates; configured log limits applied on reload.",
+      "behavior_changes": "Added persist_lock guard in takeover_reauthoritative.",
+      "tests_added": "snapshot::tests::c116_takeover_waits_for_persist_lock"
+    },
+    {
+      "id": "C265",
+      "status": "fixed",
+      "summary": "CP-09 target explicitly marked unimplemented in kernel.rs module docs (live NsState still uses legacy String kernel); compact KeyId/Slot/TimeWheel primitives retained and tested; added object-memory budget test documenting legacy per-object baseline and 96B slot target.",
+      "behavior_changes": "No live kernel migration; explicit unimplemented marker + memory/layout regression test.",
+      "tests_added": "kernel::tests::cp09_compact_kernel_target_unimplemented_and_object_memory_budget"
+    },
+    {
+      "id": "C055",
+      "status": "fixed",
+      "summary": "Converted all production eprintln!/println! in kvcat to structured kvs3_common::obs::log_event via logging::emit_auto (stable event from message token, level filtering, key=value kv extraction); server runtime println converted to info events. Only actual CLI stdout println! sites remain in main.rs. Added features.log_level registry/default info/parser and set_log_level on kvcat config load/state init; common obs writer/queue/drop accounting already implemented by rust-core.",
+      "behavior_changes": "No production eprintln or non-CLI println remains in crates/kvs3-kvcat/src; logging honors features.log_level and rate/drop metrics; CLI output unchanged.",
+      "tests_added": "features::tests::c263_lease_default_warn_with_rollback_override (includes log_level parsing assertions); existing logging/common log-level tests exercised"
+    },
+    {
+      "id": "C074",
+      "status": "fixed",
+      "summary": "SE-02 boundary validation in API handlers uses kvs3_common::key::KeyId::parse_kid canonical (64 lowercase hex + canonical decimal group); strict_parse=true returns 400 without state mutation; strict_parse=false skips invalid elements, returns skipped/skipped count, and increments strict_would_reject_total{route}. Publish metadata validates len/row_bytes (1..=1GiB and ns row_bytes when registered), class enum, durability enum, and seg/seg_off/mac absence unless segment_v1_unsafe; report/segmap/claim/release keys validated too. Common KeyId/NsId canonical parser types are present in kvs3-common (rust-core lane).",
+      "behavior_changes": "Malformed/non-canonical keys never enter kvcat directory in either mode; metric kvs3_kvcat_strict_would_reject_total{route} exported with real counts; strict invalid publication leaves namespace/state unchanged.",
+      "tests_added": "api::tests::c074_canonical_key_and_meta_validation_both_modes"
+    },
+    {
+      "id": "C191",
+      "status": "fixed",
+      "summary": "kvcat exports live permit totals as gauges kvs3_kvcat_get_permits_total and kvs3_kvcat_put_permits_total sourced from configured/live permit totals (features get_permits_total/put_permits_total, ArbCfg). Doctor parser regular expressions (?:kvs3_kvcat_)?(get|put)_permits_total match these exact lines; multiple --kvcat-url aggregation is handled on the doctor/python side (out of this lane).",
+      "behavior_changes": "/metrics now provides real permit total gauges consumed by doctor's permits check instead of SKIP; no doctor edits made.",
+      "tests_added": "metrics::tests::c191_permit_gauges_track_configured_totals; metrics::tests::c261_metric_registry_matches_renderer_and_pending_sources (checks doctor-parseable line format)"
+    },
+    {
+      "id": "C261",
+      "status": "fixed",
+      "summary": "Exported missing kvcat metrics with real sources: lease_state (role code, Active=2), fencing_mode, write_gate (effective bits), rules_rev, writer_epoch, instances_active (already), meter_failures_total (already), gc_deletes_total{result} incremented from delete outcomes, delete_audit_mismatch_total incremented in audit mode for due backlog, gc_parked_keys gauge from 30-min retry age, snapshot_requests_total{ns,outcome} from API snapshot outcomes, wal_flush_seconds histogram observed on journal flush, config_clamped_total from feature enum clamp warnings, log_dropped_total from common obs counter. --describe metrics array now comes from metrics::metric_names registry; renderer emits headers/families for every registered name. deploy/monitoring pending allowlist not edited per scope (deploy-ci lane).",
+      "behavior_changes": "All required EN-23/pending kvcat metric names are rendered; --describe cannot drift from registration list; tests assert every described metric appears in renderer output and pending names have sources.",
+      "tests_added": "metrics::tests::c261_metric_registry_matches_renderer_and_pending_sources; existing metrics_text_contains_all_names"
+    },
+    {
+      "id": "C263",
+      "status": "fixed",
+      "summary": "Aligned kvcat feature defaults with §3.6 introduced defaults: features.lease default changed off->warn in SPECS, Features::default and enum fallback; explicit off/enforce overrides remain rollback-safe. Other kvcat defaults confirmed matching §3.6 introduced values (snapshot_mode=exact, filter_bf16=false, state_format=v1, delete_mode=legacy, strict_parse/strict_ns=false, instance_tokens=off, ha=false). Added log_level feature default info. Test helpers that exercise API/state claim paths set lease=off explicitly to avoid fencing gate in unit tests.",
+      "behavior_changes": "Default kvcat config now runs lease=warn; unknown lease enum value clamps to warn and counts config_clamped_total; tests cover defaults/override.",
+      "tests_added": "features::tests::c263_lease_default_warn_with_rollback_override; metrics::tests::c261_metric_registry_matches_renderer_and_pending_sources"
+    }
+  ]
+}

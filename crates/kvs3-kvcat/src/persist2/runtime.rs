@@ -307,6 +307,22 @@ impl V2Runtime {
         base_seq: u64,
         now_ms: u64,
     ) -> Result<ShardRec, String> {
+        let entry = self
+            .checkpoint_shard_deferred(shard, recs, base_seq, now_ms)
+            .await?;
+        self.commit_manifest(now_ms).await?;
+        Ok(entry)
+    }
+
+    /// Write one checkpoint shard and update the in-memory MANIFEST without a
+    /// MANIFEST CAS; callers batch all shards then commit_manifest once.
+    pub async fn checkpoint_shard_deferred(
+        &mut self,
+        shard: u8,
+        recs: &[ObjRec],
+        base_seq: u64,
+        now_ms: u64,
+    ) -> Result<ShardRec, String> {
         let hdr = CkptHeader {
             format: 1,
             min_reader: 1,
@@ -318,7 +334,8 @@ impl V2Runtime {
             rec_size: 0,
             ext_len: 0,
         };
-        let (body, crc) = codec::encode_checkpoint(&hdr, recs, &[])?;
+        let ext = encode_rec_ext(recs);
+        let (body, crc) = codec::encode_checkpoint(&hdr, recs, &ext)?;
         let key = self
             .io
             .paths
@@ -351,7 +368,6 @@ impl V2Runtime {
         self.manifest.shards[shard as usize] = entry.clone();
         self.recompute_wal_floor();
         self.manifest.written_at_ms = now_ms;
-        self.commit_manifest(now_ms).await?;
         Ok(entry)
     }
 
@@ -372,18 +388,25 @@ impl V2Runtime {
         d
     }
 
-    /// Update MANIFEST with a conditional CAS. Every commit increments generation.
-    #[allow(clippy::never_loop)]
+    /// Update MANIFEST with a bounded conditional CAS. Pending mutations in
+    /// self.manifest (new shard entries, role/epoch/history changes) are never
+    /// discarded on conflict: the intended state is rebased onto the latest
+    /// server manifest, preserving remote shard updates and history.
     pub async fn commit_manifest(&mut self, now_ms: u64) -> Result<(), String> {
-        let old_gen = self.manifest.generation;
-        self.manifest.generation = old_gen.saturating_add(1);
-        self.manifest.prev =
-            next_manifest_prev(&self.manifest.prev, old_gen, self.manifest.generation);
-        self.manifest.written_at_ms = now_ms;
-        let mut next = self.manifest.clone();
-        let body = serde_json::to_vec(&next).map_err(|e| e.to_string())?;
-        for _ in 0..4 {
-            let res = match &self.etag {
+        let mut pending = self.manifest.clone();
+        let mut prev_list = pending.prev.clone();
+        let mut base_gen = pending.generation;
+        let mut etag = self.etag.clone();
+        for _attempt in 0..4 {
+            let mut next = pending.clone();
+            next.generation = base_gen.saturating_add(1);
+            next.prev = next_manifest_prev(&prev_list, base_gen, next.generation);
+            next.written_at_ms = now_ms;
+            if next.shards.len() < SHARDS {
+                next.shards.resize(SHARDS, ShardRec::default());
+            }
+            let body = serde_json::to_vec(&next).map_err(|e| e.to_string())?;
+            let res = match &etag {
                 Some(e) => {
                     let meta = Default::default();
                     let opts = CallOpts {
@@ -416,116 +439,203 @@ impl V2Runtime {
                 }
             };
             match res {
-                Ok(CondPut::Written { etag }) => {
+                Ok(CondPut::Written { etag: new_etag }) => {
                     self.manifest = next;
-                    self.etag = Some(etag);
+                    self.etag = Some(new_etag);
                     self.io
                         .write_manifest_copy(self.manifest.generation, &body)
                         .await?;
+                    prune_manifest_copies(
+                        &self.io.store,
+                        &self.io.paths.meta_bucket,
+                        &self.io,
+                        self.manifest.generation,
+                    )
+                    .await;
                     return Ok(());
                 }
                 Ok(CondPut::Conflict) | Ok(CondPut::Missing) => {
-                    // Read back: if the previous timed-out write landed this
-                    // generation/epoch, adopt it; otherwise re-read baseline.
-                    if let Some((cur, etag)) = load_manifest(
+                    let cur = load_manifest(
                         &self.io.store,
                         &self.io.paths.meta_bucket,
                         &self.io.paths.bucket,
                         &self.io.paths.ns,
                     )
-                    .await?
-                    {
-                        if cur.generation == next.generation
-                            && cur.writer_epoch == next.writer_epoch
-                        {
-                            self.manifest = cur;
-                            self.etag = Some(etag);
-                            return Ok(());
+                    .await?;
+                    match cur {
+                        Some((cur, cur_etag)) => {
+                            if cur.writer_epoch > pending.writer_epoch {
+                                return Err("fenced by higher writer_epoch".into());
+                            }
+                            // Only adopt if the remote manifest is byte-for-byte
+                            // our intended generation (earlier timed-out write).
+                            if cur == next {
+                                self.manifest = cur;
+                                self.etag = Some(cur_etag);
+                                return Ok(());
+                            }
+                            pending = merge_manifest_rebase(&pending, &cur);
+                            base_gen = cur.generation;
+                            prev_list = cur.prev.clone();
+                            etag = Some(cur_etag);
                         }
-                        if cur.writer_epoch > next.writer_epoch {
-                            return Err("fenced by higher writer_epoch".into());
+                        None => {
+                            etag = None;
+                            base_gen = pending.generation;
+                            prev_list = pending.prev.clone();
                         }
-                        let cur_old = cur.generation;
-                        self.manifest = cur;
-                        self.etag = Some(etag);
-                        next.generation = self.manifest.generation.saturating_add(1);
-                        next.prev =
-                            next_manifest_prev(&self.manifest.prev, cur_old, next.generation);
-                        next.written_at_ms = now_ms;
-                        let b = serde_json::to_vec(&next).map_err(|e| e.to_string())?;
-                        let _ = b;
-                    } else {
-                        self.etag = None;
                     }
                 }
                 Err(e) => return Err(e),
             }
-            // Rebuild body for retry after baseline refresh.
-            let cur_old = self.manifest.generation;
-            next.generation = cur_old.saturating_add(1);
-            next.prev = next_manifest_prev(&self.manifest.prev, cur_old, next.generation);
-            let body2 = serde_json::to_vec(&next).map_err(|e| e.to_string())?;
-            // Loop with updated body by re-encoding below via a short recursive
-            // call is avoided by assigning through a helper.
-            return self.commit_manifest_with(now_ms, &body2).await;
         }
         Err("MANIFEST commit conflict".into())
     }
+}
 
-    async fn commit_manifest_with(&mut self, now_ms: u64, _body: &[u8]) -> Result<(), String> {
-        let _ = now_ms;
-        // Retry via the public entry once; guarded by generation growth.
-        let mut next = self.manifest.clone();
-        let cur_old = next.generation;
-        next.generation = cur_old.saturating_add(1);
-        next.prev = next_manifest_prev(&next.prev, cur_old, next.generation);
-        next.written_at_ms = now_ms;
-        let body = serde_json::to_vec(&next).map_err(|e| e.to_string())?;
-        let res = match &self.etag {
-            Some(e) => {
-                let meta = Default::default();
-                let opts = CallOpts {
-                    timeout: Some(std::time::Duration::from_secs(10)),
-                    ..CallOpts::default()
-                };
-                self.io
-                    .store
-                    .put_if_match(
-                        &self.io.paths.meta_bucket,
-                        &self.io.paths.manifest(),
-                        &body,
-                        &meta,
-                        e,
-                        &opts,
-                    )
-                    .await
-                    .map_err(|e| e.to_string())
-            }
-            None => {
-                store_manifest(
-                    &self.io.store,
-                    &self.io.paths.meta_bucket,
-                    &self.io.paths.bucket,
-                    &self.io.paths.ns,
-                    &next,
-                    None,
-                )
-                .await
+fn merge_manifest_rebase(pending: &Manifest, cur: &Manifest) -> Manifest {
+    let mut out = pending.clone();
+    out.writer_epoch = pending.writer_epoch.max(cur.writer_epoch);
+    out.timeline = pending.timeline.max(cur.timeline);
+    out.fork_seq = pending.fork_seq.max(cur.fork_seq);
+    out.descriptor_seq = pending.descriptor_seq.max(cur.descriptor_seq);
+    if pending.descriptor.is_null() {
+        out.descriptor = cur.descriptor.clone();
+    }
+    if pending.row_bytes == 0 {
+        out.row_bytes = cur.row_bytes;
+    }
+    if pending.wal_floor == 0 {
+        out.wal_floor = cur.wal_floor;
+    }
+    out.shards = vec![ShardRec::default(); SHARDS];
+    for i in 0..SHARDS {
+        let a = pending.shards.get(i).cloned().unwrap_or_default();
+        let b = cur.shards.get(i).cloned().unwrap_or_default();
+        let newer = match (a.e, a.s, a.n).cmp(&(b.e, b.s, b.n)) {
+            std::cmp::Ordering::Greater => a,
+            std::cmp::Ordering::Less => b,
+            std::cmp::Ordering::Equal => {
+                if a != b {
+                    a
+                } else {
+                    b
+                }
             }
         };
-        match res {
-            Ok(CondPut::Written { etag }) => {
-                self.manifest = next;
-                self.etag = Some(etag);
-                self.io
-                    .write_manifest_copy(self.manifest.generation, &body)
-                    .await?;
-                Ok(())
+        out.shards[i] = newer;
+    }
+    let mut prev: Vec<u64> = cur
+        .prev
+        .iter()
+        .chain(pending.prev.iter())
+        .chain(std::iter::once(&cur.generation))
+        .copied()
+        .filter(|g| *g != cur.generation)
+        .collect();
+    prev.sort_unstable();
+    prev.dedup();
+    if prev.len() > 4 {
+        let drop_n = prev.len() - 4;
+        prev.drain(0..drop_n);
+    }
+    out.prev = prev;
+    let mut hist = pending.history.clone();
+    for h in &cur.history {
+        if let Some(existing) = hist.iter_mut().find(|x| x.t == h.t) {
+            if h.f < existing.f {
+                existing.f = h.f;
             }
-            Ok(CondPut::Conflict) | Ok(CondPut::Missing) => Err("MANIFEST commit conflict".into()),
-            Err(e) => Err(e),
+        } else {
+            hist.push(h.clone());
         }
     }
+    hist.sort_by_key(|h| h.t);
+    if hist.len() > HISTORY_MAX {
+        let drop_n = hist.len() - HISTORY_MAX;
+        hist.drain(0..drop_n);
+    }
+    out.history = hist;
+    out
+}
+
+const REC_EXT_MAGIC: &[u8; 8] = b"KVS3EXT1";
+
+fn encode_rec_ext(recs: &[ObjRec]) -> Vec<u8> {
+    let mut entries: Vec<(u32, &ObjRec)> = recs
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| {
+            !r.ext_seg.is_empty()
+                || r.ext_seg_off != 0
+                || r.seg_row != r.ext_seg_off.min(u16::MAX as u32) as u16
+                || !r.ext_mac.is_empty()
+        })
+        .map(|(i, r)| (i as u32, r))
+        .collect();
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(REC_EXT_MAGIC);
+    out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    entries.sort_by_key(|(i, _)| *i);
+    for (idx, r) in entries {
+        out.extend_from_slice(&idx.to_le_bytes());
+        let seg = r.ext_seg.as_bytes();
+        out.extend_from_slice(&(seg.len().min(u16::MAX as usize) as u16).to_le_bytes());
+        out.extend_from_slice(&seg[..seg.len().min(u16::MAX as usize)]);
+        out.extend_from_slice(&r.ext_seg_off.to_le_bytes());
+        let mac = r.ext_mac.as_bytes();
+        out.extend_from_slice(&(mac.len().min(u16::MAX as usize) as u16).to_le_bytes());
+        out.extend_from_slice(&mac[..mac.len().min(u16::MAX as usize)]);
+    }
+    out
+}
+
+fn apply_rec_ext(recs: &mut [ObjRec], ext: &[u8]) -> Result<(), V2LoadError> {
+    if ext.is_empty() || !ext.starts_with(REC_EXT_MAGIC) {
+        // Legacy/foreign ext blobs are ignored (forward compatible).
+        return Ok(());
+    }
+    let mut off = REC_EXT_MAGIC.len();
+    let need = |off: usize, n: usize| -> Result<(), V2LoadError> {
+        if off + n > ext.len() {
+            Err(V2LoadError::Corrupt("checkpoint ext truncated".into()))
+        } else {
+            Ok(())
+        }
+    };
+    need(off, 4)?;
+    let count = u32::from_le_bytes(ext[off..off + 4].try_into().unwrap()) as usize;
+    off += 4;
+    for _ in 0..count {
+        need(off, 4)?;
+        let idx = u32::from_le_bytes(ext[off..off + 4].try_into().unwrap()) as usize;
+        off += 4;
+        need(off, 2)?;
+        let sl = u16::from_le_bytes(ext[off..off + 2].try_into().unwrap()) as usize;
+        off += 2;
+        need(off, sl + 4 + 2)?;
+        let seg = String::from_utf8(ext[off..off + sl].to_vec())
+            .map_err(|_| V2LoadError::Corrupt("checkpoint ext seg utf8".into()))?;
+        off += sl;
+        let seg_off = u32::from_le_bytes(ext[off..off + 4].try_into().unwrap());
+        off += 4;
+        let ml = u16::from_le_bytes(ext[off..off + 2].try_into().unwrap()) as usize;
+        off += 2;
+        need(off, ml)?;
+        let mac = String::from_utf8(ext[off..off + ml].to_vec())
+            .map_err(|_| V2LoadError::Corrupt("checkpoint ext mac utf8".into()))?;
+        off += ml;
+        if let Some(r) = recs.get_mut(idx) {
+            r.ext_seg = seg;
+            r.ext_seg_off = seg_off;
+            r.ext_mac = mac;
+            r.seg_row = seg_off.min(u16::MAX as u32) as u16;
+        }
+    }
+    Ok(())
 }
 
 fn objrec_hash(r: &ObjRec) -> u64 {
@@ -581,30 +691,45 @@ async fn load_latest_manifest_copy(
     meta_bucket: &str,
     io: &NsIo,
 ) -> Result<Option<(Manifest, String)>, String> {
-    let prefix = format!("{}/manifest/", io.paths.v2_prefix());
-    let res = store
-        .list(meta_bucket, Some(&prefix), Some(1000), None)
-        .await
-        .map_err(|e| e.to_string())?;
-    if res.status != 200 {
-        return Ok(None);
-    }
-    let mut gens: Vec<u64> = res
-        .keys
-        .iter()
-        .filter_map(|e| {
-            e.key
+    let prefix = format!("{}manifest/", io.paths.v2_prefix());
+    let mut token: Option<String> = None;
+    let mut gens: Vec<u64> = Vec::new();
+    loop {
+        let res = store
+            .list(meta_bucket, Some(&prefix), Some(1000), token.as_deref())
+            .await
+            .map_err(|e| e.to_string())?;
+        if res.status != 200 {
+            return Ok(None);
+        }
+        for e in &res.keys {
+            if let Some(g) = e
+                .key
                 .strip_prefix(&prefix)
                 .and_then(|s| s.strip_suffix(".json"))
                 .and_then(|s| u64::from_str_radix(s, 16).ok())
-        })
-        .collect();
+            {
+                gens.push(g);
+            }
+        }
+        match res.next_token {
+            Some(t) => token = Some(t),
+            None => break,
+        }
+    }
     gens.sort_unstable();
+    gens.dedup();
     for g in gens.into_iter().rev() {
         let key = io.paths.manifest_copy(g);
         if let Some(body) = io.get_bytes(&key).await.ok().flatten() {
             if let Ok(m) = serde_json::from_slice::<Manifest>(&body) {
-                if m.validate().is_ok() {
+                // Ignore stale/misattributed copies whose embedded generation
+                // or identity does not match the copy key/bucket.
+                if m.generation == g
+                    && m.bucket == io.paths.bucket
+                    && m.ns == io.paths.ns
+                    && m.validate().is_ok()
+                {
                     let r = store
                         .get(meta_bucket, &key)
                         .await
@@ -617,6 +742,78 @@ async fn load_latest_manifest_copy(
         }
     }
     Ok(None)
+}
+
+/// Retain the newest 4 MANIFEST copies (CP-10 §4) using the sanitized meta
+/// delete path; best-effort cleanup after a successful commit.
+async fn prune_manifest_copies(
+    store: &Arc<dyn ObjectStore>,
+    meta_bucket: &str,
+    io: &NsIo,
+    current_gen: u64,
+) {
+    let prefix = format!("{}manifest/", io.paths.v2_prefix());
+    let mut token: Option<String> = None;
+    let mut entries: Vec<(u64, String)> = Vec::new();
+    loop {
+        let res = match store
+            .list(meta_bucket, Some(&prefix), Some(1000), token.as_deref())
+            .await
+        {
+            Ok(r) if r.status == 200 => r,
+            _ => return,
+        };
+        for e in &res.keys {
+            if let Some(g) = e
+                .key
+                .strip_prefix(&prefix)
+                .and_then(|s| s.strip_suffix(".json"))
+                .and_then(|s| u64::from_str_radix(s, 16).ok())
+            {
+                entries.push((g, e.key.clone()));
+            }
+        }
+        match res.next_token {
+            Some(t) => token = Some(t),
+            None => break,
+        }
+    }
+    entries.sort_by_key(|(g, _)| *g);
+    // Keep the current generation plus the newest 4 previous generations
+    // (MANIFEST prev length <= 4). Stale higher-generation copies are pruned.
+    if entries.len() <= 5 {
+        return;
+    }
+    let mut keep: Vec<(u64, String)> = Vec::new();
+    if let Some(cur) = entries.iter().find(|(g, _)| *g == current_gen) {
+        keep.push(cur.clone());
+    }
+    for e in entries.iter().rev() {
+        if keep.len() >= 5 {
+            break;
+        }
+        if !keep.iter().any(|(g, _)| *g == e.0) {
+            keep.push(e.clone());
+        }
+    }
+    let mut keys = Vec::new();
+    for (g, key) in entries {
+        if keep.iter().any(|(kg, _)| *kg == g) {
+            continue;
+        }
+        if let Ok(dk) = kvs3_common::key::deletable_meta_key(&io.paths.bucket, &io.paths.ns, &key) {
+            keys.push(dk);
+        }
+    }
+    if !keys.is_empty() {
+        let _ = crate::deleter::delete_cli_meta(
+            store.as_ref(),
+            std::time::Duration::from_secs(10),
+            meta_bucket,
+            &keys,
+        )
+        .await;
+    }
 }
 
 /// Result of recovering a namespace from v2 MANIFEST/shards/WAL.
@@ -672,6 +869,12 @@ async fn load_manifest_typed(
     let m: Manifest = serde_json::from_slice(&resp.body)
         .map_err(|e| V2LoadError::Corrupt(format!("MANIFEST json: {e}")))?;
     m.validate().map_err(V2LoadError::Corrupt)?;
+    if m.bucket != bucket || m.ns != ns {
+        return Err(V2LoadError::Corrupt(format!(
+            "MANIFEST identity mismatch: {}/{} != {}/{}",
+            m.bucket, m.ns, bucket, ns
+        )));
+    }
     let etag = resp.header("etag").unwrap_or("").to_string();
     Ok(Some((m, etag)))
 }
@@ -696,8 +899,9 @@ async fn load_shard_records(
     let reason: String;
     match fetch_opt(io, &key).await? {
         Some(body) => match codec::decode_checkpoint(&body) {
-            Ok((hdr, recs, _ext, _crc)) => {
+            Ok((hdr, mut recs, ext, _crc)) => {
                 if hdr.shard == shard as u8 {
+                    apply_rec_ext(&mut recs, &ext)?;
                     return Ok(recs);
                 }
                 reason = format!("checkpoint shard mismatch {}/{}", hdr.shard, shard);
@@ -725,8 +929,9 @@ async fn load_shard_records(
             Some(b) => b,
             None => continue,
         };
-        if let Ok((h, recs, _, _)) = codec::decode_checkpoint(&cb) {
+        if let Ok((h, mut recs, ext, _)) = codec::decode_checkpoint(&cb) {
             if h.shard == shard as u8 {
+                apply_rec_ext(&mut recs, &ext)?;
                 return Ok(recs);
             }
         }
@@ -825,8 +1030,10 @@ fn apply_record(
     match rec.kind {
         REC_PUT => {
             if let Ok(obj) = ObjRec::decode(&rec.payload) {
-                if rec.seq <= obj.mod_seq {
-                    return;
+                if let Some(existing) = records.get(&obj.key) {
+                    if rec.seq <= existing.mod_seq {
+                        return;
+                    }
                 }
                 let mut o = obj;
                 if o.t_store_ms > now_ms {
@@ -842,6 +1049,9 @@ fn apply_record(
                 key.copy_from_slice(&rec.payload[..36]);
                 let gen = u32::from_le_bytes(rec.payload[36..40].try_into().unwrap());
                 let reason = rec.payload[40];
+                if !records.contains_key(&key) && reason != super::format::TOMB_ORPHAN {
+                    return;
+                }
                 let entry = records.entry(key).or_insert_with(|| ObjRec {
                     key,
                     ..Default::default()
@@ -863,7 +1073,7 @@ fn apply_record(
             rec,
             |key, gen, records| {
                 if let Some(o) = records.get_mut(&key) {
-                    if rec.seq >= o.mod_seq {
+                    if rec.seq > o.mod_seq {
                         o.state = STATE_DELETING;
                         o.gen = gen;
                         o.mod_seq = rec.seq;
@@ -889,15 +1099,23 @@ fn apply_record(
                     off += 41;
                     match status {
                         0..=2 => {
-                            records.remove(&key);
+                            let fresh = records
+                                .get(&key)
+                                .map(|o| rec.seq > o.mod_seq)
+                                .unwrap_or(false);
+                            if fresh {
+                                records.remove(&key);
+                            }
                         }
                         3 | 4 => {
                             if let Some(o) = records.get_mut(&key) {
-                                o.state = STATE_TOMB;
-                                o.gen = gen;
-                                o.mod_seq = rec.seq;
-                                if status == 4 {
-                                    o.flags |= FLAG_UNREVIVABLE;
+                                if rec.seq > o.mod_seq {
+                                    o.state = STATE_TOMB;
+                                    o.gen = gen;
+                                    o.mod_seq = rec.seq;
+                                    if status == 4 {
+                                        o.flags |= FLAG_UNREVIVABLE;
+                                    }
                                 }
                             }
                         }
@@ -943,18 +1161,29 @@ fn apply_record(
             }
         }
         REC_DESCRIPTOR => {
-            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&rec.payload) {
-                manifest.descriptor = v;
+            if rec.seq > manifest.descriptor_seq {
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&rec.payload) {
+                    manifest.descriptor = v;
+                    manifest.descriptor_seq = rec.seq;
+                }
             }
         }
         REC_RESET => {
-            records.clear();
+            // RESET is a barrier: records already newer than the barrier are
+            // retained, anything at or below it is cleared.
+            records.retain(|_, r| r.mod_seq > rec.seq);
         }
         REC_SEG_NEW => {}
         REC_FENCE if rec.payload.len() >= 16 => {
             let epoch = u64::from_le_bytes(rec.payload[0..8].try_into().unwrap());
             let fork = rec.seq;
-            if !manifest.history.iter().any(|h| h.t == epoch) {
+            manifest.writer_epoch = manifest.writer_epoch.max(epoch);
+            manifest.timeline = manifest.timeline.max(epoch);
+            if let Some(h) = manifest.history.iter_mut().find(|h| h.t == epoch) {
+                if fork < h.f {
+                    h.f = fork;
+                }
+            } else {
                 manifest
                     .history
                     .push(super::format::HistoryEntry { t: epoch, f: fork });
@@ -1075,10 +1304,11 @@ pub async fn rollback_ns(
             .await
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("rollback shard {shard} checkpoint missing"))?;
-        let (hdr, recs, _, _) = codec::decode_checkpoint(&body)?;
+        let (hdr, mut recs, ext, _) = codec::decode_checkpoint(&body)?;
         if hdr.shard != shard as u8 {
             return Err(format!("checkpoint shard mismatch {}/{}", hdr.shard, shard));
         }
+        apply_rec_ext(&mut recs, &ext).map_err(|e| e.to_string())?;
         for r in recs {
             records.insert(r.key, r);
         }
@@ -1198,6 +1428,20 @@ pub fn export_v1_json(loaded: &LoadedV2, now_ms: u64) -> Result<Vec<u8>, String>
             _ => "auto",
         };
         let durability = if r.durability == 1 { "temp" } else { "durable" };
+        let seg = if r.ext_seg.is_empty() && r.seg_ref != 0 {
+            format!("seg-ref-{}", r.seg_ref)
+        } else {
+            r.ext_seg.clone()
+        };
+        let seg_off = r.ext_seg_off;
+        let tomb_reason = match (r.flags >> 4) & 0x7 {
+            1 => "lru",
+            2 => "ttl",
+            3 => "absent",
+            4 => "corrupt",
+            5 => "orphan",
+            _ => "admin",
+        };
         let obj = serde_json::json!({
             "len": r.len,
             "pos": r.pos,
@@ -1209,9 +1453,12 @@ pub fn export_v1_json(loaded: &LoadedV2, now_ms: u64) -> Result<Vec<u8>, String>
             "hits": 0,
             "state": state,
             "durability": durability,
-            "seg": "",
-            "seg_off": 0,
-            "mac": "",
+            "seg": seg,
+            "seg_off": seg_off,
+            "mac": r.ext_mac,
+            "gen": r.gen,
+            "deleting": r.state == STATE_DELETING,
+            "tomb_reason": if r.state == STATE_PRESENT { "" } else { tomb_reason },
         });
         objs.insert(key_id_string(k), obj);
     }
@@ -1223,7 +1470,7 @@ pub fn export_v1_json(loaded: &LoadedV2, now_ms: u64) -> Result<Vec<u8>, String>
         "log": [],
         "descriptor": loaded.manifest.descriptor,
         "snapshot": null,
-        "state_id": 1u64,
+        "state_id": crate::state::fresh_state_id(),
         "seq": loaded.last_seq,
         "last_snapshot_adds": 0,
         "read_enabled": true,
@@ -1279,6 +1526,24 @@ pub fn obj_to_rec(key: &str, o: &Obj, mod_seq: u64) -> Option<ObjRec> {
     if !o.seg.is_empty() {
         flags |= FLAG_SEG_REF;
     }
+    if !o.mac.is_empty() {
+        flags |= crate::persist2::format::FLAG_MAC_EXT;
+    }
+    if o.deleting {
+        flags |= FLAG_RECHECK;
+    }
+    if matches!(o.state, ObjState::Tomb { .. }) {
+        let code = match o.tomb_reason.as_str() {
+            "lru" => super::format::TOMB_LRU,
+            "ttl" => super::format::TOMB_TTL,
+            "absent" => super::format::TOMB_MISSING,
+            "corrupt" => super::format::TOMB_CORRUPT,
+            "orphan" => super::format::TOMB_ORPHAN,
+            _ => super::format::TOMB_ADMIN,
+        };
+        flags &= !(0x7 << 4);
+        flags |= (code & 0x7) << 4;
+    }
     Some(ObjRec {
         key: kid,
         parent,
@@ -1296,6 +1561,9 @@ pub fn obj_to_rec(key: &str, o: &Obj, mod_seq: u64) -> Option<ObjRec> {
         tomb_at_s,
         seg_ref: 0,
         seg_row: o.seg_off.min(u16::MAX as u32) as u16,
+        ext_seg: o.seg.clone(),
+        ext_seg_off: o.seg_off,
+        ext_mac: o.mac.clone(),
     })
 }
 
@@ -1306,6 +1574,9 @@ pub fn ns_state_to_recs(st: &NsState) -> Vec<ObjRec> {
             out.push(r);
         }
     }
+    // Deterministic ordering: checkpoint bytes must be stable across HashMap
+    // iteration orders and restarts.
+    out.sort_by_key(|a| a.key);
     out
 }
 
@@ -1345,11 +1616,28 @@ pub fn rec_to_obj(r: &ObjRec) -> (String, Obj) {
         hits: 0,
         state,
         durability,
-        seg: String::new(),
-        seg_off: r.seg_row as u32,
-        mac: String::new(),
+        seg: r.ext_seg.clone(),
+        seg_off: if r.ext_seg_off != 0 {
+            r.ext_seg_off
+        } else {
+            r.seg_row as u32
+        },
+        mac: r.ext_mac.clone(),
         gen: r.gen,
         deleting,
+        tomb_reason: if r.state == STATE_PRESENT {
+            String::new()
+        } else {
+            match (r.flags >> 4) & 0x7 {
+                1 => "lru",
+                2 => "ttl",
+                3 => "absent",
+                4 => "corrupt",
+                5 => "orphan",
+                _ => "admin",
+            }
+            .to_string()
+        },
     };
     (key, obj)
 }

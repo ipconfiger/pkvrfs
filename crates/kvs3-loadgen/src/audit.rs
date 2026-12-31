@@ -199,8 +199,13 @@ async fn list_all(
             .await
             .map_err(|e| AuditError(format!("list {bucket}/{prefix}: {e}")))?;
         if res.status != 200 {
+            let hint = if res.status == 403 {
+                " (AccessDenied: check --access-key/--secret-key credentials or set AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY)"
+            } else {
+                ""
+            };
             return Err(AuditError(format!(
-                "list {bucket}/{prefix} status {}",
+                "list {bucket}/{prefix} status {}{hint}",
                 res.status
             )));
         }
@@ -279,40 +284,130 @@ pub fn exit_code(res: &Result<Report, AuditError>) -> i32 {
     }
 }
 
-pub fn run_cli(args: &[String]) -> i32 {
-    let mut s3_endpoint = "http://127.0.0.1:9100".to_string();
-    let mut meta_bucket = "meta".to_string();
-    let mut bucket = "kv".to_string();
-    let mut ns = "ns".to_string();
-    let mut window_s = 120.0f64;
-    let mut grace_s = 60.0f64;
-    let mut head_sample = 0.01f64;
-    let mut out: Option<String> = None;
+#[derive(Debug, Clone, PartialEq)]
+pub struct AuditCli {
+    pub s3_endpoint: String,
+    pub meta_bucket: String,
+    pub bucket: String,
+    pub ns: String,
+    pub window_s: f64,
+    pub grace_s: f64,
+    pub head_sample: f64,
+    pub out: Option<String>,
+    pub access_key: Option<String>,
+    pub secret_key: Option<String>,
+    pub session_token: Option<String>,
+}
+
+impl Default for AuditCli {
+    fn default() -> Self {
+        Self {
+            s3_endpoint: "http://127.0.0.1:9100".to_string(),
+            meta_bucket: "meta".to_string(),
+            bucket: "kv".to_string(),
+            ns: "ns".to_string(),
+            window_s: 120.0,
+            grace_s: 60.0,
+            head_sample: 0.01,
+            out: None,
+            access_key: None,
+            secret_key: None,
+            session_token: None,
+        }
+    }
+}
+
+fn parse_cli(args: &[String]) -> Result<AuditCli, String> {
+    let mut c = AuditCli::default();
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
-        let val = |i: &mut usize| -> Option<String> {
+        let val = |i: &mut usize| -> Result<String, String> {
             *i += 1;
-            args.get(*i).cloned()
+            args.get(*i)
+                .cloned()
+                .ok_or_else(|| format!("missing value for {arg}"))
         };
         match arg {
-            "--s3" | "--endpoint" => s3_endpoint = val(&mut i).unwrap_or_default(),
-            "--meta-bucket" => meta_bucket = val(&mut i).unwrap_or_default(),
-            "--bucket" => bucket = val(&mut i).unwrap_or_default(),
-            "--ns" => ns = val(&mut i).unwrap_or_default(),
-            "--window-s" => window_s = val(&mut i).and_then(|v| v.parse().ok()).unwrap_or(120.0),
-            "--grace-s" => grace_s = val(&mut i).and_then(|v| v.parse().ok()).unwrap_or(60.0),
+            "--s3" | "--endpoint" => c.s3_endpoint = val(&mut i)?,
+            "--meta-bucket" => c.meta_bucket = val(&mut i)?,
+            "--bucket" => c.bucket = val(&mut i)?,
+            "--ns" => c.ns = val(&mut i)?,
+            "--window-s" => {
+                c.window_s = val(&mut i)?
+                    .parse()
+                    .map_err(|_| "bad --window-s".to_string())?
+            }
+            "--grace-s" => {
+                c.grace_s = val(&mut i)?
+                    .parse()
+                    .map_err(|_| "bad --grace-s".to_string())?
+            }
             "--head-sample" => {
-                head_sample = val(&mut i).and_then(|v| v.parse().ok()).unwrap_or(0.01)
+                c.head_sample = val(&mut i)?
+                    .parse()
+                    .map_err(|_| "bad --head-sample".to_string())?
             }
-            "--out" => out = val(&mut i),
-            other => {
-                eprintln!("audit: unknown argument {other}");
-                return 2;
-            }
+            "--out" => c.out = Some(val(&mut i)?),
+            "--access-key" => c.access_key = Some(val(&mut i)?),
+            "--secret-key" => c.secret_key = Some(val(&mut i)?),
+            "--session-token" => c.session_token = Some(val(&mut i)?),
+            other => return Err(format!("unknown argument {other}")),
         }
         i += 1;
     }
+    Ok(c)
+}
+
+fn nonempty_opt(v: Option<String>) -> Option<String> {
+    v.filter(|s| !s.trim().is_empty())
+}
+
+fn resolve_credentials(
+    cli_ak: Option<String>,
+    cli_sk: Option<String>,
+    cli_token: Option<String>,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<Credentials, String> {
+    let access_key_id = nonempty_opt(cli_ak)
+        .or_else(|| nonempty_opt(env("AWS_ACCESS_KEY_ID")))
+        .ok_or_else(|| {
+            "missing S3 credentials: pass --access-key/--secret-key or set AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY"
+                .to_string()
+        })?;
+    let secret_access_key = nonempty_opt(cli_sk)
+        .or_else(|| nonempty_opt(env("AWS_SECRET_ACCESS_KEY")))
+        .ok_or_else(|| {
+            "missing S3 credentials: pass --secret-key or set AWS_SECRET_ACCESS_KEY".to_string()
+        })?;
+    let session_token = nonempty_opt(cli_token).or_else(|| nonempty_opt(env("AWS_SESSION_TOKEN")));
+    Ok(Credentials {
+        access_key_id,
+        secret_access_key,
+        session_token,
+    })
+}
+
+pub fn run_cli(args: &[String]) -> i32 {
+    let c = match parse_cli(args) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("audit: {e}");
+            return 2;
+        }
+    };
+    let creds = match resolve_credentials(
+        c.access_key.clone(),
+        c.secret_key.clone(),
+        c.session_token.clone(),
+        &|k| std::env::var(k).ok(),
+    ) {
+        Ok(creds) => creds,
+        Err(e) => {
+            eprintln!("audit: {e}");
+            return 2;
+        }
+    };
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -324,11 +419,6 @@ pub fn run_cli(args: &[String]) -> i32 {
         }
     };
     rt.block_on(async move {
-        let creds = Credentials {
-            access_key_id: "loadgen".into(),
-            secret_access_key: "loadgen".into(),
-            session_token: None,
-        };
         let http_cfg = HttpConfig {
             read_timeout: Duration::from_secs(120),
             write_timeout: Duration::from_secs(120),
@@ -337,29 +427,29 @@ pub fn run_cli(args: &[String]) -> i32 {
             ..HttpConfig::default()
         };
         let store: Arc<dyn ObjectStore> = Arc::new(S3Store::with_http_config(
-            vec![s3_endpoint.trim_end_matches('/').to_string()],
-            &bucket,
+            vec![c.s3_endpoint.trim_end_matches('/').to_string()],
+            &c.bucket,
             "us-east-1",
             creds,
             http_cfg,
         ));
         let cat = CatalogView {
             store,
-            meta_bucket,
-            bucket,
-            ns,
+            meta_bucket: c.meta_bucket,
+            bucket: c.bucket,
+            ns: c.ns,
         };
         let audit_store: Arc<dyn ObjectStore> = cat.store.clone();
         let opts = AuditOpts {
-            window: Duration::from_secs_f64(window_s.max(0.0)),
-            grace_ms: (grace_s * 1000.0) as u64,
-            head_sample,
+            window: Duration::from_secs_f64(c.window_s.max(0.0)),
+            grace_ms: (c.grace_s * 1000.0) as u64,
+            head_sample: c.head_sample,
         };
         let res = audit(&cat, audit_store.as_ref(), &opts).await;
         match &res {
             Ok(report) => {
                 let text = serde_json::to_string_pretty(report).unwrap_or_else(|_| "{}".into());
-                if let Some(path) = out.as_deref() {
+                if let Some(path) = c.out.as_deref() {
                     if let Err(e) = std::fs::write(path, &text) {
                         eprintln!("audit: write {path}: {e}");
                         return 2;
@@ -414,6 +504,7 @@ mod tests {
             mac: String::new(),
             gen: 0,
             deleting: false,
+            tomb_reason: String::new(),
         }
     }
 
@@ -620,5 +711,119 @@ mod tests {
         let err = audit(&cat, &err_store, &opts).await;
         assert!(err.is_err());
         assert_eq!(exit_code(&err), 2);
+    }
+
+    async fn one_shot(
+        status: u16,
+        body: &'static str,
+        expected_ak: Option<&'static str>,
+    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let head = req.split("\r\n\r\n").next().unwrap_or("").to_string();
+            let ok = expected_ak
+                .map(|ak| head.contains(&format!("Credential={ak}/")))
+                .unwrap_or(true);
+            let (st, body) = if ok {
+                (status, body.to_string())
+            } else {
+                (403, "<Error><Code>AccessDenied</Code></Error>".to_string())
+            };
+            let resp = format!(
+                "HTTP/1.1 {st} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            let _ = sock.shutdown().await;
+            vec![head]
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[tokio::test]
+    async fn audit_cli_resolves_credentials_and_explains_403() {
+        let cli = parse_cli(&[
+            "--endpoint".into(),
+            "http://example".into(),
+            "--access-key".into(),
+            "cli-ak".into(),
+            "--secret-key".into(),
+            "cli-sk".into(),
+            "--session-token".into(),
+            "cli-tok".into(),
+        ])
+        .unwrap();
+        assert_eq!(cli.s3_endpoint, "http://example");
+        assert_eq!(cli.access_key.as_deref(), Some("cli-ak"));
+        assert_eq!(cli.secret_key.as_deref(), Some("cli-sk"));
+        assert_eq!(cli.session_token.as_deref(), Some("cli-tok"));
+        assert!(parse_cli(&["--unknown".into()]).is_err());
+        assert!(parse_cli(&["--access-key".into()]).is_err());
+
+        let env = |k: &str| match k {
+            "AWS_ACCESS_KEY_ID" => Some("env-ak".to_string()),
+            "AWS_SECRET_ACCESS_KEY" => Some("env-sk".to_string()),
+            _ => None,
+        };
+        let from_env = resolve_credentials(None, None, None, &env).unwrap();
+        assert_eq!(from_env.access_key_id, "env-ak");
+        assert_eq!(from_env.secret_access_key, "env-sk");
+        let cli_wins = resolve_credentials(
+            Some("cli-ak".into()),
+            Some("cli-sk".into()),
+            Some("cli-tok".into()),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(cli_wins.access_key_id, "cli-ak");
+        assert_eq!(cli_wins.session_token.as_deref(), Some("cli-tok"));
+        let missing = resolve_credentials(None, None, None, &|_| None).unwrap_err();
+        assert!(missing.contains("credentials"), "{missing}");
+
+        // LIST must sign with the supplied access key, not hardcoded loadgen.
+        let creds = Credentials {
+            access_key_id: "audit-ak".into(),
+            secret_access_key: "audit-sk".into(),
+            session_token: None,
+        };
+        let (endpoint, handle) = one_shot(
+            200,
+            "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>",
+            Some("audit-ak"),
+        )
+        .await;
+        let store = S3Store::with_http_config(
+            vec![endpoint],
+            "kv",
+            "us-east-1",
+            creds.clone(),
+            HttpConfig::default(),
+        );
+        let keys = list_all(&store, "kv", "kv/ns/").await.unwrap();
+        assert!(keys.is_empty());
+        let heads = handle.await.unwrap();
+        assert!(heads[0].contains("Credential=audit-ak/"), "{}", heads[0]);
+
+        // A 403 must produce a clear credential hint and exit code 2.
+        let (endpoint2, handle2) =
+            one_shot(403, "<Error><Code>AccessDenied</Code></Error>", None).await;
+        let store2 = S3Store::with_http_config(
+            vec![endpoint2],
+            "kv",
+            "us-east-1",
+            creds,
+            HttpConfig::default(),
+        );
+        let err = list_all(&store2, "kv", "kv/ns/").await.unwrap_err();
+        assert!(err.0.contains("403"), "{}", err.0);
+        assert!(err.0.contains("AccessDenied"), "{}", err.0);
+        assert!(err.0.contains("credential"), "{}", err.0);
+        let _ = handle2.await.unwrap();
     }
 }

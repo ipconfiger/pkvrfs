@@ -319,7 +319,9 @@ class KVCat:
             [str(KVCAT), "--config", self.config_path],
             stdout=self._log_fh, stderr=subprocess.STDOUT, env=proc_env)
         try:
-            wait_http(self.url + "/v1/healthz",
+            # /v1/healthz is unconditional; /v1/readyz stays 503 while kvcat
+            # is loading, so data/admin requests cannot race the boot.
+            wait_http(self.url + "/v1/readyz",
                       timeout=self.ready_timeout if timeout is None else timeout)
         except Exception:
             self.stop()

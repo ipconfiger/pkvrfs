@@ -12,6 +12,7 @@ import datetime as _dt
 import json
 import operator as _op
 import os
+import re
 import subprocess
 import sys
 import tomllib
@@ -77,6 +78,15 @@ def _git_full_commit(short: str) -> str:
         return short
 
 
+def _git_head() -> str:
+    try:
+        out = subprocess.check_output(
+            ["git", "-C", str(ROOT), "rev-parse", "HEAD"], stderr=subprocess.DEVNULL)
+        return out.decode().strip()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def _write_record(path: Path, record: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
@@ -107,12 +117,32 @@ def cmd_archive(argv: list[str]) -> int:
     entry = find_entry(args.rc, index_path)
     actual = _parse_scalar(args.actual)
     limit = _parse_scalar(args.limit)
-    passed = None
-    if isinstance(actual, (int, float)) and isinstance(limit, (int, float)):
-        passed = bool(_OPS[args.op](actual, limit))
+    if (not isinstance(actual, (int, float)) or isinstance(actual, bool)
+            or not isinstance(limit, (int, float)) or isinstance(limit, bool)):
+        print("red archive: --actual and --limit must be numeric", file=sys.stderr)
+        return 2
+    passed = bool(_OPS[args.op](actual, limit))
+    if passed:
+        print(
+            f"red archive: assertion {actual} {args.op} {limit} passed; "
+            "a red archive must capture a failing assertion",
+            file=sys.stderr,
+        )
+        return 2
     build_id = args.build_id or _default_build_id()
     if build_id and len(build_id) < 40:
         build_id = _git_full_commit(build_id)
+    head = _git_head()
+    if not re.fullmatch(r"[0-9a-f]{40}", build_id or ""):
+        print(f"red archive: build id must be a 40-char commit, got {build_id!r}",
+              file=sys.stderr)
+        return 2
+    if head and build_id != head:
+        print(f"red archive: build id {build_id} != HEAD {head}", file=sys.stderr)
+        return 2
+    if not head:
+        print("red archive: cannot determine git HEAD for build id check", file=sys.stderr)
+        return 2
     started = args.started_at or _dt.datetime.now(_dt.timezone.utc).strftime(
         "%Y-%m-%dT%H:%M:%SZ")
     out_path = Path(args.out) if args.out else ROOT / entry["archive"]

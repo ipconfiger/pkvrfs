@@ -59,8 +59,8 @@ def test_read_policy_formulas_and_admission(creds_file):
     # Small prefix rejected.
     st3 = ReqState("r3")
     assert rp.admit(st3, ctx, k3) is False
-    assert rp.last_reason == "small"
-    assert st3.admit_reason == "small"
+    assert rp.last_reason == "absent"
+    assert st3.admit_reason == "absent"
 
     # Unknown key defaults idx=0; contiguous counts from start.
     st4 = ReqState("r4")

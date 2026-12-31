@@ -4,6 +4,7 @@ use std::hash::{Hash, Hasher};
 use crate::config::ABSENT_TTL_S;
 use kvs3_common::fuse16::Fuse16;
 use kvs3_common::key::{key_id_from_offload, key_id_from_offload_into, key_id_into};
+use kvs3_common::snapfmt::Filter;
 
 pub const KEY_COOLDOWN_CAP: usize = 4096;
 /// Bound on locally cached tentative (claimed, not yet published) hints.
@@ -189,11 +190,25 @@ struct CooldownEntry {
     reason: String,
 }
 
+/// DP-10/DP-11 segmented tentative entry keyed by its first row.
+#[derive(Debug, Clone, Copy, Default)]
+struct TentSeg {
+    /// First row's due time (monotonic ms); 0 = unknown.
+    first_due_ms: u64,
+    /// Last covered row's due time; equals first_due for single-row segments.
+    last_due_ms: u64,
+    /// Ignore after this instant (claim TTL).
+    exp_ms: u64,
+    rows: u32,
+    last8: [u8; 8],
+    has_last: bool,
+}
+
 /// Local existence filter: snapshot + delta sets + own writes - removes - absent.
 /// Also holds a bounded per-key deterministic-failure cooldown map (R2-23).
 #[derive(Default)]
 pub struct Presence {
-    snapshot: Option<Fuse16>,
+    snapshot: Option<Filter>,
     snapshot_seq: u64,
     snapshot_keys: u64,
     adds: HashMap<PresKey, u64>,
@@ -202,8 +217,8 @@ pub struct Presence {
     pending_writes: HashSet<PresKey>,
     absent: HashMap<PresKey, AbsentEntry>,
     cooldown: HashMap<PresKey, CooldownEntry>,
-    /// Active claim hints from kvcat deltas: key -> local expiry mono_ms.
-    tentative: HashMap<PresKey, u64>,
+    /// Active claim hints/segments from kvcat deltas keyed by first row.
+    tentative: HashMap<PresKey, TentSeg>,
 }
 
 impl Presence {
@@ -212,6 +227,10 @@ impl Presence {
     }
 
     pub fn apply_snapshot(&mut self, seq: u64, filter: Option<Fuse16>, keys: u64) {
+        self.apply_snapshot_filter(seq, filter.map(Filter::Fuse16), keys);
+    }
+
+    pub fn apply_snapshot_filter(&mut self, seq: u64, filter: Option<Filter>, keys: u64) {
         self.snapshot = filter;
         self.snapshot_seq = seq;
         self.snapshot_keys = keys;
@@ -219,7 +238,7 @@ impl Presence {
         self.removes.retain(|_, s| *s > seq);
         if let Some(f) = &self.snapshot {
             self.own_writes
-                .retain(|k| !k.with_kid_slice(|kid| f.contains(kid)));
+                .retain(|k| !k.with_kid_slice(|kid| f.contains_kid_bytes(kid)));
         }
     }
 
@@ -322,7 +341,7 @@ impl Presence {
         self.absent
             .retain(|_, a| now_ms.saturating_sub(a.at_ms) < ttl_ms);
         self.cooldown.retain(|_, c| c.until_ms > now_ms);
-        self.tentative.retain(|_, exp| *exp > now_ms);
+        self.tentative.retain(|_, seg| seg.exp_ms > now_ms);
     }
 
     /// Drop delta adds/removes already covered by the current snapshot.
@@ -463,7 +482,10 @@ impl Presence {
             return true;
         }
         match &self.snapshot {
-            Some(f) => key.with_kid_slice(|kid| f.contains(kid)),
+            Some(f) => match key {
+                PresKey::Raw(raw) => f.contains_raw(&raw[..]),
+                _ => key.with_kid_slice(|kid| f.contains_kid_bytes(kid)),
+            },
             None => false,
         }
     }
@@ -504,25 +526,105 @@ impl Presence {
     where
         I: IntoIterator<Item = (&'a str, u64)>,
     {
-        let mut next: HashMap<PresKey, u64> = HashMap::new();
+        let mut next: HashMap<PresKey, TentSeg> = HashMap::new();
         for (kid, ttl_ms) in entries {
             if next.len() >= TENTATIVE_CAP {
                 break;
             }
             let expiry = now_ms.saturating_add(ttl_ms);
             if expiry > now_ms {
-                next.insert(PresKey::from_kid(kid), expiry);
+                next.insert(
+                    PresKey::from_kid(kid),
+                    TentSeg {
+                        first_due_ms: expiry,
+                        last_due_ms: expiry,
+                        exp_ms: expiry,
+                        rows: 1,
+                        last8: [0u8; 8],
+                        has_last: false,
+                    },
+                );
             }
         }
         self.tentative = next;
     }
 
+    /// Replace tentative hints from delta segments (DP-11 §3.4). Entries owned
+    /// by this instance (owner16 match) are ignored; zero-TTL/expired entries
+    /// are skipped and the map is capped by TENTATIVE_CAP segments.
+    pub fn set_tentative_segments(
+        &mut self,
+        entries: &[kvs3_common::proto::TentativeKey],
+        now_ms: u64,
+        own16: Option<&str>,
+    ) {
+        let mut next: HashMap<PresKey, TentSeg> = HashMap::new();
+        for t in entries {
+            if next.len() >= TENTATIVE_CAP {
+                break;
+            }
+            if let Some(own) = own16 {
+                if !t.owner16.is_empty() && t.owner16 == own {
+                    continue;
+                }
+            }
+            let expiry = now_ms.saturating_add(t.ttl_ms);
+            if expiry <= now_ms {
+                continue;
+            }
+            let rows = t.rows.max(1);
+            let first_due = if t.eta_ms > 0 {
+                now_ms.saturating_add(t.eta_ms)
+            } else {
+                0
+            };
+            let last_due = if rows <= 1 {
+                first_due
+            } else if t.last_eta_ms > 0 {
+                now_ms.saturating_add(t.last_eta_ms)
+            } else {
+                0
+            };
+            let mut last8 = [0u8; 8];
+            let mut has_last = false;
+            if rows > 1 && t.last16.len() == 16 {
+                if let Ok(v) = hex::decode(&t.last16) {
+                    if v.len() == 8 {
+                        last8.copy_from_slice(&v);
+                        has_last = true;
+                    }
+                }
+            }
+            next.insert(
+                PresKey::from_kid(&t.key),
+                TentSeg {
+                    first_due_ms: first_due,
+                    last_due_ms: last_due,
+                    exp_ms: expiry,
+                    rows,
+                    last8,
+                    has_last,
+                },
+            );
+        }
+        self.tentative = next;
+    }
+
+    fn live_seg(&self, key: &PresKey, now_ms: u64) -> Option<&TentSeg> {
+        let seg = self.tentative.get(key)?;
+        if seg.exp_ms <= now_ms
+            || self.removes.contains_key(key)
+            || self.maybe_present_key(key, now_ms)
+            || self.is_absent_now_key(key, now_ms)
+            || self.in_cooldown_key(key, now_ms)
+        {
+            return None;
+        }
+        Some(seg)
+    }
+
     fn is_tentative_key(&self, key: &PresKey, now_ms: u64) -> bool {
-        self.tentative.get(key).is_some_and(|exp| *exp > now_ms)
-            && !self.removes.contains_key(key)
-            && !self.maybe_present_key(key, now_ms)
-            && !self.is_absent_now_key(key, now_ms)
-            && !self.in_cooldown_key(key, now_ms)
+        self.live_seg(key, now_ms).is_some()
     }
 
     pub fn is_tentative(&self, key: &str, now_ms: u64) -> bool {
@@ -563,33 +665,53 @@ impl Presence {
         start: usize,
         now_ms: u64,
     ) -> (usize, Option<i64>) {
-        let mut rows = 0usize;
-        let mut max_eta: Option<i64> = Some(0);
-        for k in keys.iter().skip(start) {
-            let Some(pk) = PresKey::from_raw(k) else {
+        let mut i = start;
+        let mut eta = 0i64;
+        let mut unknown = false;
+        let mut saw = false;
+        while i < keys.len() {
+            let Some(pk) = PresKey::from_raw(keys[i]) else {
                 break;
             };
             if self.readable_key(&pk, now_ms) {
-                rows += 1;
+                i += 1;
                 continue;
             }
-            if self.is_tentative_key(&pk, now_ms) {
-                rows += 1;
-                match self.tentative.get(&pk) {
-                    Some(exp) => {
-                        let eta = exp.saturating_sub(now_ms) as i64;
-                        max_eta = Some(max_eta.unwrap_or(0).max(eta));
-                    }
-                    None => max_eta = None,
-                }
-                continue;
+            let Some(seg) = self.live_seg(&pk, now_ms) else {
+                break;
+            };
+            saw = true;
+            let rows = seg.rows.max(1) as usize;
+            let last = i.saturating_add(rows - 1);
+            let whole = last == i
+                || (last < keys.len()
+                    && seg.has_last
+                    && keys[last].len() >= 8
+                    && keys[last][..8] == seg.last8);
+            let (m, due) = if whole {
+                (last - i + 1, seg.last_due_ms)
+            } else {
+                (1, seg.first_due_ms)
+            };
+            if due == 0 {
+                unknown = true;
+            } else {
+                let rem = if due > now_ms {
+                    (due - now_ms) as i64
+                } else {
+                    (now_ms - due).max(1) as i64
+                };
+                eta = eta.max(rem);
             }
-            break;
+            i += m;
+            if !whole {
+                break;
+            }
         }
-        if rows == 0 {
-            max_eta = None;
+        if !saw {
+            return (0, None);
         }
-        (rows, max_eta)
+        (i - start, if unknown { None } else { Some(eta) })
     }
 
     pub fn filter_keys(&self) -> u64 {

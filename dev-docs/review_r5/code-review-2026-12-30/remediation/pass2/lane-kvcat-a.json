@@ -1,0 +1,662 @@
+[
+  {
+    "title": "CP-05 bf16 snapshot format undecodable by shared decoder and built synchronously on HTTP request path",
+    "severity": "high",
+    "category": "wire-format/performance",
+    "area": "kvcat bf16 snapshot + common snapfmt",
+    "claim": "kvcat can emit bf16 snapshot with flags 0b11, timeline and trailing crc32, but kvs3_common::snapfmt::decode_snapshot_bytes rejects any flag bit other than bit0 and only supports fuse16, so filter_bf16 returns 200 bytes no engine using common decoder can decode; bf16 path also builds O(N) synchronously on HTTP handler without snapcache.",
+    "evidence": "crates/kvs3-kvcat/src/bf16.rs:225-253 writes magic+flags 0b11+timeline+'bf16'+crc32; api.rs:334-343 serves ?filter=bf16 when filter_bf16 on; crates/kvs3-common/src/snapfmt.rs:4-8 docs flags&1, 183-186 rejects flags&!1, 43-55 only fuse16; kvcat state.rs:2456-2472 ensure_ns/gather_present_keys_fuzzy/Bf16::build synchronously no snapcache; engine lib.rs:4239-4248 advertises no bf16 cap, kvcat_client.rs:774-790 sends no filter; kvcat tests/bf16.rs:1-37 no encode/decode/golden tests; Fuse16::build_ids absent.",
+    "source_findings": [
+      "R07-F1"
+    ],
+    "source_claim_ids": [
+      "B2-C30"
+    ],
+    "merge_reason": "singleton",
+    "impact": "With filter_bf16=true (documented R5.2 flip), bf16 snapshot cannot be adopted by any engine; every /snapshot rebuilds full filter on request path violating CP-04 99.9%/no-O(N) requirements and risking latency/503s at 5-10M keys; memory cap for v1 snap-latest missing.",
+    "recommended_fix": "Implement Bf16/shared Filter enum in kvs3-common, extend snapfmt decoding for bit1/timeline/crc32 (validate crc, reject trailing), expose bf16 capability and request ?filter=bf16 only when negotiated, serve bf16 from cached snapshot pipeline, add encode/decode/truncation/crc/golden/sizing tests.",
+    "verification": "Pass kvcat encode_snapshot_bf16 bytes to common decode_snapshot_bytes: current Err('snapshot unknown flags'); add round-trip test and ensure api filter_bf16 response decodable and cached; measure no rebuild when cache fresh.",
+    "id": "C073",
+    "verdict": {
+      "claim_id": "C073",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "encode_snapshot_bf16 writes flags 0b11, timeline and trailing crc32; kvs3_common snapfmt::decode_snapshot_bytes rejects any flag besides bit0 ('snapshot unknown flags') and supports only kind fuse16. Engine kvcat_client fetches /snapshot without ?filter and decodes with the common decoder; engine caps omit bf16. kvcat serves ?filter=bf16 only when filter_bf16 is on (default false) and rebuilds the filter synchronously per request without the snapshot cache. kvcat tests/bf16.rs has no encode/decode tests.",
+      "corrected_claim": "kvcat's bf16 snapshot encoding cannot be decoded by the shared decoder, and when filter_bf16 is enabled it is built synchronously on the request path; latent at HEAD because the feature defaults to off.",
+      "evidence": "crates/kvs3-kvcat/src/bf16.rs:225-253; crates/kvs3-common/src/snapfmt.rs:154-190 (183-185),43-55; crates/kvs3-kvcat/src/api.rs:334-343; state.rs:2456-2472; features.rs:97,309; crates/kvs3-engine/src/lib.rs:4239-4248; kvcat_client.rs:779-790; crates/kvs3-kvcat/src/tests/bf16.rs:1-37",
+      "notes": "Severity lowered from high to medium: filter_bf16 defaults to false (features.rs:309); becomes release-blocking at the documented R5.2 flip."
+    }
+  },
+  {
+    "title": "GC tombstone and delta append use separate locks",
+    "severity": "high",
+    "category": "concurrency/delta-consistency",
+    "area": "kvcat/gc",
+    "claim": "Temp-TTL and LRU GC apply tombstones under short write locks, collect removed keys, then reacquire locks to append remove deltas; a publish between scopes appends add then stale remove while state is Present.",
+    "evidence": "gc.rs:498-542,547-590,594-602 append_delta without state check; state.rs:925-927 publish add delta.",
+    "source_findings": [
+      "R08-F3"
+    ],
+    "source_claim_ids": [
+      "B3a-C03"
+    ],
+    "merge_reason": "singleton",
+    "impact": "ChangeLog can show add(N+1) then remove(N+2) while NsState is Present; delta consumers drop healthy keys until snapshot/republish.",
+    "recommended_fix": "Emit tombstone deltas under the same write lock as apply_tombstone, or revalidate key/state before appending; add concurrent-publish test.",
+    "verification": "Barrier test: tombstone in lock scope, publish, then delta append; assert no remove follows add and log matches Present.",
+    "id": "C083",
+    "verdict": {
+      "claim_id": "C083",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "Temp-TTL tombstones are applied under one write-lock scope (gc.rs:498-542) and LRU eviction under another (547-590), collecting keys in per_ns; a third scope (594-602) reacquires the lock and calls append_delta(vec![], removes), which has no state check (state.rs:501). A publish between scopes appends an add and sets Present, then GC appends a stale remove.",
+      "corrected_claim": "Tombstone deltas for TTL/LRU eviction are emitted in a separate lock scope from the state change, so a concurrent publish can yield add followed by a stale remove while the key is Present.",
+      "evidence": "crates/kvs3-kvcat/src/gc.rs:492-542,547-590,594-602; crates/kvs3-kvcat/src/state.rs:501-517,682-714,923-951",
+      "notes": "Static inspection of lock scopes in gc_tick; apply_tombstone emits no delta (comment at state.rs:769), confirming removals are only appended at 600."
+    }
+  },
+  {
+    "title": "Truncated reconcile misses Tomb restore and clears truncated after one pass",
+    "severity": "high",
+    "category": "reconcile/data-integrity",
+    "area": "kvcat/reconcile",
+    "claim": "reconcile_ns treats Present and Tomb as already_known, never HEADs Tomb keys in truncated namespaces to restore objects rewritten later, never checks Present keys absent from LIST, and clears st.truncated after one unsharded pass.",
+    "evidence": "reconcile.rs:149-155,294-300; no ListEntry.last_modified or present_not_in logic.",
+    "source_findings": [
+      "R08-F5"
+    ],
+    "source_claim_ids": [
+      "B3a-C05"
+    ],
+    "merge_reason": "singleton",
+    "impact": "After WAL truncation lost a rewrite, rewritten Tomb object is ignored and later GC-deleted; missing Present keys undetected; CP-13-T2 cannot pass.",
+    "recommended_fix": "Implement sharded reconcile with completion bitmap, reverse present-not-in-LIST check, HEAD Tomb keys restoring if LastModified newer, clear truncated after all shards.",
+    "verification": "Truncated ns with Tomb+newer S3 object and Present missing from S3; reconcile should flip states and keep truncated until completion.",
+    "id": "C085",
+    "verdict": {
+      "claim_id": "C085",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "already_known treats Present and Tomb identically (reconcile.rs:149-155), so Tomb keys in truncated namespaces are never HEADed to restore later rewrites; there is no reverse present-not-in-LIST check; ListEntry.last_modified (s3/mod.rs:219) is unused here; and st.truncated is cleared after one unsharded pass (296-301).",
+      "corrected_claim": "Truncated-namespace reconcile neither restores rewritten Tomb keys nor detects missing Present keys, and clears the truncated marker after a single unsharded pass.",
+      "evidence": "crates/kvs3-kvcat/src/reconcile.rs:149-155,296-301; crates/kvs3-common/src/s3/mod.rs:213-220; design catalog.md CP-13 §2",
+      "notes": "grep last_modified in reconcile.rs: no hits. Impact is mostly extra misses/orphan deletion rather than user-data loss, hence medium."
+    }
+  },
+  {
+    "title": "Verify corrupt report short-circuits on matching HEAD metadata",
+    "severity": "high",
+    "category": "verification/data-integrity",
+    "area": "kvcat/verify",
+    "claim": "verify_one returns Some(false) for corrupt reports whenever HEAD length and x-amz-meta-kv-xxh3 match, without GETting body; item.reason is unused, verify_kind dead, and 404 reports skip bucket LIST max-keys=1 check.",
+    "evidence": "gc.rs:150-171,130-183; verify.rs:47-53 verify_kind no production caller.",
+    "source_findings": [
+      "R08-F6"
+    ],
+    "source_claim_ids": [
+      "B3a-C06"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Body-corrupted object with matching headers is always rejected, so CS-03-T1 fails; header-only reasons and mac mishandled.",
+    "recommended_fix": "Dispatch by reason: xxh3 always GET/recompute body hash; 404 requires HEAD 404 plus LIST max-keys=1; mac never confirms; use verify_kind in production.",
+    "verification": "Matching metadata but flipped body bytes with reason=xxh3 must tombstone; 404 with LIST error must not tombstone.",
+    "id": "C086",
+    "verdict": {
+      "claim_id": "C086",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "verify_one (gc.rs:130-183): HEAD 404 => Some(true); non-corrupt with 200 => false; corrupt reports with matching content-length and x-amz-meta-kv-xxh3 => Some(false) without GET. No bucket LIST check for 404. item.reason is never read; verify_kind (verify.rs:48-55) has no production caller. Design CS-03 requires body GET for xxh3, LIST for 404, never for mac.",
+      "corrected_claim": "Corrupt-report verification is short-circuited by matching HEAD metadata, so body corruption with intact headers is never confirmed; reason-specific verification (CS-03) is not wired.",
+      "evidence": "crates/kvs3-kvcat/src/gc.rs:130-183,213-222; crates/kvs3-kvcat/src/verify.rs:48-55; state.rs:1400-1408 (PendingVerify.reason)",
+      "notes": "Static inspection; grep verify_kind/note_reporter_verdict shows only definitions and tests/verify.rs. Design catalog.md:1580-1584 documents the baseline gap."
+    }
+  },
+  {
+    "title": "Verify verdicts lack generation/reporter isolation",
+    "severity": "high",
+    "category": "verification/concurrency",
+    "area": "kvcat/verify",
+    "claim": "PendingVerify lacks a generation field; verify_pending_tombstones calls tombstone after async checks without gen/state recheck, and production never calls note_reporter_verdict so reporters map is never isolated.",
+    "evidence": "state.rs:1401-1411; gc.rs:247-255; state.rs:1887-1894,3063-3064; gc.rs:189-296 no note_reporter_verdict.",
+    "source_findings": [
+      "R08-F7"
+    ],
+    "source_claim_ids": [
+      "B3a-C07"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Stale verdict can tombstone a republished Present object (CS-03-T3); bad reporter is never isolated (CS-03-T2).",
+    "recommended_fix": "Carry gen/intended state in PendingVerify; recheck under lock; call note_reporter_verdict for each verdict and recheck reporter_isolated.",
+    "verification": "Race verify with republish; assert object remains. Feed 20 rejected verdicts via production path; assert isolation.",
+    "id": "C087",
+    "verdict": {
+      "claim_id": "C087",
+      "verdict": "PARTIAL",
+      "severity_assessment": "medium",
+      "fact_check": "PendingVerify (state.rs:1400-1408) has no generation field and note_reporter_verdict (1889) is never called in production while reporter_isolated is consulted (3063-3064), so isolation can never trigger. However tombstone() -> apply_tombstone only acts on Present (state.rs:682-687), and expected len/xxh3 is re-read at verification time (gc.rs:213-222); a stale verdict can only hit a republish landing between the async HEAD/GET and the write lock at gc.rs:251.",
+      "corrected_claim": "Verify verdicts carry no generation and are applied without a content/generation recheck (only a Present-state check), so a republish racing the final lock acquisition can be tombstoned; reporter isolation is dead because note_reporter_verdict is never called.",
+      "evidence": "crates/kvs3-kvcat/src/state.rs:1400-1408,1878-1894,3063-3064,682-687; crates/kvs3-kvcat/src/gc.rs:213-222,247-259",
+      "notes": "Static inspection; grep note_reporter_verdict: only definition at state.rs:1889. The 'without state recheck' wording is inaccurate; the race window is narrow."
+    }
+  },
+  {
+    "title": "CP-12 state machine dead; legacy 10-failure poison live",
+    "severity": "critical",
+    "category": "lifecycle/data-integrity",
+    "area": "kvcat/delete",
+    "claim": "DeleteEntry/DeleteOutcome/DeleteMode::On have no non-test callers; live ObjState lacks Deleting/reason/flags, claim_full returns tombstoned for all Tomb except quarantine, and gc_record_delete_failure permanently isolates after 10 failures. ALSO: delete.rs DeleteEntry/DeleteState/backoff is never referenced outside its tests; delete_mode only special-cases 'audit', and claim_full treats any Tomb outside quarantine as tombstoned regardless of delete_mode or revivability.",
+    "evidence": "delete.rs:53-164 unused; state.rs:30,619-644,2815-2819,86-91. | crates/kvs3-kvcat/src/delete.rs:1-240; no non-test delete:: references; crates/kvs3-kvcat/src/deleter.rs:73-75; crates/kvs3-kvcat/src/state.rs:2815-2819.",
+    "source_findings": [
+      "R08-F8",
+      "R20-F4"
+    ],
+    "source_claim_ids": [
+      "B3a-C08",
+      "B5c-C04"
+    ],
+    "merge_reason": "Same CP-12 delete state machine unused and legacy delete behavior remains.",
+    "impact": "No durable DEL_INTENT, Deleting state, generation review, X-7 resurrection/backoff; after 10 failures key is never retried and claim returns tombstoned (RC-30/CP-12-T4). | ADR-15 Present->Tomb->Deleting->PURGE durable intent, generation recheck, LRU/TTL revival and parked accounting are inactive; crashes between S3 delete and catalog update replicate RC-72/RC-30; delete_mode=on silently legacy.",
+    "recommended_fix": "Wire CP-12 state machine (DEL_INTENT/PURGE, Deleting, generation, reason/flags, backoff/quarantine) into live path or mark unimplemented; remove 10-failure poison. | Wire DeleteEntry state machine into GC/claim/publish/persistence, persist DEL_INTENT before delete, implement revival/tombstone rules per delete_mode, add crash-recovery tests.",
+    "verification": "AccessDenied >30min simulated: assert X-7 claim/backoff retries; delete_mode=on persists DEL_INTENT before DELETE and shows Deleting. | Grep DeleteMode/DeleteEntry usage; claim an LRU/TTL Tomb in delete_mode=on and assert 'exists' and DEL_INTENT persisted before S3 delete.",
+    "id": "C088",
+    "verdict": {
+      "claim_id": "C088",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "delete.rs is referenced only by lib.rs:9 and tests/delete.rs; DeleteMode/DeleteEntry have no live callers. features.delete_mode is checked only for \"audit\" (deleter.rs:74). claim_full maps any non-quarantine Tomb to \"tombstoned\" (state.rs:2813-2818). gc_record_delete_failure isolates after GC_RETRY_MAX_FAILURES=10 (state.rs:30,633-642); access reports keep poisoned keys isolated (3036-3045).",
+      "corrected_claim": "The CP-12 delete state machine is dead code; delete_mode=on behaves as legacy, and a tombstone whose delete fails 10 times (~20 min of backoff) is never retried until republished. Note: POST /v1/admin/gc/retry clears gc_retry but does not reinsert keys into due indexes, so it does not actually retry them.",
+      "evidence": "crates/kvs3-kvcat/src/delete.rs:1-60; crates/kvs3-kvcat/src/lib.rs:9; deleter.rs:74; state.rs:30,619-662,2813-2818,3036-3045; api.rs:971-989",
+      "notes": "grep DeleteEntry/DeleteMode/delete:: outside delete.rs: only lib.rs and tests. Backoff 5s..300s capped; 10 failures ≈ 20 min. No durable intent, so no data-loss path by itself; hence medium."
+    }
+  },
+  {
+    "title": "publish_with_seq lacks SE-02 ownership/content checks",
+    "severity": "critical",
+    "category": "state/data-integrity",
+    "area": "kvcat/state",
+    "claim": "publish_with_seq only rejects keys claimed by another owner; insert_present_impl overwrites existing Present with different content metadata and accepts any Tomb without checking reason/unrecoverable/delete_mode or 20s cleared quarantine. ALSO: publish_with_seq only rejects competing claims; insert_present_impl unconditionally replaces differing Present rows and accepts publishing over any Tomb without a claim; Deleting is not distinguished.",
+    "evidence": "state.rs:2860-2879,871-929,930-951,1344-1347 only segment_v1 reject metric. | state.rs:2846-2898,868-952; design/catalog.md SE-02 section 3 ownership table.",
+    "source_findings": [
+      "R08-F9",
+      "R10-F8"
+    ],
+    "source_claim_ids": [
+      "B3a-C09",
+      "B3b-C08"
+    ],
+    "merge_reason": "Same publish_with_seq lacks ownership/content checks, overwriting Present and accepting Tomb.",
+    "impact": "Token holder can replace published row with mismatched content metadata without claim, causing corrupt/mis-keyed reads; CP-12 needs_claim/deleting/unrecoverable tombstone rules bypassed. | Any data token can overwrite another producer's committed Present object or resurrect missing/corrupt/orphan tombstones without a claim, corrupting cache integrity.",
+    "recommended_fix": "Implement SE-02 ownership: reject content changes with conflict, require claim where specified, reject Deleting, enforce tombstone reason/quarantine, emit per-reason metrics. | Apply the ownership table: reject differing Present, require valid claims for missing/corrupt/orphan Tomb, handle Deleting, emit rejection metrics and table tests.",
+    "verification": "Table tests across absent/Present-same/Present-different/Tomb(reason)/Deleting/claim; assert conflict/no change and needs_claim where required. | SE-02-T3: differing xxh3 publish without claim returns conflict via publish_rejected_total and leaves object unchanged.",
+    "id": "C089",
+    "verdict": {
+      "claim_id": "C089",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "publish_with_seq (state.rs:2846-2898) only rejects segment_v1 keys and conflict_owner mismatches (claims.rs:551-557). insert_present_impl overwrites a Present row with differing xxh3/len/class/parent (886-922) and accepts any Tomb (923-951) with no claim, reason, delete_mode or quarantine check; there is no Deleting state. The api.rs publish handler adds no ownership check.",
+      "corrected_claim": "publish lacks SE-02 ownership: differing Present content is silently replaced and any Tomb is resurrected without a claim or tombstone-reason/quarantine policy.",
+      "evidence": "crates/kvs3-kvcat/src/state.rs:2846-2898,836-951; crates/kvs3-kvcat/src/claims.rs:551-557; crates/kvs3-kvcat/src/api.rs:600-642; design catalog.md SE-02 §3 table (line 923-928)",
+      "notes": "Static inspection. Requires a data-token holder to publish mismatched metadata (buggy/malicious client); no data-token bypass found, hence medium."
+    }
+  },
+  {
+    "title": "Same-content durable-to-temp publish indexed with old t_store",
+    "severity": "high",
+    "category": "state/lifecycle",
+    "area": "kvcat/state",
+    "claim": "insert_present_impl's same-object branch accepts durable-to-temp conversion, calls temp_index_add with the old durable t_store and leaves t_store unchanged, so GC TTL immediately expires it.",
+    "evidence": "state.rs:871-897; gc.rs:518-525.",
+    "source_findings": [
+      "R08-F10"
+    ],
+    "source_claim_ids": [
+      "B3a-C10"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Durable object receiving same-content temp publish becomes immediately TTL-eligible and is tombstoned/deleted though SE-02 says durable-to-temp is ignored; index/object t_store inconsistent.",
+    "recommended_fix": "Ignore durable-to-temp same-content publishes as designed, or update all fields consistently; test durable-to-temp and temp-to-durable.",
+    "verification": "Durable at t_store=100 then later same-content temp publish; assert GC does not expire; temp-to-durable clears temp_index.",
+    "id": "C090",
+    "verdict": {
+      "claim_id": "C090",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "In the same-content branch, a durability change to Temp calls temp_index_add(key, old.t_store) (state.rs:879-884) and sets o.durability=Temp (892) while t_store is unchanged. The GC TTL loop (gc.rs:495-535) tombstones temp_index entries with t_store <= cutoff, so the row expires immediately; later deletion targets dur.bucket(), i.e. the temp bucket, while the object resides in the main bucket.",
+      "corrected_claim": "Same-content durable-to-temp republish is indexed with the stale durable t_store, making the row immediately TTL-eligible and removing it from the catalog (object orphaned or deleted) instead of being ignored per SE-02.",
+      "evidence": "crates/kvs3-kvcat/src/state.rs:871-897 (879-884,892); crates/kvs3-kvcat/src/gc.rs:495-535,848-856; design catalog.md:926",
+      "notes": "Static inspection; requires mixed durability for the same key, so medium."
+    }
+  },
+  {
+    "title": "Delta log ignores delta_log_max_changes and emits per-object seqs",
+    "severity": "high",
+    "category": "delta/performance",
+    "area": "kvcat/state",
+    "claim": "delta_log_max_changes (default 131,072) is parsed but never read outside features.rs; append_delta trims by entry-count capacity (8,000), and publish_with_seq inserts objects one by one, emitting a seq/delta per object.",
+    "evidence": "features.rs:131-137; state.rs:501-517,925-927,949,967,2860-2880; config.rs:60.",
+    "source_findings": [
+      "R08-F12"
+    ],
+    "source_claim_ids": [
+      "B3a-C12"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Under write traffic delta covers ~8,000 mutations instead of ~131k window; engines reload snapshots via 410 too_far_behind; 4,096-object publish allocates 4,096 seqs (G-2).",
+    "recommended_fix": "Implement CP-04 key-change counting consuming delta_log_max_changes and batch a publish into one commit/seq/delta.",
+    "verification": "Test 10,000 key changes still within delta(since=0) cap; 4,096-object publish yields one seq/delta.",
+    "id": "C092",
+    "verdict": {
+      "claim_id": "C092",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "delta_log_max_changes is parsed (features.rs:424-425) and stored (279, default 313) but never read elsewhere. append_delta trims by log_capacity entries (cfg delta_log_capacity=8000). publish_with_seq calls insert_present per object; insert_present_impl emits append_delta (seq+1) per inserted object.",
+      "corrected_claim": "delta_log_max_changes is a dead knob even in snapshot_mode=auto (design says it replaces delta_log_capacity there); delta window is 8000 log entries and each published object consumes one seq/delta.",
+      "evidence": "features.rs:131-139,279,313,424-425; state.rs:501-517 append_delta, 836-962 insert_present_impl (append_delta at ~924,949,967), 2846-2908 publish_with_seq; config.rs:60-62",
+      "notes": "grep -rn delta_log_max_changes crates/ -> only features.rs. Design catalog.md:510 conditions the knob on snapshot_mode=auto; implementation ignores it in all modes."
+    }
+  },
+  {
+    "title": "v2 WAL damage/transient errors mishandled; boot ignores damaged_wal and gap lookahead",
+    "severity": "high",
+    "category": "replay/data-integrity",
+    "area": "kvcat/persist2",
+    "claim": "read_wal turns any transient GET error into Damaged and only looks one id ahead for gaps; recover_v2 sets damaged_wal, but v2 boot returns truncated None and ignores damaged_wal, marking namespace Ready without CP-11 truncation/ReadOnly rewrite or fork reset.",
+    "evidence": "persist2/io.rs:296-307; persist2/runtime.rs:611-637; snapshot.rs:1869-1891.",
+    "source_findings": [
+      "R08-F14",
+      "R09-F8"
+    ],
+    "source_claim_ids": [
+      "B3a-C14"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Transient GET/timeout discards WAL tail; corrupt WAL boots Ready on forked timeline without truncation; >=2-id gap loses later segments.",
+    "recommended_fix": "Retry transient errors; look ahead 64 ids; propagate damaged_wal/reason into truncated, implement ReadOnly rewrite with new timeline/fork_seq=0.",
+    "verification": "Inject transient 500 (expect retry/recover) and corrupt WAL (expect truncated/ReadOnly); gap n,n+1 missing, n+2 present must be detected.",
+    "id": "C094",
+    "verdict": {
+      "claim_id": "C094",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "read_wal maps any get_bytes Err to WalEnd::Damaged without retry and probes only id+1 on 404. recover_v2 sets damaged_wal=true but load_ns_boot_once's v2 branch returns truncated:None and never reads damaged_wal. Impact is latent at HEAD because no production code writes v2 WAL segments.",
+      "corrected_claim": "Transient S3 GET errors are treated as WAL damage, gap lookahead is 1 id, and v2 boot ignores damaged_wal (no truncation/ReadOnly/fork reset). Latent until v2 WAL writes are wired.",
+      "evidence": "persist2/io.rs:249-331 (lookahead 298-299, Err->Damaged 318-326); runtime.rs:601-637 (damaged set, damaged_wal field); snapshot.rs:1869-1882",
+      "notes": "Code read only. No production append_wal caller (see C099), so WAL tail is empty in production today."
+    }
+  },
+  {
+    "title": "apply_record replay lacks seq gates and records incorrect TOMB/FENCE semantics",
+    "severity": "high",
+    "category": "replay/data-integrity",
+    "area": "kvcat/persist2",
+    "claim": "apply_record gates PUT on incoming payload.mod_seq instead of existing record (dropping WAL-only PUTs, letting stale PUTs overwrite), ignores seq gates for PURGE/RESET/DESCRIPTOR, creates orphan TOMBs for any reason, and FENCE replay does not update writer_epoch/timeline.",
+    "evidence": "runtime.rs:647-658,660-681,697-729,766-787,282-287; tests/persist2_runtime.rs:27-40; snapshot.rs ns_state_to_recs.",
+    "source_findings": [
+      "R08-F15",
+      "R09-F9"
+    ],
+    "source_claim_ids": [
+      "B3a-C15"
+    ],
+    "merge_reason": "singleton",
+    "impact": "v2 recovery is not idempotent/monotonic: overlapping WAL/checkpoint replay loses PUTs, resurrects stale metadata or deletes newer objects; fencing/timeline stays stale.",
+    "recommended_fix": "Skip records when rec.seq<=existing.mod_seq for all mutations including PURGE/RESET; make RESET a barrier; create TOMB only for orphan reason; update epoch/timeline on FENCE.",
+    "verification": "Checkpoint mod_seq=10 plus WAL PUT seq=5 must not overwrite and PURGE seq=5 must not delete; WAL-only PUT payload.mod_seq=seq must appear; replay twice idempotent.",
+    "id": "C095",
+    "verdict": {
+      "claim_id": "C095",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "apply_record REC_PUT gates on payload obj.mod_seq (rec.seq <= obj.mod_seq -> drop) and inserts unconditionally otherwise, ignoring the existing record. PURGE remove and RESET clear have no seq gate; DESCRIPTOR has none; TOMB uses or_insert_with creating orphan tombs for any reason; FENCE only appends history, never updates writer_epoch/timeline.",
+      "corrected_claim": "apply_record replay is not idempotent/monotonic: PUT gate uses incoming payload, PURGE/RESET/DESCRIPTOR ignore seq, TOMB creates orphans, FENCE leaves epoch/timeline stale. Latent until production WAL writes exist; existing test masks it (WAL PUT with mod_seq==seq is dropped, checkpoint supplies the record).",
+      "evidence": "persist2/runtime.rs:647-658 (PUT gate 649), 660-681 (TOMB or_insert 666), 697-729 (PURGE remove 713), 771-777 (RESET/SEG_NEW), 775-787 (FENCE), 788; tests/persist2_runtime.rs:27-40",
+      "notes": "Code read; existing test v2_wal_checkpoint_manifest_recover_and_export passes because the checkpoint already contains the record."
+    }
+  },
+  {
+    "title": "Namespace creation unbounded and bypasses cap/strict_ns",
+    "severity": "high",
+    "category": "state/resource-security",
+    "area": "kvcat/state",
+    "claim": "ensure_ns_rotated inserts new namespaces with no 256 cap; snapshot/delta/claim/publish call it before any cap, while the cap exists only in register. claim/publish/release lack check_strict_ns, and strict_ns=false lets reads create namespaces. ALSO: check_strict_ns is called only by snapshot/delta, while POST claim/release/publish/report/segmap create unknown namespaces; ensure_ns/ensure_ns_rotated have no 256 cap and register_with creates ns_meta before validation.",
+    "evidence": "state.rs:1945-1966,3201-3206; api.rs:295-299,318-322,414-418,547,634,518-560,600-642. | api.rs:295-300,318-322,414-418,445,547,580,634; state.rs:1913-1965,2798,2853,3011,3677,3201-3212,3283-3286.",
+    "source_findings": [
+      "R08-F17",
+      "R10-F9"
+    ],
+    "source_claim_ids": [
+      "B3a-C17",
+      "B3b-C09"
+    ],
+    "merge_reason": "Same strict_ns checks absent, allowing uncapped namespaces via data routes.",
+    "impact": "Token-holding client can create unbounded NsState/memory via read/write routes; with strict_ns=true unknown namespaces still created by claim/publish. | strict_ns=true is bypassed by POST routes and GET snapshot/delta can create unlimited ns metadata/locks, bypassing the 256 namespace cap.",
+    "recommended_fix": "Centralize namespace creation behind capped registry enforcing 256 limit and strict_ns on all routes; read routes must not create namespaces. | Enforce NsId and 256 cap in one creation path, apply check_strict_ns on all data routes, return 404/empty for unknown ns without creating, and validate before ensure_ns_meta.",
+    "verification": "Flood unknown namespaces via claim/publish/snapshot/delta under default and strict_ns=true; assert bounded count, 404/empty, no read-path inserts. | strict_ns=true POST unknown claim must 404; 1000 GET snapshot must not grow namespaces past 256.",
+    "id": "C097",
+    "verdict": {
+      "claim_id": "C097",
+      "verdict": "PARTIAL",
+      "severity_assessment": "medium",
+      "fact_check": "ensure_ns/ensure_ns_rotated have no 256 cap (only register checks len()>=256). check_strict_ns is applied only in snapshot and delta; claim/release/publish call ensure_ns_rotated unconditionally and report calls ensure_ns when access/absent/corrupt non-empty. register_with calls ensure_ns_meta before validation. However segmap does NOT create namespaces (read lock, returns empty).",
+      "corrected_claim": "Namespace creation is uncapped outside register; strict_ns is enforced only on GET snapshot/delta, so claim/release/publish/report(non-empty) create unknown namespaces and reads create them when strict_ns=false; segmap is read-only.",
+      "evidence": "state.rs:1913-1930 ensure_ns, 1945-1966 ensure_ns_rotated, 3201-3206 cap, 3277-3283 register_with, 3011 report ensure_ns, 2746-2750 segmap; api.rs:295-299,318-322,414-418,547,580,634",
+      "notes": "Read handlers and state fns. PARTIAL because the claim lists segmap as a creator; it is not."
+    }
+  },
+  {
+    "title": "Tests encode legacy behavior and omit new R5 paths",
+    "severity": "medium",
+    "category": "test-quality/false-green",
+    "area": "kvcat/tests",
+    "claim": "Tests assert legacy behavior and omit new R5 paths: tests/reconcile expects immediate deletion of invalid objects; persist2 test uses old loader; verify tests only Reporter; shares lacks get_total=0/put_total>0; no tests for GC quarantine/republish, verify gen race, truncated restore.",
+    "evidence": "tests/reconcile.rs:58-79; tests/persist2_runtime.rs:142-163; tests/verify.rs:1-29; tests/shares.rs:273-309; tests/gc.rs.",
+    "source_findings": [
+      "R08-F21"
+    ],
+    "source_claim_ids": [
+      "B3a-C21"
+    ],
+    "merge_reason": "singleton",
+    "impact": "All 173 tests pass despite legacy blind delete, dead verify isolation, broken put permits and v2 defects, masking regressions with misleading green.",
+    "recommended_fix": "Replace legacy assertions with design-matching tests, add integration tests through production boot/reconcile/GC and negative tests listed.",
+    "verification": "New tests must fail on c207e92 and pass after fixes, covering audit/quarantine, 404 rewrite race, body corruption, shares, WAL errors.",
+    "id": "C098",
+    "verdict": {
+      "claim_id": "C098",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "tests/reconcile.rs asserts r.deleted==2 and objects gone immediately; persist2_runtime test boots via load_all_persisted_checked (not boot::load_ns_boot_once) and never damages WAL; tests/verify.rs (29 lines) tests Reporter/verify_kind only; shares tests use get_total=56 only; no gc tests for audit/quarantine bypass, republish race, verify generation race or truncated restore (only a takeover-quarantine claim test in state.rs:1372). 173 test attributes counted.",
+      "corrected_claim": "Rust test suite encodes current reconcile deletion behavior and lacks coverage for boot v2 path, WAL damage, shares get_total=0, GC audit/republish race, verify gen race and truncated restore.",
+      "evidence": "src/tests/reconcile.rs:58-79; src/tests/persist2_runtime.rs:114-163; src/tests/verify.rs:1-29; src/tests/shares.rs:170-180; src/tests/gc.rs (grep audit/race: none)",
+      "notes": "grep across src/tests and tests/ for load_ns_boot_once, quarantine, race, truncated; grep -c test attrs = 173. Did not run suite."
+    }
+  },
+  {
+    "title": "No production v2 WAL/FENCE writes, shadow comparison or promotion",
+    "severity": "high",
+    "category": "v2-persistence-write-path",
+    "area": "kvcat/persist2",
+    "claim": "No production code calls append_wal, flush_journal, or fence_ns; the only v2 write path is persist_v2_ns full-state checkpoints. No mutation emits v2 WAL records and CP-11 shadow digest comparison/promotion is absent. ALSO: fence_ns has no production callers, main only stores fencing_mode without reading it for write/readyz gating, NsIo has no lease field, and append never constructs Append::Unconfirmed despite lease NotWriter errors.",
+    "evidence": "snapshot.rs:659-707; runtime.rs:146,196; fence.rs:108 zero callers; state.rs imports no persist2 types; grep no shadow_mismatch/promote_refused. | persist2/fence.rs:108-145; main.rs:254-275,680-699; persist2/io.rs:88-94,140-210; Append::Unconfirmed never constructed; design AV-04.",
+    "source_findings": [
+      "R09-F1",
+      "R11-F10"
+    ],
+    "source_claim_ids": [
+      "B3a-C22",
+      "B3b-C29"
+    ],
+    "merge_reason": "Same production v2 WAL/FENCE write path absent; fence_ns unused.",
+    "impact": "state_format=shadow/v2 lacks group-commit WAL/RPO, FENCE/timeline and shadow verification; crash after publish loses change; shadow divergence undetectable. | v2 takeover places no per-ns FENCE or manifest epoch CAS; old writers are unfenced, degraded/unknown fencing has no effect, and lease expiry retries instead of returning Unconfirmed.",
+    "recommended_fix": "Wire Journal/FENCE emission into Commit path or gate shadow/v2 until wired; call fence_ns on takeover; implement per-shard digest comparison/promotion. | Wire fence_ns into v2 takeover, add lease to NsIo with pre/post checks and Unconfirmed, gate writes/readyz on fencing_mode.",
+    "verification": "Grep call sites; publish under v2, crash before persist_v2_ns, recover_v2: key missing and no v2/wal object. | Two-writer v2 takeover test expects WAL type-11 FENCE and Unconfirmed on lease loss.",
+    "id": "C099",
+    "verdict": {
+      "claim_id": "C099",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "append_wal is called only by flush_journal and fence_ns; flush_journal and fence_ns have no production callers. Append::Unconfirmed is matched but never constructed. NsIo has no lease field. fencing_mode is only stored (main.rs:259,263,689,693) and never read for gating or exported (no metrics.rs entry). snapshot_digests/diff_shards exist but no shadow comparison/promotion code.",
+      "corrected_claim": "v2 persistence at HEAD consists solely of full checkpoints via persist_v2_ns; no WAL/FENCE emission, no lease-aware Unconfirmed, no shadow digest comparison/promotion, fencing_mode is write-only.",
+      "evidence": "persist2/runtime.rs:146,196; fence.rs:108-145 (no callers); io.rs:88-94,140-210; main.rs:254-275,680-699; state.rs:1614,1721; snapshot.rs:658-706",
+      "notes": "grep -rn for append_wal|flush_journal|fence_ns|Append::Unconfirmed|fencing_mode|shadow_mismatch|promote_refused excluding tests."
+    }
+  },
+  {
+    "title": "persist_v2_ns rewrites all shards every cycle with nondeterministic ordering",
+    "severity": "high",
+    "category": "performance/atomicity",
+    "area": "kvcat/persist2",
+    "claim": "persist_incremental_all calls persist_v2_ns even on Skip; persist_v2_ns reopens V2Runtime (full listing of v2/wal/) and checkpoints every non-empty shard, each committing MANIFEST. HashMap-ordered checkpoint encoding causes identical (epoch,base_seq) to conflict after restart. ALSO: persist_incremental_all calls persist_v2_ns every 30s; persist_v2_ns serializes the whole namespace into 256 shards, checkpoint_shard commits MANIFEST per nonempty shard, production never calls append_wal/flush_journal, and row_bytes is hardcoded 128.",
+    "evidence": "snapshot.rs:777-796,659-705; runtime.rs:68-82,226-279,245,250-262,963-970. | crates/kvs3-kvcat/src/snapshot.rs:658-706,777-796; crates/kvs3-kvcat/src/main.rs:561-602; crates/kvs3-kvcat/src/persist2/runtime.rs:226-280; append_wal/flush_journal tests only.",
+    "source_findings": [
+      "R09-F3",
+      "R20-F5"
+    ],
+    "source_claim_ids": [
+      "B3a-C23",
+      "B5c-C05"
+    ],
+    "merge_reason": "Same persist_v2_ns rewrites every shard each cycle instead of incremental/WAL persistence.",
+    "impact": "~256 checkpoint PUT/CAS plus 256 manifest PUTs and copies per ns per 30s idle cycle plus full LIST; after restart repeated key with different HashMap order returns occupied-different-bytes errors. | At state_format=shadow/v2 a 10M-object namespace rewrites ~1.28GB and ~512 metadata PUTs per 30s instead of 4096s shard rotation; crash mid-cycle leaves mixed base_seq with no WAL replay; manifest row_bytes wrong.",
+    "recommended_fix": "Persist v2 only when dirty; implement 256-shard rotation cadence; cache V2Runtime; sort records before encoding; skip manifest commit when unchanged. | Implement incremental v2 WAL append plus rotating checkpoint shards within ckpt_round_s, remove full re-checkpoint from incremental path, store actual row_bytes; add crash/restart and write-amplification tests.",
+    "verification": "Idle ns over two ticks: expect 0 PUT/CAS after first; restart v2 ns and verify no checkpoint conflict on unchanged state. | Persist a 100k-object namespace in shadow mode one incremental cycle; count checkpoint objects/MANIFEST PUTs; grep production append_wal/flush_journal callers.",
+    "id": "C100",
+    "verdict": {
+      "claim_id": "C100",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "persist_incremental_all calls persist_v2_ns whenever persist_incremental_ns_locked returns Ok, including IncrementalPlan::Skip. persist_v2_ns opens V2Runtime (lists v2/wal/), rebuilds all 256 shards, checkpoints each non-empty shard (commit_manifest per shard), hardcodes row_bytes=128. Records are ordered by HashMap iteration (objs: HashMap), so same (epoch,base_seq) key can carry different bytes after restart.",
+      "corrected_claim": "Every 30s incremental cycle re-checkpoints all non-empty shards of every namespace in shadow/v2 mode with per-shard MANIFEST commits; no dirty check, no WAL; ordering nondeterminism can cause occupied-different-bytes errors on unchanged state after restart.",
+      "evidence": "snapshot.rs:658-706 (row_bytes 666, empty skip 692-705), 777-796 (else-if 788); runtime.rs:68-82 open/list, 226-279 checkpoint_shard (commit 278), 301-390 commit_manifest; state.rs:208 objs HashMap; main.rs:561-602",
+      "notes": "Code read; default persist_interval_s=30 (config.rs:111-113). Non-default state_format, so medium."
+    }
+  },
+  {
+    "title": "MANIFEST CAS retry drops pending updates and accepts competing manifest",
+    "severity": "high",
+    "category": "concurrency/data-integrity",
+    "area": "kvcat/persist2",
+    "claim": "commit_manifest overwrites self.manifest with remote cur on Conflict/Missing, calls commit_manifest_with cloning remote (losing pending shard/role/epoch updates), and returns Ok when cur generation+epoch match without content comparison; the retry loop returns immediately. ALSO: On MANIFEST CAS conflict, commit_manifest replaces self.manifest with the server copy and calls commit_manifest_with, which ignores its _body argument and re-clones self.manifest, discarding the shard entry set by checkpoint_shard before the conflict. ALSO: fence_ns appends FENCE before updating manifest.writer_epoch (old header epoch), and commit_manifest on CAS conflict replaces self.manifest with baseline so commit_manifest_with increments from baseline, dropping new epoch/timeline/history mutations.",
+    "evidence": "persist2/runtime.rs:301-397 (303,360-365,370-372,387,392-398). | crates/kvs3-kvcat/src/persist2/runtime.rs:349-398 (self.manifest=cur line 370; helper ignores _body 392-398); shard update runtime.rs:272-278. | persist2/fence.rs:130-133; persist2/runtime.rs:156-160,169-177,349-387,393-435; no manifest CAS-before-FENCE or bounds checks.",
+    "source_findings": [
+      "R09-F4",
+      "R20-F7",
+      "R11-F11"
+    ],
+    "source_claim_ids": [
+      "B3a-C24",
+      "B5c-C07",
+      "B3b-C30"
+    ],
+    "merge_reason": "Same commit_manifest CAS conflict discards pending manifest/shard updates.",
+    "impact": "CAS conflict loses ShardRec update while returning Ok, so MANIFEST never references new checkpoint and recovery uses old state; competing same-generation write mistaken for ours. | Under concurrent writers or stale ETag, the newly written shard object is not referenced by MANIFEST; subsequent recovery misses its records and the checkpoint key is orphaned. | Once wired, FENCE segments carry stale writer_epoch and concurrent MANIFEST commits can discard epoch/history changes.",
+    "recommended_fix": "Preserve pending manifest, re-read cur, verify content, re-apply pending fields, retry bounded with new ETag; never replace self.manifest before preserving updates. | Retry CAS using caller's intended manifest state/body (merge cur generation/etag without dropping pending shard/metadata fields); add conflict-injection test. | CAS MANIFEST to new epoch first with NeedHigherEpoch checks, append FENCE with new epoch, and rebase intended mutations on retry instead of discarding.",
+    "verification": "Conflict-once wrapper test: checkpoint_shard must still update manifest.shards[shard] after retry; same-generation competing manifest must not return Ok. | Inject one CondPut::Conflict with changed server generation; assert committed MANIFEST contains the new shard entry. | Conflict-injection test asserts FENCE header and manifest epoch/history equal new epoch with no lost mutation.",
+    "id": "C101",
+    "verdict": {
+      "claim_id": "C101",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "commit_manifest clones pending state into next; on Conflict/Missing it overwrites self.manifest with cur (dropping pending shard/role/epoch edits), accepts cur when only generation+epoch match (no content check), then calls commit_manifest_with(now_ms,&body2) which ignores _body, re-clones self.manifest and writes once; the for-loop always returns on first iteration. fence_ns appends FENCE before updating writer_epoch so the WAL header carries the old epoch.",
+      "corrected_claim": "MANIFEST CAS conflict silently discards pending manifest mutations (e.g. new ShardRec) and returns Ok; competing same-generation manifest is accepted; FENCE segment header uses stale epoch. No production caller triggers conflicts today beyond stale etag.",
+      "evidence": "persist2/runtime.rs:301-390 (self.manifest=cur 363,370; return helper 387), 392-443 (_body unused 392, re-clone 395); checkpoint_shard 275; fence.rs:128-133",
+      "notes": "Code read; no conflict-injection test exists in src/tests/persist2_runtime.rs."
+    }
+  },
+  {
+    "title": "Manifest::validate accepts empty/default manifests and unknown features",
+    "severity": "high",
+    "category": "corrupted-input/format",
+    "area": "kvcat/persist2",
+    "claim": "Manifest uses serde(default) and validate checks only format==2 and size; {} or {format:2} validates with empty bucket/ns, shards=[] and features=[]. It rejects no min_reader>1, unknown features, bucket/ns mismatch, shards length, history/prev bounds or role/life.",
+    "evidence": "format.rs:152-176,178-203,207-216,287-307.",
+    "source_findings": [
+      "R09-F6"
+    ],
+    "source_claim_ids": [
+      "B3a-C26"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Corrupt/partial MANIFEST accepted as empty primary, losing real data; future features/min_reader accepted; arbitrary shard lengths wrap in shard as u8.",
+    "recommended_fix": "Narrow defaults; validate bucket/ns, min_reader<=1, supported features, role/life, shards.len()==256, history/prev bounds; reject unknown features via Failed.",
+    "verification": "Test {} deserialization validate; manifest format 2 with future feature and min_reader=2 must Err; 257 shards must not wrap.",
+    "id": "C103",
+    "verdict": {
+      "claim_id": "C103",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "Manifest derives serde(default) with manual Default (format=2, role primary, life active); validate() checks only format==2 and serialized size <=64KiB. No checks for bucket/ns, min_reader, features, role/life, shards length, history/prev bounds. recover_v2 enumerates shards and casts index as u8, so >256 entries wrap.",
+      "corrected_claim": "Manifest::validate accepts {} and {format:2} as valid empty manifests and performs no structural validation beyond format and size.",
+      "evidence": "format.rs:152-176 (serde(default), struct), 178-203 Default, 207-216 validate; runtime.rs:563-565 shard as u8",
+      "notes": "Code read; serde container-level default fills missing fields from Manifest::default()."
+    }
+  },
+  {
+    "title": "ObjRec mapping/export loses segments, MAC, flags and truncates seg_off",
+    "severity": "high",
+    "category": "data-integrity/rollback",
+    "area": "kvcat/persist2",
+    "claim": "obj_to_rec always sets seg_ref=0, gen=0, drops MAC/flags, truncates seg_off to u16 seg_row; rec_to_obj restores empty seg/mac and row as offset; export_v1_json hardcodes seg/seg_off/mac and state_id=1.",
+    "evidence": "runtime.rs:914-961,973-1013,863-877,888.",
+    "source_findings": [
+      "R09-F10"
+    ],
+    "source_claim_ids": [
+      "B3a-C28"
+    ],
+    "merge_reason": "singleton",
+    "impact": "v2 recovery/export of segment/MAC objects yields legacy rows with wrong offsets/empty MAC/segment, losing tombstone flags; repeated export state_id=1 collides with v1 incarnation.",
+    "recommended_fix": "Define segment table/mapping with u32 offset precision, persist MAC/flags/gen, reconstruct correctly; export with fresh_state_id preserving fields.",
+    "verification": "Round-trip Obj with seg, seg_off=100000, mac: observe lost/truncated; export JSON decode check seg/mac and unique state_id.",
+    "id": "C105",
+    "verdict": {
+      "claim_id": "C105",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "obj_to_rec sets gen=0, seg_ref=0, seg_off clamped to u16 seg_row, keeps only FLAG_SEG_REF and has no MAC field; rec_to_obj restores seg=\"\", mac=\"\", seg_off=row. export_v1_json hardcodes seg/seg_off/mac empty, hits=0 and state_id=1.",
+      "corrected_claim": "v2 ObjRec mapping drops segment reference, MAC, gen and most flags and reduces seg_off to u16 row; v1 export hardcodes empty seg/mac and state_id=1.",
+      "evidence": "persist2/runtime.rs:914-961 obj_to_rec, 973-1013 rec_to_obj, 863-900 export_v1_json (seg 873-875, state_id 888)",
+      "notes": "Code read. Note seg_off is clamped (saturating), not wrapped."
+    }
+  },
+  {
+    "title": "verify-shadow --all is a no-op and never compares digests",
+    "severity": "medium",
+    "category": "test-quality/cli",
+    "area": "kvcat/cli",
+    "claim": "verify-shadow --all sets namespaces=vec![] so loop does nothing and exits 0; named ns only calls recover_v2 printing ok/damaged_wal, never loads v1 or compares shard digests, never exits 70 on mismatch, and exits 0 on damaged WAL.",
+    "evidence": "main.rs:872-908 (873-875,881-907,898); runtime.rs:814-832 diff_shards no production caller.",
+    "source_findings": [
+      "R09-F12"
+    ],
+    "source_claim_ids": [
+      "B3a-C30"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Shadow verification reports success while checking nothing or while damaged/diverged; CP-11 shadow-digest gate has no working verifier.",
+    "recommended_fix": "Implement --all paginated namespace listing; load v1 and v2 at fixed seq, compute/compare 256 digests, print mismatches, exit 70 on mismatch/damage.",
+    "verification": "verify-shadow --all populated bucket currently no output exit 0; corrupt WAL prints damaged_wal true but exit 0.",
+    "id": "C107",
+    "verdict": {
+      "claim_id": "C107",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "verify-shadow: `--all` yields namespaces=vec![] so the loop body never runs and the fn returns 0. With --ns it only calls recover_v2 and prints seq/ok/damaged_wal; damaged WAL still exits 0; v1 is never loaded; no digest comparison; exit 70 is only reachable in export-v1.",
+      "corrected_claim": "As stated.",
+      "evidence": "main.rs:872-908 (873-875 `if all { vec![] }`, 898-906 prints damaged_wal, returns 0); persist2/runtime.rs:814 diff_shards and :290 snapshot_digests have callers only in src/tests/persist2_runtime.rs.",
+      "notes": "grep -rn diff_shards/snapshot_digests: only test callers."
+    }
+  },
+  {
+    "title": "Legacy namespace discovery drops mixed buckets and imports unowned namespaces",
+    "severity": "medium",
+    "category": "migration/data-integrity",
+    "area": "kvcat/boot",
+    "claim": "list_persisted_namespaces_checked scans legacy layout only when new-format out is empty, suppressing legacy namespaces once any new one exists; otherwise it imports all legacy namespaces without the CP-11 §9 HEAD ownership probe.",
+    "evidence": "snapshot.rs:1339-1370 (if out.is_empty()); no ownership probe.",
+    "source_findings": [
+      "R09-F15"
+    ],
+    "source_claim_ids": [
+      "B3a-C33"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Mixed buckets silently drop legacy namespaces; shared meta bucket imports foreign legacy namespaces, causing cross-model contamination (RC-91).",
+    "recommended_fix": "Always list both layouts; run up to 8-key HEAD ownership probe per legacy-only candidate and skip/report unowned; remove out.is_empty gate.",
+    "verification": "Test new+legacy layout returns both; foreign legacy state without matching kv/ objects is skipped/reported.",
+    "id": "C110",
+    "verdict": {
+      "claim_id": "C110",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "list_persisted_namespaces_checked lists kvcat-meta/{bucket}/ then scans legacy kvcat-meta/ only inside `if out.is_empty()` (:1339), so legacy namespaces vanish once any new-layout ns exists. Legacy scan has no HEAD ownership probe. foreign_partition_buckets (main.rs:394) only warns about other-bucket partitions and ignores 2-part legacy keys.",
+      "corrected_claim": "As stated.",
+      "evidence": "snapshot.rs:1339-1370; snapshot.rs:1386-1430 foreign_partition_buckets (3-part keys only); main.rs:394-411 warning only.",
+      "notes": "Spec catalog.md:1313 requires up to 8 HEAD probes per legacy ns and a legacy_ns_unowned report; absent."
+    }
+  },
+  {
+    "title": "Manifest copies unretained/unpaginated; recovery selects stale generation",
+    "severity": "medium",
+    "category": "recovery/resource",
+    "area": "kvcat/persist2",
+    "claim": "write_manifest_copy runs on every commit without retention and ignores copy failure; load_latest_manifest_copy lists max 1000 keys once and reverses ascending order, picking ~generation 1000 when >1000 copies exist.",
+    "evidence": "runtime.rs:341-346,494-535; io.rs:235-245; format.rs:258-264.",
+    "source_findings": [
+      "R09-F16"
+    ],
+    "source_claim_ids": [
+      "B3a-C34"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Manifest copies grow unbounded; after >1000 copies fallback recovery selects an old generation with stale shard pointers/wal_floor, causing major state loss; swallowed failures break recovery guarantee.",
+    "recommended_fix": "Write hourly or prune to newest 4, populate prev, propagate copy errors, paginate listing or query descending latest.",
+    "verification": "1100 copies, delete MANIFEST, load_latest_manifest_copy must select gen 1100 not 1000; count copy puts per commit.",
+    "id": "C111",
+    "verdict": {
+      "claim_id": "C111",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "commit_manifest and commit_manifest_with call io.write_manifest_copy on every successful commit; no pruning/deletion of manifest/ keys exists. write_manifest_copy swallows put errors (Err(_) => {}, always Ok). load_latest_manifest_copy lists one page of 1000 with no continuation token, sorts ascending and reverses, so with >1000 zero-padded hex keys it returns ~generation 1000. Manifest.prev is never populated.",
+      "corrected_claim": "As stated; note each persist_v2_ns cycle commits per non-empty shard (up to 256 copies per cycle), accelerating growth.",
+      "evidence": "persist2/runtime.rs:345,436 (copy per commit), :494-535 (single page Some(1000), None; sort_unstable + rev); io.rs:235-245; format.rs:250-256 manifest_copy_key ({:016x}).",
+      "notes": "grep '\\.prev\\b' in persist2: only read at runtime.rs:579, never written."
+    }
+  },
+  {
+    "title": "takeover_reauthoritative calls persist_state_inner without persist_lock",
+    "severity": "medium",
+    "category": "concurrency/lifecycle",
+    "area": "kvcat/boot",
+    "claim": "takeover_reauthoritative calls persist_state_inner without acquiring state.persist_lock despite the documented precondition; main spawns it async on lease acquisition while background persistence may concurrently run persist_all/persist_incremental_all.",
+    "evidence": "snapshot.rs:578-581,1432-1458; main.rs:295-307,561-604.",
+    "source_findings": [
+      "R09-F21"
+    ],
+    "source_claim_ids": [
+      "B3a-C39"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Concurrent takeover rewrite and periodic persist can interleave state-latest ETag PUTs, inconsistent clean/dirty marking, and WAL cleanup deleting segments in use; takeover may run before boot loads namespaces.",
+    "recommended_fix": "Acquire persist_lock in takeover_reauthoritative or use locked helper; coordinate with boot completion; add lease+persistence concurrency test.",
+    "verification": "Grep callers shows takeover lacks lock; paused persist + takeover test shows overlapping state-key PUT/ETag updates.",
+    "id": "C116",
+    "verdict": {
+      "claim_id": "C116",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "persist_state_inner is documented 'caller must hold persist_lock' (:578) and takeover_reauthoritative calls it directly (:1454) without taking state.persist_lock. main.rs spawns takeover_reauthoritative on client.took_over while the persistence loop concurrently runs persist_all/persist_incremental_all (which take the lock).",
+      "corrected_claim": "As stated.",
+      "evidence": "snapshot.rs:578-581, :1432-1458; main.rs:295-307 (spawn), :561-604 (persist loop).",
+      "notes": "Only persist_all/persist_incremental_all acquire persist_lock; takeover path does not."
+    }
+  },
+  {
+    "title": "CP-09 compact kernel not integrated; live directory uses legacy String kernel",
+    "severity": "high",
+    "category": "scale/memory",
+    "area": "kvcat state/kernel",
+    "claim": "kernel.rs documents the live directory still uses the legacy String kernel with KeyId/Slab/time-wheel types unused in production; NsState keeps HashMap<String, Obj>, String-keyed BTreeSets and string key tables.",
+    "evidence": "crates/kvs3-kvcat/src/kernel.rs:1-4; no non-test kernel::/Kernel refs; crates/kvs3-kvcat/src/state.rs:207-277.",
+    "source_findings": [
+      "R20-F12"
+    ],
+    "source_claim_ids": [
+      "B5c-C12"
+    ],
+    "merge_reason": "singleton",
+    "impact": "RC-33/KPI-26 (<=200 B/object, 10M objects <=2.5GB RSS) cannot be met; state remains multi-GB with high String churn/persistence size, blocking P2 exit criteria.",
+    "recommended_fix": "Migrate NsState/persistence to compact KeyId/Slab kernel (serialization v2) or explicitly mark CP-09 target unimplemented; add RSS/object memory test.",
+    "verification": "Run 1M/10M object memory benchmark; inspect NsState layout/serialized size; check whether KeyId/Slab is used by state.rs.",
+    "id": "C265",
+    "verdict": {
+      "claim_id": "C265",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "kernel.rs:1-3 states 'The live directory still uses the legacy String kernel; these types are available for incremental migration.' No non-test file outside kernel.rs references kernel::, KeyId or Slab (persist2/* included). NsState (state.rs:207-280) keeps objs: HashMap<String, Obj>, child_count/claims/gc_retry HashMap<String,_>, and BTreeSet<String>/BTreeSet<(u64,String)> indexes. Handoff line 9 claims CP-09 implemented; CP-09 acceptance (KPI-26: <=200 B/object, 10M objects <=2.5 GB RSS) is unaddressed.",
+      "corrected_claim": "CP-09's compact KeyId/Slab kernel is an unused stub; the live NsState and persist2 paths still use String-keyed maps/sets, so the claimed CP-09 memory target cannot be met at HEAD.",
+      "evidence": "crates/kvs3-kvcat/src/kernel.rs:1-3; crates/kvs3-kvcat/src/state.rs:207-280; crates/kvs3-kvcat/src/lib.rs:17; docs/handoff-r5.md:9; dev-docs/review_r5/R5_DEV_PLAN.md:1062",
+      "notes": "grep -rn 'kernel::|KeyId|Slab' crates/kvs3-kvcat/src excluding kernel.rs and tests -> empty. ls persist2 -> codec/fence/format/io/runtime/wal; none import the kernel."
+    }
+  }
+]

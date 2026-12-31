@@ -1,0 +1,514 @@
+[
+  {
+    "title": "Monitoring alert Kvs3ReadRetries can never evaluate: requests_total{op=get,result=ok} never emitted and labels mismatch",
+    "severity": "medium",
+    "category": "monitoring-false-green",
+    "area": "monitoring alert + Python request metrics + check_monitoring",
+    "claim": "requests_total is only emitted for parse-invalid requests, never op=get/result=ok, and the Kvs3ReadRetries alert compares get_retries_total (reason label) with requests_total{op,result} without matching labels, so the expression returns no series and can never fire; check_monitoring only checks that names exist in MetricDefs.",
+    "evidence": "deploy/monitoring/slo.toml:180 expression, generated alerts.yml:266; python/kvs3/request_state.py:368 only metrics.inc('requests_total',{'op':'parse','result':'invalid'}); python/kvs3/metrics.py:60 get_retries_total label ('reason',), 35 requests_total ('op','result'); ci/check_monitoring.py:25-32 collects all MetricDef names so undefined series passes and exits 0.",
+    "source_findings": [
+      "R05-F9"
+    ],
+    "source_claim_ids": [
+      "B2-C11"
+    ],
+    "merge_reason": "singleton",
+    "impact": "P2 read-retry alert permanently silent (false green) even if retries explode; rollout gates/runbook rely on it; monitoring checker cannot catch defined-but-never-emitted metrics.",
+    "recommended_fix": "Instrument requests_total{op,result} for GET/control ops as designed or change alert to valid emitted denominator with proper vector matching (sum/rate); add promtool rule tests and CI emission-path check.",
+    "verification": "Run promtool test rules with synthetic get_retries and emitted requests_total{op=get,result=ok}, assert alert fires only when intended and real scrape contains both vectors.",
+    "id": "C061",
+    "verdict": {
+      "claim_id": "C061",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "Production emits requests_total only at request_state.py:368 with {op:parse,result:invalid}; no op=get/result=ok series exists. get_retries_total is fed from engine stats_map with a `reason` label. The alert compares the two vectors with default one-to-one matching (no sum/ignoring), so label sets (reason vs op,result) never match: empty result, never fires. check_monitoring only verifies that referenced names exist (MetricDef names + engine descs); no promtool test covers Kvs3ReadRetries.",
+      "corrected_claim": "requests_total is only emitted for parse-invalid requests; Kvs3ReadRetries compares get_retries_total{reason} with requests_total{op,result} without label matching, so it can never fire, and check_monitoring cannot detect never-emitted series.",
+      "evidence": "deploy/monitoring/slo.toml:180; deploy/monitoring/alerts.yml:266; python/kvs3/request_state.py:368; python/kvs3/metrics.py:35,60; ci/check_monitoring.py:19-29 (_tier_metrics); crates/kvs3-engine/src/lib.rs:2589-2597",
+      "notes": "grep requests_total repo-wide: only parse/invalid emission in production code (tests manually inc other labels). promtool not installed; verified by PromQL semantics (binary ops match on all labels)."
+    }
+  },
+  {
+    "title": "Engine probes unauthorized legacy snapshot key; LP tap/LP-07 masks the 403",
+    "severity": "medium",
+    "category": "iam-call-coverage/test-quality",
+    "area": "B5a (Deploy/CI)",
+    "claim": "Engine fetch_snapshot includes fallback key kvcat-meta/{ns}/snap-latest denied by instance policy, while s3_tap treats any meta-snap-v1 403 as allowed and LP-07 requires that legacy key, masking a permanent unauthorized call.",
+    "evidence": "crates/kvs3-engine/src/lib.rs:2836-2839 legacy fallback; deploy/iam/instance-policy.json:5-12 new key only; tests/support/iam_eval.py policy_allows False; tests/real/least_privilege/s3_tap.py:697-705 allowed 403; test_least_privilege.py:730-743 requires both; keyspace.py:135-138.",
+    "source_findings": [
+      "R16-F6"
+    ],
+    "source_claim_ids": [
+      "B5a-C05"
+    ],
+    "merge_reason": "singleton",
+    "impact": "S3 fallback always makes a denied legacy-key request; the harness cannot distinguish policy-denied 403 from allowed-missing-snapshot 403, hiding grant regressions.",
+    "recommended_fix": "Remove legacy fallback (or explicitly authorize/migrate), classify 403 via actual policy/iam_eval, restrict allowed-403 to new key, and have LP-07 assert legacy key denied.",
+    "verification": "Assert policy_allows(...legacy key) is False and no allowed_403 matches legacy pattern; current LP-07 requires it.",
+    "id": "C214",
+    "verdict": {
+      "claim_id": "C214",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "fetch_snapshot falls back to both `kvcat-meta/{bucket}/{ns}/snap-latest` and legacy `kvcat-meta/{ns}/snap-latest` (lib.rs:2836-2839). instance-policy.json only allows the 4-segment key; iam_eval.policy_allows is False for the legacy key, True for the new one. keyspace.py:135-138 classifies both as meta-snap-v1, so s3_tap._check_allowed_403 (:697-706) whitelists the legacy 403 whenever the object is missing, and LP-07 (:738-741) requires both keys in allowed_403.",
+      "corrected_claim": "Engine always issues a legacy-key snapshot request that the instance policy denies, and the LP harness/LP-07 whitelist that 403 as allowed, masking a permanently unauthorized call.",
+      "evidence": "crates/kvs3-engine/src/lib.rs:2836-2839; deploy/iam/instance-policy.json:5-12; tests/support/keyspace.py:135-138; tests/real/least_privilege/s3_tap.py:697-706,548-562; tests/real/least_privilege/test_least_privilege.py:733-741",
+      "notes": "Ran policy_allows(instance-policy, GetObject, arn) with both keys: legacy False, new True; both classify meta-snap-v1."
+    }
+  },
+  {
+    "title": "iam-init writes new credentials before admin API calls succeed, with no rollback",
+    "severity": "medium",
+    "category": "rollout/rollback",
+    "area": "B5a (Deploy/CI)",
+    "claim": "iam-init.sh writes new /etc/kvs3/creds.json and kvcat.env before RustFS admin user/policy calls succeed, with no backup or rollback on failure.",
+    "evidence": "deploy/rustfs/iam-init.sh:286-296 write creds before :298-371 admin requests; :331-339 exits 78/nonzero on errors; no restore or backup of prior files.",
+    "source_findings": [
+      "R16-F7"
+    ],
+    "source_claim_ids": [
+      "B5a-C06"
+    ],
+    "merge_reason": "singleton",
+    "impact": "A failed or partial admin call leaves services using keys unknown to RustFS while old keys remain active, requiring manual recovery.",
+    "recommended_fix": "Stage credentials to temp files, complete and verify admin calls, then atomically move with backups and restore on failure.",
+    "verification": "Stub admin endpoint to return 404 after creds exist; current script overwrites /etc/kvs3/creds.json despite failure.",
+    "id": "C215",
+    "verdict": {
+      "claim_id": "C215",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "write_instance_creds/write_kvcat_env replace the live files (:252-272, called at :295-296) before any admin request (:364-371). admin_expect exits 78 on 404/405/501 and returns 1 otherwise; with set -euo pipefail the script aborts with the new keys already on disk. No backup/restore/trap exists (only TMP_DIR cleanup at :208). On default (non-rotate) re-runs the same keys are rewritten, so impact is limited to first run and --rotate.",
+      "corrected_claim": "iam-init.sh overwrites creds.json and kvcat.env before the RustFS admin user/policy calls, with no backup or rollback on failure (material on first run and --rotate).",
+      "evidence": "deploy/rustfs/iam-init.sh:5,208,252-272,295-296,326-341,364-371",
+      "notes": "grep -n 'backup|bak|restore|rollback|trap' deploy/rustfs/iam-init.sh -> only the TMP_DIR cleanup trap at :208."
+    }
+  },
+  {
+    "title": "keyspace registry and Python key mirror diverge; LP-10 under-tests cells and seg2 since is wrong",
+    "severity": "medium",
+    "category": "iam-registry/test-quality",
+    "area": "B5a (Deploy/CI)",
+    "claim": "tests/support/keyspace.py hardcodes a different since table and extra NO_CURRENT_CALLER exemptions than authoritative ci/keyspace.toml; LP-10 uses the Python mirror, exempting allowed cells and marking seg2/v1 since R5.1 instead of R5.5.",
+    "evidence": "ci/keyspace.toml:83-135,144,153; tests/support/keyspace.py:92-115,120-129; test_lp:866-869; test_keyspace.py:52-63; delivery.md:380,401; R5_DEV_PLAN.md:340-341.",
+    "source_findings": [
+      "R16-F8"
+    ],
+    "source_claim_ids": [
+      "B5a-C07"
+    ],
+    "merge_reason": "singleton",
+    "impact": "LP-10 misses regressions for lease/rules/meta-probe/v1-frozen/meta-v2 cells; extra exemptions hide allowed cells; future releases may grant segments earlier than R5.5.",
+    "recommended_fix": "Load ci/keyspace.toml in keyspace.py, align since values/exemptions with design, and add contract test comparing toml/Python/policies per release.",
+    "verification": "Compare families_for_release('R5.0') in Python vs gen_iam output; multiple policy families are currently absent from expected cells.",
+    "id": "C216",
+    "verdict": {
+      "claim_id": "C216",
+      "verdict": "PARTIAL",
+      "severity_assessment": "medium",
+      "fact_check": "keyspace.py hardcodes since values that differ from ci/keyspace.toml (meta-v2-state/snap, lease, rules, meta-probe, v1-frozen: toml R5.0 vs python R5.1-R5.3). LP-10 uses the python table plus 4 NO_CURRENT_CALLER exemptions (:866-869); evaluating deploy/iam policies at HEAD shows 17 policy-allowed cells (lease, rules, meta-probe, v1-frozen, meta-v2-*) that LP-10 never requires to be observed. test_keyspace.py:52-63 compares only against iam_eval.py, not the toml. The seg2/seg-v1 'since R5.1' is in the TOML (python says R5.5, matching R5_DEV_PLAN.md:340-341); gen_iam uses toml since to grant per release.",
+      "corrected_claim": "keyspace.py and ci/keyspace.toml diverge: LP-10 follows the python table and skips 17 cells the shipped policies already allow; the TOML (not python) marks seg2/seg-v1 since R5.1, so gen_iam --release R5.1+ would grant seg2 before the designed R5.5.",
+      "evidence": "tests/support/keyspace.py:67-129; ci/keyspace.toml:83-153; ci/gen_iam.py:158-160; tests/real/least_privilege/test_least_privilege.py:866-869; tests/real/least_privilege/test_keyspace.py:52-63,70-73; dev-docs/review_r5/design/delivery.md:380,401",
+      "notes": "Computed policy-allowed cells via iam_eval.policy_allows over keyspace sample keys: 17 cells allowed by deploy/iam/*.json but absent from all_allowed_object_cells('R5.0'). delivery.md:380 says keyspace.py should read the toml from EN-25."
+    }
+  },
+  {
+    "title": "Release attestation omits SBOM/image-digest evidence and verify-release checks are shallow",
+    "severity": "medium",
+    "category": "release-verification/test-quality",
+    "area": "B5a (Deploy/CI)",
+    "claim": "attest generates SBOMs only for kvs3-kvcat and kvs3-mocks3 (no wheel), signs only SHA256SUMS (not image digest), MANIFEST lacks image digest/epoch; verify-release.sh checks only build_id presence/existence, not subject digests, and EN30-4 mocks cosign.",
+    "evidence": ".github/workflows/release.yml:156-182; :117-135 no digest; deploy/docker/scripts/build-artifacts.sh:127-133; deploy/verify-release.sh:42-50; tests/contract/test_en30_release.py:157-174; design delivery.md:487,1404,1408-1410.",
+    "source_findings": [
+      "R16-F12",
+      "R17-F5"
+    ],
+    "source_claim_ids": [
+      "B5a-C11"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Incomplete release evidence passes verification; KPI-67/EN-30 acceptance cannot be satisfied and broken cosign identity handling is untested.",
+    "recommended_fix": "Generate wheel SBOM, capture and sign image digest, add digest/epoch to MANIFEST, validate all SBOM/provenance subject digests in verify-release, and test cosign args/identity.",
+    "verification": "Alter subject hash or remove wheel SBOM keeping build_id; current verify succeeds; audit manifest keys against delivery.md:1409.",
+    "id": "C219",
+    "verdict": {
+      "claim_id": "C219",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "attest generates SBOMs only for kvs3-kvcat and kvs3-mocks3 (:161-164, none for the wheel), signs only SHA256SUMS (:181-182, no image digest; the image job records none). MANIFEST built in build-artifacts.sh:127-133 has schema/build_id/version/toolchain/files only, no image digest or epoch. verify-release.sh checks build_id presence, file hashes, 'build_id in SBOM text' and provenance build_id equality (:24-50) but no SBOM/provenance subject digests. test_en30_release.py:157-174 uses a fake cosign that only exits 0/1.",
+      "corrected_claim": "Release attestation omits wheel SBOM, image-digest signing and MANIFEST digest/epoch; verify-release.sh does not validate SBOM/provenance subject digests and its test mocks cosign.",
+      "evidence": ".github/workflows/release.yml:117-135,156-182; deploy/docker/scripts/build-artifacts.sh:110-134; deploy/verify-release.sh:19-52; tests/contract/test_en30_release.py:155-174; dev-docs/review_r5/design/delivery.md:487,1408-1410",
+      "notes": "Read all four files; design delivery.md:1408 requires signing SHA256SUMS and image digest, three SBOMs, MANIFEST with image digest and epoch."
+    }
+  },
+  {
+    "title": "Build/nightly tooling unpinned: maturin lacks hash lock, actions float, nightly-rustfs lacks permissions/locked builds",
+    "severity": "medium",
+    "category": "build-reproducibility/workflow-security",
+    "area": "B5a (Deploy/CI)",
+    "claim": "Artifact build scripts install maturin by version only without hash constraints, and nightly-rustfs uses floating action tags, unpinned maturin/pytest, cargo build without --locked, default checkout credentials, and no permissions block. ALSO: nightly-rustfs.yml uses tag-pinned actions, rust-toolchain@stable, unpinned maturin/pytest, and builds cargo/maturin without --locked on a self-hosted runner.",
+    "evidence": "deploy/docker/scripts/build-artifacts.sh:70-73; ci/build_artifacts.sh:90-92; .github/workflows/nightly-rustfs.yml:1-34 (:15 @v4, :16 @stable, :24 maturin>=1,<2, :25-26 no --locked, no permissions); design delivery.md:1375; verification.md:148. | .github/workflows/nightly-rustfs.yml:12,15-17,24-26,54; compare ci.yml:31,104; ci/tool-versions.toml pins maturin=1.17.1 pytest=9.2.0 rust=1.98.0; verification.md:148.",
+    "source_findings": [
+      "R16-F13",
+      "R17-F13",
+      "R19-F10"
+    ],
+    "source_claim_ids": [
+      "B5a-C12",
+      "B5b-C27"
+    ],
+    "merge_reason": "Same unpinned actions/tool versions and unlocked nightly builds.",
+    "impact": "Builder and nightly tooling can change without repo change, undermining byte-for-byte reproducibility and supply-chain/least-privilege workflow guarantees. | Supply-chain compromise of a tag reaches runner credentials; GN-02 may test wheels with a different toolchain than CI, harming reproducibility.",
+    "recommended_fix": "Add hash-locked maturin requirements with --require-hashes, pin actions by SHA, set permissions, use persist-credentials:false and --locked builds. | Pin actions to SHAs, source pinned tool versions/rust-toolchain, install pinned maturin/pytest, add --locked.",
+    "verification": "Inspect pip/action/cargo commands; no hash or commit pinning, and grep shows nightly-rustfs missing permissions. | Read nightly-rustfs.yml:15-26; grep uses in workflows for unpinned actions finds nightly-rustfs.",
+    "id": "C220",
+    "verdict": {
+      "claim_id": "C220",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "build-artifacts.sh:70-73 and ci/build_artifacts.sh:89-93 pip-install maturin==$VERSION without --require-hashes (rustup-init is hash-checked, maturin is not). nightly-rustfs.yml uses actions/checkout@v4, dtolnay/rust-toolchain@stable, setup-python@v5, upload-artifact@v4 (floating tags), pip 'maturin>=1,<2' pytest unpinned (:24), cargo build and maturin build without --locked (:25-26), no persist-credentials:false and no permissions block. All other workflows pin SHAs and declare permissions; design requires hash-constrained maturin and commit-pinned actions.",
+      "corrected_claim": "Build scripts pin maturin by version only (no hash), and nightly-rustfs.yml alone uses floating action tags, unpinned maturin/pytest, unlocked cargo/maturin builds and no permissions block.",
+      "evidence": "deploy/docker/scripts/build-artifacts.sh:70-73; ci/build_artifacts.sh:89-93; .github/workflows/nightly-rustfs.yml:12-26,54; ci/tool-versions.toml:8,15; dev-docs/review_r5/design/delivery.md:1375; dev-docs/review_r5/design/verification.md:148",
+      "notes": "grep -c 'permissions:' .github/workflows/*.yml -> nightly-rustfs.yml:0; grep 'uses: .*@v[0-9]|@stable' -> only nightly-rustfs.yml."
+    }
+  },
+  {
+    "title": "fetch_artifacts --baseline does not bind artifact to requested commit and fails open on hash file",
+    "severity": "high",
+    "category": "artifact-integrity",
+    "area": "B5a (Deploy/CI)",
+    "claim": "fetch_artifacts.sh --baseline leaves BUILD_ID empty and sets it from MANIFEST after extraction, so expected_build never matches requested baseline commit; ARTIFACTS.toml is optional and its hash checked only when wanted keys exist.",
+    "evidence": "ci/fetch_artifacts.sh:51-58 optional ARTIFACTS.toml; :78-93 conditional hash check; :103-121 sets BUILD_ID from MANIFEST when empty; :165-166 logs baseline build_id.",
+    "source_findings": [
+      "R17-F6"
+    ],
+    "source_claim_ids": [
+      "B5a-C18"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Baseline artifacts from wrong/stale commits or with missing/tampered ARTIFACTS.toml are accepted; ABBA/red comparisons can run against wrong baseline.",
+    "recommended_fix": "Require ARTIFACTS.toml and matching tarball_sha256; require MANIFEST build_id match requested baseline commit before use; fail closed if absent.",
+    "verification": "Create baseline asset with mismatched MANIFEST build_id or missing ARTIFACTS.toml and run fetch_artifacts.sh --baseline; current code accepts.",
+    "id": "C226",
+    "verdict": {
+      "claim_id": "C226",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "fetch_artifacts.sh --baseline (L51-58) downloads ARTIFACTS.toml only if the release lists it; hash check (L78-93) runs only if the file exists and only fails when a sha256 key was found. BUILD_ID stays empty and is taken from MANIFEST.json (L103-110), so L115-121 compares MANIFEST with itself, never with the requested commit.",
+      "corrected_claim": "Baseline fetch never binds the tarball to the requested commit (or to ARTIFACTS.toml build_id); ARTIFACTS.toml and its tarball_sha256 are optional.",
+      "evidence": "ci/fetch_artifacts.sh:50-58,78-93,103-110,115-121,165-166; baseline.yml:71-81 (publisher does check MANIFEST build_id==REF and always uploads ARTIFACTS.toml)",
+      "notes": "Mocked gh: tar with MANIFEST build_id=deadbeef…, no ARTIFACTS.toml, --baseline 0123456789ab → exit 0, KVS3_BUILD_ID=deadbeef…. Severity reduced: no workflow calls --baseline (only manual), publisher verifies build_id."
+    }
+  },
+  {
+    "title": "Nightly contract/RustFS suites lack gate.py manifests and invocation",
+    "severity": "high",
+    "category": "gate-coverage",
+    "area": "B5a (Deploy/CI)",
+    "claim": "nightly-contract.yml and nightly-rustfs.yml never run ci/gate.py --suite despite design requiring same gate verdict; ci/test-manifest has no gn01-gn05 manifests, so check_suite would fail. ALSO: No nightly workflow invokes gate.py --suite and only four PR manifests exist, so skipped, xfailed or disappeared nightly tests are never gated by manifest equality.",
+    "evidence": ".github/workflows/nightly-contract.yml:36-56; nightly-rustfs.yml:35-63; ci/gate.py:292-300 manifest requirement; ci/test-manifest only e2e-smoke/py-integration/py-unit/rust-test; design verification.md:101-104. | verification.md:97; ci/gate.py:292-324 check_suite; grep gate.py --suite in workflows empty; .github/workflows/nightly-contract.yml:46; ci/test-manifest only e2e-smoke/py-*/rust-test.",
+    "source_findings": [
+      "R17-F7",
+      "R19-F7"
+    ],
+    "source_claim_ids": [
+      "B5a-C19",
+      "B5b-C24"
+    ],
+    "merge_reason": "Same nightly suites bypass gate.py and lack suite manifests.",
+    "impact": "Nightly suites can drop/skip tests or carry unregistered xfails without gate manifest enforcement; GN-01/GN-02 lack promised same-verdict semantics. | Nightly green is weaker than design: strict-xfail hides failures, skipped or removed tests pass pytest exit 0, and RC-03 xfail is indistinguishable from missing.",
+    "recommended_fix": "Add gn01/gn02 (and gn03-05 when implemented) manifests, always upload JUnit, invoke gate.py --suite, use gate result in report, validate manifests in check_config. | Add ci/test-manifest/<suite>.txt per nightly suite and run gate.py --suite after pytest; upload JUnit XML.",
+    "verification": "Run `python3 ci/gate.py --suite gn01 --results <empty-dir>`; missing manifest error; grep workflows for gate.py --suite finds none. | grep for gate.py --suite in workflows is empty; ls ci/test-manifest shows no nightly manifests.",
+    "id": "C227",
+    "verdict": {
+      "claim_id": "C227",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "Only ci.yml calls gate.py (--check-config/--self-test/--needs-env). nightly-contract.yml and nightly-rustfs.yml run pytest and upload JUnit but never gate.py --suite. ci/test-manifest holds only e2e-smoke/py-integration/py-unit/rust-test; check_suite requires <suite>.txt.",
+      "corrected_claim": "Nightly suites are not gated by manifest equality: no workflow invokes gate.py --suite and no gn* manifests exist.",
+      "evidence": ".github/workflows/nightly-contract.yml:36-52; nightly-rustfs.yml:35-63; ci/gate.py:292-300 (check_suite), 730-735; ls ci/test-manifest (4 PR manifests); design verification.md:103",
+      "notes": "python3 ci/gate.py --suite gn01 --results <empty> → 'suite gn01: 缺清单 gn01.txt' exit 1; grep gate.py .github → only ci.yml:104,106,415. Nightly jobs still fail on pytest failures; only skip/xfail/dropped-test drift is ungated."
+    }
+  },
+  {
+    "title": "EN-01 gate protection files CODEOWNERS and ci/ruleset-main.json absent",
+    "severity": "high",
+    "category": "workflow-security",
+    "area": "B5a (Deploy/CI)",
+    "claim": "Repository tracks no CODEOWNERS and no ci/ruleset-main.json, although EN-01 requires protecting ci/, .github/, and proof/red/ plus a checked-in code-owner ruleset; PR-checked-out gate.py/manifests can be edited by any PR.",
+    "evidence": "design verification.md:326,360,384; git ls-files finds no CODEOWNERS/ruleset-main.json; .github has no CODEOWNERS; ci/gate.py no check.",
+    "source_findings": [
+      "R17-F8"
+    ],
+    "source_claim_ids": [
+      "B5a-C20"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Unless external branch rules exist, contributor PRs can alter gate code/manifests/skip-allowlist/red index and obtain a green gate, bypassing EN-01.",
+    "recommended_fix": "Add CODEOWNERS for ci/, .github/, proof/red/ and checked-in ci/ruleset-main.json (or enforce equivalent rulesets); add existence lint check.",
+    "verification": "Run git ls-files grep codeowners|ruleset-main (empty) and inspect gh rulesets for equivalent protection.",
+    "id": "C228",
+    "verdict": {
+      "claim_id": "C228",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "git ls-files has no CODEOWNERS or ci/ruleset-main.json. Live branch protection on main exists (classic, not rulesets): required check 'gate', PR required, enforce_admins, no force-push/delete, but required_approving_review_count=0 and require_code_owner_reviews=false. Repo rulesets: [].",
+      "corrected_claim": "CODEOWNERS and ci/ruleset-main.json are absent; main has PR+gate branch protection but no code-owner review, so a PR can modify ci/gate.py and manifests and still pass gate.",
+      "evidence": "git ls-files | grep -i 'codeowners\\|ruleset' → empty; gh api .../branches/main/protection (reviews count 0); design verification.md:326,360,384; verification.md:373 defers approvals until two write accounts",
+      "notes": "gh api repos/{owner}/{repo}/rulesets → []. Design :373 itself sets approval count 0 / no code-owner review for single-maintainer state, so 'high' overstated; files still missing vs design :384."
+    }
+  },
+  {
+    "title": "EN-10 perf gate, nightly freshness and GP-09 hot-icount are not wired; hot.rs absent",
+    "severity": "medium",
+    "category": "gate-coverage",
+    "area": "B5a (Deploy/CI)",
+    "claim": "No workflow invokes perf_guard.py --changed-files/--statuses, nightly_freshness.py, or hot_icount.py; gate.py has no perf/patch-id logic; crates/kvs3-bench/src/bin/hot.rs is absent and nightly_perf.py --run returns 78.",
+    "evidence": "grep .github only --test at ci.yml:84/nightly-perf.yml:41; ci/nightly_freshness.py and hot_icount.py no callers; ci/gate.py no perf logic; crates/kvs3-bench/src/bin lacks hot.rs; ci/nightly_perf.py:70-78; design verification.md:1052,1058-1063,1071.",
+    "source_findings": [
+      "R17-F11"
+    ],
+    "source_claim_ids": [
+      "B5a-C23"
+    ],
+    "merge_reason": "singleton",
+    "impact": "EN-10 performance-path PR gate, nightly freshness, and GP-09 hot icount are unenforced; nightly perf cannot run.",
+    "recommended_fix": "Wire perf_guard changed-files/statuses and nightly freshness into CI, implement hot.rs and nightly_perf run, and add gate perf enforcement.",
+    "verification": "Grep workflows for scripts (only --test), list bench bin (no hot.rs), and nightly_perf.py --run returns 78.",
+    "id": "C230",
+    "verdict": {
+      "claim_id": "C230",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "Workflows only run perf_guard.py --test and nightly_perf.py --check/--run; nothing calls --changed-files/--statuses, nightly_freshness.py or hot_icount.py (only unit tests import them). gate.py has no perf/patch-id logic. crates/kvs3-bench/src/bin has benchpeer/hoststat/nullrecv, no hot.rs. nightly_perf.py --run prints 'not implemented' and returns 78.",
+      "corrected_claim": "EN-10 perf-path PR gate, nightly freshness and GP-09 hot-icount are unwired; GN-03/04/05 jobs are declared scaffolding (gated by KVS3_METAL_PERF_ENABLED, exit 78).",
+      "evidence": ".github/workflows/ci.yml:84-85; nightly-perf.yml:41-42,44-75; ci/nightly_perf.py:78-87; ls crates/kvs3-bench/src/bin; grep gate.py for perf → none; design verification.md:1052-1063,1071",
+      "notes": "python3 ci/nightly_perf.py --run GN-03 → exit 78. Fails loudly (no false green); gap is unimplemented design items."
+    }
+  },
+  {
+    "title": "Red-proof registry trusted without archive/build-id/assertion validation",
+    "severity": "medium",
+    "category": "test-quality/gate-integrity",
+    "area": "B5a (Deploy/CI)",
+    "claim": "ci/red.py archive never verifies build_id equals HEAD, always writes valid=true, accepts passed=true/nonnumeric actuals and exits 0; gate.py trusts any red entry without checking archive existence/assertion consistency.",
+    "evidence": "ci/red.py:97,113-115,121-159; ci/gate.py:112-138,242,273-274; proof/red/index.toml no archive validation; design verification.md:89,594.",
+    "source_findings": [
+      "R17-F14"
+    ],
+    "source_claim_ids": [
+      "B5a-C25"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Red-proof xfail authorizations can be invalid or unverified, allowing tests to remain permanently excused from the gate.",
+    "recommended_fix": "Enforce build_id=HEAD and failed assertion in red.py, fail on invalid inputs, validate archive existence/contents in gate.py, and add tests.",
+    "verification": "Run red.py archive with non-HEAD build-id or passed=true; current code records valid and exit 0.",
+    "id": "C232",
+    "verdict": {
+      "claim_id": "C232",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "red.py archive takes --build-id as given (L113; help says 'must be HEAD' but no check), always writes valid=true (L132), records pass=true or pass=null without complaint, returns 0 (L159). gate.py load_red only filters state=='red' and matches by test name; no archive existence or assert consistency check.",
+      "corrected_claim": "Red archive records accept any build_id/pass state and gate trusts index.toml entries without validating archives.",
+      "evidence": "ci/red.py:97,108-115,132,147,159; ci/gate.py:112-124 (load_red),129-137 (_is_registered_red),242,273-274; design verification.md:89",
+      "notes": "Ran: red.py archive --rc RC-03 --build-id deadbeef… → exit 0, valid True; --actual notanumber → exit 0, pass None (outputs written to /tmp)."
+    }
+  },
+  {
+    "title": "EN-24 coverage ratchet never run in CI, check_coverage skips with exit 0, Python coverage unthresholded",
+    "severity": "high",
+    "category": "CI gate loophole",
+    "area": "ci/coverage",
+    "claim": "check_coverage.py returns 0 skipping without --report; no workflow runs cargo llvm-cov or invokes it; baselines are zero; Python --cov output is never checked. ALSO: check_features.py (GP-04) and check_coverage.py (EN-24 ratchet) exist but no workflow invokes them; rust-test runs no llvm-cov/report and py-unit emits coverage.xml without threshold; check_coverage returns 0 when --report absent.",
+    "evidence": ".github/workflows/ci.yml:108-150,242-248; ci/check_coverage.py:131-133; ci/coverage-baselines.toml:6-24; verification.md:1779,1820. | .github/workflows/ci.yml:61-106 lint omissions, :120-150 nextest only, :242-248 coverage.xml; no workflow grep matches; ci/check_coverage.py:131-133 returns 0 without report; design tier-policy.md:266; verification.md:1775-1780.",
+    "source_findings": [
+      "R19-F1",
+      "R17-F10"
+    ],
+    "source_claim_ids": [
+      "B5b-C19",
+      "B5a-C22"
+    ],
+    "merge_reason": "Same coverage gate not wired into CI and returns zero when report absent.",
+    "impact": "KPI-65/EN-24 unenforced: Rust coverage can regress arbitrarily and documented Python 100% branch coverage has no gate. | GP-04 feature consistency and the EN-24 coverage ratchet are never enforced in CI, and naive wiring would be false-green.",
+    "recommended_fix": "Add cargo llvm-cov and check_coverage --report in CI, error on missing report, seed baselines, enforce Python threshold. | Invoke check_features.py and check_coverage.py in CI, generate/merge coverage reports, make missing --report fail, and wire rust llvm-cov.",
+    "verification": "Run check_coverage.py (exits 0 skipping); grep workflows for llvm-cov/check_coverage returns nothing. | Grep .github for check_features/check_coverage/llvm-cov (none); run check_coverage without --report exits 0.",
+    "id": "C255",
+    "verdict": {
+      "claim_id": "C255",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "No workflow or ci script references llvm-cov, check_coverage or check_features. rust-test runs nextest only (ci.yml:120-143); py-unit emits coverage.xml without --cov-fail-under (246-248); the lint job (61-106) invokes neither script. check_coverage.py returns 0 when --report is absent (130-133), so naive wiring would be green; coverage-baselines.toml has covered/count = 0 (6-24).",
+      "corrected_claim": "EN-24 coverage ratchet (check_coverage.py, zero baselines) and GP-04 check_features.py exist but no CI job runs them; Rust coverage is never measured and Python coverage has no threshold; check_coverage exits 0 without --report.",
+      "evidence": ".github/workflows/ci.yml:61-106, 120-143, 242-248; ci/check_coverage.py:130-133; ci/coverage-baselines.toml:6-24; dev-docs/review_r5/design/verification.md:1779",
+      "notes": "grep -rn 'llvm-cov|check_coverage|check_features' .github ci scripts → only self-references and unit tests; `python3 ci/check_coverage.py` prints 'skipping' and exits 0."
+    }
+  },
+  {
+    "title": "EN-24 acceptance unmet in-tree: dead_code exemptions, oversized files, allowlists, no unwrap lint",
+    "severity": "high",
+    "category": "Implementation-vs-design",
+    "area": "ci/en24",
+    "claim": "Crate roots still allow dead_code; four source files exceed 2500 lines under allowlist; unused-pub allowlist has 20 entries; no unwrap lint configured, while handoff claims EN-24 implemented.",
+    "evidence": "crates/kvs3-engine/src/lib.rs:1, kvcat/src/lib.rs:1, kvcat/src/main.rs:1, mocks3/src/main.rs:1; engine/lib.rs 6928 lines; kvcat/state.rs 4083; common/s3/http1.rs 2930; mocks3/api.rs 2569; ci/file-size-allowlist.toml; ci/unused-pub-allowlist.toml; docs/handoff-r5.md:13.",
+    "source_findings": [
+      "R19-F2"
+    ],
+    "source_claim_ids": [
+      "B5b-C20"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Dead code and monoliths remain hidden; the handoff status is factually wrong for a P2 item.",
+    "recommended_fix": "Complete splits/removals and delete allowlists, or disclose open EN-24 items in handoff; enable unwrap_used lint.",
+    "verification": "grep allow(dead_code) roots; wc -l four files; grep unwrap_used/expect_used returns no matches.",
+    "id": "C256",
+    "verdict": {
+      "claim_id": "C256",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "All four crate roots carry `#![allow(dead_code)]`. Line counts: engine lib.rs 6928, kvcat state.rs 4083, common s3/http1.rs 2930, kvs3-mocks3 api.rs 2569; all four are in ci/file-size-allowlist.toml (expires 2027-03-31). ci/unused-pub-allowlist.toml has exactly 20 entries. No unwrap_used/expect_used anywhere (workspace.lints sets only unexpected_cfgs). check_file_size.py exits 0. Handoff line 13 lists EN-24 implemented; design EN-24 requires removing the exemptions and an empty size allowlist.",
+      "corrected_claim": "Crate-level dead_code exemptions, four >2500-line files under a temporary allowlist, a 20-entry unused-pub allowlist and no unwrap/expect lint all remain at HEAD while the handoff lists EN-24 as implemented.",
+      "evidence": "crates/kvs3-engine/src/lib.rs:1; crates/kvs3-kvcat/src/lib.rs:1; crates/kvs3-kvcat/src/main.rs:1; crates/kvs3-mocks3/src/main.rs:1; ci/file-size-allowlist.toml:5-22; ci/unused-pub-allowlist.toml; Cargo.toml:19-20; docs/handoff-r5.md:13; design/verification.md:1768-1800",
+      "notes": "grep unwrap_used|expect_used -> none; wc -l; grep -c '^function = ' -> 20; python3 ci/check_file_size.py -> exit 0. Path note: mocks3 files live under crates/kvs3-mocks3/."
+    }
+  },
+  {
+    "title": "Handoff claims kvs3-sim and EN-20/29/33 implemented; no crate or runners exist",
+    "severity": "high",
+    "category": "Docs/claims overstatement",
+    "area": "docs/handoff",
+    "claim": "Handoff claims a kvs3-sim dry-run harness and EN-20/29/33 implemented, but no kvs3-sim crate, soak runner/plan, or tamper runners exist; only placeholder stats and not-run tests.",
+    "evidence": "docs/handoff-r5.md:3,13,16; Cargo.toml:3-12 has no kvs3-sim; tests/contract/test_en18_29_handoff.py:91 substring check; tests/support/soak only stats.py; tests/contract/test_en33_conditional.py:16,24,31,37; verification.md:1580,1905,2048.",
+    "source_findings": [
+      "R19-F3"
+    ],
+    "source_claim_ids": [
+      "B5b-C21"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Readers believe KPI-66 simulation, GN-06/GN-07, CH-18 and tamper coverage exist; the contract test gives false confidence via strings.",
+    "recommended_fix": "Correct handoff to mark EN-20/29/33/kvs3-sim unimplemented or implement them; replace substring test with artifact existence.",
+    "verification": "find for *sim* returns nothing; ls tests/soak lacks plan/runner; no nightly-chaos/e2e workflows.",
+    "id": "C257",
+    "verdict": {
+      "claim_id": "C257",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "Handoff line 16 claims a 'kvs3-sim dry-run harness', line 13 lists EN-29/EN-33, line 10 EN-20. No kvs3-sim crate: Cargo.toml members are common/engine/kvcat/mocks3/bench/loadgen/sync/nixl-stub; `find -iname '*sim*'` outside target is empty. tests/support/soak holds only __init__.py and stats.py (design requires run.py/plan.toml). tamper_cases.toml and fleet-r5.5.toml are status='not-run' TOML placeholders; tests only assert those statuses. No nightly-chaos workflow. Handoff lines 19-21 do disclose soak/chaos as unrun evidence, but still assert the harness exists.",
+      "corrected_claim": "Handoff claims a kvs3-sim dry-run harness and EN-20/29/33 implemented, but no kvs3-sim crate, soak runner/plan or tamper runner exists; only placeholder stats and status='not-run' TOML fixtures with tests asserting the placeholders.",
+      "evidence": "docs/handoff-r5.md:10,13,16,19-21; Cargo.toml:3-12; tests/support/soak/stats.py; tests/real/conditional/tamper_cases.toml:5; tests/contract/test_en33_conditional.py:16,24,31,37; tests/contract/test_en18_29_handoff.py:88-92",
+      "notes": "find . -iname '*sim*' -not -path './target/*' -> nothing; ls tests/support/soak -> stats.py only; grep kvs3-sim in source -> only a string check in test and a coverage exclusion list."
+    }
+  },
+  {
+    "title": "Chaos Runner never evaluates scenario checks and no workflow runs chaos",
+    "severity": "high",
+    "category": "Test-quality/false-green",
+    "area": "tests/support/chaos",
+    "claim": "Runner.run records events but never reads scenario.checks; without load_fn results=[] and it returns normally, tests only dry_run and assert checks non-empty, and no workflow runs chaos.",
+    "evidence": "tests/support/chaos/runner.py:35-98; scenarios.py:29-35; test_en18_29_handoff.py:16-31; test_en18_chaos.py:75-107; .github/workflows has no chaos job.",
+    "source_findings": [
+      "R19-F4"
+    ],
+    "source_claim_ids": [
+      "B5b-C22"
+    ],
+    "merge_reason": "singleton",
+    "impact": "EN-18/EN-29 chaos can be green with zero request/fault assertions; CH-01..CH-19 cannot fail a gate despite handoff claim.",
+    "recommended_fix": "Evaluate scn.checks with pass/fail verdicts and non-zero exit on failure; add nightly-chaos workflow or remove claim.",
+    "verification": "Run Runner without load_fn; results==[] with no failure; grep .checks only in test assert.",
+    "id": "C258",
+    "verdict": {
+      "claim_id": "C258",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "Runner.run (runner.py:35-98) iterates scn.steps, records events, calls load_fn if provided (results=[] otherwise), runs undo/cleanup and writes the record; it never references scn.checks. The only reader of `.checks` is test_en18_29_handoff.py:24 (`assert scn.checks`). All three test invocations use dry_run=True. checks.generic_checks exists but is not wired to Runner. grep 'chaos' in .github/workflows returns nothing.",
+      "corrected_claim": "Chaos Runner.run never evaluates scenario.checks; without load_fn it returns results=[] normally, tests only dry-run and assert checks non-empty, and no workflow runs chaos.",
+      "evidence": "tests/support/chaos/runner.py:35-98; tests/support/chaos/scenarios.py:25,35; tests/contract/test_en18_29_handoff.py:16-31; tests/contract/test_en18_chaos.py:79-107; .github/workflows/ (no chaos job)",
+      "notes": "grep -rn '\\.checks' tests/support/chaos tests/contract -> only the test assert; grep -n chaos .github/workflows/*.yml -> empty. pytest unavailable locally; verified by reading code paths."
+    }
+  },
+  {
+    "title": "EN-21 e2e matrix never executed and NIXL stub only substring-checked",
+    "severity": "high",
+    "category": "Implementation-vs-design",
+    "area": "tests/e2e",
+    "claim": "Pairwise matrix exists only as JSON validated against its generator; no e2e test consumes cases.json, mocks3 has no rdma_sim/x-rustfs-nixl, and NIXL stub symbols are only string-searched.",
+    "evidence": "deploy/e2e/matrix/README.md:8-10; tests/contract/test_en21_matrix.py:14-28; ci/test-manifest/e2e-smoke.txt:1-6; tests/conftest.py:61; tests/contract/test_en18_29_handoff.py:81-85; verification.md:1664-1765.",
+    "source_findings": [
+      "R19-F5"
+    ],
+    "source_claim_ids": [
+      "B5b-C23"
+    ],
+    "merge_reason": "singleton",
+    "impact": "RC-44 unaddressed: production-size e2e matrix and real NIXL RDMA FFI paths never exercised; tests/real/nixl_stub README stale.",
+    "recommended_fix": "Add matrix/long runners, mocks3 RDMA simulator, PR subset via e2e-smoke, and integration test building libnixl_capi.so.",
+    "verification": "grep cases.json finds only contract test; grep x-rustfs-nixl empty; ls mocks3 src lacks rdma_sim.",
+    "id": "C259",
+    "verdict": {
+      "claim_id": "C259",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "deploy/e2e/matrix/cases.json is consumed only by scripts/e2e_matrix.py (generator/--check) and tests/contract/test_en21_matrix.py. tests/e2e/ contains only test_e2e_mock_vllm.py (ROW_BYTES=64); no e2e test reads cases.json. kvs3-mocks3/src has no nixl/rdma handling. kvs3-nixl-stub exists as a workspace member, but the only cross-check is a string search (`fn {sym}(` in stub lib.rs); no test builds the stub and dlopens it via engine rdma.rs. tests/real/nixl_stub/README.md still says the stub 'is not implemented' and cites a nonexistent test_en21_nixl_fixture.py.",
+      "corrected_claim": "EN-21 matrix exists only as generator-validated JSON with no executing runner; mocks3 lacks RDMA/x-rustfs-nixl simulation; the NIXL stub is never linked against the engine's dlopen path in any test, and its README is stale.",
+      "evidence": "tests/contract/test_en21_matrix.py:14-28; scripts/e2e_matrix.py:124-141; tests/e2e/test_e2e_mock_vllm.py (only file); crates/kvs3-mocks3/src/ (grep nixl -> none); tests/contract/test_en18_29_handoff.py:81-85; tests/real/nixl_stub/README.md:3-6; deploy/e2e/matrix/README.md:8-10",
+      "notes": "grep -rn cases.json; grep -rni nixl crates/kvs3-mocks3/src -> none; grep LD_LIBRARY_PATH|libnixl_capi.so in tests/ci/scripts -> README only. Stub's own unit tests run under cargo test, but the engine<->stub FFI path is never executed."
+    }
+  },
+  {
+    "title": "EN-23 monitoring gate whitelists unexported metrics and kvcat --describe advertises them",
+    "severity": "medium",
+    "category": "False-green test",
+    "area": "ci/monitoring",
+    "claim": "SLO/alerts PromQL references kvcat metrics absent from tree; check_monitoring accepts them via pending-metrics.toml without expiry, so KPI-69 '6 SLOs computable' is false; --describe lists them.",
+    "evidence": "deploy/monitoring/pending-metrics.toml:1-10+; ci/check_monitoring.py:141-147; deploy/monitoring/slo.toml:75,89,96,187; tests/contract/test_monitoring.py:14-15; crates/kvs3-kvcat/src/main.rs:103-110.",
+    "source_findings": [
+      "R19-F9"
+    ],
+    "source_claim_ids": [
+      "B5b-C26"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Production alerts for pending names silently have no series; SLO computability requirement unmet; describe misreports available metrics.",
+    "recommended_fix": "Export missing metrics or fail check_monitoring (require expiry); derive --describe from actual registration and test.",
+    "verification": "Grep pending metrics in kvs3-kvcat/src returns absent; run check_monitoring.py exits 0.",
+    "id": "C261",
+    "verdict": {
+      "claim_id": "C261",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "slo.toml references kvs3_kvcat_lease_state (:75), meter_failures_total (:89), delete_audit_mismatch_total (:96,253), wal_flush_seconds_count (:187), gc_parked_keys (:194). None is exported by kvcat source: lease_state/fencing_mode/write_gate/meter_failures_total appear only in the --describe string list (main.rs:103-110); other pending names appear nowhere outside deploy/monitoring. check_monitoring.py accepts them via pending-metrics.toml entries with no expiry; load_pending only errors when a pending metric becomes exported. `python3 ci/check_monitoring.py` -> ok. EN-23 acceptance requires 6 SLOs computed from existing metrics.",
+      "corrected_claim": "EN-23 gate whitelists ten unexported kvcat metrics with no expiry, so '6 SLOs computable' is unmet, and `kvcat --describe` advertises several metrics (lease_state, fencing_mode, write_gate, meter_failures_total, rules_rev, gc_deletes_total, writer_epoch, instances_active) that nothing exports.",
+      "evidence": "deploy/monitoring/pending-metrics.toml:6-66; ci/check_monitoring.py:60-69,141-147; deploy/monitoring/slo.toml:75,89,96,187,194,253; crates/kvs3-kvcat/src/main.rs:103-110; tests/contract/test_monitoring.py:14-17",
+      "notes": "Per-metric grep over crates/ and python/ (non-test) -> only main.rs describe strings. check_monitoring exits 0."
+    }
+  },
+  {
+    "title": "Contract tests assert absence of future proof/rollout/GA evidence, causing future false-red",
+    "severity": "medium",
+    "category": "Test-quality/future false-red",
+    "area": "tests/contract",
+    "claim": "Tests assert no status=proven, no proof/ga DECISION.md, no proof/conditional ROLL.json, and not-built status, so they pass only while evidence is absent.",
+    "evidence": "tests/contract/test_en18_29_handoff.py:93-95; test_en33_conditional.py:16,24,31,37; test_en31_rollback_drills.py:77-80; docs/handoff-r5.md:19-24.",
+    "source_findings": [
+      "R19-F11"
+    ],
+    "source_claim_ids": [
+      "B5b-C28"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Publishing legitimate GA or rollout evidence turns py-integration CI red; tests reward missing evidence and validate nothing.",
+    "recommended_fix": "Replace absence assertions with conditional schema/content validation when artifacts exist, else pending check.",
+    "verification": "Create temp proof/ga DECISION.md or set a claim proven; observe listed tests fail.",
+    "id": "C262",
+    "verdict": {
+      "claim_id": "C262",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "medium",
+      "fact_check": "test_en18_29_handoff.py:94-95 asserts `'status = \"proven\"' not in claims` and no proof/ga/*/DECISION.md. test_en33_conditional.py:16,24,31 asserts conditional-matrix, fleet-r5.5.toml and tamper_cases.toml all have status=='not-run', and :37 asserts no proof/conditional/*/ROLL.json. test_en31_rollback_drills.py:79 asserts versions.toml first entry status=='not-built'. All pass because the evidence is absent; adding legitimate GA/rollout/proven evidence will fail them.",
+      "corrected_claim": "Contract tests encode absence of proof/rollout/GA evidence as pass conditions, so they will go red when that evidence is legitimately produced and validate nothing about it meanwhile.",
+      "evidence": "tests/contract/test_en18_29_handoff.py:88-95; tests/contract/test_en33_conditional.py:10-37; tests/contract/test_en31_rollback_drills.py:77-80; docs/handoff-r5.md:19-24",
+      "notes": "grep for 'not-run', 'not in claims', 'not list((ROOT / \"proof\"' across tests/contract. Handoff discloses evidence pending, so absence is expected today."
+    }
+  }
+]

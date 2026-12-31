@@ -597,103 +597,110 @@ impl Arbiter {
 
     fn settle_permits(&mut self, id: &str, now: u64) {
         let total = self.cfg.get_total;
-        if total == 0 {
-            if let Some(m) = self.members.get_mut(id) {
-                m.last_get_give = None;
-                m.get.committed = 0;
-            }
-            return;
-        }
         let mut ids: Vec<String> = self.members.keys().cloned().collect();
         ids.sort();
         let readers = ids.len();
-        // Apply held values first (`committed := held`).
-        let mut sum_committed: u32 = 0;
-        for mid in &ids {
-            let m = self.members.get_mut(mid).unwrap();
-            if m.get_controlled {
-                m.get.committed = m.get.held.unwrap_or(0).min(total);
-                sum_committed = sum_committed.saturating_add(m.get.committed);
-            }
-        }
-        let budget = if readers >= 2 {
-            total.min(48u32.max((2 * readers) as u32))
-        } else {
-            total
-        };
-        // Rotation when readers*2 exceeds total (readers > 28 for 56).
-        let rotate = total > 0 && (readers as u32).saturating_mul(2) > total;
-        let k_sel = (total / 2) as usize;
-        let selected: Vec<bool> = if rotate {
-            let mut sel = vec![false; readers];
-            if readers > 0 && k_sel > 0 {
-                let off = self.round.offset % readers;
-                for j in 0..k_sel {
-                    sel[(off + j) % readers] = true;
-                }
-            }
-            sel
-        } else {
-            vec![true; readers]
-        };
-        let needs: Vec<u32> = ids
-            .iter()
-            .enumerate()
-            .map(|(idx, mid)| {
-                let m = &self.members[mid];
-                let cap = if m.get_controlled {
-                    m.get.cap.min(total)
-                } else {
-                    total
-                };
-                if rotate {
-                    if selected[idx] {
-                        2.min(cap)
-                    } else {
-                        0
-                    }
-                } else if !selected[idx] {
-                    0
-                } else {
-                    m.get.need.min(cap)
-                }
-            })
-            .collect();
-        let targets = alloc(&needs, budget);
-        for (idx, mid) in ids.iter().enumerate() {
-            let m = self.members.get_mut(mid).unwrap();
-            if !m.get_controlled {
+        if total == 0 {
+            for m in self.members.values_mut() {
                 m.last_get_give = None;
-                continue;
+                m.get.committed = 0;
             }
-            let target = targets[idx];
-            let held = m.get.held.unwrap_or(0).min(total);
-            let committed = m.get.committed;
-            let give;
-            if target <= committed {
-                give = target;
-                m.get.committed = held.max(give);
-            } else {
-                let room = total.saturating_sub(sum_committed);
-                let add = (target - committed).min(room);
-                give = committed + add;
-                let new_committed = held.max(give);
-                sum_committed = sum_committed - committed + new_committed;
-                m.get.committed = new_committed;
+            if self.cfg.put_total == 0 {
+                if let Some(m) = self.members.get_mut(id) {
+                    m.last_put_give = None;
+                }
+                return;
             }
-            // Startup 5 s: existing holders may only keep/decrease; new
-            // readers get at most 2 each.
-            let mut give = give;
-            if self.born_ms > 0 && now.saturating_sub(self.born_ms) < 5000 {
-                if held > 0 {
-                    give = give.min(held);
-                } else {
-                    give = give.min(2);
+        }
+        if total != 0 {
+            // Apply held values first (`committed := held`).
+            let mut sum_committed: u32 = 0;
+            for mid in &ids {
+                let m = self.members.get_mut(mid).unwrap();
+                if m.get_controlled {
+                    m.get.committed = m.get.held.unwrap_or(0).min(total);
+                    sum_committed = sum_committed.saturating_add(m.get.committed);
                 }
             }
-            m.last_get_give = Some(give);
+            let budget = if readers >= 2 {
+                total.min(48u32.max((2 * readers) as u32))
+            } else {
+                total
+            };
+            // Rotation when readers*2 exceeds total (readers > 28 for 56).
+            let rotate = total > 0 && (readers as u32).saturating_mul(2) > total;
+            let k_sel = (total / 2) as usize;
+            let selected: Vec<bool> = if rotate {
+                let mut sel = vec![false; readers];
+                if readers > 0 && k_sel > 0 {
+                    let off = self.round.offset % readers;
+                    for j in 0..k_sel {
+                        sel[(off + j) % readers] = true;
+                    }
+                }
+                sel
+            } else {
+                vec![true; readers]
+            };
+            let needs: Vec<u32> = ids
+                .iter()
+                .enumerate()
+                .map(|(idx, mid)| {
+                    let m = &self.members[mid];
+                    let cap = if m.get_controlled {
+                        m.get.cap.min(total)
+                    } else {
+                        total
+                    };
+                    if rotate {
+                        if selected[idx] {
+                            2.min(cap)
+                        } else {
+                            0
+                        }
+                    } else if !selected[idx] {
+                        0
+                    } else {
+                        m.get.need.min(cap)
+                    }
+                })
+                .collect();
+            let targets = alloc(&needs, budget);
+            for (idx, mid) in ids.iter().enumerate() {
+                let m = self.members.get_mut(mid).unwrap();
+                if !m.get_controlled {
+                    m.last_get_give = None;
+                    continue;
+                }
+                let target = targets[idx];
+                let held = m.get.held.unwrap_or(0).min(total);
+                let committed = m.get.committed;
+                let give;
+                if target <= committed {
+                    give = target;
+                    m.get.committed = held.max(give);
+                } else {
+                    let room = total.saturating_sub(sum_committed);
+                    let add = (target - committed).min(room);
+                    give = committed + add;
+                    let new_committed = held.max(give);
+                    sum_committed = sum_committed - committed + new_committed;
+                    m.get.committed = new_committed;
+                }
+                // Startup 5 s: existing holders may only keep/decrease; new
+                // readers get at most 2 each.
+                let mut give = give;
+                if self.born_ms > 0 && now.saturating_sub(self.born_ms) < 5000 {
+                    if held > 0 {
+                        give = give.min(held);
+                    } else {
+                        give = give.min(2);
+                    }
+                }
+                m.last_get_give = Some(give);
+            }
+            // PUT ledger mirrors GET with its own total (AV-11).
         }
-        // PUT ledger mirrors GET with its own total (AV-11).
         let ptotal = self.cfg.put_total;
         if ptotal == 0 {
             if let Some(m) = self.members.get_mut(id) {

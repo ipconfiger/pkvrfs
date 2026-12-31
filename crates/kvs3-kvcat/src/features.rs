@@ -80,7 +80,7 @@ pub const SPECS: &[FeatureSpec] = &[
     FeatureSpec {
         name: "lease",
         kind: Kind::Enum(&["off", "warn", "enforce"]),
-        default: "off",
+        default: "warn",
         item: "AV-03",
         flip_gate: "-",
         remove_by: "R5.3",
@@ -262,6 +262,14 @@ pub const SPECS: &[FeatureSpec] = &[
         flip_gate: "-",
         remove_by: "-",
     },
+    FeatureSpec {
+        name: "log_level",
+        kind: Kind::Enum(&["debug", "info", "warn", "error"]),
+        default: "info",
+        item: "EN-22",
+        flip_gate: "-",
+        remove_by: "-",
+    },
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -295,6 +303,7 @@ pub struct Features {
     pub buckets: Vec<crate::config::BucketCfg>,
     pub fleet_key_file: String,
     pub admin_listen_set: bool,
+    pub log_level: String,
 }
 
 impl Default for Features {
@@ -304,7 +313,7 @@ impl Default for Features {
             legacy_epoch_import: false,
             get_permits_total: 56,
             put_permits_total: 28,
-            lease: "off".into(),
+            lease: "warn".into(),
             snapshot_mode: "exact".into(),
             filter_bf16: false,
             state_format: "v1".into(),
@@ -329,6 +338,7 @@ impl Default for Features {
             buckets: Vec::new(),
             fleet_key_file: String::new(),
             admin_listen_set: false,
+            log_level: "info".into(),
         }
     }
 }
@@ -389,7 +399,7 @@ pub fn parse(t: &toml::Table) -> Result<(Features, Vec<String>), String> {
                     key,
                     value,
                     &["off", "warn", "enforce"],
-                    "off",
+                    "warn",
                     &mut warnings,
                 )?;
             }
@@ -487,6 +497,15 @@ pub fn parse(t: &toml::Table) -> Result<(Features, Vec<String>), String> {
             }
             "fleet_key_file" => {
                 out.fleet_key_file = parse_string(key, value)?;
+            }
+            "log_level" => {
+                out.log_level = parse_enum(
+                    key,
+                    value,
+                    &["debug", "info", "warn", "error"],
+                    "info",
+                    &mut warnings,
+                )?;
             }
             "buckets" => {
                 let arr = value

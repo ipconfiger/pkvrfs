@@ -187,14 +187,20 @@ pub fn decode_wal_bytes(body: &[u8], ns: &str) -> Option<PersistedWal> {
     let raw = match zstd::stream::decode_all(body) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("kvs3-kvcat warning: WAL decode for ns {ns} failed: {e}; ignoring WAL");
+            crate::logging::emit_auto(
+                "error",
+                format!("kvs3-kvcat warning: WAL decode for ns {ns} failed: {e}; ignoring WAL"),
+            );
             return None;
         }
     };
     match serde_json::from_slice(&raw) {
         Ok(w) => Some(w),
         Err(e) => {
-            eprintln!("kvs3-kvcat warning: WAL parse for ns {ns} failed: {e}; ignoring WAL");
+            crate::logging::emit_auto(
+                "error",
+                format!("kvs3-kvcat warning: WAL parse for ns {ns} failed: {e}; ignoring WAL"),
+            );
             None
         }
     }
@@ -427,16 +433,16 @@ async fn cleanup_wal_objects(state: &KvcatState, store: &Arc<dyn ObjectStore>, n
                 }
             }
             Ok(res) => {
-                eprintln!(
+                crate::logging::emit_auto("warn", format!(
                     "kvs3-kvcat warning: WAL cleanup list for ns {ns} status {}; leaving WAL objects for retry",
                     res.status
-                );
+                ));
                 return;
             }
             Err(e) => {
-                eprintln!(
+                crate::logging::emit_auto("error", format!(
                     "kvs3-kvcat warning: WAL cleanup list for ns {ns} failed: {e}; leaving WAL objects for retry"
-                );
+                ));
                 return;
             }
         }
@@ -469,9 +475,9 @@ async fn cleanup_wal_objects(state: &KvcatState, store: &Arc<dyn ObjectStore>, n
             .filter(|o| !matches!(o, KeyOutcome::Deleted | KeyOutcome::Missing))
             .count();
         if failed > 0 {
-            eprintln!(
+            crate::logging::emit_auto("error", format!(
                 "kvs3-kvcat warning: WAL cleanup delete for ns {ns} left {failed} object(s) for retry"
-            );
+            ));
         }
     }
 }
@@ -622,10 +628,13 @@ async fn persist_state_inner_impl(
         }
     };
     if compressed.len() > STATE_WARN_BYTES {
-        eprintln!(
-            "v1_state_near_head_limit ns={ns} bytes={} limit={}",
-            compressed.len(),
-            STATE_WARN_BYTES
+        crate::logging::emit_auto(
+            "warn",
+            format!(
+                "v1_state_near_head_limit ns={ns} bytes={} limit={}",
+                compressed.len(),
+                STATE_WARN_BYTES
+            ),
         );
     }
     if compressed.len() > STATE_WRITE_MAX {
@@ -679,7 +688,19 @@ pub async fn persist_v2_ns(state: &KvcatState, ns: &str, now_ms: u64) -> Result<
     let (recs, row_bytes) = {
         let map = state.namespaces.read().unwrap();
         let st = map.get(ns).ok_or_else(|| format!("unknown ns {ns}"))?;
-        (crate::persist2::runtime::ns_state_to_recs(st), 128u64)
+        let configured = state
+            .ns_meta
+            .read()
+            .unwrap()
+            .get(ns)
+            .map(|m| m.row_bytes.load(std::sync::atomic::Ordering::Relaxed))
+            .unwrap_or(0);
+        let avg = st.present_bytes.checked_div(st.present_count).unwrap_or(0);
+        let rb = if configured > 0 { configured } else { avg };
+        (
+            crate::persist2::runtime::ns_state_to_recs(st),
+            if rb > 0 { rb } else { 128 },
+        )
     };
     let epoch = state
         .lease_state
@@ -702,9 +723,6 @@ pub async fn persist_v2_ns(state: &KvcatState, ns: &str, now_ms: u64) -> Result<
         create_role,
     )
     .await?;
-    // Never rewrite an existing MANIFEST role here (CP-11 §8): promotion and
-    // demotion are explicit CAS transitions elsewhere. Config shadow must not
-    // write into a primary MANIFEST (would silently adopt the wrong role).
     if state.cfg.parsed_features.state_format == "shadow" && rt.manifest.role == "primary" {
         return Err(format!(
             "ns {ns}: MANIFEST role=primary while state_format=shadow; refusing shadow write"
@@ -714,6 +732,9 @@ pub async fn persist_v2_ns(state: &KvcatState, ns: &str, now_ms: u64) -> Result<
     for r in recs {
         shards[r.key[0] as usize].push(r);
     }
+    for list in shards.iter_mut() {
+        list.sort_by_key(|a| a.key);
+    }
     let base = {
         let map = state.namespaces.read().unwrap();
         map.get(ns).map(|s| s.seq).unwrap_or(0)
@@ -721,30 +742,273 @@ pub async fn persist_v2_ns(state: &KvcatState, ns: &str, now_ms: u64) -> Result<
     rt.manifest
         .shards
         .resize(256, crate::persist2::format::ShardRec::default());
-    let mut cleared_empty = false;
+    let prev_hashes: Option<Vec<u64>> = state.v2_shard_hashes.lock().unwrap().get(ns).cloned();
+    let mut new_hashes: Vec<u64> = vec![0; 256];
+    let mut changed = false;
     for (shard, list) in shards.iter().enumerate() {
         if list.is_empty() {
-            // C096: an empty shard must not keep referencing a stale
-            // checkpoint. Rewrite its ShardRec as n=0 (previous generations
-            // stay untouched for rollback).
+            new_hashes[shard] = 0;
             let prev = rt.manifest.shards[shard].clone();
-            if prev.n != 0 || prev.s != 0 || prev.e != 0 {
-                rt.manifest.shards[shard] = crate::persist2::format::ShardRec {
-                    e: epoch,
-                    s: base,
-                    n: 0,
-                    l: 0,
-                    c: 0,
-                };
-                cleared_empty = true;
+            let desired = crate::persist2::format::ShardRec {
+                e: rt.manifest.writer_epoch,
+                s: base,
+                n: 0,
+                l: 0,
+                c: 0,
+            };
+            let already_cleared = prev.n == 0 && prev.l == 0 && prev.c == 0;
+            // Clear stale checkpoint refs; keep already-cleared shards stable
+            // (including those written by rewrite_v2_truncated) so idle ticks
+            // do not bump MANIFEST generation.
+            if !already_cleared || ((prev.e != 0 || prev.s != 0) && prev != desired) {
+                rt.manifest.shards[shard] = desired;
+                changed = true;
             }
             continue;
         }
-        rt.checkpoint_shard(shard as u8, list, base, now_ms).await?;
+        new_hashes[shard] = rec_shard_hash(list);
+        let unchanged = prev_hashes
+            .as_ref()
+            .map(|h| h.get(shard) == Some(&new_hashes[shard]) && rt.manifest.shards[shard].n > 0)
+            .unwrap_or(false);
+        if unchanged {
+            continue;
+        }
+        rt.checkpoint_shard_deferred(shard as u8, list, base, now_ms)
+            .await?;
+        changed = true;
     }
-    if cleared_empty {
+    if rt.manifest.row_bytes != row_bytes {
+        rt.manifest.row_bytes = row_bytes;
+        changed = true;
+    }
+    if changed {
         rt.commit_manifest(now_ms).await?;
     }
+    state
+        .v2_shard_hashes
+        .lock()
+        .unwrap()
+        .insert(ns.to_string(), new_hashes);
+    // Records covered by this checkpoint no longer need WAL replay.
+    {
+        let mut journals = state.v2_journal.lock().unwrap();
+        if journals
+            .get(ns)
+            .map(|j| j.last_seq <= base)
+            .unwrap_or(false)
+        {
+            journals.remove(ns);
+        }
+    }
+    Ok(())
+}
+
+/// CP-10: flush queued v2/shadow WAL records for one namespace. Records are
+/// durable before the caller returns (or remain queued on error for retry).
+pub async fn flush_v2_journal_ns(state: &KvcatState, ns: &str, now_ms: u64) -> Result<(), String> {
+    if state.cfg.parsed_features.state_format == "v1" {
+        return Ok(());
+    }
+    let Some(store) = state.store.clone() else {
+        return Ok(());
+    };
+    let mut journal = {
+        let mut journals = state.v2_journal.lock().unwrap();
+        match journals.remove(ns) {
+            Some(j) if !j.is_empty() => j,
+            _ => return Ok(()),
+        }
+    };
+    let epoch = state
+        .lease_state
+        .epoch()
+        .max(state.timeline.load(std::sync::atomic::Ordering::Relaxed))
+        .max(1);
+    let create_role = if state.cfg.parsed_features.state_format == "shadow" {
+        "shadow"
+    } else {
+        "primary"
+    };
+    let res = async {
+        let mut rt = crate::persist2::runtime::V2Runtime::open_with_role(
+            store,
+            &state.cfg.kvcat_meta_bucket,
+            &state.cfg.s3_bucket,
+            ns,
+            epoch,
+            now_ms,
+            128,
+            create_role,
+        )
+        .await?;
+        if state.cfg.parsed_features.state_format == "shadow" && rt.manifest.role == "primary" {
+            return Err(format!(
+                "ns {ns}: MANIFEST role=primary while state_format=shadow; refusing shadow WAL"
+            ));
+        }
+        let t0 = std::time::Instant::now();
+        rt.flush_journal(&mut journal, now_ms).await?;
+        state.metrics.wal_flush_seconds.observe(t0.elapsed());
+        Ok::<(), String>(())
+    }
+    .await;
+    if let Err(e) = res {
+        // Put unflushed records back in front of newer journal entries.
+        let mut journals = state.v2_journal.lock().unwrap();
+        let entry = journals.entry(ns.to_string()).or_default();
+        let newer = std::mem::take(&mut entry.records);
+        entry.records = journal.records;
+        entry.records.extend(newer);
+        entry.bytes = entry.records.iter().map(|r| r.payload.len() + 20).sum();
+        entry.first_seq = entry.records.first().map(|r| r.seq).unwrap_or(0);
+        entry.last_seq = entry.records.iter().map(|r| r.seq).max().unwrap_or(0);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Flush every namespace whose WAL journal has pending records.
+pub async fn flush_v2_journals(state: &KvcatState, now_ms: u64) -> Vec<String> {
+    if state.cfg.parsed_features.state_format == "v1" {
+        return Vec::new();
+    }
+    let namespaces: Vec<String> = state.v2_journal.lock().unwrap().keys().cloned().collect();
+    let mut errors = Vec::new();
+    for ns in namespaces {
+        if let Err(e) = flush_v2_journal_ns(state, &ns, now_ms).await {
+            errors.push(format!("wal/{ns}: {e}"));
+        }
+    }
+    errors
+}
+
+fn rec_shard_hash(recs: &[crate::persist2::format::ObjRec]) -> u64 {
+    let mut buf = Vec::new();
+    for r in recs {
+        buf.extend_from_slice(&r.encode());
+        buf.extend_from_slice(&(r.ext_seg.len() as u32).to_le_bytes());
+        buf.extend_from_slice(r.ext_seg.as_bytes());
+        buf.extend_from_slice(&r.ext_seg_off.to_le_bytes());
+        buf.extend_from_slice(&(r.ext_mac.len() as u32).to_le_bytes());
+        buf.extend_from_slice(r.ext_mac.as_bytes());
+    }
+    kvs3_common::xxh3::xxh3_u64(&buf)
+}
+
+/// CP-11 §5: after a truncated v2 recovery, rewrite every shard under a new
+/// timeline with fork_seq=0 and a fresh MANIFEST commit while the namespace is
+/// ReadOnly. Returns Ok when v1 persistence owns the namespace.
+pub async fn rewrite_v2_truncated(state: &KvcatState, ns: &str, now_ms: u64) -> Result<(), String> {
+    if state.cfg.parsed_features.state_format == "v1" {
+        return Ok(());
+    }
+    let Some(store) = state.store.clone() else {
+        return Ok(());
+    };
+    let (recs, row_bytes, seq) = {
+        let map = state.namespaces.read().unwrap();
+        let st = map.get(ns).ok_or_else(|| format!("unknown ns {ns}"))?;
+        let configured = state
+            .ns_meta
+            .read()
+            .unwrap()
+            .get(ns)
+            .map(|m| m.row_bytes.load(std::sync::atomic::Ordering::Relaxed))
+            .unwrap_or(0);
+        let avg = st.present_bytes.checked_div(st.present_count).unwrap_or(0);
+        let rb = if configured > 0 { configured } else { avg };
+        (
+            crate::persist2::runtime::ns_state_to_recs(st),
+            if rb > 0 { rb } else { 128 },
+            st.seq,
+        )
+    };
+    let base_epoch = state
+        .lease_state
+        .epoch()
+        .max(state.timeline.load(std::sync::atomic::Ordering::Relaxed))
+        .max(1);
+    let create_role = if state.cfg.parsed_features.state_format == "shadow" {
+        "shadow"
+    } else {
+        "primary"
+    };
+    let mut rt = crate::persist2::runtime::V2Runtime::open_with_role(
+        store,
+        &state.cfg.kvcat_meta_bucket,
+        &state.cfg.s3_bucket,
+        ns,
+        base_epoch,
+        now_ms,
+        row_bytes,
+        create_role,
+    )
+    .await?;
+    if state.cfg.parsed_features.state_format == "shadow" && rt.manifest.role == "primary" {
+        return Err(format!(
+            "ns {ns}: MANIFEST role=primary while state_format=shadow; refusing shadow rewrite"
+        ));
+    }
+    let new_epoch = rt
+        .manifest
+        .writer_epoch
+        .max(rt.manifest.timeline)
+        .max(base_epoch)
+        .saturating_add(1)
+        .max(1);
+    rt.manifest.writer_epoch = new_epoch;
+    rt.manifest.timeline = new_epoch;
+    rt.manifest.fork_seq = 0;
+    rt.manifest.truncated = false;
+    rt.manifest.row_bytes = row_bytes;
+    if let Some(h) = rt.manifest.history.iter_mut().find(|h| h.t == new_epoch) {
+        h.f = 0;
+    } else {
+        rt.manifest
+            .history
+            .push(crate::persist2::format::HistoryEntry { t: new_epoch, f: 0 });
+        if rt.manifest.history.len() > crate::persist2::format::HISTORY_MAX {
+            let d = rt.manifest.history.len() - crate::persist2::format::HISTORY_MAX;
+            rt.manifest.history.drain(0..d);
+        }
+    }
+    let mut shards: Vec<Vec<crate::persist2::format::ObjRec>> = vec![Vec::new(); 256];
+    for r in recs {
+        shards[r.key[0] as usize].push(r);
+    }
+    for list in shards.iter_mut() {
+        list.sort_by_key(|a| a.key);
+    }
+    rt.manifest
+        .shards
+        .resize(256, crate::persist2::format::ShardRec::default());
+    let mut new_hashes: Vec<u64> = vec![0; 256];
+    for (shard, list) in shards.iter().enumerate() {
+        if list.is_empty() {
+            rt.manifest.shards[shard] = crate::persist2::format::ShardRec {
+                e: new_epoch,
+                s: seq,
+                n: 0,
+                l: 0,
+                c: 0,
+            };
+            continue;
+        }
+        new_hashes[shard] = rec_shard_hash(list);
+        rt.checkpoint_shard_deferred(shard as u8, list, seq, now_ms)
+            .await?;
+    }
+    rt.manifest.wal_floor = rt.next_wal.max(1);
+    rt.commit_manifest(now_ms).await?;
+    state
+        .v2_shard_hashes
+        .lock()
+        .unwrap()
+        .insert(ns.to_string(), new_hashes);
+    state
+        .timeline
+        .store(new_epoch, std::sync::atomic::Ordering::Relaxed);
     Ok(())
 }
 
@@ -825,16 +1089,19 @@ pub async fn persist_incremental_all(state: &KvcatState, now_ms: u64) -> Vec<Str
             errors.push(format!("skipping failed-load ns {ns}"));
             continue;
         }
-        if let Err(e) = persist_incremental_ns_locked(state, &ns, now_ms).await {
-            errors.push(format!("wal/{ns}: {e}"));
-        } else if state.cfg.parsed_features.state_format != "v1" {
-            if let Err(e) = persist_v2_ns(state, &ns, now_ms).await {
-                if state.cfg.parsed_features.state_format == "v2" {
-                    errors.push(format!("v2/{ns}: {e}"));
-                } else {
-                    state.metrics.persist_inc("v2_shadow", "error");
+        match persist_incremental_ns_locked(state, &ns, now_ms).await {
+            Err(e) => errors.push(format!("wal/{ns}: {e}")),
+            Ok(false) => {}
+            Ok(true) if state.cfg.parsed_features.state_format != "v1" => {
+                if let Err(e) = persist_v2_ns(state, &ns, now_ms).await {
+                    if state.cfg.parsed_features.state_format == "v2" {
+                        errors.push(format!("v2/{ns}: {e}"));
+                    } else {
+                        state.metrics.persist_inc("v2_shadow", "error");
+                    }
                 }
             }
+            Ok(true) => {}
         }
     }
     let failed: Vec<String> = state
@@ -857,7 +1124,7 @@ async fn persist_incremental_ns_locked(
     state: &KvcatState,
     ns: &str,
     now_ms: u64,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let store = state.store.clone().ok_or("no object store")?;
     let plan = {
         let map = state.namespaces.read().unwrap();
@@ -942,7 +1209,7 @@ async fn persist_incremental_ns_locked(
         }
     };
     match plan {
-        IncrementalPlan::Skip => Ok(()),
+        IncrementalPlan::Skip => Ok(false),
         IncrementalPlan::Full => {
             // Fall back to a full cycle for this namespace so state-latest and
             // snap-latest move together (the WAL cannot represent claims,
@@ -955,7 +1222,7 @@ async fn persist_incremental_ns_locked(
                 errors.push(format!("state {ns}: {e}"));
             }
             if errors.is_empty() {
-                Ok(())
+                Ok(true)
             } else {
                 Err(errors.join("; "))
             }
@@ -1008,7 +1275,7 @@ async fn persist_incremental_ns_locked(
                 .map(|s| s.seq)
                 .unwrap_or(last_seq);
             state.mark_persisted_clean(ns, last_seq, current_seq);
-            Ok(())
+            Ok(true)
         }
     }
 }
@@ -1075,18 +1342,27 @@ async fn load_wal_at(
         Ok(Ok(r)) if r.status == 404 => (false, None),
         Ok(Ok(r)) if r.status == 200 => (true, decode_wal_bytes(&r.body, ns)),
         Ok(Ok(r)) => {
-            eprintln!(
-                "kvs3-kvcat warning: WAL get for ns {ns} status {}; ignoring WAL",
-                r.status
+            crate::logging::emit_auto(
+                "warn",
+                format!(
+                    "kvs3-kvcat warning: WAL get for ns {ns} status {}; ignoring WAL",
+                    r.status
+                ),
             );
             (true, None)
         }
         Ok(Err(e)) => {
-            eprintln!("kvs3-kvcat warning: WAL get for ns {ns} failed: {e}; ignoring WAL");
+            crate::logging::emit_auto(
+                "error",
+                format!("kvs3-kvcat warning: WAL get for ns {ns} failed: {e}; ignoring WAL"),
+            );
             (true, None)
         }
         Err(_) => {
-            eprintln!("kvs3-kvcat warning: WAL get for ns {ns} timed out; ignoring WAL");
+            crate::logging::emit_auto(
+                "warn",
+                format!("kvs3-kvcat warning: WAL get for ns {ns} timed out; ignoring WAL"),
+            );
             (true, None)
         }
     }
@@ -1152,9 +1428,12 @@ async fn replay_wal_for_ns(
                 }
             }
             Ok(res) => {
-                eprintln!(
-                    "kvs3-kvcat warning: WAL list for ns {ns} status {}; using base state only",
-                    res.status
+                crate::logging::emit_auto(
+                    "warn",
+                    format!(
+                        "kvs3-kvcat warning: WAL list for ns {ns} status {}; using base state only",
+                        res.status
+                    ),
                 );
                 return WalReplayOutcome {
                     wal_present: false,
@@ -1162,8 +1441,11 @@ async fn replay_wal_for_ns(
                 };
             }
             Err(e) => {
-                eprintln!(
+                crate::logging::emit_auto(
+                    "error",
+                    format!(
                     "kvs3-kvcat warning: WAL list for ns {ns} failed: {e}; using base state only"
+                ),
                 );
                 return WalReplayOutcome {
                     wal_present: false,
@@ -1184,7 +1466,10 @@ async fn replay_wal_for_ns(
                         ns_state.ensure_filter();
                     }
                 }
-                Err(e) => eprintln!("kvs3-kvcat warning: ignoring WAL for ns {ns}: {e}"),
+                Err(e) => crate::logging::emit_auto(
+                    "warn",
+                    format!("kvs3-kvcat warning: ignoring WAL for ns {ns}: {e}"),
+                ),
             }
         }
         if replayed {
@@ -1204,8 +1489,11 @@ async fn replay_wal_for_ns(
                 first_seq,
                 last_seq,
             }),
-            None => eprintln!(
-                "kvs3-kvcat warning: ignoring malformed WAL segment key for ns {ns}: {key}"
+            None => crate::logging::emit_auto(
+                "warn",
+                format!(
+                    "kvs3-kvcat warning: ignoring malformed WAL segment key for ns {ns}: {key}"
+                ),
             ),
         }
     }
@@ -1217,42 +1505,45 @@ async fn replay_wal_for_ns(
             continue;
         }
         if seg.state_id != ns_state.state_id {
-            eprintln!(
+            crate::logging::emit_auto(
+                "warn",
+                format!(
                 "kvs3-kvcat warning: ignoring WAL segment for ns {ns} with foreign state_id: {}",
                 seg.key
+            ),
             );
             continue;
         }
         let (_existed, maybe_wal) = load_wal_at(store, meta_bucket, &seg.key, timeout_ms, ns).await;
         let Some(wal) = maybe_wal else {
-            eprintln!(
+            crate::logging::emit_auto("error", format!(
                 "kvs3-kvcat warning: WAL segment for ns {ns} missing/corrupt: {}; stopping WAL replay",
                 seg.key
-            );
+            ));
             break;
         };
         if wal.base_seq != seg.first_seq - 1
             || wal.deltas.first().map(|d| d.seq) != Some(seg.first_seq)
             || wal.deltas.last().map(|d| d.seq) != Some(seg.last_seq)
         {
-            eprintln!(
+            crate::logging::emit_auto("warn", format!(
                 "kvs3-kvcat warning: WAL segment for ns {ns} does not match its key range: {}; stopping WAL replay",
                 seg.key
-            );
+            ));
             break;
         }
         if wal.base_state_id != 0 && wal.base_state_id != ns_state.state_id {
-            eprintln!(
+            crate::logging::emit_auto("warn", format!(
                 "kvs3-kvcat warning: ignoring WAL segment for ns {ns} base_state_id {} != state state_id {}: {}",
                 wal.base_state_id, ns_state.state_id, seg.key
-            );
+            ));
             continue;
         }
         if wal.base_seq > ns_state.seq {
-            eprintln!(
+            crate::logging::emit_auto("warn", format!(
                 "kvs3-kvcat warning: WAL segment for ns {ns} has a gap (base_seq {} > state seq {}): {}; stopping WAL replay",
                 wal.base_seq, ns_state.seq, seg.key
-            );
+            ));
             break;
         }
         if wal.base_seq < ns_state.seq {
@@ -1279,9 +1570,9 @@ async fn replay_wal_for_ns(
                     }
                 }
                 Err(e) => {
-                    eprintln!(
+                    crate::logging::emit_auto("warn", format!(
                         "kvs3-kvcat warning: ignoring overlapping WAL segment for ns {ns}: {e}; stopping WAL replay"
-                    );
+                    ));
                     break;
                 }
             }
@@ -1294,9 +1585,9 @@ async fn replay_wal_for_ns(
                     }
                 }
                 Err(e) => {
-                    eprintln!(
+                    crate::logging::emit_auto("warn", format!(
                         "kvs3-kvcat warning: ignoring WAL segment for ns {ns}: {e}; stopping WAL replay"
-                    );
+                    ));
                     break;
                 }
             }
@@ -1378,7 +1669,11 @@ pub async fn list_persisted_namespaces_checked(
             None => break,
         }
     }
-    if out.is_empty() {
+    // CP-11 §9: always inspect the legacy layout too; a namespace that only
+    // exists in legacy layout is imported only if up to 8 of its Present
+    // objects are owned by this data bucket (HEAD probe).
+    let mut legacy_only: Vec<String> = Vec::new();
+    {
         let mut token: Option<String> = None;
         loop {
             let res = timed_list(
@@ -1397,7 +1692,7 @@ pub async fn list_persisted_namespaces_checked(
                 if let Some(rest) = e.key.strip_prefix("kvcat-meta/") {
                     if let Some(ns) = rest.strip_suffix("/state-latest.zst") {
                         if !ns.is_empty() && !ns.contains('/') && !out.contains(&ns.to_string()) {
-                            out.push(ns.to_string());
+                            legacy_only.push(ns.to_string());
                         }
                     }
                 }
@@ -1406,6 +1701,44 @@ pub async fn list_persisted_namespaces_checked(
                 Some(t) => token = Some(t),
                 None => break,
             }
+        }
+    }
+    for ns in legacy_only {
+        let st = load_state_at(store, meta_bucket, &legacy_state_key(&ns)).await;
+        let mut owned = false;
+        if let Some(st) = st {
+            let candidates: Vec<String> = st.present_keys().into_iter().take(8).collect();
+            for key in candidates {
+                let Ok(kid) = kvs3_common::key::parse_key_id(&key) else {
+                    continue;
+                };
+                let Ok(obj_key) = kvs3_common::key::object_key(&ns, &kid.block_hash, kid.group_idx)
+                else {
+                    continue;
+                };
+                if let Ok(Ok(head)) = tokio::time::timeout(
+                    Duration::from_millis(timeout_ms.max(1)),
+                    store.head(bucket, &obj_key),
+                )
+                .await
+                {
+                    if head.status == 200 {
+                        owned = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if owned {
+            out.push(ns);
+        } else {
+            kvs3_common::obs::log_event(
+                "legacy_ns_unowned",
+                "warn",
+                &kvs3_common::obs::LogCtx::default(),
+                "legacy namespace has no objects in this bucket; skipping import",
+                &[("ns", &ns)],
+            );
         }
     }
     out.sort();
@@ -1472,6 +1805,7 @@ pub async fn foreign_partition_buckets(
 /// WAL list), rotate `state_id`, and rewrite the base state under the new
 /// conditional ETag. Caller has just acquired the lease.
 pub async fn takeover_reauthoritative(state: &Arc<KvcatState>, now_ms: u64) -> Vec<String> {
+    let _persist_guard = state.persist_lock.lock().await;
     let nss: Vec<String> = state.namespaces.read().unwrap().keys().cloned().collect();
     let mut errors = Vec::new();
     for ns in nss {
@@ -1483,7 +1817,7 @@ pub async fn takeover_reauthoritative(state: &Arc<KvcatState>, now_ms: u64) -> V
             }
         };
         let mut st = outcome.ns_state;
-        st.set_log_capacity(state.cfg.delta_log_capacity);
+        state.configure_log(&mut st);
         st.state_id = crate::state::fresh_state_id();
         let seq = st.seq;
         let objects = st.present_count;
@@ -1497,6 +1831,44 @@ pub async fn takeover_reauthoritative(state: &Arc<KvcatState>, now_ms: u64) -> V
             errors.push(format!("takeover rewrite {ns}: {e}"));
         }
         if state.cfg.parsed_features.state_format != "v1" {
+            if let Some(store) = state.store.clone() {
+                let epoch = state
+                    .lease_state
+                    .epoch()
+                    .max(state.timeline.load(std::sync::atomic::Ordering::Relaxed))
+                    .max(1);
+                let create_role = if state.cfg.parsed_features.state_format == "shadow" {
+                    "shadow"
+                } else {
+                    "primary"
+                };
+                match crate::persist2::runtime::V2Runtime::open_with_role(
+                    store,
+                    &state.cfg.kvcat_meta_bucket,
+                    &state.cfg.s3_bucket,
+                    &ns,
+                    epoch,
+                    now_ms,
+                    128,
+                    create_role,
+                )
+                .await
+                {
+                    Ok(mut rt) => {
+                        if !(state.cfg.parsed_features.state_format == "shadow"
+                            && rt.manifest.role == "primary")
+                        {
+                            let holder = state.lease_state.holder();
+                            if let Err(e) =
+                                crate::persist2::fence::fence_ns(&mut rt, &holder, now_ms).await
+                            {
+                                errors.push(format!("takeover fence {ns}: {e}"));
+                            }
+                        }
+                    }
+                    Err(e) => errors.push(format!("takeover fence open {ns}: {e}")),
+                }
+            }
             if let Err(e) = persist_v2_ns(state, &ns, now_ms).await {
                 errors.push(format!("takeover v2 rewrite {ns}: {e}"));
             }
@@ -1581,7 +1953,7 @@ pub async fn load_all_persisted_checked(state: &Arc<KvcatState>) -> Result<usize
             }
         };
         let now_ms = real_now_ms();
-        ns_state.set_log_capacity(state.cfg.delta_log_capacity);
+        state.configure_log(&mut ns_state);
         ns_state.ensure_filter();
         ns_state.rebuild_indexes();
         if ns_state.last_active_ms == 0 {
@@ -1795,7 +2167,10 @@ async fn replay_wal_boot(
                     return (true, replayed, None);
                 }
                 Err(e) => {
-                    eprintln!("kvs3-kvcat warning: boot ignoring WAL for ns {ns}: {e}");
+                    crate::logging::emit_auto(
+                        "warn",
+                        format!("kvs3-kvcat warning: boot ignoring WAL for ns {ns}: {e}"),
+                    );
                     return (true, false, Some("wal_corrupt".to_string()));
                 }
             },
@@ -1810,8 +2185,11 @@ async fn replay_wal_boot(
                 first_seq,
                 last_seq,
             }),
-            None => eprintln!(
-                "kvs3-kvcat warning: ignoring malformed WAL segment key for ns {ns}: {key}"
+            None => crate::logging::emit_auto(
+                "warn",
+                format!(
+                    "kvs3-kvcat warning: ignoring malformed WAL segment key for ns {ns}: {key}"
+                ),
             ),
         }
     }
@@ -1823,9 +2201,12 @@ async fn replay_wal_boot(
             continue;
         }
         if seg.state_id != ns_state.state_id {
-            eprintln!(
+            crate::logging::emit_auto(
+                "warn",
+                format!(
                 "kvs3-kvcat warning: ignoring WAL segment for ns {ns} with foreign state_id: {}",
                 seg.key
+            ),
             );
             continue;
         }
@@ -1849,9 +2230,12 @@ async fn replay_wal_boot(
             break;
         }
         if maybe_wal.base_state_id != 0 && maybe_wal.base_state_id != ns_state.state_id {
-            eprintln!(
+            crate::logging::emit_auto(
+                "error",
+                format!(
                 "kvs3-kvcat warning: ignoring WAL segment for ns {ns} base_state_id mismatch: {}",
                 seg.key
+            ),
             );
             continue;
         }
@@ -1885,7 +2269,10 @@ async fn replay_wal_boot(
                 }
             }
             Err(e) => {
-                eprintln!("kvs3-kvcat warning: boot WAL apply for ns {ns}: {e}");
+                crate::logging::emit_auto(
+                    "warn",
+                    format!("kvs3-kvcat warning: boot WAL apply for ns {ns}: {e}"),
+                );
                 truncated = Some("wal_corrupt".to_string());
                 break;
             }
@@ -2046,7 +2433,7 @@ async fn try_promote_shadow(
             resp.status
         )));
     };
-    v1.set_log_capacity(state.cfg.delta_log_capacity);
+    state.configure_log(&mut v1);
     v1.ensure_filter();
     v1.rebuild_indexes();
     if v1.last_active_ms == 0 {
@@ -2064,7 +2451,10 @@ async fn try_promote_shadow(
     )
     .await;
     if truncated.is_some() {
-        eprintln!("promote_refused ns={ns} reason=v1_truncated");
+        crate::logging::emit_auto(
+            "error",
+            format!("promote_refused ns={ns} reason=v1_truncated"),
+        );
         return Ok(None);
     }
     let mut v1_recs: BTreeMap<[u8; 36], crate::persist2::format::ObjRec> = BTreeMap::new();
@@ -2075,10 +2465,6 @@ async fn try_promote_shadow(
     let d2 = crate::persist2::runtime::V2Runtime::snapshot_digests(&loaded.records);
     let mismatched = d1.iter().zip(d2.iter()).filter(|(a, b)| a != b).count();
     if v1.seq != loaded.last_seq || mismatched != 0 {
-        eprintln!(
-            "promote_refused ns={ns} v1_seq={} v2_seq={} mismatched_shards={mismatched}",
-            v1.seq, loaded.last_seq
-        );
         kvs3_common::obs::log_event(
             "promote_refused",
             "warn",
@@ -2312,7 +2698,7 @@ pub async fn load_ns_boot_once(
             )));
         }
     };
-    ns_state.set_log_capacity(state.cfg.delta_log_capacity);
+    state.configure_log(&mut ns_state);
     ns_state.ensure_filter();
     ns_state.rebuild_indexes();
     if ns_state.last_active_ms == 0 {
@@ -2330,9 +2716,12 @@ pub async fn load_ns_boot_once(
     )
     .await;
     if let Some(reason) = &truncated {
-        eprintln!(
-            "ns_truncated{{ns={ns},reason={reason},last_seq={}}}",
-            ns_state.seq
+        crate::logging::emit_auto(
+            "warn",
+            format!(
+                "ns_truncated{{ns={ns},reason={reason},last_seq={}}}",
+                ns_state.seq
+            ),
         );
         ns_state.truncated = Some(reason.clone());
         ns_state.state_id = crate::state::fresh_state_id();

@@ -1,5 +1,6 @@
 use crate::clock::{set_test_now, set_test_now_ms};
 use crate::s3::endpoints::{EndpointSet, EpEvent, EpState, Mode, ProbeErr, Prober, Timing};
+use crate::s3::memory::MemoryStore;
 use crate::s3::row_get::{recv_body, GetFail, RowSink, SocketHint, Watch, CHUNK, LOWAT};
 use crate::xxh3::{select_kernel, xxh3_row, Kernel, RowXxh3};
 use async_trait::async_trait;
@@ -546,4 +547,143 @@ async fn av02_u2_cond_put_mapping_headers_and_timeout() {
     assert!(r.is_err());
     assert!(t0.elapsed() >= std::time::Duration::from_millis(1200));
     assert!(t0.elapsed() < std::time::Duration::from_millis(2500));
+}
+
+#[tokio::test]
+async fn c065_observe_idle_probe_counts_would_eject_and_congested() {
+    let _guard = set_test_now_ms(10_000);
+    let set = EndpointSet::with_timing(
+        &eps(1),
+        Mode::Observe,
+        Arc::new(NeverProber),
+        Box::new(|_| {}),
+        Timing::design(),
+        false,
+    );
+    set.on_idle(0, 10_000, 10_000, true);
+    let adv = tokio::spawn(async {
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        set_test_now(10_500);
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(520)).await;
+    adv.await.unwrap();
+    assert_eq!(set.would_eject(), 1);
+    assert_eq!(set.state(0), EpState::Healthy);
+
+    struct Prober503;
+    #[async_trait]
+    impl Prober for Prober503 {
+        async fn probe(&self, _authority: &str, _get: bool) -> Result<u16, ProbeErr> {
+            Ok(503)
+        }
+    }
+    let set2 = EndpointSet::with_timing(
+        &eps(1),
+        Mode::Observe,
+        Arc::new(Prober503),
+        Box::new(|_| {}),
+        Timing::design(),
+        false,
+    );
+    set2.on_rx(0, 10_000);
+    set_test_now(10_500);
+    set2.on_idle(0, 10_000, 10_000, true);
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert_eq!(set2.congested_total(), 1);
+    assert_eq!(set2.state(0), EpState::Healthy);
+}
+
+#[test]
+fn c066_on_status_resets_connect_fails() {
+    let set = EndpointSet::with_timing(
+        &eps(1),
+        Mode::On,
+        Arc::new(NeverProber),
+        Box::new(|_| {}),
+        Timing::design(),
+        false,
+    );
+    set.on_rx(0, 1000);
+    set.on_connect_fail(0, 1500, false);
+    set.on_connect_fail(0, 1500, false);
+    set.on_status(0, 200, 1600);
+    set.on_connect_fail(0, 2100, false);
+    assert_eq!(set.state(0), EpState::Healthy);
+    assert!(set.eps_connect_fails_for_test(0) <= 1);
+}
+
+#[tokio::test]
+async fn c067_default_put_conditional_is_unsupported_and_memory_store_is_atomic() {
+    use crate::s3::{CondPut, ObjectStore, StoreError};
+    struct Bare(Arc<MemoryStore>);
+    #[async_trait]
+    impl ObjectStore for Bare {
+        async fn get(&self, b: &str, k: &str) -> Result<crate::s3::GetObject, StoreError> {
+            self.0.get(b, k).await
+        }
+        async fn put(
+            &self,
+            b: &str,
+            k: &str,
+            body: &[u8],
+            meta: &std::collections::BTreeMap<String, String>,
+        ) -> Result<crate::s3::PutObjectResult, StoreError> {
+            self.0.put(b, k, body, meta).await
+        }
+        async fn head(&self, b: &str, k: &str) -> Result<crate::s3::GetObject, StoreError> {
+            self.0.head(b, k).await
+        }
+        async fn delete_objects(
+            &self,
+            b: &str,
+            keys: &[String],
+        ) -> Result<crate::s3::DeleteResult, StoreError> {
+            self.0.delete_objects(b, keys).await
+        }
+        async fn list(
+            &self,
+            b: &str,
+            prefix: Option<&str>,
+            max: Option<u32>,
+            token: Option<&str>,
+        ) -> Result<crate::s3::ListResult, StoreError> {
+            self.0.list(b, prefix, max, token).await
+        }
+    }
+    let mem = Arc::new(MemoryStore::new());
+    let bare = Bare(mem.clone());
+    let meta = std::collections::BTreeMap::new();
+    assert!(matches!(
+        bare.put_conditional("b", "k", b"v", &meta, None).await,
+        Err(StoreError::Unsupported(_))
+    ));
+    assert!(mem.get_sync("b", "k").is_none());
+    assert!(matches!(
+        bare.put_if_absent("b", "k", b"v", &meta, &Default::default())
+            .await,
+        Err(StoreError::Unsupported(_))
+    ));
+    // MemoryStore conditional put is atomic and honors preconditions.
+    let s = Arc::new(MemoryStore::new());
+    let mut hs = Vec::new();
+    for i in 0..8u8 {
+        let s = s.clone();
+        let meta = meta.clone();
+        hs.push(tokio::spawn(async move {
+            s.put_if_absent("b", "race", &[i], &meta, &Default::default())
+                .await
+                .unwrap()
+        }));
+    }
+    let mut winners = 0;
+    let mut conflicts = 0;
+    for h in hs {
+        match h.await.unwrap() {
+            CondPut::Written { .. } => winners += 1,
+            CondPut::Conflict => conflicts += 1,
+            CondPut::Missing => panic!("unexpected missing"),
+        }
+    }
+    assert_eq!(winners, 1);
+    assert_eq!(conflicts, 7);
 }

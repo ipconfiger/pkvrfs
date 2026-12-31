@@ -16,10 +16,12 @@ EN-12).  Known divergences live in waivers.toml.
 from __future__ import annotations
 
 import base64
+import datetime
 import hashlib
 import json
 import os
 import time
+import tomllib
 import urllib.parse
 import uuid
 from pathlib import Path
@@ -27,10 +29,11 @@ from pathlib import Path
 import pytest
 
 from support.harness import MockS3, TEST_AK, TEST_SK
-from support.s3_raw import Creds, RawS3, sign_request
+from support.s3_raw import Creds, RawS3
 
 ROOT = Path(__file__).resolve().parents[2]
 ACCOUNTS = ROOT / "tests" / "mocks3" / "fixtures" / "accounts.json"
+WAIVERS = ROOT / "tests" / "mocks3" / "waivers.toml"
 BUCKET = os.environ.get("KVS3_SEMANTICS_BUCKET", "kv-tier1")
 META = os.environ.get("KVS3_SEMANTICS_META_BUCKET", "kvcat-meta")
 
@@ -48,18 +51,76 @@ ADMIN = Creds(
 )
 
 
+def load_waivers() -> dict:
+    if not WAIVERS.is_file():
+        return {}
+    with WAIVERS.open("rb") as fh:
+        doc = tomllib.load(fh)
+    return dict(doc.get("waivers", {}))
+
+
+def _waive_non_mocks3(sem, case: str) -> None:
+    """Explicitly waive a mocks3-fault-only case; never return silently."""
+    if sem.kind == "mocks3":
+        return
+    waiver = load_waivers().get(case)
+    if not waiver:
+        pytest.fail(f"{case}: no waiver registered for {sem.kind} backend")
+    missing = [k for k in ("reason", "owner", "expires") if not waiver.get(k)]
+    if missing:
+        pytest.fail(f"{case}: waiver missing {', '.join(missing)}")
+    try:
+        expires = datetime.date.fromisoformat(str(waiver["expires"]))
+    except ValueError:
+        pytest.fail(f"{case}: invalid waiver expiry {waiver['expires']!r}")
+    if expires < datetime.date.today():
+        pytest.fail(f"{case}: waiver expired on {expires.isoformat()}")
+    pytest.skip(
+        f"{case} waived for {sem.kind}: {waiver['reason']} "
+        f"(owner={waiver['owner']}, expires={expires.isoformat()})"
+    )
+
+
 class Backend:
     def __init__(self, kind: str, endpoint: str, proc: MockS3 | None = None):
         self.kind = kind
         self.endpoint = endpoint
         self.raw = RawS3(endpoint)
         self.proc = proc
+        self._touched: set[tuple[str, str]] = set()
+
+    def _ensure_bucket(self, bucket: str) -> None:
+        status, _, body = self.raw.request("HEAD", f"/{bucket}", creds=ADMIN)
+        if status in (200, 204, 409):
+            return
+        if status == 404:
+            status, _, body = self.raw.request(
+                "PUT", f"/{bucket}", creds=ADMIN, body=b""
+            )
+            if status in (200, 204, 409):
+                return
+        raise RuntimeError(f"rustfs bucket {bucket} unavailable (status {status}): {body!r}")
 
     def reset(self):
         if self.proc is not None:
+            self._touched.clear()
             self.proc.reset()
             self.proc.create_bucket(BUCKET)
             self.proc.create_bucket(META)
+            return
+        # Real RustFS: delete every object this run created so tests are
+        # order-independent and do not depend on a pre-empty shared bucket.
+        for bucket, key in sorted(self._touched):
+            status, _, body = self.raw.request(
+                "DELETE", f"/{bucket}/{key}", creds=ADMIN
+            )
+            if status not in (200, 204, 404):
+                raise RuntimeError(
+                    f"rustfs reset failed deleting {bucket}/{key} (status {status}): {body!r}"
+                )
+        self._touched.clear()
+        self._ensure_bucket(BUCKET)
+        self._ensure_bucket(META)
 
     def admin_json(self, method: str, path: str, body=None) -> tuple[int, dict]:
         import urllib.request
@@ -80,7 +141,7 @@ class Backend:
         path = f"/{bucket}"
         if key:
             path += "/" + key
-        return self.raw.request(
+        resp = self.raw.request(
             method,
             path,
             query,
@@ -90,6 +151,12 @@ class Backend:
             sign=sign,
             amz_date=amz_date,
         )
+        if key and resp[0] < 300:
+            if method in ("PUT", "POST"):
+                self._touched.add((bucket, key))
+            elif method == "DELETE":
+                self._touched.discard((bucket, key))
+        return resp
 
 
 @pytest.fixture(scope="module")
@@ -303,8 +370,7 @@ def test_cond_11_if_match_star_existing_succeeds(sem, key):
 
 
 def test_cond_12_ignore_conditions_fault_overwrites(sem, key):
-    if sem.kind != "mocks3":
-        return
+    _waive_non_mocks3(sem, "cond_12")
     sem.s3("PUT", BUCKET, key, creds=INSTANCE, body=b"x")
     sem.admin_json(
         "POST",
@@ -317,8 +383,7 @@ def test_cond_12_ignore_conditions_fault_overwrites(sem, key):
 
 
 def test_cond_13_apply_then_error_writes_object(sem, key):
-    if sem.kind != "mocks3":
-        return
+    _waive_non_mocks3(sem, "cond_13")
     sem.admin_json(
         "POST",
         "/_mock/faults",
@@ -477,8 +542,11 @@ def test_list_08_negative_max_keys_rejected(sem):
     assert s == 400
 
 
-def test_list_09_empty_bucket(sem):
-    s, _, b = _list(sem, "list-type=2")
+def test_list_09_empty_bucket(sem, key):
+    # Prefix-scoped so a shared RustFS bucket with other objects cannot make
+    # this order-dependent.
+    prefix = urllib.parse.quote(key + "/empty/", safe="")
+    s, _, b = _list(sem, f"list-type=2&prefix={prefix}")
     assert s == 200 and b"<KeyCount>0</KeyCount>" in b
 
 
@@ -772,12 +840,13 @@ def test_perm_12_clock_skew(sem, key):
 # ---------------------------------------------------------------- overload 3
 
 
-def test_overload_01_02_03_permits_degraded_and_slowdown():
+def test_overload_01_02_03_permits_degraded_and_slowdown(sem):
     """Primary permit held -> degraded channel; both full -> 503 SlowDown.
 
     Uses a dedicated server with --read-permits=1 and a GET fault that hangs
     20 s so two in-flight requests hold the primary and degraded permits.
     """
+    _waive_non_mocks3(sem, "overload_01_02_03_permits_degraded_and_slowdown")
     import threading
 
     proc = MockS3(accounts=str(ACCOUNTS), strict_buckets=True, buckets=[BUCKET], read_permits=1)
@@ -809,3 +878,18 @@ def test_overload_01_02_03_permits_degraded_and_slowdown():
         assert elapsed >= 4.5
     finally:
         proc.stop()
+
+
+def test_waivers_have_owner_expiry_and_reason():
+    waivers = load_waivers()
+    required = {
+        "cond_12",
+        "cond_13",
+        "overload_01_02_03_permits_degraded_and_slowdown",
+    }
+    assert required <= set(waivers), sorted(waivers)
+    today = datetime.date.today()
+    for case in required:
+        w = waivers[case]
+        assert w.get("reason") and w.get("owner") and w.get("expires"), case
+        assert datetime.date.fromisoformat(str(w["expires"])) >= today, case

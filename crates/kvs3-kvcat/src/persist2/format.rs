@@ -44,6 +44,11 @@ pub struct ObjRec {
     pub tomb_at_s: u32,
     pub seg_ref: u32,
     pub seg_row: u16,
+    /// Extension fields carried in the checkpoint ext area (not in the 128 B
+    /// base record): full segment name, u32 row offset and per-chunk MAC.
+    pub ext_seg: String,
+    pub ext_seg_off: u32,
+    pub ext_mac: String,
 }
 
 impl Default for ObjRec {
@@ -65,6 +70,9 @@ impl Default for ObjRec {
             tomb_at_s: 0,
             seg_ref: 0,
             seg_row: 0,
+            ext_seg: String::new(),
+            ext_seg_off: 0,
+            ext_mac: String::new(),
         }
     }
 }
@@ -119,6 +127,9 @@ impl ObjRec {
             tomb_at_s: u32_at(116),
             seg_ref: u32_at(120),
             seg_row: u16_at(124),
+            ext_seg: String::new(),
+            ext_seg_off: 0,
+            ext_mac: String::new(),
         })
     }
 }
@@ -169,6 +180,9 @@ pub struct Manifest {
     pub generation: u64,
     pub wal_floor: u64,
     pub descriptor: serde_json::Value,
+    /// Sequence of the last applied DESCRIPTOR WAL record (idempotency gate).
+    #[serde(default)]
+    pub descriptor_seq: u64,
     pub shards: Vec<ShardRec>,
     pub prev: Vec<u64>,
     pub written_at_ms: u64,
@@ -195,6 +209,7 @@ impl Default for Manifest {
             generation: 0,
             wal_floor: 0,
             descriptor: serde_json::Value::Null,
+            descriptor_seq: 0,
             shards: Vec::new(),
             prev: Vec::new(),
             written_at_ms: 0,
@@ -207,6 +222,42 @@ impl Manifest {
     pub fn validate(&self) -> Result<(), String> {
         if self.format != 2 {
             return Err(format!("unsupported MANIFEST format {}", self.format));
+        }
+        if self.min_reader > 1 {
+            return Err(format!(
+                "MANIFEST min_reader {} is newer than supported 1",
+                self.min_reader
+            ));
+        }
+        if !self.features.is_empty() {
+            return Err(format!("MANIFEST has unknown features {:?}", self.features));
+        }
+        if self.bucket.is_empty() || self.ns.is_empty() {
+            return Err("MANIFEST missing bucket/ns".into());
+        }
+        if !matches!(self.role.as_str(), "primary" | "shadow") {
+            return Err(format!("MANIFEST invalid role {}", self.role));
+        }
+        if !matches!(
+            self.life.as_str(),
+            "active" | "frozen" | "purging" | "orphan"
+        ) {
+            return Err(format!("MANIFEST invalid life {}", self.life));
+        }
+        if self.shards.len() != 256 {
+            return Err(format!(
+                "MANIFEST shards length {} != 256",
+                self.shards.len()
+            ));
+        }
+        if self.history.len() > HISTORY_MAX {
+            return Err(format!(
+                "MANIFEST history length {} > {HISTORY_MAX}",
+                self.history.len()
+            ));
+        }
+        if self.prev.len() > 4 {
+            return Err(format!("MANIFEST prev length {} > 4", self.prev.len()));
         }
         let bytes = serde_json::to_vec(self).map_err(|e| e.to_string())?;
         if bytes.len() > MANIFEST_MAX_BYTES {
@@ -303,6 +354,12 @@ pub async fn load_manifest(
     }
     let m: Manifest = serde_json::from_slice(&resp.body).map_err(|e| e.to_string())?;
     m.validate()?;
+    if m.bucket != bucket || m.ns != ns {
+        return Err(format!(
+            "MANIFEST identity mismatch: {}/{} != {}/{}",
+            m.bucket, m.ns, bucket, ns
+        ));
+    }
     let etag = resp.header("etag").unwrap_or("").to_string();
     Ok(Some((m, etag)))
 }

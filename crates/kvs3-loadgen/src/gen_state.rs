@@ -45,6 +45,7 @@ impl Serialize for StreamObjs<'_> {
                 mac: String::new(),
                 gen: 0,
                 deleting: false,
+                tomb_reason: String::new(),
             };
             map.serialize_entry(&key, &obj)?;
         }

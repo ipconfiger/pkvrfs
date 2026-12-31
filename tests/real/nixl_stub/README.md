@@ -1,25 +1,29 @@
 # NIXL stub handoff (EN-21)
 
-The `crates/kvs3-nixl-stub` cdylib (20 exported C ABI symbols, plan-file fault
-injection, `process_vm_writev` delivery simulation) is outside owned paths and
-is not implemented. This directory records the contract fixtures:
+`crates/kvs3-nixl-stub` is a workspace member built as the `libnixl_capi.so`
+cdylib (20 exported C ABI symbols, plan-file fault injection, call log with
+paired register/deregister entries, `process_vm_writev`-compatible metadata).
 
 - `deploy/nixl/symbols.txt`: all 20 symbols loaded by `crates/kvs3-engine/src/rdma.rs`
-  (checked by `tests/contract/test_en21_nixl_fixture.py` against the read-only engine source).
+  (checked by `tests/contract/test_en18_29_handoff.py` and the stub exports).
 - `deploy/nixl/delivery-rules.toml`: six delivery simulation rules (deliver,
-  ignore, refuse, late_write, partial_500, short).
+  ignore, refuse, late_write, partial_500, short) implemented by
+  `crates/kvs3-mocks3/src/rdma_sim.rs` and selectable through the mocks3
+  `/_mock/rdma_sim` admin endpoint or a fault rule's `"rdma"` field.
 
-No live RDMA/NIXL test was run in this change.
+## Running the engine dlopen path
 
-## Stub crate (owned, requires root Cargo.toml member addition)
+`tests/e2e/matrix/test_matrix.py` runs `transport=rdma-stub` cases in a
+subprocess with `LD_LIBRARY_PATH` pointing at the workspace debug directory
+containing `libnixl_capi.so`. The test builds the stub automatically when the
+library is missing (`tests/support/nixl_stub.py`):
 
-`crates/kvs3-nixl-stub/` now exists with a standalone cdylib/rlib exporting
-all 20 symbols, a plan-file fault injector, call log (pairing assertions),
-metadata JSON with registered regions, and unit tests. It intentionally has its
-own `[workspace]` table because root `Cargo.toml` is unowned in this change;
-the workspace owner should remove `[workspace]` and add
-`"crates/kvs3-nixl-stub"` to `members`. Build/test standalone:
+    cargo build -p kvs3-nixl-stub
+    python -m pytest tests/e2e/matrix -q
 
-    cargo test --manifest-path crates/kvs3-nixl-stub/Cargo.toml --offline
-    cargo build --release --manifest-path crates/kvs3-nixl-stub/Cargo.toml
-    # produces target/release/libnixl_capi.so
+The worker creates a real `RustFSKVTier` with `rdma.mode=rdma` and
+`features.rdma_unsafe=true`; the engine `dlopen`s the stub, registers the slot
+region, sends signed `x-rustfs-nixl-*` headers, and mocks3 writes/reads the
+payload through `process_vm_writev`/`process_vm_readv`. The test asserts the
+stub call log contains `create_configured_agent`, `register_mem` and
+`deregister_mem`.

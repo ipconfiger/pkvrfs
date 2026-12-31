@@ -69,7 +69,10 @@ echo "build-artifacts: cargo=$(cargo --version) rustc=$(rustc --version)" >&2
 
 maturin_ver="$("$py" -m maturin --version 2>/dev/null | awk '{print $2}' || true)"
 if [ "$maturin_ver" != "$MATURIN_VERSION" ]; then
-  "$py" -m pip install --quiet --disable-pip-version-check "maturin==$MATURIN_VERSION"
+  "$py" -m pip install --quiet --disable-pip-version-check \
+    --require-hashes -r "$root/ci/requirements-maturin.txt"
+  maturin_ver="$("$py" -m maturin --version 2>/dev/null | awk '{print $2}' || true)"
+  [ "$maturin_ver" = "$MATURIN_VERSION" ] || fail "maturin version $maturin_ver != $MATURIN_VERSION (ci/requirements-maturin.txt must pin it)"
 fi
 "$py" -m maturin --version >&2
 
@@ -107,14 +110,14 @@ rm -rf "$readback"
 cp -a deploy/vllm/. "$out/config/vllm/"
 cp -a deploy/kvcat/kvcat.toml "$out/config/kvcat/kvcat.toml"
 
-"$py" - "$out" "$build_id" "$version" "$RUST_VERSION" "$PYTHON_ARTIFACTS" "$MATURIN_VERSION" <<'PY'
+"$py" - "$out" "$build_id" "$version" "$RUST_VERSION" "$PYTHON_ARTIFACTS" "$MATURIN_VERSION" "$SOURCE_DATE_EPOCH" <<'PY'
 import hashlib
 import json
 import sys
 from pathlib import Path
 
 out = Path(sys.argv[1])
-build_id, version, rust, pyver, maturin = sys.argv[2:7]
+build_id, version, rust, pyver, maturin, epoch = sys.argv[2:8]
 files = {}
 for p in sorted(out.rglob("*")):
     if not p.is_file() or p.name in ("MANIFEST.json", "SHA256SUMS"):
@@ -128,6 +131,7 @@ manifest = {
     "schema": "kvs3-artifacts/1",
     "build_id": build_id,
     "version": version,
+    "epoch": int(epoch),
     "toolchain": {"rust": rust, "python_artifacts": pyver, "maturin": maturin},
     "files": files,
 }

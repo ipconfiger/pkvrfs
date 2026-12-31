@@ -165,3 +165,81 @@ async fn claim_blocks_adoption_and_errors() {
     let m = valid_meta_map("ns", "k");
     assert_eq!(m.get("kv-ns").unwrap(), "ns");
 }
+
+#[tokio::test]
+async fn truncated_restore_and_present_not_in_list_verification() {
+    use kvs3_common::key::key_id;
+    use kvs3_common::proto::ObjMeta;
+    let store = Arc::new(MemoryStore::new());
+    let state = KvcatState::new(cfg(), Some(store.clone()));
+    // Tomb key whose S3 object was rewritten after the tombstone (WAL lost the
+    // rewrite): truncated reconcile must HEAD and restore it to Present.
+    let h1 = vec![5u8; 32];
+    let k1 = key_id(&h1, 0).unwrap();
+    let o1 = object_key("ns", &h1, 0).unwrap();
+    store.put_sync("kv", &o1, b"data".to_vec(), valid_meta("ns", &k1));
+    state.publish(
+        "ns",
+        "i",
+        &[ObjMeta {
+            key: k1.clone(),
+            len: 4,
+            pos: 128,
+            parent: "-".into(),
+            class: "auto".into(),
+            xxh3: "abcd".into(),
+            durability: String::new(),
+            seg: String::new(),
+            seg_off: 0,
+            mac: String::new(),
+        }],
+        10,
+    );
+    {
+        let mut map = state.namespaces.write().unwrap();
+        let st = map.get_mut("ns").unwrap();
+        st.tombstone_reason(&k1, 20, "lru");
+        st.truncated = Some("wal_corrupt".into());
+    }
+    // Present key whose object is missing from S3: reverse check enqueues a
+    // HEAD verification that tombstones it.
+    let h2 = vec![6u8; 32];
+    let k2 = key_id(&h2, 0).unwrap();
+    state.publish(
+        "ns",
+        "i",
+        &[ObjMeta {
+            key: k2.clone(),
+            len: 4,
+            pos: 128,
+            parent: "-".into(),
+            class: "auto".into(),
+            xxh3: "abcd".into(),
+            durability: String::new(),
+            seg: String::new(),
+            seg_off: 0,
+            mac: String::new(),
+        }],
+        10,
+    );
+    let now = 1_000_000u64;
+    let r = reconcile_ns(&state, "ns", now).await.unwrap();
+    assert!(r.adopted >= 1, "{r:?}");
+    {
+        let map = state.namespaces.read().unwrap();
+        let st = &map["ns"];
+        assert!(matches!(st.objs[&k1].state, ObjState::Present));
+        assert!(st.truncated.is_none(), "cleared after all shards complete");
+    }
+    let pending = state.pending_verify.lock().unwrap().len();
+    assert!(
+        pending >= 1,
+        "missing Present key should enter verify queue"
+    );
+    let (confirmed, _) = crate::gc::verify_pending_tombstones(&state, now + 1).await;
+    assert!(confirmed >= 1);
+    {
+        let map = state.namespaces.read().unwrap();
+        assert!(matches!(map["ns"].objs[&k2].state, ObjState::Tomb { .. }));
+    }
+}

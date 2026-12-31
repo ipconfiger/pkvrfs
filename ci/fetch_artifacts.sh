@@ -49,13 +49,20 @@ trap 'rm -rf "$TMP"' EXIT
 RUN_ID=""
 BUILD_ID=""
 if [ -n "$BASELINE" ]; then
+  if ! [[ "$BASELINE" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "--baseline requires a full 40-char lowercase commit: $BASELINE" >&2
+    exit 2
+  fi
   SHORT="$(printf '%s' "$BASELINE" | cut -c1-12)"
   TAG="baseline-$SHORT"
   echo "fetching baseline release $TAG" >&2
   gh release download "$TAG" --pattern 'kvs3-artifacts.tar' --dir "$TMP"
-  if gh release view "$TAG" --json assets --jq '.assets[].name' | grep -qx 'ARTIFACTS.toml'; then
-    gh release download "$TAG" --pattern 'ARTIFACTS.toml' --dir "$TMP"
-  fi
+  gh release download "$TAG" --pattern 'ARTIFACTS.toml' --dir "$TMP"
+  [ -f "$TMP/ARTIFACTS.toml" ] || {
+    echo "baseline release $TAG is missing ARTIFACTS.toml; refusing to use it" >&2
+    exit 1
+  }
+  BUILD_ID="$BASELINE"
 else
   read -r RUN_ID BUILD_ID < <(gh run list \
       --workflow ci.yml --branch main --event push --status success --limit 1 \
@@ -75,20 +82,24 @@ if [ -z "$TAR" ]; then
   find "$TMP" -maxdepth 3 -type f >&2 || true
   exit 1
 fi
-if [ -n "$BASELINE" ] && [ -f "$TMP/ARTIFACTS.toml" ]; then
-  python3 - "$TMP/ARTIFACTS.toml" "$TAR" <<'PY'
-import hashlib, re, sys
+if [ -n "$BASELINE" ]; then
+  python3 - "$TMP/ARTIFACTS.toml" "$TAR" "$BASELINE" <<'PY'
+import hashlib, re, sys, tomllib
 from pathlib import Path
-doc = Path(sys.argv[1]).read_text(encoding="utf-8")
+doc = tomllib.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
 tar_sha = hashlib.sha256(Path(sys.argv[2]).read_bytes()).hexdigest()
-wanted = []
-for m in re.finditer(r'#[ ]*sha256[ ]*=[ ]*"([0-9a-fA-F]{64})"', doc):
-    wanted.append(m.group(1).lower())
-for key in ("tarball_sha256", "artifact_sha256", "archive_sha256", "sha256"):
-    for m in re.finditer(rf'^{re.escape(key)}[ ]*=[ ]*"([0-9a-fA-F]{{64}})"', doc, re.M):
-        wanted.append(m.group(1).lower())
-if wanted and tar_sha not in wanted:
-    sys.exit(f"artifact sha256 {tar_sha} not listed in ARTIFACTS.toml ({wanted})")
+expected_build = sys.argv[3]
+build_id = doc.get("build_id")
+if not isinstance(build_id, str) or build_id != expected_build:
+    sys.exit(f"ARTIFACTS.toml build_id {build_id!r} != requested baseline {expected_build!r}")
+tar_key = doc.get("tarball_sha256")
+if not isinstance(tar_key, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", tar_key):
+    sys.exit("ARTIFACTS.toml missing valid tarball_sha256")
+if tar_key.lower() != tar_sha:
+    sys.exit(f"artifact sha256 {tar_sha} != ARTIFACTS.toml tarball_sha256 {tar_key}")
+asset = doc.get("asset")
+if asset is not None and asset != "kvs3-artifacts.tar":
+    sys.exit(f"ARTIFACTS.toml asset {asset!r} is not kvs3-artifacts.tar")
 PY
 fi
 

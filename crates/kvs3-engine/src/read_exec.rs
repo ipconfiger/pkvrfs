@@ -329,6 +329,8 @@ pub(crate) struct ReadJob {
     pub k: AtomicU32,
     pub first_get_ms: AtomicU32,
     pub first_byte_ms: AtomicU32,
+    /// Time this job spent limited below max_inflight_reads (permits/cwnd).
+    pub blocked_ms: AtomicU64,
     pub end: AtomicU8,
     pub abort: AbortFlag,
     pub started: Mutex<Option<Instant>>,
@@ -343,7 +345,7 @@ pub(crate) struct ReadJob {
 }
 
 impl ReadJob {
-    fn new(spec: GetJob, ns: Arc<str>, plan: JobPlan, ep_len: usize) -> Self {
+    pub(crate) fn new(spec: GetJob, ns: Arc<str>, plan: JobPlan, ep_len: usize) -> Self {
         let n = spec.len();
         let submitted_ms = mono_now_ms();
         let codes = (0..n)
@@ -365,6 +367,7 @@ impl ReadJob {
             k: AtomicU32::new(0),
             first_get_ms: AtomicU32::new(0),
             first_byte_ms: AtomicU32::new(0),
+            blocked_ms: AtomicU64::new(0),
             end: AtomicU8::new(End::None as u8),
             abort: AbortFlag::new(),
             started: Mutex::new(None),
@@ -440,9 +443,21 @@ impl ReadJob {
             .is_ok()
     }
 
-    pub(crate) fn prio(&self, now: Instant) -> f64 {
+    /// Remaining scheduling bytes (DP-04/DP-08): stopped jobs contribute only
+    /// in-flight rows, ended/hard-aborted jobs contribute zero.
+    pub(crate) fn remaining_bytes(&self) -> u64 {
+        // Hard-aborted/ended jobs contribute zero; a halted job keeps only
+        // its in-flight rows because halt() moved stop down to next.
+        if self.abort.is_set() {
+            return 0;
+        }
         let w = self.st.word();
-        let rem = (self.len().saturating_sub(w.done as usize)) as f64 * self.plan.row;
+        let rows = w.stop.saturating_sub(w.done) as u64;
+        rows.saturating_mul(self.plan.row as u64)
+    }
+
+    pub(crate) fn prio(&self, now: Instant) -> f64 {
+        let rem = self.remaining_bytes() as f64;
         let wait = now
             .saturating_duration_since(self.spec.submitted)
             .as_secs_f64();
@@ -560,6 +575,7 @@ struct OverloadState {
 
 pub(crate) struct ReadExec {
     core: Lock<Core>,
+    owner: std::sync::OnceLock<std::sync::Weak<EngineInner>>,
     pub bits: AtomicU32,
     ready_len: AtomicUsize,
     active: AtomicUsize,
@@ -648,6 +664,7 @@ impl ReadExec {
                 ready: Vec::new(),
                 live: Vec::new(),
             }),
+            owner: std::sync::OnceLock::new(),
             bits: AtomicU32::new(0),
             ready_len: AtomicUsize::new(0),
             active: AtomicUsize::new(0),
@@ -684,10 +701,59 @@ impl ReadExec {
             .clone()
     }
 
+    /// Reset live/ready/active state after a failed start so a retry starts
+    /// from a clean executor (AV06-E5).
+    pub(crate) fn reset_state(&self) {
+        let mut c = self.core.lock();
+        c.ready.clear();
+        c.live.clear();
+        self.ready_len.store(0, Ordering::Release);
+        self.active.store(0, Ordering::Release);
+    }
+
+    pub(crate) fn set_owner(&self, inner: &Arc<EngineInner>) {
+        let _ = self.owner.set(Arc::downgrade(inner));
+    }
+
     /// Event hook forwarding EndpointSet events to the read executor state.
-    pub(crate) fn event_hook(&self) -> Hook {
+    /// AllDown/Usable update EXEC_EP_DOWN under the core lock and snapshot/end
+    /// live jobs so submit cannot race past an all-endpoints-down transition.
+    pub(crate) fn event_hook(self: &Arc<Self>) -> Hook {
         let h = self.hooks.clone();
-        Box::new(move |ev| record_event(&h, ev))
+        let ex = self.clone();
+        Box::new(move |ev| {
+            record_event(&h, ev);
+            match ev {
+                EpEvent::AllDown => ex.handle_ep_down(true),
+                EpEvent::Usable => ex.handle_ep_down(false),
+                _ => {}
+            }
+        })
+    }
+
+    fn handle_ep_down(self: &Arc<Self>, down: bool) {
+        let live = {
+            let c = self.core.lock();
+            if down {
+                self.bits.fetch_or(EXEC_EP_DOWN, Ordering::AcqRel);
+                c.live.clone()
+            } else {
+                self.bits.fetch_and(!EXEC_EP_DOWN, Ordering::AcqRel);
+                Vec::new()
+            }
+        };
+        if down {
+            self.wake.notify_waiters();
+            self.live.notify_waiters();
+            if let Some(inner) = self.owner.get().and_then(|w| w.upgrade()) {
+                for j in live {
+                    self.end_job(&inner, &j, End::Unhealthy, true);
+                }
+            }
+        } else {
+            self.wake.notify_waiters();
+            self.live.notify_waiters();
+        }
     }
 
     /// Use the S3Store's shared DP-06 EndpointSet for v2 read leases.
@@ -711,6 +777,11 @@ impl ReadExec {
 
     pub(crate) fn active(&self) -> usize {
         self.active.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_active_for_test(&self, n: usize) {
+        self.active.store(n, Ordering::Release);
     }
 
     pub(crate) fn live_snapshot(&self) -> Vec<Arc<ReadJob>> {
@@ -739,6 +810,14 @@ impl ReadExec {
 
     pub(crate) fn bit_set(&self, bit: u32) -> bool {
         self.bits.load(Ordering::Acquire) & bit != 0
+    }
+
+    /// Lock-free FAILED marking for the poison hook: the hook may run while
+    /// the poisoned lock (including core) is still held, so never lock here.
+    pub(crate) fn mark_failed_poison(&self) {
+        self.bits.fetch_or(EXEC_FAILED, Ordering::AcqRel);
+        self.wake.notify_waiters();
+        self.live.notify_waiters();
     }
 
     pub(crate) fn submit(self: &Arc<Self>, inner: &Arc<EngineInner>, job: GetJob) {
@@ -777,8 +856,7 @@ impl ReadExec {
         let rj = Arc::new(ReadJob::new(job, ns, plan, ep_len));
         {
             let mut c = self.core.lock();
-            let no = if self.bits.load(Ordering::Relaxed) & (EXEC_CLOSED | EXEC_DRAIN | EXEC_FAILED)
-                != 0
+            let no = if self.bits.load(Ordering::Relaxed) & (NO_ISSUE | EXEC_DRAIN) != 0
                 || c.live.len() >= 1024
             {
                 Some(FAIL_LOCAL)
@@ -881,31 +959,85 @@ impl ReadExec {
         });
         let comp = j.to_completion(started);
         inner.push_completion(comp);
-        // BwEstimator sample (DP-08).
+        // EN-14 object_seconds samples for v2 reads (sid 0 queue, 1
+        // first_byte, 2 body).
+        if let Some(st) = started {
+            inner.push_sample(
+                0,
+                st.saturating_duration_since(j.spec.submitted).as_secs_f64(),
+            );
+            inner.push_sample(2, st.elapsed().as_secs_f64());
+            let first_body = j.first_byte_ms.load(Ordering::Relaxed);
+            if first_body != 0 {
+                let fb_abs = j
+                    .submitted_ms
+                    .saturating_add(first_body.saturating_sub(1) as u64);
+                let fg = j.first_get_ms.load(Ordering::Relaxed);
+                let start_abs = if fg != 0 {
+                    j.submitted_ms.saturating_add(fg.saturating_sub(1) as u64)
+                } else {
+                    j.submitted_ms
+                };
+                inner.push_sample(1, fb_abs.saturating_sub(start_abs) as f64 / 1000.0);
+            }
+        }
+        // BwEstimator sample (DP-08): rate measured from first body byte to
+        // finish (excludes permit/queue waits), blocked fraction measured from
+        // time limited below max_inflight_reads, and only completed all-ok jobs
+        // qualify. Legacy kvcat without an offer falls back to the grant.
         if inner.feat.admission_v2 {
             let rows = j.ok_rows.load(Ordering::Relaxed);
-            let secs = started.map(|s| s.elapsed().as_secs_f64()).unwrap_or(0.0);
-            let rate = if secs > 0.0 {
-                j.rx.load(Ordering::Relaxed) as f64 / secs
-            } else {
-                0.0
-            };
-            let mut b = inner.budget.lock().unwrap_or_else(|p| {
-                kvs3_sync::lock::note_poison();
-                p.into_inner()
-            });
-            let offer = b.offer;
-            b.bw.observe(
-                &crate::budget::Sample {
-                    rate,
-                    rows,
-                    secs,
-                    blocked: 0.0,
-                    faulted: j.retries.load(Ordering::Relaxed) > 0,
-                    offer,
-                },
-                mono_now_ms(),
-            );
+            let all_ok = rows as usize == j.len();
+            if all_ok {
+                let now_ms = mono_now_ms();
+                let first_body = j.first_byte_ms.load(Ordering::Relaxed);
+                let first_body_abs = j
+                    .submitted_ms
+                    .saturating_add(first_body.saturating_sub(1) as u64);
+                let body_secs = if first_body != 0 {
+                    now_ms.saturating_sub(first_body_abs) as f64 / 1000.0
+                } else {
+                    0.0
+                };
+                let rate = if body_secs > 0.0 {
+                    j.rx.load(Ordering::Relaxed) as f64 / body_secs
+                } else {
+                    0.0
+                };
+                let elapsed_ms = started
+                    .map(|s| s.elapsed().as_secs_f64() * 1000.0)
+                    .unwrap_or(0.0);
+                let blocked = if elapsed_ms > 0.0 {
+                    (j.blocked_ms.load(Ordering::Relaxed) as f64 / elapsed_ms).min(1.0)
+                } else {
+                    0.0
+                };
+                let mut b = inner.budget.lock().unwrap_or_else(|p| {
+                    kvs3_sync::lock::note_poison();
+                    p.into_inner()
+                });
+                let offer_fresh =
+                    b.offer_at_ms != 0 && now_ms.saturating_sub(b.offer_at_ms) <= 5_000;
+                let offer = if offer_fresh {
+                    b.offer
+                } else if b.offer_at_ms == 0 {
+                    b.grant.unwrap_or(0.0).max(0.0)
+                } else {
+                    // Stale offer: reject the sample instead of falling back.
+                    0.0
+                };
+                b.bw.observe(
+                    &crate::budget::Sample {
+                        rate,
+                        rows,
+                        secs: body_secs,
+                        blocked,
+                        faulted: j.retries.load(Ordering::Relaxed) > 0,
+                        offer,
+                    },
+                    now_ms,
+                );
+            }
         }
         if self.active.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.idle.notify_waiters();
@@ -987,9 +1119,7 @@ impl ReadExec {
         let c = self.core.lock();
         for j in &c.live {
             if j.prio(now) <= threshold + 1e-9 {
-                let w = j.st.word();
-                let rem = j.len().saturating_sub(w.done as usize);
-                sum = sum.saturating_add((rem as u64).saturating_mul(j.plan.row as u64));
+                sum = sum.saturating_add(j.remaining_bytes());
             }
         }
         sum
@@ -1002,16 +1132,14 @@ impl ReadExec {
         let mut min_d: Option<Duration> = None;
         let c = self.core.lock();
         for j in &c.live {
-            let w = j.st.word();
-            let rem = j.len().saturating_sub(w.done as usize) as u64;
-            bytes = bytes.saturating_add(rem.saturating_mul(j.plan.row as u64));
+            bytes = bytes.saturating_add(j.remaining_bytes());
             let d = j.plan.deadline_at.saturating_duration_since(now);
             min_d = Some(min_d.map(|m| m.min(d)).unwrap_or(d));
         }
         (bytes, min_d.map(|d| d.as_secs_f64()))
     }
 
-    fn note_status(&self, code: u16, now: u64) {
+    pub(crate) fn note_status(&self, code: u16, now: u64) {
         let mut o = self.overload.lock().unwrap_or_else(|p| {
             kvs3_sync::lock::note_poison();
             p.into_inner()
@@ -1049,7 +1177,13 @@ impl ReadExec {
         *m.entry(reason).or_insert(0) += 1;
     }
 
-    fn may_retry(&self, j: &ReadJob, duplicate_bytes: u64) -> bool {
+    pub(crate) fn may_retry(
+        &self,
+        j: &ReadJob,
+        row: usize,
+        duplicate_bytes: u64,
+        rate_b: f64,
+    ) -> bool {
         let n = j.len() as u64;
         let job_bytes = n.saturating_mul(j.plan.row as u64);
         let max_bytes = (2 * j.plan.row as u64).max(job_bytes / 50);
@@ -1066,12 +1200,28 @@ impl ReadExec {
             self.retry_denied.fetch_add(1, Ordering::Relaxed);
             return false;
         }
+        // DP-05 §5: only rows before the first bad row are worth retrying.
+        if row as u32 >= j.bad.load(Ordering::Relaxed) {
+            self.retry_denied.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
         let now = mono_now_ms();
         if self.overloaded(now) {
             self.retry_denied.fetch_add(1, Ordering::Relaxed);
             return false;
         }
         if j.end() != End::None || j.abort.is_set() {
+            return false;
+        }
+        // Remaining time must cover the pending bytes at bandwidth B.
+        let remaining_s = j
+            .plan
+            .deadline_at
+            .saturating_duration_since(Instant::now())
+            .as_secs_f64();
+        let pending_bytes = ((j.len().saturating_sub(row)) as f64 * j.plan.row).max(1.0);
+        if remaining_s * rate_b.max(1.0) < pending_bytes {
+            self.retry_denied.fetch_add(1, Ordering::Relaxed);
             return false;
         }
         true
@@ -1082,7 +1232,9 @@ impl ReadExec {
             kvs3_sync::lock::note_poison();
             p.into_inner()
         });
-        if congested || self.overloaded(now) {
+        // Only a fresh per-tick Congested event cuts the window; the 1 s
+        // overloaded() window must not re-apply the same event every 200 ms.
+        if congested {
             w.congested(now);
         }
         w.tick(now, busy);
@@ -1293,6 +1445,10 @@ async fn get_object(
             spec: &spec,
         };
         let res = s3.get_row(&req, &mut sink, &lease, &opts).await;
+        let dup_now = sink.take_duplicate_bytes() as u64;
+        if dup_now > 0 {
+            j.retry_bytes.fetch_add(dup_now, Ordering::Relaxed);
+        }
         if let Err(e) = &res {
             if matches!(e.kind, GetFail::Stalled { got: 0 }) {
                 // The single-attempt header watchdog already signaled this
@@ -1411,12 +1567,17 @@ async fn get_object(
             continue;
         }
         if e.retryable() && tries < inner.feat.get_retries {
-            let dup = if matches!(e.kind, GetFail::Reset { .. } | GetFail::Stalled { .. }) {
-                sink.filled() as u64
-            } else {
-                0
+            // Duplicate bytes were already accounted by take_duplicate_bytes()
+            // when a 200 response ignored Range; a 206 resume charges zero.
+            let dup = 0u64;
+            let rate_b = {
+                let mut b = inner.budget.lock().unwrap_or_else(|p| {
+                    kvs3_sync::lock::note_poison();
+                    p.into_inner()
+                });
+                b.admit_rate(mono_now_ms(), inner.feat.admission_v2)
             };
-            if inner.exec.may_retry(j, dup) {
+            if inner.exec.may_retry(j, row, dup, rate_b) {
                 tries += 1;
                 j.retries.fetch_add(1, Ordering::Relaxed);
                 j.retry_count.fetch_add(1, Ordering::Relaxed);
@@ -1555,6 +1716,8 @@ pub(crate) async fn ticker(inner: Arc<EngineInner>) {
     let mut last_rx = 0u64;
     let mut last_bits = 0u32;
     let mut end_signal = 0u64;
+    let mut last_tick_ms = mono_now_ms();
+    let mut ep_down_handled = false;
     loop {
         if inner.closed.load(Ordering::Relaxed) {
             return;
@@ -1569,6 +1732,8 @@ pub(crate) async fn ticker(inner: Arc<EngineInner>) {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
         let now_ms = mono_now_ms();
+        let tick_delta = now_ms.saturating_sub(last_tick_ms);
+        last_tick_ms = now_ms;
         inner.refresh_hot();
         let rx_total = ex.rx_chunk_total.load(Ordering::Relaxed);
         let delta = rx_total.saturating_sub(last_rx);
@@ -1605,24 +1770,31 @@ pub(crate) async fn ticker(inner: Arc<EngineInner>) {
         } else if ex.bit_set(EXEC_BREAKER) {
             ex.clear_bit(EXEC_BREAKER);
         }
-        let ep_down = ex.hooks.ep_down.load(Ordering::Acquire);
+        let ep_down = ex.hooks.ep_down.load(Ordering::Acquire) || ex.bit_set(EXEC_EP_DOWN);
         if ep_down {
-            if !ex.bit_set(EXEC_EP_DOWN) {
-                ex.set_bit(EXEC_EP_DOWN);
+            if !ep_down_handled || !ex.bit_set(EXEC_EP_DOWN) {
+                if !ex.bit_set(EXEC_EP_DOWN) {
+                    ex.set_bit(EXEC_EP_DOWN);
+                }
                 for j in &live {
                     ex.end_job(&inner, j, End::Unhealthy, true);
                 }
             }
-        } else if ex.bit_set(EXEC_EP_DOWN) {
+            ep_down_handled = true;
+        } else if ep_down_handled || ex.bit_set(EXEC_EP_DOWN) {
             ex.clear_bit(EXEC_EP_DOWN);
+            ep_down_handled = false;
+        }
+        // Attribute time limited below max_inflight_reads (permits/cwnd) to
+        // live jobs for DP-08 blocked-fraction sample rejection.
+        if ex.gate.limit() < ex.lanes as u32 {
+            for j in &live {
+                j.blocked_ms.fetch_add(tick_delta, Ordering::Relaxed);
+            }
         }
         // DP-07 50 ms start-read fallback: no permit response since the
         // request began and last known readers <= 28 -> temporary limit 2.
-        let pend = inner.read_pending_since_ms.load(Ordering::Acquire);
-        if pend != 0
-            && now_ms.saturating_sub(pend) >= 50
-            && inner.last_permit_ms.load(Ordering::Acquire) < pend
-        {
+        if inner.start_read_fallback_due(now_ms) {
             let readers = inner
                 .budget
                 .lock()
@@ -1664,7 +1836,6 @@ pub(crate) async fn ticker(inner: Arc<EngineInner>) {
             let w = j.st.word();
             let n = j.len() as u32;
             let inflight = w.inflight as u32;
-            let done_bytes = w.done as f64 * j.plan.row;
             let total_bytes = j.len() as f64 * j.plan.row;
             let rx = j.rx.load(Ordering::Relaxed) as f64;
             let own_left =
@@ -1694,7 +1865,7 @@ pub(crate) async fn ticker(inner: Arc<EngineInner>) {
             // Hard deadline.
             if now_i >= j.plan.deadline_at {
                 ex.end_job(&inner, j, End::Deadline, true);
-                ahead += (j.len() as f64 - done_bytes / j.plan.row) * j.plan.row;
+                ahead += j.remaining_bytes() as f64;
                 continue;
             }
             // First-byte budget: from first GET actually sent, minus one tick.
@@ -1706,7 +1877,7 @@ pub(crate) async fn ticker(inner: Arc<EngineInner>) {
                 let elapsed = Duration::from_millis(mono_now_ms().saturating_sub(first_at));
                 if elapsed >= j.plan.first_byte.saturating_sub(Duration::from_millis(20)) {
                     ex.end_job(&inner, j, End::NoFirstByte, true);
-                    ahead += total_bytes - done_bytes;
+                    ahead += j.remaining_bytes() as f64;
                     continue;
                 }
             }
@@ -1721,7 +1892,7 @@ pub(crate) async fn ticker(inner: Arc<EngineInner>) {
                 let rows_fit = ((remaining - ahead / b.max(1e-9)) / per_row.max(1e-12)).floor();
                 if rows_fit < j.plan.min_rows as f64 {
                     ex.end_job(&inner, j, End::Infeasible, false);
-                    ahead += total_bytes - done_bytes;
+                    ahead += j.remaining_bytes() as f64;
                     continue;
                 }
             }
@@ -1747,12 +1918,12 @@ pub(crate) async fn ticker(inner: Arc<EngineInner>) {
                     } else {
                         ex.end_job(&inner, j, End::Stopped, false);
                     }
-                    ahead += total_bytes - done_bytes;
+                    ahead += j.remaining_bytes() as f64;
                     continue;
                 }
             }
             j.advance_k();
-            ahead += (j.len() as f64 * j.plan.row) - done_bytes;
+            ahead += j.remaining_bytes() as f64;
         }
     }
 }
@@ -1769,10 +1940,32 @@ pub(crate) fn spawn_executor(inner: &Arc<EngineInner>) {
     else {
         return;
     };
-    for _ in 0..inner.exec.lanes {
+    for lane_idx in 0..inner.exec.lanes {
         let i = inner.clone();
-        handle.spawn(lane(i));
+        let g = inner.clone();
+        kvs3_common::supervise::supervise(
+            &handle,
+            "read_lane",
+            20 + lane_idx as u64,
+            inner.loop_stop.clone(),
+            move |name| g.fail("loop_give_up", name),
+            move || {
+                let i = i.clone();
+                async move { lane(i).await }
+            },
+        );
     }
     let i = inner.clone();
-    handle.spawn(ticker(i));
+    let g = inner.clone();
+    kvs3_common::supervise::supervise(
+        &handle,
+        "read_ticker",
+        100,
+        inner.loop_stop.clone(),
+        move |name| g.fail("loop_give_up", name),
+        move || {
+            let i = i.clone();
+            async move { ticker(i).await }
+        },
+    );
 }

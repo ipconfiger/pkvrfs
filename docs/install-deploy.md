@@ -292,7 +292,7 @@ unset RUSTFS_ADMIN_AK RUSTFS_ADMIN_SK
 # systemd LoadCredential 重启使用，日常桶操作/引擎/kvcat 只用第 4 步生成的最小权限账号。
 ~~~
 
-IAM：deploy/iam/instance-policy.json（实例账号：`kv/*` Get/Put、`_ns/*` Get/Put、数据桶无条件 ListBucket、元数据桶仅 `snap-latest` Get），deploy/iam/kvcat-policy.json（kvcat 账号：`kv/*` Get/Delete、`_ns/*` Get、数据桶与 meta 桶无条件 ListBucket、`_epoch/*` Get/Put、`kvcat-meta/kvcat-meta/kv-*/*` Get/Put/Delete，并用显式 Deny 禁止删除 `LEASE` 与 `RULES`；不授权 `seg/*`、`seg2/*`；参数化说明见 deploy/iam/README.md）。ListBucket 不加 s3:prefix 条件，使缺失对象返回 404 而不是 403。请用 `iam-init.sh` 或真实 IAM 管理工具创建对应账号，不要把密钥写入仓库；旧策略保留在 `deploy/iam/archive/`。
+IAM：deploy/iam/instance-policy.json（实例账号：`kv/*` Get/Put、`_ns/*` Get/Put、数据桶无条件 ListBucket、元数据桶仅 `snap-latest` Get），deploy/iam/kvcat-policy.json（kvcat 账号：`kv/*` Get/Delete、`_ns/*` Get、数据桶与 meta 桶无条件 ListBucket、`_epoch/*` Get/Put、`kvcat-meta/kvcat-meta/kv-*/*` Get/Put/Delete，并用显式 Deny 禁止删除 `LEASE` 与 `RULES`；不授权 kvcat 访问 `seg/*`/`seg2/*`，instance 策略含可选 `seg/*` Put/Delete（仅 `features.segment_v1_unsafe=true` 时使用），`seg2/*` 在 R5.5 前不授权；参数化说明见 deploy/iam/README.md）。ListBucket 不加 s3:prefix 条件，使缺失对象返回 404 而不是 403。请用 `iam-init.sh` 或真实 IAM 管理工具创建对应账号，不要把密钥写入仓库；旧策略保留在 `deploy/iam/archive/`。
 
 ### 6.3 kvcat 节点
 

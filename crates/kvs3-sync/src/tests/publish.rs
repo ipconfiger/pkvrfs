@@ -46,3 +46,24 @@ fn dp15_u2_4096_push_pop_fast() {
     assert!(t.elapsed() < std::time::Duration::from_millis(200));
     assert!(q.is_empty());
 }
+
+#[cfg(loom)]
+#[test]
+fn dp15_l1_publish_queue_push_pop_requeue_model() {
+    use crate::lock::Lock;
+    loom::model(|| {
+        let q: Lock<PublishQueue<u32, u32, std::collections::hash_map::RandomState>> =
+            Lock::new(PublishQueue::new(4, "ns"));
+        assert!(q.lock().push(1, 10));
+        assert!(q.lock().push(2, 20));
+        let batch = q.lock().pop_batch(2, |_| 1, 100);
+        assert_eq!(batch.len(), 2);
+        // Requeue an older batch while a newer value for key 2 is queued.
+        assert!(q.lock().push(2, 22));
+        let dropped = q.lock().requeue(vec![(1, 9), (2, 19)]);
+        assert!(dropped.is_empty());
+        let got = q.lock().pop_batch(8, |_| 1, 100);
+        assert_eq!(got, vec![(1, 9), (2, 22)]);
+        assert!(q.lock().is_empty());
+    });
+}

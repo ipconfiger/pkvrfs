@@ -12,6 +12,7 @@ import argparse
 import json
 import sys
 import tomllib
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -94,6 +95,30 @@ def check(report: dict, baselines: dict) -> tuple[list[str], list[str]]:
     return errors, warnings
 
 
+def check_python(xml_path: Path, baselines: dict) -> list[str]:
+    """Validate combined line+branch Python coverage against [python].floor."""
+    errors: list[str] = []
+    try:
+        root = ET.parse(xml_path).getroot()
+    except (OSError, ET.ParseError) as exc:
+        return [f"python coverage report unreadable: {exc}"]
+    lv = int(root.get("lines-valid", 0))
+    lc = int(root.get("lines-covered", 0))
+    bv = int(root.get("branches-valid", 0))
+    bc = int(root.get("branches-covered", 0))
+    total = lv + bv
+    if total <= 0:
+        return ["python coverage report contains no lines or branches"]
+    pct = 100.0 * (lc + bc) / total
+    floor = float((baselines.get("python") or {}).get("floor", 0.0))
+    if pct < floor:
+        errors.append(
+            f"python coverage {pct:.2f}% < floor {floor:.2f}% "
+            f"(lines {lc}/{lv}, branches {bc}/{bv})"
+        )
+    return errors
+
+
 def write_baseline(report: dict, path: Path, baselines: dict) -> None:
     crates, _ = aggregate(report)
     lines = [
@@ -123,20 +148,28 @@ def write_baseline(report: dict, path: Path, baselines: dict) -> None:
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="check_coverage")
     p.add_argument("--report", default=None, help="cargo llvm-cov JSON summary")
+    p.add_argument("--python-report", default=None, help="coverage.py XML report")
     p.add_argument("--baselines", default=str(ROOT / "ci" / "coverage-baselines.toml"))
     p.add_argument("--write-baseline", action="store_true")
     args = p.parse_args(argv)
     bp = Path(args.baselines)
     baselines = tomllib.loads(bp.read_text(encoding="utf-8"))
-    if not args.report:
-        print("check_coverage: no --report provided (coverage run not executed); skipping", file=sys.stderr)
-        return 0
-    report = json.loads(Path(args.report).read_text(encoding="utf-8"))
-    if args.write_baseline:
-        write_baseline(report, bp, baselines)
-        print(f"check_coverage: wrote baselines to {bp}")
-        return 0
-    errors, warnings = check(report, baselines)
+    if not args.report and not args.python_report:
+        print("check_coverage: no coverage report provided (refusing silent skip)", file=sys.stderr)
+        return 1
+    errors: list[str] = []
+    warnings: list[str] = []
+    if args.report:
+        report = json.loads(Path(args.report).read_text(encoding="utf-8"))
+        if args.write_baseline:
+            write_baseline(report, bp, baselines)
+            print(f"check_coverage: wrote baselines to {bp}")
+            return 0
+        errs, warns = check(report, baselines)
+        errors.extend(errs)
+        warnings.extend(warns)
+    if args.python_report:
+        errors.extend(check_python(Path(args.python_report), baselines))
     for w in warnings:
         print(f"warning: {w}", file=sys.stderr)
     for e in errors:

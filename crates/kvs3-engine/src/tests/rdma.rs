@@ -44,14 +44,14 @@ fn default_agent_name_is_sanitized_and_truncated() {
 #[test]
 fn create_transport_disabled_and_missing_library_fail_open() {
     let mut cfg = crate::config::EngineConfig::parse(
-        r#"{"endpoints":["http://127.0.0.1:1"],"bucket":"kv-tier1","instance_id":"inst-x"}"#,
+        r#"{"endpoints":["http://127.0.0.1:1"],"bucket":"kv-tier1","catalog_url":"http://127.0.0.1:7070","namespace":{"model_fp":"aaaaaaaaaaaaaaaa","hash_algo":"sha256_cbor","weights_epoch":"static"},"instance_id":"inst-x"}"#,
         64,
     )
     .unwrap();
     assert!(create_transport(&cfg, 0x1000, 64).is_none());
     // mode=http never initializes NIXL even if legacy enabled=true.
     let http_cfg = crate::config::EngineConfig::parse(
-            r#"{"endpoints":["http://127.0.0.1:1"],"bucket":"kv-tier1","instance_id":"inst-x","rdma":{"mode":"http","enabled":true,"require":true}}"#,
+            r#"{"endpoints":["http://127.0.0.1:1"],"bucket":"kv-tier1","catalog_url":"http://127.0.0.1:7070","namespace":{"model_fp":"aaaaaaaaaaaaaaaa","hash_algo":"sha256_cbor","weights_epoch":"static"},"instance_id":"inst-x","rdma":{"mode":"http","enabled":true,"require":true}}"#,
             64,
         )
         .unwrap();
@@ -61,7 +61,7 @@ fn create_transport_disabled_and_missing_library_fail_open() {
     );
     assert!(create_transport(&http_cfg, 0x1000, 64).is_none());
     cfg = crate::config::EngineConfig::parse(
-            r#"{"endpoints":["http://127.0.0.1:1"],"bucket":"kv-tier1","instance_id":"inst-x","rdma":{"enabled":true}}"#,
+            r#"{"endpoints":["http://127.0.0.1:1"],"bucket":"kv-tier1","catalog_url":"http://127.0.0.1:7070","namespace":{"model_fp":"aaaaaaaaaaaaaaaa","hash_algo":"sha256_cbor","weights_epoch":"static"},"instance_id":"inst-x","rdma":{"enabled":true}}"#,
             64,
         )
         .unwrap();

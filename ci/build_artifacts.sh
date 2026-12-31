@@ -89,7 +89,10 @@ echo "build_artifacts: build_id=$build_id python=$py" >&2
 maturin_version="$("$py" -m maturin --version 2>/dev/null | awk '{print $2}' || true)"
 if [ "$maturin_version" != "$KVS3_MATURIN_VERSION" ]; then
   "$py" -m pip install --quiet --disable-pip-version-check \
-    "maturin==$KVS3_MATURIN_VERSION"
+    --require-hashes -r "$here/requirements-maturin.txt"
+  maturin_version="$("$py" -m maturin --version 2>/dev/null | awk '{print $2}' || true)"
+  [ "$maturin_version" = "$KVS3_MATURIN_VERSION" ] || \
+    fail "maturin version $maturin_version != $KVS3_MATURIN_VERSION (ci/requirements-maturin.txt must pin it)"
 fi
 "$py" -m maturin --version >&2
 
@@ -148,14 +151,15 @@ version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
 [ -n "$version" ] || fail "workspace version not found in Cargo.toml"
 
 "$py" - "$stage" "$build_id" "$version" \
-  "$KVS3_RUST_VERSION" "$KVS3_PYTHON_ARTIFACTS" "$KVS3_MATURIN_VERSION" <<'PY'
+  "$KVS3_RUST_VERSION" "$KVS3_PYTHON_ARTIFACTS" "$KVS3_MATURIN_VERSION" \
+  "${SOURCE_DATE_EPOCH:-315532800}" <<'PY'
 import hashlib
 import json
 import sys
 from pathlib import Path
 
 stage = Path(sys.argv[1])
-build_id, version, rust, python, maturin = sys.argv[2:7]
+build_id, version, rust, python, maturin, epoch = sys.argv[2:8]
 files = {}
 for p in sorted(stage.rglob("*")):
     if not p.is_file() or p.name == "MANIFEST.json":
@@ -170,6 +174,7 @@ manifest = {
     "schema": "kvs3-artifacts/1",
     "build_id": build_id,
     "version": version,
+    "epoch": int(epoch),
     "toolchain": {
         "rust": rust,
         "python": python,

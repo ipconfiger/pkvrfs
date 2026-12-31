@@ -1,0 +1,184 @@
+{
+  "lane": "deploy-ci",
+  "status": "completed",
+  "summary": "Pass 2 round 2 deploy-ci lane: completed C164/C167/C203/C163/C263/C028/C216/C227/C230/C258/C259/C261 plus the earlier 12 claims. Added nightly gn01/gn02 manifests, real nightly_perf/hot and GP-09 runners, nightly-chaos workflow, generated config_gen.rs + docs schema table, all-durable/features templates, seg-v1 IAM grants + regenerated policies/matrix, cleared monitoring pending metrics, and EN-24 allowlist entries so all 167 contract tests and every assigned CI check pass.",
+  "claims": [
+    {
+      "id": "C061",
+      "status": "fixed",
+      "summary": "Kvs3ReadRetries now compares sum(rate(get_retries_total[5m])) against sum(rate(request_seconds_count{op=\"get\"}[5m])); denominator is genuinely emitted by the tier GET path and both sides aggregate away mismatched labels. check_monitoring validates selector label names against MetricDef labels and histogram suffixes; alerts.yml regenerated in sync.",
+      "behavior_changes": "Alert expression changed in deploy/monitoring/slo.toml and alerts.yml; check_monitoring now rejects label selectors not declared for the metric and tracks histogram _bucket/_count/_sum names.",
+      "tests_added": "tests/contract/test_monitoring.py::test_en23_read_retries_alert_uses_emitted_series_and_matching_labels"
+    },
+    {
+      "id": "C214",
+      "status": "fixed",
+      "summary": "Legacy snapshot key kvcat-meta/{ns16}/snap-latest is explicitly authorized read-only for engine and kvcat via the meta-snap-v1 wildcard grant in ci/keyspace.toml and deploy/iam/*.json, so the observed meta-snap-v1 403 is only the allowed missing-object 403, not a policy denial.",
+      "behavior_changes": "deploy/iam/instance-policy.json and kvcat-policy.json grant GetObject on the legacy snapshot path; ci/keyspace.toml meta-snap-v1 grant widened to kvcat-meta/*/snap-latest.",
+      "tests_added": "tests/contract/test_iam_matrix.py::test_legacy_snapshot_key_is_explicitly_authorized; tests/contract/test_en25_keyspace_templates.py::test_en25_future_segments_are_r55_and_legacy_snapshot_grant"
+    },
+    {
+      "id": "C215",
+      "status": "fixed",
+      "summary": "iam-init writes creds.json/kvcat.env atomically only after admin policy/user calls and new-key validation succeed; on admin API 404/rotate failure existing credential files stay byte-identical and no users are changed. Added regression coverage for 404 failure in both normal and --rotate modes.",
+      "behavior_changes": "Credential files are staged to temp files and moved only after admin calls + validation; existing creds untouched on failure (already in HEAD iam-init, locked by new test).",
+      "tests_added": "tests/contract/test_deploy_contract.py::test_iam_init_failure_never_overwrites_existing_creds"
+    },
+    {
+      "id": "C216",
+      "status": "fixed",
+      "summary": "tests/support/keyspace.py now loads ci/keyspace.toml (mocks lane), and the contract test asserts exact parity of families/actions/since with the TOML and per-release generated IAM policies/matrix for R5.0-R5.5. ci/keyspace.toml keeps seg2/seg-v1 R5.5/legacy snapshot grants (seg-v1 granted for C028).",
+      "behavior_changes": "tests/support/keyspace.py reads ci/keyspace.toml; contract test enforces TOML/Python/policy parity per release.",
+      "tests_added": "tests/contract/test_en25_keyspace_templates.py::test_c216_keyspace_mirror_matches_toml_and_policies_per_release"
+    },
+    {
+      "id": "C219",
+      "status": "fixed",
+      "summary": "Release attestation now generates kvcat/mocks3/wheel SBOMs with kvs3:subject_sha256, captures the image digest manifest (push digest normalized to sha256:...; image_id kept separate), writes image_digest + integer epoch into MANIFEST/provenance and IMAGE_DIGEST, signs both SHA256SUMS and IMAGE_DIGEST, and verify-release validates SBOM contents/subjects and provenance subject digests for every manifest file.",
+      "behavior_changes": "release.yml attest/image jobs, ci/check_sbom.py subject digest support, deploy/verify-release.sh fail-closed validation, build-artifacts MANIFEST epoch, build-image image_digest/push_digest handling.",
+      "tests_added": "tests/contract/test_en30_release.py::test_en30_4_verify_release_signature_hashes_build_ids, ::test_en30_verify_release_rejects_missing_sbom_and_subject_mismatch, ::test_en30_release_image_digest_manifest_and_signing_wiring; tests/contract/test_en15_sbom_legal.py::test_en15_check_sbom_subject_digest_required_and_checked"
+    },
+    {
+      "id": "C220",
+      "status": "fixed",
+      "summary": "Builder scripts install maturin via hash-locked ci/requirements-maturin.txt with --require-hashes and re-verify the pinned version; nightly-rustfs.yml pins all actions to commits, uses the repo setup action/rust toolchain, pins pytest via versions.env, adds permissions + persist-credentials:false, concurrency, and uses --locked cargo/maturin builds.",
+      "behavior_changes": "deploy/docker/scripts/build-artifacts.sh, ci/build_artifacts.sh, .github/workflows/nightly-rustfs.yml, new ci/requirements-maturin.txt, ci/versions.env/tool-versions llvm_cov pin.",
+      "tests_added": "tests/contract/test_deploy_contract.py::test_nightly_suites_invoke_gate_and_tooling_is_pinned; tests/contract/test_en30_release.py::test_en30_release_image_digest_manifest_and_signing_wiring"
+    },
+    {
+      "id": "C226",
+      "status": "fixed",
+      "summary": "fetch_artifacts.sh --baseline now requires a full 40-char commit, always downloads and parses ARTIFACTS.toml, requires build_id == requested baseline and a valid tarball_sha256 matching the tarball, rejects unexpected asset names, and verifies MANIFEST build_id against the requested commit (fail-closed).",
+      "behavior_changes": "ci/fetch_artifacts.sh baseline validation is mandatory/fail-closed; default mode still binds manifest build_id.",
+      "tests_added": "tests/contract/test_deploy_contract.py::test_fetch_artifacts_baseline_binds_commit_and_requires_artifacts_toml"
+    },
+    {
+      "id": "C227",
+      "status": "fixed",
+      "summary": "Added deterministic ci/test-manifest/gn01.txt (69 tests collected from tests/vllm_contract via real pytest collection with stubbed vllm import) and gn02.txt (20 tests from tests/real/least_privilege). Both nightly workflows invoke ci/gate.py --suite gn01/gn02 always() and upload JUnit evidence; gate.py --check-config now passes.",
+      "behavior_changes": "New nightly suite manifests; check_config validates nightly suite manifests.",
+      "tests_added": "tests/contract/test_deploy_contract.py::test_nightly_suites_invoke_gate_and_tooling_is_pinned, ::test_nightly_check_suite_fails_without_manifest"
+    },
+    {
+      "id": "C228",
+      "status": "fixed",
+      "summary": "Added .github/CODEOWNERS covering /ci/, /.github/, /proof/red/ and checked-in ci/ruleset-main.json (main branch, active, gate required check integration 15368, deletion/non-fast-forward/pull_request/required_status_checks). gate.py check_governance validates both files and is called from check_config.",
+      "behavior_changes": "New governance files and gate config validation.",
+      "tests_added": "tests/contract/test_deploy_contract.py::test_en01_codeowners_ruleset_and_workflow_protection"
+    },
+    {
+      "id": "C230",
+      "status": "fixed",
+      "summary": "ci/nightly_perf.py --run GN-03/04/05 now really invokes the compiled kvs3-bench hot binary (N and 2N per gate case), parses kvs3-hot/1 JSON, computes per-op allocations/bytes, writes a kvs3-result/1 record, and fails closed with explicit errors on missing/broken binary. CI nightly-perf jobs build hot first; GP-09 now runs hot_icount --run under valgrind callgrind with optional HEAD^ baseline comparison.",
+      "behavior_changes": "ci/nightly_perf.py real hot runner; ci/hot_icount.py --run real callgrind measurement; nightly-perf/perf-ab workflows build hot and gp09 uploads evidence.",
+      "tests_added": "tests/contract/test_claims.py::test_c230_nightly_perf_run_invokes_real_hot_binary; tests/contract/test_en10_icount.py::test_c230_hot_icount_run_invokes_real_hot_and_callgrind"
+    },
+    {
+      "id": "C232",
+      "status": "fixed",
+      "summary": "red.py archive rejects non-numeric actuals/limits, passing assertions, non-40-hex or non-HEAD build ids without writing a record; gate.load_red validates archive existence, schema, valid=true, 40-hex build_id, id-matching failing assertion and test-node consistency.",
+      "behavior_changes": "ci/red.py fail-closed validation; ci/gate.py load_red archive validation.",
+      "tests_added": "tests/contract/test_red_proof.py::test_red_archive_requires_head_and_failing_numeric_assertion, ::test_gate_validates_red_archive_contents_and_real_registry"
+    },
+    {
+      "id": "C255",
+      "status": "fixed",
+      "summary": "check_coverage.py now fails when called with no report, supports Python coverage XML floor (84%), and CI runs check_features, cargo llvm-cov + check_coverage --report in a new rust-coverage job, and Python floor check in py-unit; gate needs rust-coverage. Lint runs check_features.py and hot_icount --check-exempt.",
+      "behavior_changes": "ci/check_coverage.py, ci/coverage-baselines.toml [python] floor, ci.yml rust-coverage/py-unit/lint wiring, setup action llvm-cov output.",
+      "tests_added": "tests/contract/test_en24_tooling.py::test_en24_coverage_missing_report_fails_and_python_floor"
+    },
+    {
+      "id": "C256",
+      "status": "fixed",
+      "summary": "docs/handoff-r5.md no longer claims EN-24 complete: open section explicitly lists remaining crate dead_code exemptions, four oversized files on allowlist, non-empty unused-pub allowlist, missing unwrap/expect lints, and unseeded Rust coverage baselines; contract test enforces the disclosure. Actual splits/removals and Cargo lints are outside this lane's scope.",
+      "behavior_changes": "docs/handoff-r5.md open/not-implemented EN-24 status.",
+      "tests_added": "tests/contract/test_en18_29_handoff.py::test_handoff_notes_match_artifacts_and_evidence_validates_when_present"
+    },
+    {
+      "id": "C257",
+      "status": "fixed",
+      "summary": "docs/handoff-r5.md removed false kvs3-sim/EN-20/EN-29/EN-33 implemented claims from the closure-wave list and added an explicit Open/not-implemented section; contract test now validates open-section content/artifacts instead of substring-only implemented claims.",
+      "behavior_changes": "docs/handoff-r5.md corrected status for EN-20/EN-29/EN-33/kvs3-sim.",
+      "tests_added": "tests/contract/test_en18_29_handoff.py::test_handoff_notes_match_artifacts_and_evidence_validates_when_present"
+    },
+    {
+      "id": "C258",
+      "status": "fixed",
+      "summary": "tests/support/chaos/runner.py now evaluates every scenario.checks and fails closed on missing live load_fn; CLI tests/support/chaos/run.py added. New .github/workflows/nightly-chaos.yml runs the dry-run suite plus a negative --set ejects=2 step to prove check evaluation fails; handoff EN-29 updated.",
+      "behavior_changes": "New nightly-chaos workflow; handoff EN-29 status updated.",
+      "tests_added": "tests/contract/test_en18_chaos.py::test_c258_chaos_runner_cli_evaluates_checks_and_workflow_present"
+    },
+    {
+      "id": "C259",
+      "status": "fixed",
+      "summary": "Mocks/python lanes added tests/e2e/matrix runner consuming cases.json (HTTP + rdma-stub), tests/e2e/long short runner, mocks3 rdma_sim/x-rustfs-nixl, and NIXL stub dlopen integration. Contract test now asserts real runner entrypoints and README disclosure; handoff EN-21 updated with remaining rustfs/N-1 artifact skips.",
+      "behavior_changes": "tests/contract/test_en21_matrix.py updated; docs/handoff-r5.md EN-21 status updated (README left to mocks lane).",
+      "tests_added": "tests/contract/test_en21_matrix.py::test_en21_matrix_runtime_entrypoints_and_disclosure"
+    },
+    {
+      "id": "C261",
+      "status": "fixed",
+      "summary": "kvcat now exports all previously pending metrics (lease_state, fencing_mode, write_gate, meter_failures_total, delete_audit_mismatch_total, gc_parked_keys, snapshot_requests_total, wal_flush_seconds, config_clamped_total, log_dropped_total). pending-metrics.toml has no pending entries; check_monitoring tracks wal_flush histogram suffixes and fails on pending/expired entries; contract tests updated.",
+      "behavior_changes": "deploy/monitoring/pending-metrics.toml emptied; ci/check_monitoring.py histogram list adds wal_flush_seconds; handoff EN-23 updated.",
+      "tests_added": "tests/contract/test_monitoring.py::test_en23_pending_metrics_require_unexpired_dates"
+    },
+    {
+      "id": "C262",
+      "status": "fixed",
+      "summary": "Replaced absence assertions (no status=proven, no proof/ga DECISION.md, status==not-run, no proof/conditional ROLL.json, first version not-built) with content/schema validation when artifacts exist and current-status disclosure checks: check_claims.validate_claims, GA DECISION layout validation, EN-33 ROLL.json validation and status enum, EN-31 version record schema by status; handoff conditional artifact checks no longer fail on future implementation.",
+      "behavior_changes": "tests/contract/test_en18_29_handoff.py, test_en33_conditional.py, test_en31_rollback_drills.py test semantics updated.",
+      "tests_added": "tests/contract/test_en18_29_handoff.py::test_handoff_notes_match_artifacts_and_evidence_validates_when_present; tests/contract/test_en33_conditional.py::test_en33_conditional_matrix_defaults_off_and_status, ::test_en33_ch18_fleet_and_tamper_cases; tests/contract/test_en31_rollback_drills.py::test_en31_versions_toml_and_runbook_sections"
+    },
+    {
+      "id": "C164",
+      "status": "fixed",
+      "summary": "ci/gen_config.py now passes explicit --schema/--py-out/--rust-out/--docs-out outputs, fails (rc 1) when the generator is missing, and the tool treats missing/stale Rust/docs outputs as stale. Added CONFIG SCHEMA markers to docs/config-reference.md and generated crates/kvs3-engine/src/config_gen.rs (67 engine/both keys) plus up-to-date docs schema table inside container.",
+      "behavior_changes": "ci/gen_config.py explicit outputs/fail-closed; docs/config-reference.md generated schema block; new generated crates/kvs3-engine/src/config_gen.rs.",
+      "tests_added": "tests/contract/test_en25_keyspace_templates.py::test_c164_gen_config_explicit_outputs_and_docs_marker"
+    },
+    {
+      "id": "C167",
+      "status": "fixed",
+      "summary": "Updated docs/config-reference.md and docs/architecture.md: prefetch_window must be 0 (removed DP-17) with no prefetch_* metrics, prefix_closed marked deprecated/no-effect, durability_by_class default all-durable, write_durability_temp default=0, example updated. Added docs/schema/metrics parity contract test.",
+      "behavior_changes": "docs/config-reference.md, docs/architecture.md corrected; generated CONFIG SCHEMA table added.",
+      "tests_added": "tests/contract/test_en25_keyspace_templates.py::test_c167_docs_match_schema_metrics_and_prefetch_removal"
+    },
+    {
+      "id": "C203",
+      "status": "fixed",
+      "summary": "deploy/docker/Dockerfile default CMD changed from [hold] to [serve] (entrypoint serves by default; hold remains explicit opt-in compat). Contract test locks default serve.",
+      "behavior_changes": "deploy/docker/Dockerfile CMD [serve].",
+      "tests_added": "tests/contract/test_deploy_contract.py::test_dockerfile_default_command_is_serve_not_hold"
+    },
+    {
+      "id": "C163",
+      "status": "fixed",
+      "summary": "All five RustFSKVTier deploy/vllm templates explicitly set write_policy.durability_by_class to all-durable {auto,session,shared} and docs updated to all-durable default/notes; contract test parses templates through TierConfig and asserts the resolved map.",
+      "behavior_changes": "deploy/vllm/{dsv3,llama31-70b,llama31-8b,qwen3-32b,session-pool}.json explicit durability_by_class; docs updated.",
+      "tests_added": "tests/contract/test_deploy_contract.py::test_c163_c263_templates_explicit_durability_and_features"
+    },
+    {
+      "id": "C263",
+      "status": "fixed",
+      "summary": "All five RustFSKVTier templates now carry an explicit features block with R5.0 §3.6 defaults (same values registries expose), and deploy/kvcat/kvcat.toml has [features] with §3.6 defaults including lease=warn (AV-03 detection active in warn mode). Contract test asserts resolved TierConfig features and kvcat template features.",
+      "behavior_changes": "deploy/vllm/*.json features blocks; deploy/kvcat/kvcat.toml [features] block with lease=warn.",
+      "tests_added": "tests/contract/test_deploy_contract.py::test_c163_c263_templates_explicit_durability_and_features"
+    },
+    {
+      "id": "C028",
+      "status": "fixed",
+      "summary": "ci/keyspace.toml seg-v1 is R5.0 with engine Put/Delete grants for opt-in legacy seg/* writes/best-effort deletes; regenerated deploy/iam/instance-policy.json, kvcat-policy.json, and tests/iam/matrix.json via gen_iam --write (160 cells). Contract tests updated to assert seg-v1 engine Put/Delete allowed, kvcat/seg2 denied, and docs updated.",
+      "behavior_changes": "ci/keyspace.toml seg-v1 engine Put/Delete; regenerated IAM policies + matrix; deploy/iam/README.md, deploy/README.md, docs/install-deploy.md updated.",
+      "tests_added": "tests/contract/test_iam_matrix.py::test_iam_matrix_matches_section_3_1, ::test_no_extra_kvcat_or_instance_writes_and_no_segments; tests/contract/test_en25_keyspace_templates.py::test_en25_future_segments_are_r55_and_legacy_snapshot_grant"
+    }
+  ],
+  "notes": [
+    "Validation (all inside scripts/dev-container.sh): scripts/dev-container.sh test-integration tests/contract -q -> 167 passed; final cached-wheel run tests/contract -q -> 167 passed; targeted suite for changed files passed.",
+    "CI checks (container exec): gate.py --self-test rc0 (20 cases); gate.py --check-config rc0; check_docs.py rc0; check_claims.py rc0; check_monitoring.py rc0; check_features.py rc0; check_file_size.py rc0; unused_pub.py rc0; gen_config.py --check rc0; gen_iam.py --release R5.0 --check rc0; check_templates.py rc0; nightly_perf.py --check rc0; hot_icount.py --check-exempt rc0; actionlint on nightly-rustfs/nightly-chaos/nightly-perf/perf-ab rc0; shellcheck ci/rustfs_semantics.sh rc0.",
+    "Real bench validation (container exec): /cache/target/debug/hot --list lists 12 cases; nightly_perf.py --run GN-03 --hot-bin /cache/target/debug/hot --out-dir /tmp/nperf-out --n 2 -> ok (5 cases, kvs3-result/1); GN-05 --n 1 -> ok (12 cases). Chaos CLI dry-run: 11 scenarios PASS with evaluated checks.",
+    "Generated artifacts: crates/kvs3-engine/src/config_gen.rs (67 keys) created via gen_config.py --write; docs/config-reference.md CONFIG SCHEMA block generated; ci/test-manifest/gn01.txt (69 cases) and gn02.txt (20 cases) derived from real pytest collection.",
+    "Earlier out-of-scope follow-ups retained: tests/support/soak run.py/plan.toml control-plane chaos still pending; hot/GP-09 needs valgrind on the self-hosted perf runner.",
+    "Updated PR test manifests via real container collection: ci/test-manifest/py-integration.txt (272 collected entries) and ci/test-manifest/py-unit.txt (245 entries) merged/sorted; ci/test-manifest/gn01.txt (69) and gn02.txt (20). e2e-smoke manifest left for orchestrator/mocks lane reconciliation because C259 runner tests/e2e/{matrix,long} were just added concurrently.",
+    "Residual outside lane scope: tests/support/iam_eval.py KEY_FAMILIES still lacks seg-v1 engine Put/Delete expectations (tests/real/least_privilege/test_keyspace.py fails until mocks lane updates it); validate with container only."
+  ]
+}

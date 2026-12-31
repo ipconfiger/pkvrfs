@@ -3,6 +3,12 @@
 # measured values here.
 allowed_drop_pp = 0.2
 
+# Python line+branch floor for py-unit (EN-24 / KPI-65).  Measured baseline on
+# tests/unit is 84.87%; raise toward the 95% combined target as contract/e2e
+# coverage is folded in.  Never lower this without an explicit floor decision.
+[python]
+floor = 84.0
+
 [crate.kvs3-engine]
 floor = 80.0
 covered = 0

@@ -199,9 +199,17 @@ def test_av12_secret_rotation_and_token_file(tmp_path):
 def test_av07_catalog_urls_and_se03_control_tls(creds_file, tmp_path):
     cfg = TierConfig.parse(tier_cfg_dict(
         creds_file,
-        features={"catalog_urls": ["http://a:7070", "https://b:7070"]},
+        features={"catalog_urls": ["http://a:7070", "http://b:7070"]},
     ))
-    assert cfg.features.catalog_urls == ["http://a:7070", "https://b:7070"]
+    assert cfg.features.catalog_urls == ["http://a:7070", "http://b:7070"]
+    # C162 parity: https catalog URLs require control_tls=on.
+    with pytest.raises(ConfigError):
+        TierConfig.parse(tier_cfg_dict(
+            creds_file,
+            features={"catalog_urls": ["http://a:7070", "https://b:7070"]},
+        ))
+    with pytest.raises(ConfigError):
+        TierConfig.parse(tier_cfg_dict(creds_file, catalog_url="https://cat:7070"))
     # Validation: too many, duplicate, invalid scheme.
     with pytest.raises(ConfigError):
         TierConfig.parse(tier_cfg_dict(
@@ -218,25 +226,31 @@ def test_av07_catalog_urls_and_se03_control_tls(creds_file, tmp_path):
             creds_file,
             features={"catalog_urls": ["ftp://a:7070"]},
         ))
-    # SE-03: control_tls=on requires https catalogue URLs and a CA file.
+    # SE-03: control_tls=on allows http or https catalogue URLs; CA is
+    # optional (system roots) but a supplied CA must be readable.
     ca = tmp_path / "ca.pem"
     ca.write_text("-----BEGIN CERTIFICATE-----\n")
-    with pytest.raises(ConfigError):
-        TierConfig.parse(tier_cfg_dict(
-            creds_file, catalog_url="http://cat:7070",
-            features={"control_tls": "on", "control_tls_ca": str(ca)},
-        ))
-    with pytest.raises(ConfigError):
-        TierConfig.parse(tier_cfg_dict(
-            creds_file, catalog_url="https://cat:7070",
-            features={"control_tls": "on", "control_tls_ca": ""},
-        ))
+    good_http = TierConfig.parse(tier_cfg_dict(
+        creds_file, catalog_url="http://cat:7070",
+        features={"control_tls": "on", "control_tls_ca": str(ca)},
+    ))
+    assert good_http.features.control_tls == "on"
     good = TierConfig.parse(tier_cfg_dict(
         creds_file, catalog_url="https://cat:7070",
         features={"control_tls": "on", "control_tls_ca": str(ca)},
     ))
     assert good.features.control_tls == "on"
     assert good.catalog_url == "https://cat:7070"
+    no_ca = TierConfig.parse(tier_cfg_dict(
+        creds_file, catalog_url="https://cat:7070",
+        features={"control_tls": "on", "control_tls_ca": ""},
+    ))
+    assert no_ca.features.control_tls == "on"
+    with pytest.raises(ConfigError):
+        TierConfig.parse(tier_cfg_dict(
+            creds_file, catalog_url="https://cat:7070",
+            features={"control_tls": "on", "control_tls_ca": str(tmp_path / "missing.pem")},
+        ))
     # endpoints stay http-only.
     with pytest.raises(ConfigError):
         TierConfig.parse(tier_cfg_dict(creds_file, endpoints=["https://x:9000"]))

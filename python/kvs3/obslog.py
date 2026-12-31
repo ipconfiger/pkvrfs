@@ -211,7 +211,36 @@ def log_event(logger: logging.Logger, event: str, level: int = logging.INFO,
                                   "kv": filter_kv(event, kv)})
 
 
-def install_logging(force: bool = False) -> bool:
+_LOG_LEVELS = {
+    "debug": logging.DEBUG,
+    "info": logging.INFO,
+    "warn": logging.WARNING,
+    "warning": logging.WARNING,
+    "error": logging.ERROR,
+    "critical": logging.CRITICAL,
+}
+
+
+def _kvs3_loggers() -> list[logging.Logger]:
+    return [
+        logging.getLogger("kvs3"),
+        logging.getLogger("kvs3.tier"),
+        logging.getLogger("kvs3.weights"),
+        logging.getLogger("kvs3.compat"),
+    ]
+
+
+def configure_logging(log_level: Optional[str] = None) -> int:
+    """Apply features.log_level to the Python kvs3 loggers (default info)."""
+    key = str(log_level if log_level is not None else "info").strip().lower()
+    level = _LOG_LEVELS.get(key, logging.INFO)
+    for lg in _kvs3_loggers():
+        lg.setLevel(level)
+    return level
+
+
+def install_logging(force: bool = False, log_level: Optional[str] = None) -> bool:
+    configure_logging(log_level)
     try:
         from . import _native  # type: ignore[attr-defined]
         has_native = getattr(_native, "log_event", None) is not None
@@ -219,10 +248,7 @@ def install_logging(force: bool = False) -> bool:
         has_native = False
     if not has_native and not force:
         return False
-    loggers = [logging.getLogger("kvs3")]
-    for name in ("kvs3.tier", "kvs3.weights", "kvs3.compat"):
-        loggers.append(logging.getLogger(name))
-    for lg in loggers:
+    for lg in _kvs3_loggers():
         if not any(isinstance(h, ObsLogHandler) for h in lg.handlers):
             lg.addHandler(ObsLogHandler(fallback=force and not has_native))
         lg.propagate = False

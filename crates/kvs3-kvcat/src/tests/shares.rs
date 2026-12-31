@@ -307,4 +307,21 @@ fn arbiter_put_permits_recover_after_idle_zero_grant() {
     hb.put_backlog = 100_000;
     let o = a.on_heartbeat(&hb, 1100);
     assert_eq!(o.put_permits, Some(2));
+
+    // get_total=0 disables get permits only; put permits still work.
+    let cfg_get0 = ArbCfg {
+        link: 10.0,
+        write_rate: 5.0,
+        get_total: 0,
+        put_total: 4,
+    };
+    let mut a0 = Arbiter::new(cfg_get0);
+    let mut h0 = hb.clone();
+    h0.hb_seq = 1;
+    h0.put_backlog = 100_000;
+    h0.put_held = Some(0);
+    h0.put_cap = Some(4);
+    let o0 = a0.on_heartbeat(&h0, 1200);
+    assert_eq!(o0.get_permits, None, "get_total=0 disables get permits");
+    assert_eq!(o0.put_permits, Some(4));
 }

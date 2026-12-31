@@ -27,6 +27,8 @@ outputs:
     value: ${{ steps.versions.outputs.shellcheck }}
   actionlint-version:
     value: ${{ steps.versions.outputs.actionlint }}
+  llvm-cov-version:
+    value: ${{ steps.versions.outputs.llvm-cov }}
 
 runs:
   using: composite
@@ -55,6 +57,7 @@ runs:
           echo "nextest=$KVS3_NEXTEST_VERSION"
           echo "shellcheck=$KVS3_SHELLCHECK_VERSION"
           echo "actionlint=$KVS3_ACTIONLINT_VERSION"
+          echo "llvm-cov=$KVS3_LLVM_COV_VERSION"
           echo "maturin=$KVS3_MATURIN_VERSION"
         } >> "$GITHUB_OUTPUT"
         grep -E '^KVS3_[A-Z0-9_]+=' ci/versions.env >> "$GITHUB_ENV"

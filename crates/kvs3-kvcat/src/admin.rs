@@ -106,7 +106,10 @@ pub async fn none_hash_reset(
     state.mark_dirty(&ns, now_ms);
     if state.store.is_some() {
         if let Err(e) = crate::snapshot::persist_ns_full(state, &ns, now_ms).await {
-            eprintln!("none_hash_reset persist failed ns={ns}: {e}");
+            crate::logging::emit_auto(
+                "error",
+                format!("none_hash_reset persist failed ns={ns}: {e}"),
+            );
             return Err((503, json!({"error": "persist_failed"})));
         }
     }
@@ -137,6 +140,8 @@ pub async fn bump_epoch(state: &KvcatState) -> Result<u64, String> {
 pub fn retire_ns(state: &KvcatState, ns: &str, now_ms: u64) -> RetireResponse {
     RetireResponse {
         tombstoned: state.retire(ns, now_ms),
+        seq: 0,
+        durable: 0,
     }
 }
 

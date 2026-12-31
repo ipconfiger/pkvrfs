@@ -14,6 +14,11 @@
       "access_key": "mocks3admin",
       "secret_key": "mocks3adminsecret",
       "policy_file": "admin-policy.json"
+    },
+    {
+      "access_key": "kvs3denied",
+      "secret_key": "kvs3deniedsecret",
+      "policy_file": "denied-policy.json"
     }
   ]
 }

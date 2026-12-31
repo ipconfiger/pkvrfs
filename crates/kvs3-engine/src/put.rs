@@ -31,6 +31,28 @@ fn note_result_codes(inner: &EngineInner, codes: &[u8], elapsed_s: f64) {
     }
 }
 
+fn log_store_truncated(job_id: u64, rows: usize, written: usize, cause: &str) {
+    let written_s = written.to_string();
+    let rows_s = rows.to_string();
+    let job_s = job_id.to_string();
+    let ctx = kvs3_common::obs::LogCtx {
+        job_id,
+        ..Default::default()
+    };
+    kvs3_common::obs::log_event(
+        "store_truncated",
+        "warn",
+        &ctx,
+        cause,
+        &[
+            ("job_id", &job_s),
+            ("rows", &rows_s),
+            ("written", &written_s),
+            ("cause", cause),
+        ],
+    );
+}
+
 struct WriteBytesGuard {
     inner: Arc<EngineInner>,
     bytes: u64,
@@ -319,7 +341,7 @@ async fn upload_segment_group(task: SegmentTask) -> Vec<KeyResult> {
     let job_deadline = job.deadline;
     let key_count = members.len();
     if inner.closed.load(std::sync::atomic::Ordering::Relaxed)
-        || inner.draining.load(std::sync::atomic::Ordering::Relaxed)
+        || inner.write_cancel_requested()
         || Instant::now() >= job_deadline
     {
         note_put(&inner, FAIL_CANCELLED, key_count as u64, 0.0);
@@ -434,8 +456,7 @@ async fn upload_segment_group(task: SegmentTask) -> Vec<KeyResult> {
             cancelled = true;
             break;
         }
-        if inner.closed.load(std::sync::atomic::Ordering::Relaxed)
-            || inner.draining.load(std::sync::atomic::Ordering::Relaxed)
+        if inner.closed.load(std::sync::atomic::Ordering::Relaxed) || inner.write_cancel_requested()
         {
             cancelled = true;
             break;
@@ -531,7 +552,16 @@ async fn upload_segment_group(task: SegmentTask) -> Vec<KeyResult> {
         "kvs3-engine: segment PUT failed (status {last_status}) for bucket {bucket}; falling back to per-key HTTP PUTs"
     ));
     inner.metrics.inc_put_seg_fallback();
-    inner.metrics.add_put_orphan_bytes(total_bytes);
+    if (400..500).contains(&last_status) {
+        // A rejected segment PUT (e.g. 403 missing seg/* permission) never
+        // created the object: count a config error and do not charge orphan
+        // bytes for a write that did not land.
+        inner.record_config_error(&format!(
+            "segment PUT status {last_status} for bucket {bucket} (seg/* permission?)"
+        ));
+    } else {
+        inner.metrics.add_put_orphan_bytes(total_bytes);
+    }
     delete_object_best_effort(&current_s3, &bucket, &seg_key).await;
     fallback_upload_members(&inner, &job, &region, &s3, mac_key, members).await
 }
@@ -556,7 +586,7 @@ enum RdmaPutAction {
 
 fn rdma_put_cancelled(inner: &EngineInner, job_deadline: Instant) -> bool {
     inner.closed.load(std::sync::atomic::Ordering::Relaxed)
-        || inner.draining.load(std::sync::atomic::Ordering::Relaxed)
+        || inner.write_cancel_requested()
         || Instant::now() >= job_deadline
 }
 
@@ -801,7 +831,7 @@ async fn upload_one(task: UploadTask) -> KeyResult {
     } = task;
     let job_deadline = job.deadline;
     if inner.closed.load(std::sync::atomic::Ordering::Relaxed)
-        || inner.draining.load(std::sync::atomic::Ordering::Relaxed)
+        || inner.write_cancel_requested()
         || Instant::now() >= job_deadline
     {
         note_put(&inner, FAIL_CANCELLED, 1, 0.0);
@@ -1095,6 +1125,8 @@ struct UploadPhase {
     ran: bool,
     publish_slots: Vec<Option<ObjMeta>>,
     success_indices: Vec<usize>,
+    /// First row index that failed / created a prefix hole.
+    hole: Option<usize>,
 }
 
 /// Execute the S3 uploads for the selected key indices. Shared by sync and
@@ -1112,6 +1144,7 @@ async fn perform_uploads(
         ran: false,
         publish_slots: vec![None; n],
         success_indices: Vec::new(),
+        hole: None,
     };
     if upload_indices.is_empty() {
         return phase;
@@ -1186,7 +1219,10 @@ async fn perform_uploads(
         slot: job.slots.get(idx).copied().unwrap_or(-1),
     };
     let mut tasks: Vec<Option<UploadGroupTask>> = Vec::with_capacity(groups.len());
+    let mut task_first: Vec<usize> = Vec::with_capacity(groups.len());
     for (seq, group) in groups.into_iter().enumerate() {
+        let group_first = group[0];
+        task_first.push(group_first);
         let task = if group.len() >= 2 {
             let members = group
                 .iter()
@@ -1215,7 +1251,10 @@ async fn perform_uploads(
     let window = total.min(inner.cfg.io.max_inflight_puts.max(2));
     let mut futs: FuturesUnordered<_> = FuturesUnordered::new();
     let mut next = 0usize;
-    while next < total && futs.len() < window {
+    let blocked_by_hole = |next: usize, hole: Option<usize>| {
+        hole.is_some_and(|h| next < total && task_first[next] > h)
+    };
+    while next < total && futs.len() < window && !blocked_by_hole(next, phase.hole) {
         let task = tasks[next].take().expect("upload task present");
         next += 1;
         futs.push(run_upload_group(task));
@@ -1225,7 +1264,11 @@ async fn perform_uploads(
             let idx = res.idx;
             outcomes[idx] = res.code;
             ok[idx] = res.success;
-            if res.success {
+            if !res.success {
+                // DP-14 prefix hole: stop launching rows after the first
+                // failed upload (already-started rows finish and publish).
+                phase.hole = Some(phase.hole.map_or(idx, |h| h.min(idx)));
+            } else {
                 if let Some(p) = res.publish {
                     if inner.cfg.write_policy.claim_mode == "sync" {
                         // DP-11: publish each row as soon as its upload
@@ -1245,7 +1288,7 @@ async fn perform_uploads(
                 phase.success_indices.push(idx);
             }
         }
-        if next < total && futs.len() < window {
+        if next < total && futs.len() < window && !blocked_by_hole(next, phase.hole) {
             let task = tasks[next].take().expect("upload task present");
             next += 1;
             futs.push(run_upload_group(task));
@@ -1256,6 +1299,30 @@ async fn perform_uploads(
 
 /// DP-11 estimate for tentative waiters: clamp(bytes / max(recent rate, 50
 /// MB/s), 50, ttl_s*1000).
+/// DP-14 claim TTL: clamp(D + 10, 60, 600) where D is the job deadline
+/// duration in seconds (not the fixed put_timeout_ms).
+fn claim_ttl_for(deadline: Instant, now: Instant) -> u64 {
+    let d = deadline.saturating_duration_since(now).as_secs_f64().ceil() as u64;
+    d.saturating_add(10).clamp(CLAIM_TTL_S, 600)
+}
+
+fn record_put_rate(inner: &EngineInner, bytes: u64, elapsed: Duration) {
+    let s = elapsed.as_secs_f64();
+    if bytes > 0 && s > 0.0 {
+        inner.metrics.set_put_rate(bytes as f64 / s);
+    }
+}
+
+fn push_put_samples(inner: &EngineInner, submitted: Instant, started: Instant) {
+    // EN-14 object_seconds for PUT: sid 3 queue, sid 5 body (first_byte is
+    // only emitted by the v2 read executor).
+    inner.push_sample(
+        3,
+        started.saturating_duration_since(submitted).as_secs_f64(),
+    );
+    inner.push_sample(5, started.elapsed().as_secs_f64());
+}
+
 fn claim_est_ms(inner: &EngineInner, bytes: u64, ttl_s: u64) -> u64 {
     let rate = inner
         .budget
@@ -1278,7 +1345,7 @@ pub(crate) async fn run_put_job(inner: Arc<EngineInner>, job: PutJob) -> Complet
         && !job.keys.is_empty()
     {
         let ready = !inner.closed.load(std::sync::atomic::Ordering::Relaxed)
-            && !inner.draining.load(std::sync::atomic::Ordering::Relaxed)
+            && !inner.write_cancel_requested()
             && inner.is_write_ready();
         if ready {
             let n = job.keys.len();
@@ -1321,6 +1388,7 @@ pub(crate) async fn run_put_job(inner: Arc<EngineInner>, job: PutJob) -> Complet
                         "budget",
                         codes.iter().filter(|&&c| c == FAIL_SKIPPED).count() as u64,
                     );
+                    log_store_truncated(job.job_id, n, 0, "budget");
                     return complete(
                         JobKind::Store,
                         job.job_id,
@@ -1334,6 +1402,7 @@ pub(crate) async fn run_put_job(inner: Arc<EngineInner>, job: PutJob) -> Complet
                         0,
                     );
                 }
+                let job_id_for_log = job.job_id;
                 let mut trunc = job;
                 trunc.keys.truncate(k);
                 trunc.slots.truncate(k);
@@ -1345,6 +1414,12 @@ pub(crate) async fn run_put_job(inner: Arc<EngineInner>, job: PutJob) -> Complet
                     .extend(std::iter::repeat_n(FAIL_SKIPPED, n - k));
                 comp.outcome = classify(JobKind::Store, &comp.failures, false, None);
                 inner.metrics.write_rows("budget", (n - k) as u64);
+                log_store_truncated(
+                    job_id_for_log,
+                    n,
+                    comp.ok.iter().filter(|&&b| b).count(),
+                    "budget",
+                );
                 return comp;
             }
             return run_put_job_inner(inner, job, Some(n as u64 * row as u64)).await;
@@ -1372,7 +1447,7 @@ async fn run_put_job_inner(
     });
     let kids: Vec<Option<String>> = job.keys.iter().map(|k| key_id_string(k)).collect();
     let ns_id = job.ns_id.clone();
-    let claim_ttl_s = CLAIM_TTL_S.max(inner.cfg.io.put_timeout_ms / 1000 + 10);
+    let claim_ttl_s = claim_ttl_for(job_deadline, Instant::now());
     let valid_indices: Vec<usize> = kids
         .iter()
         .enumerate()
@@ -1385,7 +1460,7 @@ async fn run_put_job_inner(
 
     // R2-37: fail fast before claiming/reading slots when writes are not ready.
     let early = if inner.closed.load(std::sync::atomic::Ordering::Relaxed)
-        || inner.draining.load(std::sync::atomic::Ordering::Relaxed)
+        || inner.write_cancel_requested()
     {
         Some(FAIL_CANCELLED)
     } else if prepaid_budget.is_none() && !inner.is_write_ready() {
@@ -1461,8 +1536,10 @@ async fn run_put_job_inner(
     }
 
     // W3: advisory claim mode starts the claim RPC (if kvcat is available)
-    // concurrently with the upload path and reconciles afterwards.
-    if inner.cfg.write_policy.claim_mode == "advisory" {
+    // concurrently with the upload path and reconciles afterwards. DP-14
+    // partial-grant writes must use the sync claim/retry path instead so a
+    // transient >1 s claim cannot discard an uploaded prefix.
+    if inner.cfg.write_policy.claim_mode == "advisory" && !inner.feat.write_partial_grant {
         let est_ms = claim_est_ms(&inner, job_bytes, claim_ttl_s);
         let trace = kvs3_common::obs::trace_header(
             &kvs3_common::key::inst16(&inner.cfg.instance_id),
@@ -1539,8 +1616,10 @@ async fn run_put_job_inner(
         let mut final_publish: Vec<ObjMeta> = Vec::new();
         let mut final_success_indices: Vec<usize> = Vec::new();
         let release_keys: Vec<String>;
+        let mut advisory_unclaimed = 0u64;
         match claimed_res {
             None => {
+                advisory_unclaimed = key_ids.len() as u64;
                 if inner.cfg.write_policy.allow_unclaimed_writes {
                     // No claim: keep local-dedup upload and publish results.
                     for &i in &phase.success_indices {
@@ -1611,6 +1690,7 @@ async fn run_put_job_inner(
                         | None => {
                             outcomes[i] = FAIL_SKIPPED;
                             ok[i] = false;
+                            inner.metrics.write_rows("busy", 1);
                         }
                     }
                 }
@@ -1631,6 +1711,14 @@ async fn run_put_job_inner(
         }
         let written_count = final_success_indices.len() as u64;
         let bytes = written_count * inner.row_bytes as u64;
+        if advisory_unclaimed > 0 {
+            inner.metrics.write_rows("unclaimed", advisory_unclaimed);
+            if written_count == 0 {
+                log_store_truncated(job.job_id, n, 0, "unclaimed");
+            }
+        }
+        record_put_rate(&inner, bytes, started.elapsed());
+        push_put_samples(&inner, job.submitted, started);
         {
             let mut p = inner.presence.write().unwrap_or_else(|e| {
                 kvs3_sync::lock::note_poison();
@@ -1655,6 +1743,7 @@ async fn run_put_job_inner(
             None,
             0,
         );
+        push_put_samples(&inner, job.submitted, started);
         drop(write_guard.take());
         if let Some(g) = budget_guard.as_mut() {
             g.settle(bytes);
@@ -1721,6 +1810,7 @@ async fn run_put_job_inner(
                 Ok(Err(_)) | Err(_) => {
                     claim_failed = true;
                     if let Some(p) = backoff {
+                        inner.metrics.inc_claim_retries();
                         tokio::time::sleep(Duration::from_millis(p)).await;
                     }
                 }
@@ -1744,6 +1834,10 @@ async fn run_put_job_inner(
             }
         }
         note_result_codes(&inner, &outcomes, start.elapsed().as_secs_f64());
+        if !key_ids.is_empty() {
+            inner.metrics.write_rows("unclaimed", key_ids.len() as u64);
+        }
+        log_store_truncated(job.job_id, n, 0, "unclaimed");
         remove_pending(&inner, &job.keys);
         drop(write_guard.take());
         let comp = complete(
@@ -1780,9 +1874,11 @@ async fn run_put_job_inner(
     // for release regardless of later cancellation/timeout/failure paths.
     let mut release_ids: Vec<Option<String>> = vec![None; n];
     let mut upload_indices: Vec<usize> = Vec::new();
+    let mut claim_hole: Option<usize> = None;
     for i in 0..n {
         let Some(kid) = kids[i].clone() else {
             outcomes[i] = FAIL_LOCAL;
+            claim_hole.get_or_insert(i);
             continue;
         };
         let meta = &job.meta[i];
@@ -1791,6 +1887,24 @@ async fn run_put_job_inner(
         } else {
             meta.key.as_str().to_string()
         };
+        if claim_hole.is_some() {
+            // DP-14 prefix hole: rows after the hole are not uploaded, but a
+            // granted claim for them must still be released.
+            if claim_ok && matches!(claimed_by_idx[i], Some(ClaimStatus::Granted)) {
+                release_ids[i] = Some(key_id_final);
+                // Preserve the local failure for a missing slot region even
+                // though this row is not uploaded due to the prefix hole.
+                let no_region = inner
+                    .slot_region
+                    .read()
+                    .map(|r| r.is_none())
+                    .unwrap_or(true);
+                outcomes[i] = if no_region { FAIL_LOCAL } else { FAIL_SKIPPED };
+            } else {
+                outcomes[i] = FAIL_SKIPPED;
+            }
+            continue;
+        }
         if claim_ok {
             match claimed_by_idx[i] {
                 Some(ClaimStatus::Exists) => {
@@ -1799,19 +1913,21 @@ async fn run_put_job_inner(
                     inner.metrics.write_rows("exists", 1);
                     continue;
                 }
-                Some(ClaimStatus::Busy)
-                | Some(ClaimStatus::Tombstoned)
-                | Some(ClaimStatus::Unknown) => {
-                    // R2-11: busy/tombstoned is a skip, not a layer failure.
+                Some(ClaimStatus::Busy) => {
+                    // R2-11: busy is a skip, not a hole (another writer owns it).
                     outcomes[i] = FAIL_SKIPPED;
+                    inner.metrics.write_rows("busy", 1);
+                    continue;
+                }
+                Some(ClaimStatus::Tombstoned) | Some(ClaimStatus::Unknown) | None => {
+                    // R2-11: tombstoned/unknown creates a prefix hole.
+                    outcomes[i] = FAIL_SKIPPED;
+                    inner.metrics.write_rows("busy", 1);
+                    claim_hole = Some(i);
                     continue;
                 }
                 Some(ClaimStatus::Granted) => {
                     release_ids[i] = Some(key_id_final);
-                }
-                None => {
-                    outcomes[i] = FAIL_SKIPPED;
-                    continue;
                 }
             }
         } else {
@@ -1832,6 +1948,9 @@ async fn run_put_job_inner(
             }
         }
         upload_indices.push(i);
+    }
+    if !claim_ok && !key_ids.is_empty() {
+        inner.metrics.write_rows("unclaimed", key_ids.len() as u64);
     }
 
     let phase = perform_uploads(&inner, &job, &kids, &upload_indices, &mut outcomes, &mut ok).await;
@@ -1858,6 +1977,12 @@ async fn run_put_job_inner(
         }
         let written_count = success_indices.len() as u64;
         let bytes = written_count * inner.row_bytes as u64;
+        record_put_rate(&inner, bytes, started.elapsed());
+        push_put_samples(&inner, job.submitted, started);
+        if let Some(h) = phase.hole.or(claim_hole) {
+            let _ = h;
+            log_store_truncated(job.job_id, n, written_count as usize, "hole");
+        }
         let release_keys: Vec<String> = release_ids.into_iter().flatten().collect();
         let comp = complete(
             JobKind::Store,
@@ -1919,6 +2044,10 @@ async fn run_put_job_inner(
         None,
         0,
     );
+    push_put_samples(&inner, job.submitted, started);
+    if claim_hole.is_some() {
+        log_store_truncated(job.job_id, n, 0, "hole");
+    }
     drop(write_guard.take());
     if !release_keys.is_empty() {
         inner.enqueue_releases(&ns_id, release_keys);

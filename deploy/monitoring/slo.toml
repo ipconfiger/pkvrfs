@@ -177,7 +177,7 @@ runbook = "rb-alert-kvs3endpointejected"
 name = "Kvs3ReadRetries"
 severity = "P2"
 for = "10m"
-expr = 'rate(vllm:kv_offload_rustfs_get_retries_total[5m]) > 0.01 * rate(vllm:kv_offload_rustfs_requests_total{op="get",result="ok"}[5m])'
+expr = 'sum(rate(vllm:kv_offload_rustfs_get_retries_total[5m])) > 0.01 * sum(rate(vllm:kv_offload_rustfs_request_seconds_count{op="get"}[5m]))'
 runbook = "rb-alert-kvs3readretries"
 
 [[alert]]

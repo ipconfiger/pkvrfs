@@ -16,6 +16,7 @@ if str(ROOT / "ci") not in sys.path:
 import abba  # noqa: E402
 import check_claims  # noqa: E402
 import nightly_freshness  # noqa: E402
+import nightly_perf  # noqa: E402
 import perf_guard  # noqa: E402
 
 TODAY = dt.date(2026, 12, 29)
@@ -253,3 +254,120 @@ def test_en10_gate_health_and_freshness():
     assert any("GN-03" in s for s in stale)
     missing, warnings = nightly_freshness.evaluate({}, health, now)
     assert missing == [] and any("GN-03" in w for w in warnings)
+
+
+def test_c230_nightly_perf_run_invokes_real_hot_binary(tmp_path):
+    import os
+    import stat
+    hot = tmp_path / "hot"
+    hot.write_text('''#!/usr/bin/env python3
+import json, sys
+cases = ["object_key", "key_id", "xxh3_256k", "sigv4_sign", "http_head",
+         "presence_2048", "delta_apply_4096", "budget_grant", "completion_poll",
+         "snapshot_decode_100k", "kvcat_claim_64", "kvcat_delta_merge"]
+if len(sys.argv) > 1 and sys.argv[1] == "--list":
+    print(json.dumps(cases)); raise SystemExit(0)
+case = sys.argv[1]; n = int(sys.argv[2])
+print(json.dumps({"schema": "kvs3-hot/1", "case": case, "n": n,
+                  "allocs": n * 2, "alloc_bytes": n * 16,
+                  "checksum": "0000000000000000"}))
+''', encoding="utf-8")
+    hot.chmod(hot.stat().st_mode | stat.S_IXUSR)
+    out = tmp_path / "out"
+    rc = nightly_perf.main(["--run", "GN-03", "--hot-bin", str(hot),
+                            "--out-dir", str(out), "--n", "2"])
+    assert rc == 0
+    rec = json.loads((out / "gn03-hot.json").read_text(encoding="utf-8"))
+    assert rec["schema"] == "kvs3-result/1" and rec["gate"] == "GN-03"
+    assert rec["valid"] is True and rec["backend"] == "hot"
+    assert len(rec["build_id"]) == 40
+    assert rec["metrics"]["hot.key_id.allocs_per_op"]["value"] == 2.0
+    assert rec["metrics"]["hot.key_id.alloc_bytes_per_op"]["value"] == 16.0
+    assert "object_key" in rec["cases"] and "http_head" in rec["cases"]
+    # Missing binary fails closed with an explicit error (not a stub success).
+    rc = nightly_perf.main(["--run", "GN-03", "--hot-bin",
+                            str(tmp_path / "missing-hot"),
+                            "--out-dir", str(tmp_path / "out2")])
+    assert rc == 78
+    # Broken binary fails with a real error.
+    bad = tmp_path / "bad-hot"
+    bad.write_text("#!/bin/sh\nexit 3\n", encoding="utf-8")
+    bad.chmod(bad.stat().st_mode | stat.S_IXUSR)
+    assert nightly_perf.main(["--run", "GN-04", "--hot-bin", str(bad),
+                              "--out-dir", str(tmp_path / "out3")]) == 1
+    src = (ROOT / "ci" / "nightly_perf.py").read_text(encoding="utf-8")
+    assert "not implemented" not in src
+    # Workflows build the real hot binary before invoking --run.
+    nperf = (ROOT / ".github" / "workflows" / "nightly-perf.yml").read_text(encoding="utf-8")
+    assert nperf.count("cargo build --locked --release -p kvs3-bench --bin hot") >= 3
+    assert "ci/nightly_perf.py --run GN-05" in nperf
+
+
+def test_en10_perf_gate_freshness_meta_and_gate_enforcement(tmp_path):
+    import subprocess
+    import gate as gate_mod
+    # Stale nightly gates make a perf-path PR red.
+    ok, msg = perf_guard.check(
+        ["crates/kvs3-engine/src/get.rs"], ["crates/kvs3-engine/src/"],
+        [{"context": "perf/abba", "state": "success",
+          "creator": {"login": "github-actions[bot]"}, "description": "abc123"}],
+        "abc123", freshness_stale=["GN-03: stale 100h > 48h"])
+    assert not ok and "freshness" in msg
+    # CLI --not-pr writes a non-applicable verdict for gate.
+    meta = tmp_path / "out" / "perf-gate.json"
+    res = subprocess.run([sys.executable, str(ROOT / "ci" / "perf_guard.py"),
+                          "--not-pr", "--out-json", str(meta)],
+                         capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+    doc = json.loads(meta.read_text(encoding="utf-8"))
+    assert doc["schema"] == "kvs3-perf-gate/1" and doc["ok"] is True
+    assert doc["applicable"] is False
+    # CLI --changed-files/--statuses writes verdict.
+    changed = tmp_path / "changed.txt"
+    changed.write_text("crates/kvs3-engine/src/get.rs\n", encoding="utf-8")
+    statuses = tmp_path / "statuses.json"
+    statuses.write_text("[]", encoding="utf-8")
+    meta2 = tmp_path / "out" / "perf-gate-fail.json"
+    res = subprocess.run([sys.executable, str(ROOT / "ci" / "perf_guard.py"),
+                          "--changed-files", str(changed), "--statuses", str(statuses),
+                          "--patch-id", "abc", "--out-json", str(meta2)],
+                         capture_output=True, text=True)
+    assert res.returncode == 1
+    doc2 = json.loads(meta2.read_text(encoding="utf-8"))
+    assert doc2["applicable"] is True and doc2["ok"] is False
+    # gate.py enforces the perf metadata from result-lint when enabled.
+    results = tmp_path / "results"
+    (results / "result-lint").mkdir(parents=True)
+    (results / "result-lint" / "perf-gate.json").write_text(
+        json.dumps({"schema": "kvs3-perf-gate/1", "ok": False,
+                    "message": "PR touches performance paths"}), encoding="utf-8")
+    cfg = {"jobs": {"lint": {}}, "perf": {"enabled": True, "meta": "perf-gate.json"}}
+    errs = gate_mod.check(cfg, {"lint": {"result": "success"}}, results, tmp_path,
+                          dt.date(2026, 12, 30), check_workflow=False)
+    assert any("perf" in e for e in errs), errs
+    (results / "result-lint" / "perf-gate.json").unlink()
+    errs = gate_mod.check(cfg, {"lint": {"result": "success"}}, results, tmp_path,
+                          dt.date(2026, 12, 30), check_workflow=False)
+    assert any("perf" in e and "缺" in e for e in errs), errs
+    # nightly_freshness writes a status file for perf_guard.
+    health = tmp_path / "health.toml"
+    health.write_text('[gates.GN-03]\nmax_interval_hours = 48\n', encoding="utf-8")
+    fresh = tmp_path / "fresh.json"
+    fresh.write_text(json.dumps({"gates": {"GN-03": {
+        "last_success": "2026-12-29T20:00:00Z"}}}), encoding="utf-8")
+    status = tmp_path / "status.json"
+    rc = nightly_freshness.main([
+        "--freshness", str(fresh), "--health", str(health),
+        "--now", "2026-12-30T00:00:00+00:00", "--status-file", str(status)])
+    assert rc == 0
+    assert json.loads(status.read_text(encoding="utf-8"))["stale"] == []
+    stale_fresh = tmp_path / "stale.json"
+    stale_fresh.write_text(json.dumps({"gates": {"GN-03": {
+        "last_success": "2026-12-20T00:00:00Z"}}}), encoding="utf-8")
+    status2 = tmp_path / "status2.json"
+    rc = nightly_freshness.main([
+        "--freshness", str(stale_fresh), "--health", str(health),
+        "--now", "2026-12-30T00:00:00+00:00", "--strict",
+        "--status-file", str(status2)])
+    assert rc == 1
+    assert json.loads(status2.read_text(encoding="utf-8"))["stale"]

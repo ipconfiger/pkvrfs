@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 if [ "$#" -eq 0 ]; then
-  set -- hold
+  set -- serve
 fi
 if [ "$1" = "kvs3" ]; then
   shift

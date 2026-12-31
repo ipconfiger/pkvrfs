@@ -2,6 +2,11 @@
 # The set of jobs here MUST equal gate.needs in .github/workflows/ci.yml;
 # `python3 ci/gate.py --check-config` validates this.
 #
+# Performance-path PR gate metadata uploaded by lint as result-lint/perf-gate.json.
+[perf]
+enabled = true
+meta = "perf-gate.json"
+
 # Each report is { xml = "<file in result-<job> artifact>", manifest = "<ci/test-manifest file>" }.
 # `rust_listings` are `cargo nextest list --message-format json` outputs used
 # to verify that every #[ignore] test is covered by ci/skip-allowlist.toml.
@@ -14,6 +19,8 @@ reports = [
   { xml = "rust-release.xml", manifest = "rust-test.txt" },
 ]
 rust_listings = ["rust-debug-list.json", "rust-release-list.json"]
+
+[jobs.rust-coverage]
 
 [jobs.artifacts]
 

@@ -475,6 +475,8 @@ class TierConfig:
             segment_max_bytes=_get_int(io_raw, "segment_max_bytes", 268435456, 0, None, "io"),
             segment_gap_max_rows=_get_int(io_raw, "segment_gap_max_rows", 4, 0, None, "io"),
         )
+        if io.segment_max_bytes == 0:
+            io.segment_max_bytes = 268435456
         puts_limit = max(1, min(io.max_inflight_puts, 28 // io.fleet_size))
         if puts_limit != io.max_inflight_puts:
             notes.append(Note(
@@ -745,18 +747,25 @@ def _validate_catalog_urls(features: Features, catalog_url: str,
             raise ConfigError(
                 f"features.catalog_urls[{i}]: must look like http:// or https:// host:port"
             )
-    if features.control_tls == "on":
-        effective = urls if urls else [catalog_url]
-        for url in effective:
-            if not url.startswith("https://"):
-                raise ConfigError(
-                    "features.control_tls: on requires https:// catalog URLs"
-                )
+    # Parity with EngineConfig::parse: http:// is always allowed; https://
+    # requires features.control_tls=on. Both catalog_url and catalog_urls
+    # are checked even when catalog_urls overrides the endpoint list.
+    tls_on = features.control_tls == "on"
+    for url in [catalog_url, *urls]:
+        if url.startswith("https://") and not tls_on:
+            raise ConfigError(
+                "features.control_tls: off rejects https:// catalog URLs; "
+                "set control_tls=on"
+            )
+    if tls_on:
+        # An absent/empty CA is accepted (system roots); a supplied CA must
+        # be readable, matching the engine.
         ca = features.control_tls_ca
-        if not isinstance(ca, str) or not ca.strip():
-            raise ConfigError("features.control_tls_ca: is required when control_tls=on")
-        if check_credentials_file and not os.path.isfile(ca):
-            raise ConfigError("features.control_tls_ca: cannot read CA file")
+        if ca is not None and not isinstance(ca, str):
+            raise ConfigError("features.control_tls_ca: expected string")
+        if isinstance(ca, str) and ca.strip() and check_credentials_file:
+            if not os.path.isfile(ca):
+                raise ConfigError("features.control_tls_ca: cannot read CA file")
 
 
 def _validate_secret_file(path: str, label: str) -> None:

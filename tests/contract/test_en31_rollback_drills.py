@@ -3,9 +3,12 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 
 def test_en31_2_3_lost_fields_detects_old_fields_and_allows_known_loss():
@@ -46,7 +49,8 @@ def test_en31_drill_scripts_dry_run_and_records(tmp_path):
         ("rollback_l2.sh", []),
     ):
         out = tmp_path / f"{script}.json"
-        env = {"PATH": "/usr/bin:/bin", "PREV_GENERATION": "1",
+        env = {"PATH": f"{Path(sys.executable).parent}:/usr/bin:/bin",
+               "PREV_GENERATION": "1",
                "CANDIDATE_TAG": "kvs3:cand", "PREVIOUS_TAG": "kvs3:prev"}
         import os
         r = subprocess.run(
@@ -66,7 +70,8 @@ def test_en31_drill_scripts_dry_run_and_records(tmp_path):
     r = subprocess.run(
         ["bash", str(ROOT / "scripts" / "drills" / "rollback_l2.sh"), "--out", str(out)],
         capture_output=True, text=True,
-        env={"PATH": "/usr/bin:/bin", "CANDIDATE_TAG": "a", "PREVIOUS_TAG": "b"},
+        env={"PATH": f"{Path(sys.executable).parent}:/usr/bin:/bin",
+             "CANDIDATE_TAG": "a", "PREVIOUS_TAG": "b"},
         cwd=str(ROOT),
     )
     assert r.returncode == 1
@@ -75,11 +80,23 @@ def test_en31_drill_scripts_dry_run_and_records(tmp_path):
 
 
 def test_en31_versions_toml_and_runbook_sections():
+    import re
     import tomllib
     doc = tomllib.loads((ROOT / "scripts" / "compat" / "versions.toml").read_text(encoding="utf-8"))
-    assert doc["version"][0]["status"] == "not-built"
+    statuses = {"not-built", "built", "verified", "retired", "failed"}
+    for version in doc["version"]:
+        status = version["status"]
+        assert status in statuses, status
+        if status == "not-built":
+            assert not version.get("build_id")
+            assert not version.get("wheel_sha256")
+            assert not version.get("kvcat_sha256")
+        else:
+            assert re.fullmatch(r"[0-9a-f]{40}", version.get("build_id", "")), version
+            assert re.fullmatch(r"[0-9a-f]{64}", version.get("wheel_sha256", "")), version
+            assert re.fullmatch(r"[0-9a-f]{64}", version.get("kvcat_sha256", "")), version
     runbook = (ROOT / "docs" / "ops-runbook.md").read_text(encoding="utf-8")
     for heading in ("### D-1", "### D-2", "### D-3", "### D-4"):
         assert heading in runbook
     matrix = (ROOT / "docs" / "upgrade-rollback-matrix.md").read_text(encoding="utf-8")
-    assert "not-run" in matrix and "C-06" in matrix and "D-1" in matrix
+    assert "C-06" in matrix and "D-1" in matrix

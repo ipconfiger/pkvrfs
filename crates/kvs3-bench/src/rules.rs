@@ -19,6 +19,10 @@ pub struct Rule {
     /// `None` means unlimited.
     #[serde(default)]
     pub times_per_key: Option<u32>,
+    /// When true, a PUT still commits the object before returning the fault
+    /// (matches mocks3/RustFS `apply_then_error` semantics).
+    #[serde(default)]
+    pub apply_then_error: bool,
     pub action: Action,
 }
 
@@ -247,9 +251,10 @@ impl RulesState {
         self.inner.lock().unwrap().rules.clone()
     }
 
-    /// Select the first matching rule for an object. `times_per_key` is
-    /// consumed only when a rule actually triggers.
-    pub fn select(&self, method: &str, key: &str, hash: &[u8]) -> Option<Action> {
+    /// Select the first matching rule for an object and whether its effect is
+    /// applied after the operation. `times_per_key` is consumed only when a
+    /// rule actually triggers.
+    pub fn select_detailed(&self, method: &str, key: &str, hash: &[u8]) -> Option<(Action, bool)> {
         let mut g = self.inner.lock().unwrap();
         for idx in 0..g.rules.len() {
             if !g.rules[idx].matches(method, key, hash) {
@@ -262,9 +267,14 @@ impl RulesState {
                 }
                 g.hits.insert((idx, key.to_string()), count + 1);
             }
-            return Some(g.rules[idx].action.clone());
+            return Some((g.rules[idx].action.clone(), g.rules[idx].apply_then_error));
         }
         None
+    }
+
+    /// Select the first matching rule for an object.
+    pub fn select(&self, method: &str, key: &str, hash: &[u8]) -> Option<Action> {
+        self.select_detailed(method, key, hash).map(|(a, _)| a)
     }
 }
 

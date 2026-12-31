@@ -338,18 +338,22 @@ impl ObjectStore for MemoryStore {
         meta: &BTreeMap<String, String>,
         if_match: Option<&str>,
     ) -> Result<PutObjectResult, StoreError> {
-        if let Some(expected) = if_match {
-            let current = self
-                .get_sync(bucket, key)
-                .map(|o| format!("\"{}\"", o.etag));
-            if current.as_deref() != Some(expected) {
-                return Ok(PutObjectResult {
+        // Atomic check-and-write under the store mutex (never check-then-write).
+        match self.put_sync_if(bucket, key, body.to_vec(), meta.clone(), if_match, false)? {
+            super::CondPut::Written { etag } => Ok(PutObjectResult {
+                status: 200,
+                etag: Some(etag),
+            }),
+            super::CondPut::Conflict | super::CondPut::Missing => {
+                let current = self
+                    .get_sync(bucket, key)
+                    .map(|o| format!("\"{}\"", o.etag));
+                Ok(PutObjectResult {
                     status: 412,
                     etag: current,
-                });
+                })
             }
         }
-        self.put(bucket, key, body, meta).await
     }
 
     async fn put_if_match(
@@ -411,6 +415,25 @@ impl ObjectStore for MemoryStore {
             deleted: keys.to_vec(),
             errors: vec![],
         })
+    }
+
+    async fn delete_objects_opts(
+        &self,
+        bucket: &str,
+        keys: &[String],
+        opts: &CallOpts,
+    ) -> Result<DeleteResult, StoreError> {
+        if let Some((signed_at, valid_s)) = opts.sign_window {
+            let now = super::sigv4::epoch_now();
+            if now > signed_at.saturating_add(valid_s as u64) {
+                return Ok(DeleteResult {
+                    status: 403,
+                    deleted: vec![],
+                    errors: vec![],
+                });
+            }
+        }
+        self.delete_objects(bucket, keys).await
     }
 
     async fn list(

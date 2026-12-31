@@ -38,15 +38,15 @@ def _validate_hint_fields(raw: Any) -> tuple[dict, bool]:
 
 def _load_hmac_key(cfg: Any) -> Optional[bytes]:
     env = os.environ.get("KVS3_GATEWAY_HMAC_KEY")
-    if env:
-        return env.encode("utf-8")
+    if env and env.strip():
+        return env.strip().encode("utf-8")
     path = getattr(cfg, "gateway_hmac_key_file", None)
     if path is None:
         return None
     try:
         with open(path, "r", encoding="utf-8") as fh:
             key = fh.read().strip()
-    except OSError:
+    except (OSError, UnicodeError):
         return None
     return key.encode("utf-8") if key else None
 
@@ -74,6 +74,9 @@ class ReadPlan:
     wait_t0: float = 0.0
     wait_used: float = 0.0
     wait_over: bool = False
+    # True while a tentative wait is active (possibly paused during loads).
+    waiting: bool = False
+    wait_paused: bool = False
     # Counters for deduplicated admission / wait metrics.
     last_admit: str = ""
     last_reason: str = ""

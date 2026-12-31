@@ -42,6 +42,86 @@ def test_bucket_init_uses_json_bodies_and_readback():
     assert "|| true" not in sh
 
 
+def test_c163_c263_templates_explicit_durability_and_features():
+    from kvs3.config import TierConfig  # noqa: PLC0415
+
+    expected_tier_features = {
+        "segment_v1_unsafe": False,
+        "rdma_unsafe": False,
+        "prefetch_unsafe": False,
+        "fenced_unversioned_unsafe": False,
+        "read_exec": "v1",
+        "read_stop": False,
+        "admission_bw": "v1",
+        "endpoint_health": "observe",
+        "get_retries": 0,
+        "tentative_wait_ms": 300,
+        "rcv_lowat": False,
+        "prefault": False,
+        "cpu_auto_numa": False,
+        "write_partial_grant": False,
+        "hot_ready": False,
+        "control_tls": "off",
+        "seg2_read": False,
+        "seg2_write": False,
+        "rdma": "off",
+        "mac_v2": "off",
+    }
+    all_durable = {"auto": "durable", "session": "durable", "shared": "durable"}
+    checked = 0
+    for path in sorted((DEPLOY / "vllm").glob("*.json")):
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        for tier in doc["kv_connector_extra_config"]["secondary_tiers"]:
+            if tier.get("type") != "RustFSKVTier":
+                continue
+            checked += 1
+            assert tier["write_policy"]["durability_by_class"] == all_durable, path.name
+            assert tier.get("features") == expected_tier_features, path.name
+            normalized = json.loads(json.dumps(tier))
+            normalized["namespace"]["model_fp"] = "9f8e7d6c5b4a3210"
+            cfg = TierConfig.parse(normalized, require_credentials_file=False,
+                                   check_credentials_file=False)
+            assert cfg.write_policy.durability_by_class == all_durable
+            for name, value in expected_tier_features.items():
+                if name == "prefetch_unsafe":
+                    continue
+                assert getattr(cfg.features, name) == value, (path.name, name)
+    assert checked == 5, checked
+    # Non-kvs3 obj baseline is not forced into the kvs3 tier schema.
+    obj = json.loads((DEPLOY / "vllm" / "obj-baseline.json").read_text(encoding="utf-8"))
+    assert obj["kv_connector_extra_config"]["secondary_tiers"][0]["type"] == "obj"
+
+    kvcat = tomllib.loads((DEPLOY / "kvcat" / "kvcat.toml").read_text(encoding="utf-8"))
+    feats = kvcat.get("features")
+    assert isinstance(feats, dict) and feats
+    # §3.6 defaults at R5.0, with lease introduced as warn (not off).
+    assert feats["lease"] == "warn"
+    expected_kvcat = {
+        "segment_v1_unsafe": False,
+        "legacy_epoch_import": False,
+        "snapshot_mode": "exact",
+        "filter_bf16": False,
+        "state_format": "v1",
+        "delete_mode": "legacy",
+        "strict_parse": False,
+        "strict_ns": False,
+        "instance_tokens": "off",
+        "ha": False,
+        "control_tls": "off",
+        "read_focus": "off",
+    }
+    for k, v in expected_kvcat.items():
+        assert feats[k] == v, k
+
+
+def test_dockerfile_default_command_is_serve_not_hold():
+    text = (DEPLOY / "docker" / "Dockerfile").read_text(encoding="utf-8")
+    assert 'CMD ["serve"]' in text
+    assert 'CMD ["hold"]' not in text
+    # The entrypoint keeps hold as an explicit opt-in compat mode only.
+    assert "hold" in (DEPLOY / "docker" / "rootfs" / "usr" / "local" / "bin" / "kvs3-entrypoint").read_text(encoding="utf-8")
+
+
 def test_vllm_templates_new_config_and_backpressure_watermarks():
     files = sorted((DEPLOY / "vllm").glob("*.json"))
     assert files
@@ -152,8 +232,11 @@ def test_iam_archive_and_restricted_policy_shape():
     inst = (DEPLOY / "iam" / "instance-policy.json").read_text(encoding="utf-8")
     kvcat = (DEPLOY / "iam" / "kvcat-policy.json").read_text(encoding="utf-8")
     for text in (inst, kvcat):
-        assert "seg/" not in text and "seg2/" not in text
+        assert "seg2/" not in text
         assert "????????????????" not in text
+    # C028: instance has opt-in seg/* Put/Delete; kvcat has no seg/* grant.
+    assert "kv-*/seg/*" in inst and "s3:DeleteObject" in inst
+    assert "kv-*/seg/*" not in kvcat
     # Instance must not read _epoch directly; kvcat has explicit Deny for LEASE/RULES.
     assert "_epoch/" not in inst
     assert '"Effect": "Deny"' in kvcat
@@ -409,6 +492,9 @@ else:
         resp = "{}"
     else:
         status = 403
+if os.environ.get("FAKE_ADMIN_404") == "1" and path.startswith("/rustfs/admin/"):
+    status = 404
+    resp = "{}"
 if out:
     try:
         Path(out).write_text(resp, encoding="utf-8")
@@ -567,3 +653,241 @@ def test_iam_init_rotate_reset_paths_without_old_credentials(tmp_path):
     state = json.loads((state_dir / "state.json").read_text(encoding="utf-8"))
     assert state["users"][new_i[0]]["status"] == "enabled"
     assert state["users"][new_k[0]]["status"] == "enabled"
+
+
+def test_iam_init_failure_never_overwrites_existing_creds(tmp_path):
+    env, state_dir, creds_dir = _iam_env(tmp_path)
+    script = str(DEPLOY / "rustfs" / "iam-init.sh")
+    inst_file = creds_dir / "creds.json"
+    kvcat_file = creds_dir / "kvcat.env"
+    res = subprocess.run(["bash", script], env=env, capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+    inst_bytes = inst_file.read_bytes()
+    kvcat_bytes = kvcat_file.read_bytes()
+    state_before = (state_dir / "state.json").read_text(encoding="utf-8")
+    # Admin API unavailable (404): old creds stay byte-identical, no user changes.
+    for extra in ([], ["--rotate"]):
+        res = subprocess.run(["bash", script, *extra],
+                             env={**env, "FAKE_ADMIN_404": "1"},
+                             capture_output=True, text=True)
+        assert res.returncode == 78, (extra, res.returncode, res.stderr)
+        assert inst_file.read_bytes() == inst_bytes
+        assert kvcat_file.read_bytes() == kvcat_bytes
+        assert (state_dir / "state.json").read_text(encoding="utf-8") == state_before
+
+
+def test_en01_codeowners_ruleset_and_workflow_protection():
+    codeowners = (ROOT / ".github" / "CODEOWNERS").read_text(encoding="utf-8")
+    for path in ("/ci/", "/.github/", "/proof/red/"):
+        assert path in codeowners, path
+    assert "@ipconfiger" in codeowners
+    ruleset = json.loads((ROOT / "ci" / "ruleset-main.json").read_text(encoding="utf-8"))
+    assert ruleset["name"] == "main" and ruleset["target"] == "branch"
+    assert ruleset["enforcement"] == "active" and ruleset["bypass_actors"] == []
+    rules = {r["type"]: r for r in ruleset["rules"]}
+    for need in ("deletion", "non_fast_forward", "pull_request", "required_status_checks"):
+        assert need in rules, need
+    checks = rules["required_status_checks"]["parameters"]["required_status_checks"]
+    gate = next(c for c in checks if c["context"] == "gate")
+    assert gate["integration_id"] == 15368
+    params = rules["pull_request"]["parameters"]
+    assert isinstance(params["required_approving_review_count"], int)
+    assert isinstance(params["require_code_owner_review"], bool)
+    import sys as _sys
+    if str(ROOT / "ci") not in _sys.path:
+        _sys.path.insert(0, str(ROOT / "ci"))
+    import gate as gate_mod
+    assert gate_mod.check_governance(ROOT) == []
+
+
+def test_nightly_suites_invoke_gate_and_tooling_is_pinned():
+    contract = (ROOT / ".github" / "workflows" / "nightly-contract.yml").read_text(encoding="utf-8")
+    assert "ci/gate.py --suite gn01 --results out" in contract
+    assert "if: always()" in contract
+    rustfs = (ROOT / ".github" / "workflows" / "nightly-rustfs.yml").read_text(encoding="utf-8")
+    assert "ci/gate.py --suite gn02 --results artifacts/least_privilege" in rustfs
+    assert "if: always()" in rustfs and "junit.xml" in rustfs
+    # C227: nightly manifests exist, are sorted/deduplicated, and gate.py
+    # check_suite rejects missing manifests (checked in test below).
+    for suite, minimum in (("gn01", 60), ("gn02", 20)):
+        mp = ROOT / "ci" / "test-manifest" / f"{suite}.txt"
+        assert mp.is_file(), suite
+        lines = [ln for ln in mp.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        assert len(lines) >= minimum, (suite, len(lines))
+        assert lines == sorted(set(lines)), suite
+        assert all("::" in ln for ln in lines), suite
+    gn01 = (ROOT / "ci" / "test-manifest" / "gn01.txt").read_text(encoding="utf-8")
+    assert "test_lookup_full_hit[fake]" in gn01
+    assert "test_lookup_full_hit[native]" in gn01
+    assert "test_tentative_step_probe_count" in gn01
+    gn02 = (ROOT / "ci" / "test-manifest" / "gn02.txt").read_text(encoding="utf-8")
+    for needle in ("tests.real.least_privilege.test_least_privilege::test_lp_01_empty_buckets_startup_and_epoch",
+                   "tests.real.least_privilege.test_least_privilege::test_lp_10_aggregate_gate_report",
+                   "tests.real.least_privilege.test_keyspace::test_release_filter_and_allowed_cells"):
+        assert needle in gn02, needle
+    # C220: nightly-rustfs pins actions/tooling, declares permissions and uses
+    # locked builds plus hash-verified maturin requirements.
+    assert "permissions:" in rustfs and "contents: read" in rustfs
+    assert "actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a" in rustfs
+    assert "actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97" in rustfs
+    assert "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a" in rustfs
+    assert "persist-credentials: false" in rustfs
+    assert "@v4" not in rustfs and "@stable" not in rustfs and "@v5" not in rustfs
+    assert "--require-hashes -r ci/requirements-maturin.txt" in rustfs
+    assert "pytest==${KVS3_PYTEST_VERSION}" in rustfs
+    assert "cargo build --locked --release" in rustfs
+    assert "maturin build --locked --release" in rustfs
+    req = (ROOT / "ci" / "requirements-maturin.txt").read_text(encoding="utf-8")
+    assert re.search(r"maturin==1\.17\.1.*--hash=sha256:[0-9a-f]{64}", req, re.S)
+    for rel in ("deploy/docker/scripts/build-artifacts.sh", "ci/build_artifacts.sh"):
+        text = (ROOT / rel).read_text(encoding="utf-8")
+        assert "--require-hashes -r" in text and "requirements-maturin.txt" in text
+
+
+def test_gn02_rustfs_semantics_job_wiring():
+    wf = (ROOT / ".github" / "workflows" / "nightly-rustfs.yml").read_text(encoding="utf-8")
+    assert "gn02-semantics:" in wf
+    assert "KVS3_SEMANTICS_BACKEND: rustfs" in wf
+    assert "KVS3_SEMANTICS_BUCKET: kv-tier1" in wf
+    assert "KVS3_SEMANTICS_META_BUCKET: kvcat-meta" in wf
+    assert "ci/rustfs_semantics.sh artifacts/semantics" in wf
+    assert "name: gn02-semantics" in wf
+    script_path = ROOT / "ci" / "rustfs_semantics.sh"
+    assert script_path.stat().st_mode & stat.S_IXUSR
+    script = script_path.read_text(encoding="utf-8")
+    for needle in (
+        "tests/mocks3/test_semantics.py",
+        "KVS3_SEMANTICS_BACKEND=rustfs",
+        "KVS3_SEMANTICS_ENDPOINT",
+        "KVS3_SEMANTICS_INSTANCE_AK",
+        "KVS3_SEMANTICS_INSTANCE_SK",
+        "KVS3_SEMANTICS_KVCAT_AK",
+        "KVS3_SEMANTICS_KVCAT_SK",
+        "KVS3_SEMANTICS_ADMIN_AK",
+        "KVS3_SEMANTICS_ADMIN_SK",
+        "deploy/rustfs/iam-init.sh",
+        "deploy/rustfs/check-credentials.sh",
+        "tests/real/least_privilege/versions.env",
+        "kv-tier1",
+        "kvcat-meta",
+    ):
+        assert needle in script, needle
+    # The harness/waivers stay consistent: mocks3-only fault cases cannot pass
+    # vacuously on rustfs.
+    sem = (ROOT / "tests" / "mocks3" / "test_semantics.py").read_text(encoding="utf-8")
+    assert sem.count("_waive_non_mocks3(sem,") >= 3
+    waivers = tomllib.loads((ROOT / "tests" / "mocks3" / "waivers.toml").read_text(encoding="utf-8"))
+    for case in ("cond_12", "cond_13", "overload_01_02_03_permits_degraded_and_slowdown"):
+        assert case in waivers["waivers"], case
+    import subprocess as _sp
+    res = _sp.run(["bash", "-n", str(script_path)], capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+
+
+def test_nightly_check_suite_fails_without_manifest(tmp_path):
+    import datetime as dt
+    import sys as _sys
+    if str(ROOT / "ci") not in _sys.path:
+        _sys.path.insert(0, str(ROOT / "ci"))
+    import gate as gate_mod
+    results = tmp_path / "results"
+    results.mkdir()
+    errs = gate_mod.check_suite("gn09", results, tmp_path, dt.date(2026, 12, 30))
+    assert any("gn09.txt" in e for e in errs), errs
+
+
+def _write_baseline_bundle(tmp_path: Path, manifest_build: str, artifact_build: str,
+                           *, sha_override: str | None = None, omit_toml: bool = False,
+                           create_toml: bool = True):
+    import hashlib
+    import tarfile
+    stage = tmp_path / "stage"
+    (stage / "bin").mkdir(parents=True)
+    (stage / "wheel").mkdir()
+    (stage / "bin" / "kvcat").write_text("kv", encoding="utf-8")
+    (stage / "bin" / "mocks3").write_text("mock", encoding="utf-8")
+    (stage / "wheel" / "kvs3-1.0.whl").write_text("whl", encoding="utf-8")
+    files = {}
+    for rel in ("bin/kvcat", "bin/mocks3", "wheel/kvs3-1.0.whl"):
+        data = (stage / rel).read_bytes()
+        files[rel] = {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
+    (stage / "MANIFEST.json").write_text(json.dumps({
+        "schema": "kvs3-artifacts/1", "build_id": manifest_build,
+        "version": "1.0", "epoch": 315532800, "files": files,
+    }), encoding="utf-8")
+    tar_path = tmp_path / "release" / "kvs3-artifacts.tar"
+    tar_path.parent.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(tar_path, "w") as tf:
+        for p in sorted(stage.rglob("*")):
+            tf.add(p, arcname=p.relative_to(stage).as_posix())
+    tar_sha = hashlib.sha256(tar_path.read_bytes()).hexdigest()
+    if create_toml:
+        (tmp_path / "release" / "ARTIFACTS.toml").write_text(
+            f'build_id = "{artifact_build}"\n'
+            f'asset = "kvs3-artifacts.tar"\n'
+            f'tarball_sha256 = "{sha_override or tar_sha}"\n', encoding="utf-8")
+    elif omit_toml:
+        (tmp_path / "release" / "ARTIFACTS.toml").unlink(missing_ok=True)
+    return tar_path.parent
+
+
+def _run_fetch_artifacts(tmp_path: Path, release_dir: Path, baseline: str):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    gh = bin_dir / "gh"
+    gh.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        "[ \"$1\" = release ] && [ \"$2\" = download ] || exit 1\n"
+        "shift 2\npattern=\"\"; dir=\"\"\n"
+        "while [ $# -gt 0 ]; do\n"
+        "  case \"$1\" in\n"
+        "    --pattern) pattern=\"$2\"; shift 2 ;;\n"
+        "    --dir) dir=\"$2\"; shift 2 ;;\n"
+        "    *) shift ;;\n"
+        "  esac\n"
+        "done\n"
+        "src=\"$FAKE_RELEASE_DIR/$pattern\"\n"
+        "[ -f \"$src\" ] || { echo \"missing asset $pattern\" >&2; exit 1; }\n"
+        "cp \"$src\" \"$dir/$pattern\"\n",
+        encoding="utf-8")
+    gh.chmod(0o755)
+    env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+           "FAKE_RELEASE_DIR": str(release_dir)}
+    dest = tmp_path / "dist"
+    res = subprocess.run(
+        ["bash", str(ROOT / "ci" / "fetch_artifacts.sh"), str(dest),
+         "--baseline", baseline, "--no-checkout"],
+        capture_output=True, text=True, env=env)
+    return res, dest
+
+
+def test_fetch_artifacts_baseline_binds_commit_and_requires_artifacts_toml(tmp_path):
+    base = "a" * 40
+    other = "b" * 40
+    case = tmp_path / "ok"
+    case.mkdir()
+    rel = _write_baseline_bundle(case, base, base)
+    res, dest = _run_fetch_artifacts(case, rel, base)
+    assert res.returncode == 0, res.stderr
+    assert f'KVS3_BUILD_ID="{base}"' in (dest / "fetch-env.sh").read_text(encoding="utf-8")
+    case = tmp_path / "wrong-manifest"
+    case.mkdir()
+    rel = _write_baseline_bundle(case, other, base)
+    res, _ = _run_fetch_artifacts(case, rel, base)
+    assert res.returncode != 0 and "build_id" in res.stderr, res.stderr
+    case = tmp_path / "no-toml"
+    case.mkdir()
+    rel = _write_baseline_bundle(case, base, base, create_toml=False, omit_toml=True)
+    res, _ = _run_fetch_artifacts(case, rel, base)
+    assert res.returncode != 0, res.stderr
+    case = tmp_path / "bad-sha"
+    case.mkdir()
+    rel = _write_baseline_bundle(case, base, base, sha_override="0" * 64)
+    res, _ = _run_fetch_artifacts(case, rel, base)
+    assert res.returncode != 0 and "sha256" in res.stderr, res.stderr
+    case = tmp_path / "bad-build"
+    case.mkdir()
+    rel = _write_baseline_bundle(case, base, other)
+    res, _ = _run_fetch_artifacts(case, rel, base)
+    assert res.returncode != 0 and "build_id" in res.stderr, res.stderr

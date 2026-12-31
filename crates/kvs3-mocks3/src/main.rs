@@ -4,6 +4,7 @@ mod api;
 mod faults;
 mod iam;
 mod persist;
+mod rdma_sim;
 mod rustfs_rules;
 mod store;
 

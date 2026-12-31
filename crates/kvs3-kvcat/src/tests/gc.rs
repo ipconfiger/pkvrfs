@@ -583,7 +583,7 @@ async fn gc_single_delta_purge_no_delta_and_capacity() {
         let map = s.namespaces.read().unwrap();
         let st = map.get("n").unwrap();
         assert_eq!(st.seq, seq_before + 1);
-        assert_eq!(st.log.len(), 4); // 3 publish deltas + 1 merged remove delta
+        assert_eq!(st.log.len(), 2); // 1 batched publish delta + 1 merged remove delta
         let last = st.log.back().unwrap();
         assert_eq!(last.removes.len(), 3);
     }
@@ -597,7 +597,7 @@ async fn gc_single_delta_purge_no_delta_and_capacity() {
         // Purge persists a delete intent first, which advances seq silently;
         // it still does not append a client-visible delta.
         assert_eq!(st.seq, seq_before + 2);
-        assert_eq!(st.log.len(), 4);
+        assert_eq!(st.log.len(), 2);
         assert_eq!(st.tombstone_count(), 0);
     }
 
@@ -758,12 +758,16 @@ async fn verify_head_priority_and_gc_tick_independent() {
     let _ = gc_tick(&state, 1000).await;
     assert_eq!(state.pending_verify.lock().unwrap().len(), 1);
     assert_eq!(store.gets.load(Ordering::SeqCst), 0);
-    // Matching HEAD metadata rejects the corrupt report without a GET.
+    // CS-03 T1: intact headers must not short-circuit xxh3; GET the body and
+    // confirm the corrupted body (body len 3 != expected 100).
     let (confirmed, rejected) = verify_pending_tombstones(&state, 2000).await;
-    assert_eq!((confirmed, rejected), (0, 1));
-    assert_eq!(store.gets.load(Ordering::SeqCst), 0);
-    assert_eq!(store.heads.load(Ordering::SeqCst), 1);
-    // Header mismatch falls back to GET and confirms a corrupted body.
+    assert_eq!((confirmed, rejected), (1, 0));
+    assert_eq!(store.gets.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        state.namespaces.read().unwrap()["n"].objs[&k1].state,
+        ObjState::Tomb { .. }
+    ));
+    // Header mismatch also GETs and confirms a corrupted body.
     let store2 = Arc::new(RecStore {
         head_status: 200,
         head_xxh3: "ffffffffffffffff".into(),
@@ -802,6 +806,27 @@ async fn verify_head_priority_and_gc_tick_independent() {
     let (confirmed, _) = verify_pending_tombstones(&state3, 2000).await;
     assert_eq!(confirmed, 1);
     assert_eq!(store3.gets.load(Ordering::SeqCst), 0);
+
+    // CS-03 T4: HEAD 404 but bucket LIST fails (missing/unauthorized bucket)
+    // must not confirm or tombstone; the item is retried.
+    let store4 = Arc::new(RecStore {
+        head_status: 404,
+        head_xxh3: String::new(),
+        body: vec![],
+        gets: std::sync::atomic::AtomicUsize::new(0),
+        heads: std::sync::atomic::AtomicUsize::new(0),
+        list_fail: true,
+    });
+    let state4 = Arc::new(KvcatState::new(cfg(1_000_000), Some(store4.clone())));
+    seed(&state4, &[meta(&k1, "-", 100, "auto")]).await;
+    state4.report("n", &rep_abs, 1000);
+    let (confirmed, rejected) = verify_pending_tombstones(&state4, 2000).await;
+    assert_eq!((confirmed, rejected), (0, 0));
+    assert!(matches!(
+        state4.namespaces.read().unwrap()["n"].objs[&k1].state,
+        ObjState::Present
+    ));
+    assert_eq!(state4.pending_verify.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -1183,7 +1208,7 @@ async fn failed_delete_backoff_defers_retry_and_clears_on_success() {
 }
 
 #[tokio::test]
-async fn repeated_delete_failures_poison_and_republish_recovers() {
+async fn repeated_delete_failures_backoff_without_poison_and_lru_claim_revives() {
     let store = Arc::new(FlakyDeleteStore {
         inner: MemoryStore::new(),
         fail_keys: std::sync::Mutex::new(std::collections::HashSet::new()),
@@ -1192,61 +1217,68 @@ async fn repeated_delete_failures_poison_and_republish_recovers() {
     let mut c = cfg(1_000_000);
     c.grace_s = 60;
     c.gc_max_purges_per_tick = 1;
+    c.parsed_features.delete_mode = "on".into();
     let s = KvcatState::new(c, Some(store.clone()));
     let k1 = ck("k1");
     let objs = vec![meta(&k1, "-", 10, "auto")];
     seed(&s, &objs).await;
-    tombstone_all(&s, &objs, 1000);
+    {
+        let mut map = s.namespaces.write().unwrap();
+        map.get_mut("n").unwrap().tombstone_reason(&k1, 1000, "lru");
+    }
     store.fail_keys.lock().unwrap().insert(ck_obj("k1"));
     *s.mock_usage_override.lock().unwrap() = Some(0.1);
 
     let mut now = 100_000u64;
-    let mut last_poisoned = 0u64;
-    for attempt in 1..=crate::state::GC_RETRY_MAX_FAILURES {
+    // AccessDenied backs off 5->300 s indefinitely with no 10-failure poison.
+    for attempt in 1..=12u32 {
         let r = gc_tick(&s, now).await;
-        last_poisoned = r.poisoned;
+        assert_eq!(r.poisoned, 0, "attempt {attempt}");
         assert_eq!(r.delete_errors, 1, "attempt {attempt}");
+        let expected = now + crate::delete::denied_backoff_ms(attempt);
         let map = s.namespaces.read().unwrap();
         let st = map.get("n").unwrap();
-        if attempt < crate::state::GC_RETRY_MAX_FAILURES {
-            let expected = now + crate::state::gc_retry_delay_ms(attempt);
-            match st.objs[&k1].state {
-                ObjState::Tomb { at_ms } => assert_eq!(at_ms, expected),
-                _ => panic!("expected tomb"),
-            }
-            assert!(st.due_index.contains(&(expected, k1.clone())));
-            assert_eq!(st.gc_retry[&k1].failures, attempt);
-            assert!(st.gc_retry_due.contains(&(expected, k1.clone())));
-            drop(map);
-            now = expected;
-        } else {
-            assert_eq!(st.gc_retry[&k1].failures, 10);
-            assert!(!st.due_index.iter().any(|(_, k)| k == &k1));
-            assert!(st.gc_retry_due.is_empty());
+        match st.objs[&k1].state {
+            ObjState::Tomb { at_ms } => assert_eq!(at_ms, expected),
+            _ => panic!("expected tomb"),
         }
+        assert!(st.due_index.contains(&(expected, k1.clone())));
+        assert_eq!(st.gc_retry[&k1].failures, attempt);
+        assert!(st.gc_retry_due.contains(&(expected, k1.clone())));
+        assert!(!st.objs[&k1].deleting, "Denied tombstone is revivable");
+        drop(map);
+        now = expected;
     }
-    assert_eq!(last_poisoned, 1);
-    assert_eq!(s.metrics.gc_poisoned_total.load(Ordering::Relaxed), 1);
-    let r = gc_tick(&s, 10_000_000).await;
-    assert_eq!(r.delete_batches, 0);
-    assert_eq!(r.purged, 0);
+    assert_eq!(s.metrics.gc_poisoned_total.load(Ordering::Relaxed), 0);
+    // X-7: an LRU tombstone after a Denied delete is revived by claim.
+    assert_eq!(
+        s.claim("n", "i2", 60, std::slice::from_ref(&k1), now),
+        vec!["exists".to_string()]
+    );
+    {
+        let map = s.namespaces.read().unwrap();
+        let st = map.get("n").unwrap();
+        assert!(matches!(st.objs[&k1].state, ObjState::Present));
+        assert!(st.due_index.is_empty());
+        assert!(st.gc_retry.is_empty());
+        assert!(st.gc_retry_due.is_empty());
+    }
+    // Clear the failure; a new tombstone is then deleted on the next tick.
+    store.fail_keys.lock().unwrap().clear();
+    {
+        let mut map = s.namespaces.write().unwrap();
+        map.get_mut("n")
+            .unwrap()
+            .tombstone_reason(&k1, now, "admin");
+    }
+    let r = gc_tick(&s, now + 60_000).await;
+    assert_eq!(r.purged, 1);
     assert_eq!(r.delete_errors, 0);
-    assert_eq!(r.due_backlog, 0);
-    assert!(s.namespaces.read().unwrap()["n"].objs.contains_key(&k1));
-    let mut rep = kvs3_common::proto::ReportRequest::default();
-    rep.access.push(k1.clone());
-    s.report("n", &rep, 10_000_001);
-    assert!(s.namespaces.read().unwrap()["n"].due_index.is_empty());
-    let mut m = meta(&k1, "-", 10, "auto");
-    m.xxh3 = "bb".into();
-    let (p, skipped) = s.publish("n", "i", &[m], 10_000_002);
-    assert_eq!((p, skipped), (1, 0));
     let map = s.namespaces.read().unwrap();
-    let st = map.get("n").unwrap();
+    let st = map.get("n").expect("namespace still present");
+    assert!(st.objs.is_empty());
     assert!(st.gc_retry.is_empty());
     assert!(st.gc_retry_due.is_empty());
-    assert_eq!(st.tombstone_count(), 0);
-    assert_eq!(st.present_count(), 1);
 }
 
 #[tokio::test]
@@ -1281,7 +1313,7 @@ async fn batch_delete_timeout_backs_off_all_keys() {
         0
     );
     assert_eq!(s.metrics.gc_delete_errors_total.load(Ordering::Relaxed), 1);
-    let at = 100_000 + crate::state::GC_RETRY_BASE_MS;
+    let at = 100_000 + crate::delete::UNKNOWN_BASE_MS;
     {
         let map = s.namespaces.read().unwrap();
         let st = map.get("n").unwrap();
@@ -1583,7 +1615,7 @@ async fn concurrent_batch_errors_back_off_all_keys() {
     let peak = store.max_in_flight.load(Ordering::SeqCst);
     assert!(peak > 1, "batches should overlap, peak={peak}");
     assert!(peak <= 4, "peak={peak} exceeds concurrency");
-    let next_at = 100_000 + crate::state::GC_RETRY_BASE_MS;
+    let next_at = 100_000 + crate::delete::UNKNOWN_BASE_MS;
     {
         let map = s.namespaces.read().unwrap();
         let st = map.get("n").unwrap();
@@ -2222,4 +2254,118 @@ async fn truncated_namespace_blocks_gc_deletes_until_operator_restore() {
     let r2 = gc_tick(&s, 3000).await;
     assert_eq!(r2.purged, 1);
     assert_eq!(store.delete_calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn verify_generation_recheck_and_reporter_isolation() {
+    // CS-03 T3: a stale verdict (generation changed while in flight) is dropped.
+    let store = Arc::new(MemoryStore::new());
+    let state = Arc::new(KvcatState::new(cfg(1_000_000), Some(store.clone())));
+    let key = ck("gen");
+    seed(&state, &[meta(&key, "-", 3, "auto")]).await;
+    let obj = ck_obj("gen");
+    store
+        .put("kv", &obj, b"xyz", &BTreeMap::new())
+        .await
+        .unwrap();
+    let mut rep = kvs3_common::proto::ReportRequest::default();
+    rep.corrupt.push(kvs3_common::proto::AbsentReport {
+        key: key.clone(),
+        reason: "xxh3".into(),
+    });
+    state.report("n", &rep, 1000);
+    {
+        let mut map = state.namespaces.write().unwrap();
+        map.get_mut("n").unwrap().objs.get_mut(&key).unwrap().gen += 1;
+    }
+    let (confirmed, rejected) = verify_pending_tombstones(&state, 1100).await;
+    assert_eq!((confirmed, rejected), (0, 0));
+    assert!(matches!(
+        state.namespaces.read().unwrap()["n"].objs[&key].state,
+        ObjState::Present
+    ));
+
+    // CS-03 T2: 20 rejected verdicts through the production verify path
+    // isolate the reporter, and subsequent reports from it are ignored.
+    let mut mac = kvs3_common::proto::ReportRequest {
+        instance: "bad-reporter".into(),
+        ..Default::default()
+    };
+    mac.corrupt.push(kvs3_common::proto::AbsentReport {
+        key: key.clone(),
+        reason: "mac".into(),
+    });
+    for i in 0..20u64 {
+        state.report("n", &mac, 2000 + i);
+        let (c, r) = verify_pending_tombstones(&state, 2000 + i).await;
+        assert_eq!(c, 0);
+        assert_eq!(r, 1);
+    }
+    assert!(state.reporter_isolated("bad-reporter", 3000));
+    state.report("n", &mac, 3000);
+    assert!(
+        state.pending_verify.lock().unwrap().is_empty(),
+        "isolated reporter reports must not be enqueued"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gc_tombstone_delta_never_follows_concurrent_publish_add() {
+    // C083: temp-TTL tombstone state changes and their remove delta are in
+    // the same write-lock scope. Racing publishes must never produce a
+    // stale remove after a newer add for a Present key.
+    let store = Arc::new(MemoryStore::new());
+    let mut c = cfg(1_000_000);
+    c.temp_ttl_s = 1;
+    let s = Arc::new(KvcatState::new(c, Some(store)));
+    let key = ck("t1");
+    let mut tm = meta(&key, "-", 10, "auto");
+    tm.durability = "temp".into();
+    s.claim("n", "i", 60, std::slice::from_ref(&key), 0);
+    assert_eq!(s.publish("n", "i", std::slice::from_ref(&tm), 1000).0, 1);
+    *s.mock_usage_override.lock().unwrap() = Some(0.1);
+    let s_pub = s.clone();
+    let k2 = key.clone();
+    let publisher = tokio::spawn(async move {
+        for i in 0..64u64 {
+            let mut m = meta(&k2, "-", 10, "auto");
+            m.durability = "temp".into();
+            let _ = s_pub.publish("n", "i", std::slice::from_ref(&m), 2_000 + i * 100);
+            tokio::task::yield_now().await;
+        }
+    });
+    let s_gc = s.clone();
+    let gc = tokio::spawn(async move {
+        for i in 0..64u64 {
+            let _ = gc_tick(&s_gc, 2_000 + i * 100).await;
+            tokio::task::yield_now().await;
+        }
+    });
+    publisher.await.unwrap();
+    gc.await.unwrap();
+    let map = s.namespaces.read().unwrap();
+    let st = &map["n"];
+    let present = matches!(st.objs.get(&key).map(|o| &o.state), Some(ObjState::Present));
+    let mut last_op_add = false;
+    let mut seen = false;
+    for d in &st.log {
+        for a in &d.adds {
+            if a.key == key {
+                last_op_add = true;
+                seen = true;
+            }
+        }
+        for r in &d.removes {
+            if r == &key {
+                last_op_add = false;
+                seen = true;
+            }
+        }
+    }
+    if seen {
+        assert_eq!(
+            present, last_op_add,
+            "last delta op must match Present state (present={present}, last_add={last_op_add})"
+        );
+    }
 }

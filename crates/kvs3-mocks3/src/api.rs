@@ -19,6 +19,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::faults::{FaultAction, FaultsDoc};
 use crate::iam::{Account, Auth};
+use crate::rdma_sim::{self, Behavior, RdmaSim, RdmaSimDoc};
 use crate::rustfs_rules::{
     delete_result_xml_entries, error_code_for_status, error_message, error_xml, list_xml,
     strip_meta_prefix, validate_object_name, DeleteError,
@@ -33,6 +34,7 @@ pub struct AppState {
     pub read_permits: usize,
     primary_permits: Option<Arc<Semaphore>>,
     degraded_permits: Option<Arc<Semaphore>>,
+    pub rdma_sim: Arc<RdmaSim>,
 }
 
 pub type Shared = Arc<AppState>;
@@ -80,6 +82,7 @@ impl AppState {
             read_permits: 0,
             primary_permits: None,
             degraded_permits: None,
+            rdma_sim: Arc::new(RdmaSim::new()),
         }
     }
 
@@ -104,6 +107,10 @@ pub fn router(state: Shared) -> Router {
         .route(
             "/_mock/faults",
             get(get_faults).post(set_faults).delete(clear_faults),
+        )
+        .route(
+            "/_mock/rdma_sim",
+            get(get_rdma_sim).post(set_rdma_sim).delete(clear_rdma_sim),
         )
         .route("/_mock/crash", post(crash))
         .route("/_mock/usage", get(get_usage).put(set_usage))
@@ -452,6 +459,41 @@ fn object_response_headers(meta: &BTreeMap<String, String>) -> BTreeMap<String, 
     h
 }
 
+fn rdma_get_response(mut hdrs: BTreeMap<String, String>, bytes: usize) -> Response {
+    hdrs.remove("content-range");
+    hdrs.remove("transfer-encoding");
+    hdrs.insert("content-length".into(), "0".into());
+    hdrs.extend(rdma_sim::rdma_reply_headers(bytes));
+    let mut builder = Response::builder().status(200);
+    for (k, v) in &hdrs {
+        builder = builder.header(k, v);
+    }
+    builder.body(Body::empty()).unwrap()
+}
+
+fn add_rdma_reply(resp: &mut Response, bytes: usize) {
+    for (k, v) in rdma_sim::rdma_reply_headers(bytes) {
+        if let Ok(name) = axum::http::HeaderName::from_bytes(k.as_bytes()) {
+            if let Ok(val) = axum::http::HeaderValue::from_str(&v) {
+                resp.headers_mut().insert(name, val);
+            }
+        }
+    }
+}
+
+fn rdma_refuse(status: u16, key: &str) -> Response {
+    let code = if status == 404 {
+        "NoSuchKey"
+    } else {
+        "AccessDenied"
+    };
+    let mut resp = s3_error(status, code, Some(key));
+    if let Ok(v) = axum::http::HeaderValue::from_str(&status.to_string()) {
+        resp.headers_mut().insert("x-amz-rdma-reply", v);
+    }
+    resp
+}
+
 type HandlerResult = (Response, u64);
 
 // ---------- S3 data plane ----------
@@ -570,6 +612,46 @@ async fn get_object_inner(st: Shared, uri: Uri, headers: HeaderMap) -> HandlerRe
     }
     if body.len() < base_len && !chunked {
         hdrs.insert("connection".into(), "close".into());
+    }
+    if rdma_sim::has_nixl_headers(&headers) {
+        let target = match rdma_sim::parse_request(&headers) {
+            Ok(Some(t)) => t,
+            Ok(None) => return (s3_error(400, "InvalidRequest", Some(&key)), 0),
+            Err(e) => return (s3_error(400, "InvalidArgument", Some(&e.0)), 0),
+        };
+        if target.len != body.len() {
+            return (s3_error(400, "InvalidArgument", Some(&key)), 0);
+        }
+        let plan = st
+            .rdma_sim
+            .select("GET", &key, action.as_ref().and_then(|a| a.rdma.as_deref()));
+        match plan.behavior {
+            Behavior::Ignore => {}
+            Behavior::Refuse => return (rdma_refuse(plan.status, &key), 0),
+            Behavior::Partial500 => {
+                let half = body.len() / 2;
+                if half > 0 {
+                    let _ = rdma_sim::write_peer(&target, &body[..half]);
+                }
+                return (s3_error(500, "InternalError", Some(&key)), 0);
+            }
+            Behavior::Short => {
+                let n = body.len().saturating_sub(1);
+                if n > 0 {
+                    let _ = rdma_sim::write_peer(&target, &body[..n]);
+                }
+                return (rdma_get_response(hdrs, n), base_len as u64);
+            }
+            Behavior::Deliver | Behavior::LateWrite => {
+                if plan.behavior == Behavior::LateWrite && plan.delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(plan.delay_ms)).await;
+                }
+                match rdma_sim::write_peer(&target, &body) {
+                    Ok(_) => return (rdma_get_response(hdrs, body.len()), base_len as u64),
+                    Err(e) => return (s3_error(500, "InternalError", Some(&e.0)), 0),
+                }
+            }
+        }
     }
     let mut builder = Response::builder().status(status);
     for (k, v) in &hdrs {
@@ -690,6 +772,47 @@ async fn put_object_inner(st: Shared, uri: Uri, headers: HeaderMap, body: Body) 
         query_param(query, "uploadId"),
         query_param(query, "partNumber"),
     ) {
+        if rdma_sim::has_nixl_headers(&headers) {
+            let target = match rdma_sim::parse_request(&headers) {
+                Ok(Some(t)) => t,
+                Ok(None) => return (s3_error(400, "InvalidRequest", Some(&key)), n),
+                Err(e) => return (s3_error(400, "InvalidArgument", Some(&e.0)), n),
+            };
+            let plan =
+                st.rdma_sim
+                    .select("PUT", &key, action.as_ref().and_then(|a| a.rdma.as_deref()));
+            match plan.behavior {
+                Behavior::Ignore => {
+                    return multipart_upload_part(&st, &bucket, &key, &uid, &pn, data)
+                }
+                Behavior::Refuse => return (rdma_refuse(plan.status, &key), 0),
+                Behavior::Partial500 => {
+                    let _ = rdma_sim::read_peer(&target);
+                    return (s3_error(500, "InternalError", Some(&key)), 0);
+                }
+                Behavior::Deliver | Behavior::LateWrite | Behavior::Short => {
+                    if plan.behavior == Behavior::LateWrite && plan.delay_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(plan.delay_ms)).await;
+                    }
+                    let peer = match rdma_sim::read_peer(&target) {
+                        Ok(b) => b,
+                        Err(e) => return (s3_error(500, "InternalError", Some(&e.0)), 0),
+                    };
+                    let (stored, transferred) = if plan.behavior == Behavior::Short {
+                        let keep = peer.len().saturating_sub(1);
+                        (peer[..keep].to_vec(), keep)
+                    } else {
+                        (peer, target.len)
+                    };
+                    let (mut resp, _) =
+                        multipart_upload_part(&st, &bucket, &key, &uid, &pn, stored);
+                    if resp.status() == 200 {
+                        add_rdma_reply(&mut resp, transferred);
+                    }
+                    return (resp, transferred as u64);
+                }
+            }
+        }
         return multipart_upload_part(&st, &bucket, &key, &uid, &pn, data);
     }
     if query_param(query, "uploadId").is_some() {
@@ -975,10 +1098,7 @@ async fn delete_object_or_abort(
         Err(r) => return r,
     };
     match st.store.delete_one(&bucket, &key, if_match.as_deref()) {
-        Ok(_) => {
-            st.store.save();
-            Response::builder().status(204).body(Body::empty()).unwrap()
-        }
+        Ok(_) => Response::builder().status(204).body(Body::empty()).unwrap(),
         Err(fail) => cond_fail_response(fail, &key),
     }
 }
@@ -1074,6 +1194,7 @@ async fn delete_bucket_objects_inner(
     }
     let mut deleted = Vec::new();
     let mut errors: Vec<DeleteError> = Vec::new();
+    let mut candidates: Vec<(String, Option<String>)> = Vec::new();
     for obj in &parsed.objects {
         let key = obj.key.clone();
         if let Err((status, code)) = validate_object_name(&key) {
@@ -1093,8 +1214,15 @@ async fn delete_bucket_objects_inner(
             });
             continue;
         }
-        let etag = obj.etag.as_deref().map(|e| e.trim().trim_matches('"'));
-        match st.store.delete_one(&bucket, &key, etag) {
+        let etag = obj
+            .etag
+            .as_deref()
+            .map(|e| e.trim().trim_matches('"').to_string());
+        candidates.push((key, etag));
+    }
+    let results = st.store.delete_batch(&bucket, &candidates);
+    for ((key, _), res) in candidates.into_iter().zip(results) {
+        match res {
             Ok(_) => deleted.push(key),
             Err(_) => errors.push(DeleteError {
                 key,
@@ -1104,7 +1232,6 @@ async fn delete_bucket_objects_inner(
             }),
         }
     }
-    st.store.save();
     let body_out = delete_result_xml_entries(&deleted, &errors, quiet);
     (xml_response(200, body_out), deleted.len() as u64)
 }
@@ -1252,6 +1379,22 @@ async fn healthz() -> Json<Value> {
 
 async fn reset(State(st): State<Shared>) -> Json<Value> {
     st.store.reset();
+    st.rdma_sim.clear();
+    Json(json!({"ok": true}))
+}
+
+async fn get_rdma_sim(State(st): State<Shared>) -> Json<Value> {
+    Json(st.rdma_sim.doc_json())
+}
+
+async fn set_rdma_sim(State(st): State<Shared>, Json(doc): Json<RdmaSimDoc>) -> Json<Value> {
+    let n = doc.rules.len();
+    st.rdma_sim.set_doc(doc);
+    Json(json!({"ok": true, "count": n}))
+}
+
+async fn clear_rdma_sim(State(st): State<Shared>) -> Json<Value> {
+    st.rdma_sim.clear();
     Json(json!({"ok": true}))
 }
 
@@ -2565,5 +2708,171 @@ mod tests {
         assert!(String::from_utf8_lossy(&b).contains("SlowDown"));
         drop(p1);
         drop(p2);
+    }
+
+    fn nixl_headers(slot_addr: usize, slot_len: usize) -> BTreeMap<String, String> {
+        use base64::Engine as _;
+        let md = json!({
+            "stub": 1,
+            "pid": std::process::id(),
+            "name": "test",
+            "regions": [[slot_addr, slot_len]],
+        });
+        let md_b64 = base64::engine::general_purpose::STANDARD.encode(md.to_string());
+        BTreeMap::from([
+            ("x-rustfs-nixl-agent".to_string(), "sim".to_string()),
+            ("x-rustfs-nixl-metadata".to_string(), md_b64),
+            (
+                "x-rustfs-nixl-buffer".to_string(),
+                format!("dram:0:0x{slot_addr:x}:{slot_len}"),
+            ),
+        ])
+    }
+
+    #[tokio::test]
+    async fn rdma_sim_delivers_reads_and_writes_parts_via_peer_memory() {
+        let (app, _store) = build_app(false, None);
+        let payload: Vec<u8> = (0u8..32).collect();
+        let mut slot = vec![0u8; payload.len()];
+        let addr = slot.as_mut_ptr() as usize;
+        let extra = nixl_headers(addr, payload.len());
+
+        // Seed object via normal PUT.
+        let (s, _, _) = call(
+            &app,
+            "PUT",
+            "/b/kv/rdma",
+            signed_headers("PUT", "/b/kv/rdma", &payload, BTreeMap::new()),
+            payload.clone(),
+        )
+        .await;
+        assert_eq!(s, 200);
+
+        // Default deliver: GET writes into peer memory and returns empty body.
+        let (s, h, body) = call(
+            &app,
+            "GET",
+            "/b/kv/rdma",
+            signed_headers("GET", "/b/kv/rdma", &[], extra.clone()),
+            vec![],
+        )
+        .await;
+        assert_eq!(s, 200, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(h.get("x-amz-rdma-reply").unwrap(), "200");
+        assert_eq!(
+            h.get("x-amz-rdma-bytes-transferred").unwrap(),
+            payload.len().to_string().as_str()
+        );
+        assert!(body.is_empty());
+        assert_eq!(slot, payload);
+
+        // ignore -> normal HTTP fallback body without RDMA reply headers.
+        let (s, _, _) = call(
+            &app,
+            "POST",
+            "/_mock/rdma_sim",
+            json_headers(),
+            br#"{"rules":[{"id":"ignore","op":"GET","behavior":"ignore"}]}"#.to_vec(),
+        )
+        .await;
+        assert_eq!(s, 200);
+        let (s, h, body) = call(
+            &app,
+            "GET",
+            "/b/kv/rdma",
+            signed_headers("GET", "/b/kv/rdma", &[], extra.clone()),
+            vec![],
+        )
+        .await;
+        assert_eq!(s, 200);
+        assert!(h.get("x-amz-rdma-reply").is_none());
+        assert_eq!(body, payload);
+
+        // short -> fewer bytes transferred and partial slot write.
+        slot.fill(0);
+        let (s, _, _) = call(
+            &app,
+            "POST",
+            "/_mock/rdma_sim",
+            json_headers(),
+            br#"{"rules":[{"id":"short","op":"GET","behavior":"short"}]}"#.to_vec(),
+        )
+        .await;
+        assert_eq!(s, 200);
+        let (s, h, _) = call(
+            &app,
+            "GET",
+            "/b/kv/rdma",
+            signed_headers("GET", "/b/kv/rdma", &[], extra.clone()),
+            vec![],
+        )
+        .await;
+        assert_eq!(s, 200);
+        assert_eq!(
+            h.get("x-amz-rdma-bytes-transferred").unwrap(),
+            (payload.len() - 1).to_string().as_str()
+        );
+        assert_eq!(&slot[..payload.len() - 1], &payload[..payload.len() - 1]);
+        assert_eq!(slot[payload.len() - 1], 0);
+
+        // refuse -> explicit decline status with x-amz-rdma-reply.
+        let (s, _, _) = call(
+            &app,
+            "POST",
+            "/_mock/rdma_sim",
+            json_headers(),
+            br#"{"rules":[{"id":"refuse","op":"GET","behavior":"refuse","status":403}]}"#.to_vec(),
+        )
+        .await;
+        assert_eq!(s, 200);
+        let (s, h, _) = call(
+            &app,
+            "GET",
+            "/b/kv/rdma",
+            signed_headers("GET", "/b/kv/rdma", &[], extra.clone()),
+            vec![],
+        )
+        .await;
+        assert_eq!(s, 403);
+        assert_eq!(h.get("x-amz-rdma-reply").unwrap(), "403");
+
+        // Clear rules; PUT multipart part reads bytes from peer memory.
+        let (s, _, _) = call(&app, "DELETE", "/_mock/rdma_sim", HeaderMap::new(), vec![]).await;
+        assert_eq!(s, 200);
+        let (s, _, body) = call(
+            &app,
+            "POST",
+            "/b/kv/rdma-part?uploads=",
+            signed_headers("POST", "/b/kv/rdma-part?uploads=", &[], BTreeMap::new()),
+            vec![],
+        )
+        .await;
+        assert_eq!(s, 200);
+        let xml = String::from_utf8_lossy(&body);
+        let uid = xml
+            .split("<UploadId>")
+            .nth(1)
+            .and_then(|s| s.split("</UploadId>").next())
+            .unwrap()
+            .to_string();
+        let part_addr = slot.as_mut_ptr() as usize;
+        slot.copy_from_slice(&payload);
+        let path = format!("/b/kv/rdma-part?partNumber=1&uploadId={uid}");
+        let (s, h, _) = call(
+            &app,
+            "PUT",
+            &path,
+            signed_headers("PUT", &path, &[], nixl_headers(part_addr, payload.len())),
+            vec![],
+        )
+        .await;
+        assert_eq!(s, 200);
+        assert_eq!(h.get("x-amz-rdma-reply").unwrap(), "200");
+        assert_eq!(
+            h.get("x-amz-rdma-bytes-transferred").unwrap(),
+            payload.len().to_string().as_str()
+        );
+        let stored = _store.get("b", "kv/rdma-part");
+        assert!(stored.is_none(), "part is only committed on complete");
     }
 }

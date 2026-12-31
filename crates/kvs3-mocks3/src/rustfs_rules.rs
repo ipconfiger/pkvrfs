@@ -140,7 +140,10 @@ pub fn strip_meta_prefix(name: &str) -> Option<String> {
     lower.strip_prefix("x-amz-meta-").map(|s| s.to_string())
 }
 
-/// Fixture sample matching real RustFS 1.1.0 collected in T0.4/T0.5.
+/// Golden mocks3 error-body shape (MS-06 sample files).  These are not
+/// RustFS recordings; real RustFS 1.1.0 responses are captured by
+/// tests/mocks3/record_fixtures.py into tests/mocks3/fixtures/recorded and
+/// compared against mocks3 by tests/mocks3/test_recorded_fixtures.py.
 pub const SAMPLE_404_BODY: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>NoSuchKey</Code><Message>The specified key does not exist.</Message><Key>kv/ns/a/b/k.kv</Key><RequestId>mocks3</RequestId></Error>";
 pub const SAMPLE_BAD_NAME_BODY: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>InvalidObjectName</Code><Message>The object name is invalid.</Message><Key>/bad//key</Key><RequestId>mocks3</RequestId></Error>";
 
@@ -184,7 +187,25 @@ mod tests {
     }
 
     #[test]
-    fn ms06_fidelity_fixtures() {
+    fn ms06_golden_samples_match_error_xml() {
+        // Samples pin the mocks3 error serializer; RustFS parity is checked
+        // against recorded artifacts by tests/mocks3/test_recorded_fixtures.py.
+        assert_eq!(
+            error_xml(
+                "NoSuchKey",
+                &error_message("NoSuchKey", "kv/ns/a/b/k.kv"),
+                Some("kv/ns/a/b/k.kv")
+            ),
+            include_str!("../../../tests/mocks3/fixtures/sample_404.xml")
+        );
+        assert_eq!(
+            error_xml(
+                "InvalidObjectName",
+                &error_message("InvalidObjectName", "/bad//key"),
+                Some("/bad//key")
+            ),
+            include_str!("../../../tests/mocks3/fixtures/sample_bad_name.xml")
+        );
         assert_eq!(
             SAMPLE_404_BODY,
             include_str!("../../../tests/mocks3/fixtures/sample_404.xml")
