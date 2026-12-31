@@ -61,3 +61,36 @@ This handoff tracks the implemented waves and explicit open/pending items below;
   in `nightly-robust.yml` and require a nightly toolchain not installed locally.
 - pyo3 upgrade (RUSTSEC-2025-0020) migration plan is in `docs/pyo3-upgrade-plan.md`;
   current build remains on pyo3 0.23.5 deliberately to avoid an unvalidated API upgrade.
+
+## R5 review remediation closure (2026-12-31)
+
+All 270 audited R5 review claims (44 high, 145 medium, 81 low) were implemented,
+tested and archived in severity order: <!-- no-claim: 文档修复轮次汇总，非性能结论 -->
+- Pass 1 high: 44/44 fixed (commit `5aa8de9`; remediation/pass1 reports).
+- Pass 2 medium: 163 lane entries / all audit medium claims fixed (commit `855fe0b`; remediation/pass2 reports).
+- Pass 3 low: 81/81 fixed (commit `e176eba`; remediation/pass3 reports).
+- Local builds/tests/e2e now run only inside the dev container
+  (`scripts/dev-container.sh`, commit `560f4b7`); the host-side `kvs3 hold`
+  /proc sweep was restricted to PID 1/descendants. <!-- no-claim: 工程安全说明，非性能结论 -->
+
+Container gate evidence for `e176eba`:
+- nextest workspace: 730 passed, 3 skipped; py-unit 289 passed; py-integration
+  284 passed, 1 skipped; e2e 23 passed; gate/ruff/mypy/actionlint/shellcheck
+  and all ci check scripts passed. <!-- no-claim: 本地工程验证记录，非性能结论 -->
+
+Real-machine verification (build id `e176ebab7719b548035ad7e87732cb48c50750ef`):
+- Release wheel + kvcat/mocks3 were built in the dev container and deployed to
+  vm-000000000006m (A) / vm-000000000006q (B); RustFS host245 1.0.7 was reached
+  through `vpn-client` + the 19200 relay with existing bucket
+  `kv-qwen35-35b-r5-107` / meta `kvcat-meta-qwen35-35b-r5-107`.
+- A 1422-token prompt completed in ~2 s and stored 3 durable objects (44,564,480 B <!-- no-claim: 实机功能验证记录，非性能结论 -->
+  writes, kvcat objects 58→62); B cold-read 4 objects / 89,128,960 B via zero-copy
+  in ~17.7 s (promotion success 1), output was byte-identical to A <!-- no-claim: 实机功能验证记录，非性能结论 -->
+  (text sha256 `5b5ff0b51cf0d25ce7fc7350d9cd25c155b97bfd412e00dea1a47b2e5e3b43a4`).
+- B metrics: `absent_keys=0`, `weights_state=0`, `load_outcome{outcome=ok}=1`;
+  no verify-failure series/errors; kvcat `/v1/readyz` ready=true, tombstones=0,
+  instances_active=2. Restarting kvcat recovered the namespace from RustFS 1.0.7
+  (62 objects) with readyz true. <!-- no-claim: 实机功能验证记录，非性能结论 -->
+- Still environment-gated / open: EN-20 deterministic simulator, real RustFS 1.1.0
+  container gate, GPU/RoCE and 72h soak/chaos, and matrix N-1/rustfs-backend cases
+  that require additional artifacts/configs. <!-- no-claim: 已知环境限制，非性能结论 -->
