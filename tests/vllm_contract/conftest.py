@@ -33,6 +33,12 @@ def _reject_mock_vllm_early() -> None:
 
 _reject_mock_vllm_early()
 
+# Explicit static import so ci/vllm_symbols.py --check-used / --write-used
+# records the dynamically-imported real stats class (C260).
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (  # noqa: E402,F401
+    OffloadingConnectorStats as _RealOffloadingConnectorStats,
+)
+
 import driver as drv  # noqa: E402
 
 

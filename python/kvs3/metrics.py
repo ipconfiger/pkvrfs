@@ -57,6 +57,7 @@ _METRIC_DEFS: tuple[MetricDef, ...] = (
     MetricDef("cold_hit_requests_total", "counter", ("result",), "Cold hit SLO by request"),
     MetricDef("write_rows_total", "counter", ("result",), "Write row outcomes"),
     MetricDef("secret_reload_failed_total", "counter", ("file",), "Secret/credential file reload failures"),
+    MetricDef("secret_generation", "gauge", ("file",), "Secret/credential file content generation hash prefix"),
     MetricDef("build_info", "gauge", ("build_id", "version"), "Tier build id and version"),
     MetricDef("log_dropped_total", "counter", (), "Structured log lines dropped"),
     MetricDef("get_retries_total", "counter", ("reason",), "GET object retries"),
@@ -133,6 +134,8 @@ _METRIC_DEFS: tuple[MetricDef, ...] = (
     MetricDef("put_rate_bytes_per_s", "gauge", (), "PUT rate estimate in bytes per second"),
     MetricDef("claim_retries", "counter", (), "Catalog claim retries"),
     MetricDef("control_lock_hot", "counter", (), "Control lock hot-path contention events"),
+    MetricDef("rx_wakeups", "counter", (), "RX queue wakeups"),
+    MetricDef("lowat_leak", "counter", (), "SO_RCVLOWAT leak counters"),
     MetricDef("publish_queue_len", "gauge", (), "Pending publish queue length"),
     MetricDef("presence_adds_len", "gauge", (), "Presence filter add delta entries"),
     MetricDef("presence_removes_len", "gauge", (), "Presence filter remove delta entries"),
@@ -190,6 +193,8 @@ CUMULATIVE_ENGINE_EXACT = frozenset({
     "retry_denied",
     "claim_retries",
     "control_lock_hot",
+    "rx_wakeups",
+    "lowat_leak",
 })
 CUMULATIVE_ENGINE_PREFIXES = (
     "verify_fail:",

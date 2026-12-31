@@ -1552,6 +1552,8 @@ async fn segment_corruption_gap_mismatch_stale_and_overlap() {
 
 struct WalListFailStore {
     inner: Arc<MemoryStore>,
+    fail_get: bool,
+    fail_list: bool,
 }
 
 #[async_trait::async_trait]
@@ -1561,6 +1563,11 @@ impl ObjectStore for WalListFailStore {
         bucket: &str,
         key: &str,
     ) -> Result<kvs3_common::s3::GetObject, kvs3_common::s3::StoreError> {
+        if self.fail_get && key.contains("/wal/") {
+            return Err(kvs3_common::s3::StoreError::Http(
+                "wal get unavailable".into(),
+            ));
+        }
         self.inner.get(bucket, key).await
     }
     async fn put(
@@ -1593,7 +1600,7 @@ impl ObjectStore for WalListFailStore {
         max_keys: Option<u32>,
         token: Option<&str>,
     ) -> Result<kvs3_common::s3::ListResult, kvs3_common::s3::StoreError> {
-        if prefix.map(|p| p.contains("/wal/")).unwrap_or(false) {
+        if self.fail_list && prefix.map(|p| p.contains("/wal/")).unwrap_or(false) {
             return Err(kvs3_common::s3::StoreError::Http(
                 "wal list unavailable".into(),
             ));
@@ -1615,21 +1622,23 @@ async fn wal_list_failure_uses_base_state() {
 
     let wrapped: Arc<dyn ObjectStore> = Arc::new(WalListFailStore {
         inner: store.clone(),
+        fail_get: false,
+        fail_list: true,
     });
     let loader = Arc::new(KvcatState::new(cfg(), Some(wrapped.clone())));
-    assert_eq!(load_all_persisted_checked(&loader).await.unwrap(), 1);
-    {
-        let map = loader.namespaces.read().unwrap();
-        let ns = map.get("ns1").unwrap();
-        assert_eq!(ns.seq, 1, "LIST failure falls back to base state only");
-        assert!(!ns.objs.contains_key("k2"));
-        assert_eq!(ns.present_count(), 1);
-    }
-    assert_eq!(loader.persisted_state_seq("ns1"), Some(1));
-    assert_eq!(loader.persisted_wal_seq("ns1"), None);
-    let via_helper = load_state(&wrapped, "meta", "kv", "ns1").await.unwrap();
-    assert_eq!(via_helper.seq, 1);
-    assert!(!via_helper.objs.contains_key("k2"));
+    let err = load_all_persisted_checked(&loader).await.unwrap_err();
+    assert!(
+        err.contains("WAL list"),
+        "transient WAL LIST error must surface: {err}"
+    );
+    let checked = load_state_checked(&wrapped, "meta", "kv", "ns1")
+        .await
+        .unwrap_err();
+    assert!(checked.contains("WAL list"), "{checked}");
+    // The legacy unchecked helper preserves its Option API but does not
+    // silently fabricate a base-state-only success.
+    assert!(load_state(&wrapped, "meta", "kv", "ns1").await.is_none());
+    let _ = &loader;
 }
 
 #[tokio::test]
@@ -2010,4 +2019,31 @@ async fn c116_takeover_waits_for_persist_lock() {
     let errors = handle.await.unwrap();
     assert!(errors.is_empty(), "{errors:?}");
     assert!(store.write_count() > before);
+}
+
+#[tokio::test]
+async fn wal_get_failure_is_propagated() {
+    let store = Arc::new(MemoryStore::new());
+    let state = Arc::new(KvcatState::new(cfg(), Some(store.clone())));
+    state.ensure_ns("ns1");
+    state.claim("ns1", "i", 60, &["k1".into()], 0);
+    state.publish("ns1", "i", &[meta("k1")], 100);
+    assert!(persist_all(&state, 150).await.is_empty());
+    state.publish("ns1", "i", &[meta("k2")], 200);
+    assert!(persist_incremental_all(&state, 250).await.is_empty());
+    let wrapped: Arc<dyn ObjectStore> = Arc::new(WalListFailStore {
+        inner: store.clone(),
+        fail_get: true,
+        fail_list: false,
+    });
+    let loader = Arc::new(KvcatState::new(cfg(), Some(wrapped.clone())));
+    let err = load_all_persisted_checked(&loader).await.unwrap_err();
+    assert!(
+        err.contains("WAL get"),
+        "WAL GET failure must surface: {err}"
+    );
+    let err = load_state_checked(&wrapped, "meta", "kv", "ns1")
+        .await
+        .unwrap_err();
+    assert!(err.contains("WAL get"), "{err}");
 }

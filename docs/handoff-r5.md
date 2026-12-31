@@ -1,6 +1,6 @@
 # R5 closure status (2026-12-29)
 
-Most code-level P1–P3 items are implemented and checked by local gates; the explicit open list below is not complete. <!-- no-claim: 本地门禁状态摘要，非性能/证明声明 -->
+This handoff tracks the implemented waves and explicit open/pending items below; see the open list for what remains pending.
 
 ## Implemented in the closure waves
 - Engine/common/sync: DP-03/04/05/06/07/08/11/12/13/14/15, AV-06/07/09/11/12,

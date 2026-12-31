@@ -1,0 +1,105 @@
+{
+  "lane": "kvcat",
+  "status": "completed",
+  "summary": "Pass 3 low-finding remediation completed for all 14 kvcat claims in crates/kvs3-kvcat only. Fixed DP-06 endpoint_health feature/installation, real 64x1000 memory conditional-write concurrency test with negative control, duplicate claim-key bitmap leak, verified/finished PUT permit ledger when get_total=0, WAL/checkpoint min_reader and unknown-record rejection, FENCE WAL codec layout, V2Runtime reopen prev_crc/next_wal and LIST/Damaged recovery, config CS-04 bounds, non-boot v2-only loader + transient WAL error propagation, secret redaction in Config Serialize/Debug and SecretFile Debug, report write gate, middleware authentication before leader disclosure, statvfs-based effective capacity for GC/DWPD/w_avg, and single-owner production claim-reaper/verify loops with runtime::run restricted to simulation. Note: docs/config-reference.md still needs orchestrator/deploy-ci update for CS-04 defaults (temp_ttl_s=3600, temp_grace_s=60) and validation bounds (temp_grace_s>=60, features.max_objects>=10000); docs were not edited per scope. Common Credentials Debug redaction is outside kvcat scope.",
+  "claims": [
+    {
+      "id": "C070",
+      "status": "fixed",
+      "summary": "Added features.endpoint_health enum (off/observe/on, default observe) to kvcat registry/config and main install helper that sets probe target kv/_kvs3_probe/{inst16(\"kvcat-\"+hostname)} and installs S3Store EndpointSet with HEAD-only recovery (recovery_get=false).",
+      "behavior_changes": "Endpoint health installed for observe/on modes; off leaves endpoint_set None; default observe matches §3.6.",
+      "tests_added": "main.rs cli_tests::c070_kvcat_installs_endpoint_health_feature; features::tests::c263_lease_default_warn_with_rollback_override (endpoint_health defaults/overrides)"
+    },
+    {
+      "id": "C072",
+      "status": "fixed",
+      "summary": "Replaced false-green single-poll conditional-write test with multi-thread Tokio test: 64 real spawned tasks x 1000 rounds for both put_if_match and put_if_absent, each round exactly one Written winner, plus barrier-synchronized non-atomic check-then-write negative control proving multiple winners.",
+      "behavior_changes": "Test harness now exercises genuine concurrency and has red negative control.",
+      "tests_added": "lease::tests::memory_conditional_writes_are_atomic (rewritten 64x1000 multi_thread + negative control)"
+    },
+    {
+      "id": "C091",
+      "status": "fixed",
+      "summary": "ClaimTable::grant_full deduplicates duplicate keys per request preserving first occurrence, so each unique key maps to one index/open bit; API claim also dedups valid keys. on_published/release/expire now clear the only open bit leaving no tentative/open leak.",
+      "behavior_changes": "grant_full returns one result per unique key and no duplicate bitmap bits; API duplicate claims normalized.",
+      "tests_added": "claims::tests::duplicate_claim_keys_do_not_leak_open_bits"
+    },
+    {
+      "id": "C093",
+      "status": "fixed",
+      "summary": "Arbiter::settle_permits already skips only GET settlement when get_total=0 and continues to independently settle PUT permits; verified with get_total=0/put_total=28 heartbeat test.",
+      "behavior_changes": "No regression; PUT ledger remains active with GET disabled.",
+      "tests_added": "shares::tests::arbiter_put_permits_recover_after_idle_zero_grant (extended to get_total=0/put_total=28)"
+    },
+    {
+      "id": "C104",
+      "status": "fixed",
+      "summary": "WAL and checkpoint decoders reject min_reader>1; WalRecord::decode rejects unknown record kinds (including reserved type 8); apply_record returns Result and errors on unknown kinds instead of silently ignoring.",
+      "behavior_changes": "Unknown future formats/features fail closed; WAL replay propagates corrupt unknown records; known kinds unchanged.",
+      "tests_added": "persist2::codec::tests::c104_min_reader_and_unknown_record_kinds_are_rejected; persist2::runtime::tests::c104_apply_record_rejects_unknown_kind"
+    },
+    {
+      "id": "C112",
+      "status": "fixed",
+      "summary": "FENCE record codec now uses the canonical WalRecord layout: payload length 16+holder (writer_epoch, nonce, holder) with record header seq/at_ms; decode validates via WalRecord::decode, rejects truncation/bad length/flags/UTF-8 and round-trips through decode_wal_body and fence_ns layout.",
+      "behavior_changes": "Golden bytes changed to correct layout; short/long holder values decode correctly.",
+      "tests_added": "persist2::fence::tests::fence_record_golden_roundtrip (updated with WalRecord/decode_wal_body round-trip and short holder)"
+    },
+    {
+      "id": "C113",
+      "status": "fixed",
+      "summary": "V2Runtime::open propagates WAL LIST errors, computes next_wal=max(manifest.wal_floor,max_existing+1), and derives prev_crc from existing tail segment (falling back to 0 only for undecodable corrupt tail). read_wal Damaged carries max_seen (64-id gap scan); recover_v2 Damaged uses max_seen+1 and last good segment crc.",
+      "behavior_changes": "Reopen-append preserves prev_crc chain; LIST outage fails open; damaged recovery advances past highest seen segment.",
+      "tests_added": "persist2::runtime::tests::c113_reopen_append_chain_and_list_error; persist2::runtime::tests::c113_damaged_recovery_uses_max_seen_and_good_crc"
+    },
+    {
+      "id": "C114",
+      "status": "fixed",
+      "summary": "Config::validate rejects temp_grace_s<60 and features.max_objects<10000; features max_objects parser/spec minimum raised to 10000. Defaults confirmed temp_ttl_s=3600, temp_grace_s=60. Docs update needed by orchestrator/deploy-ci (docs/config-reference.md: 300->3600, 5->60, validation paragraph grace bound and max_objects bound) because docs are outside kvcat scope.",
+      "behavior_changes": "Invalid configs fail validate/parse; no silent clamping.",
+      "tests_added": "config::tests::c114_temp_grace_and_max_objects_bounds"
+    },
+    {
+      "id": "C115",
+      "status": "fixed",
+      "summary": "Non-boot loader load_all_persisted_checked now recovers v2-only namespaces (404 v1 state-latest/legacy) via recover_v2_typed + loaded_to_ns_state when state_format!=v1; replay_wal_for_ns/load_wal_at return Result and propagate WAL LIST/GET transient errors; load_state_checked exposes errors while load_state retains Option API.",
+      "behavior_changes": "v2-only namespaces load successfully without v1 state-latest; transient WAL LIST/GET failures surface as errors instead of silent base-only fallback.",
+      "tests_added": "persist2::runtime::tests::v2_live_persist_and_load_paths (rewritten v2-only after deleting state-latest); snapshot::tests::wal_list_failure_uses_base_state (updated propagation); snapshot::tests::wal_get_failure_is_propagated"
+    },
+    {
+      "id": "C126",
+      "status": "fixed",
+      "summary": "Config Serialize now redacts auth_token/admin_token/access_key/secret_key (serialize_with <redacted>), Config Debug redacts access_key/auth_token_prev/admin_token_prev/fleet_key/fleet_key_prev, and SecretFile has manual Debug redacting current/previous token values. Common sigv4::Credentials Debug redaction remains owned by rust-core (outside kvcat scope).",
+      "behavior_changes": "Debug/JSON serialization of kvcat Config and SecretFile never emits plaintext secrets.",
+      "tests_added": "secret::tests::c126_config_and_secret_file_redact_secret_values"
+    },
+    {
+      "id": "C129",
+      "status": "fixed",
+      "summary": "POST /v1/ns/{ns}/report now checks boot.check_write instead of check_read, so ReadOnly/Failed/Loading gates reject state-mutating reports; test confirms ReadOnly returns 503 read_only and leaves Present state unchanged.",
+      "behavior_changes": "Report accepted only in Ready gate (also role_mw auth remains).",
+      "tests_added": "api::tests::c129_report_requires_write_gate"
+    },
+    {
+      "id": "C130",
+      "status": "fixed",
+      "summary": "role_mw authenticates requests (data check_auth / admin check_admin_auth) before role gating and leader/holder details; unauthenticated Standby returns 401 without leader/holder, authenticated gets 421 not_leader with leader metadata.",
+      "behavior_changes": "Leader address/holder no longer exposed to unauthenticated probes.",
+      "tests_added": "api::tests::c130_role_middleware_authenticates_before_leader_details"
+    },
+    {
+      "id": "C145",
+      "status": "fixed",
+      "summary": "Added public effective_capacity_bytes(state) = min(statvfs measured, configured total_bytes) with fallback; GC tick uses it for total and derives interim TTL w_avg via w_avg_for_capacity; main DWPD calibration/seven-day alert uses same effective capacity and derived w_avg.",
+      "behavior_changes": "Unset total_bytes/w_avg_bytes_per_s now follow measured statvfs for both GC and DWPD; explicit configured overrides remain.",
+      "tests_added": "gc::tests::c145_effective_capacity_uses_measured_statvfs_for_gc_and_dwpd"
+    },
+    {
+      "id": "C270",
+      "status": "fixed",
+      "summary": "Production main no longer spawns runtime::run; claim-reaper loop (500ms) also flushes v2 journals and verify loop keeps configured verify_interval_ms. runtime::run is restricted to deterministic simulation Env (production call waits for shutdown/no-op), eliminating duplicate reaper/verify ticks.",
+      "behavior_changes": "Single owner for production loops; verify_interval_ms honored; journal flush retained.",
+      "tests_added": "runtime::tests::production_env_runtime_run_defers_to_main_loops"
+    }
+  ]
+}

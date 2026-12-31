@@ -81,6 +81,15 @@ async fn role_mw(State(st): State<Shared>, req: Request, next: Next) -> Response
     if matches!(route.as_str(), "/v1/healthz" | "/v1/readyz" | "/metrics") {
         return next.run(req).await;
     }
+    // SE-03 trust boundary: authenticate before revealing role or leader
+    // address/holder in 421/503 responses.
+    if route.starts_with("/v1/admin/") {
+        if let Err(r) = check_admin_auth(&st, req.headers()) {
+            return r;
+        }
+    } else if let Err(r) = check_auth(&st, req.headers()) {
+        return r;
+    }
     let is_read = matches!(
         route.as_str(),
         "/v1/ns/{ns}/snapshot" | "/v1/ns/{ns}/delta" | "/v1/ns/{ns}/segmap" | "/v1/epoch"
@@ -698,10 +707,13 @@ async fn claim(
     }
     let mut valid_keys: Vec<String> = Vec::with_capacity(req.keys.len());
     let mut slots: Vec<Option<String>> = Vec::with_capacity(req.keys.len());
+    let mut seen_keys = std::collections::HashSet::new();
     for k in &req.keys {
         if canonical_key_ok(k, false) {
-            valid_keys.push(k.clone());
-            slots.push(None);
+            if seen_keys.insert(k.clone()) {
+                valid_keys.push(k.clone());
+                slots.push(None);
+            }
         } else {
             if let Some(r) = reject_element(&st, "/v1/ns/{ns}/claim", "non-canonical key id") {
                 return r;
@@ -899,7 +911,7 @@ async fn report(
         Some(p) => p,
         None => return overload_resp(&st, "write"),
     };
-    if let Err(e) = st.state.boot.check_read(&ns) {
+    if let Err(e) = st.state.boot.check_write(&ns) {
         return gate_error(e);
     }
     if let Err(r) = check_strict_ns(&st, &ns) {

@@ -185,7 +185,11 @@ fn dp13_u1_golden_vectors_and_incremental_chunks() {
             })
             .collect();
         let reference = xxhash_rust::xxh3::xxh3_64(&data);
-        for k in [Kernel::Portable, Kernel::Avx2] {
+        let mut kernels = vec![Kernel::Portable];
+        if crate::xxh3::avx2_available() {
+            kernels.push(Kernel::Avx2);
+        }
+        for k in kernels {
             let mut h = RowXxh3::with_kernel(len, k);
             let mut filled = 0usize;
             while filled < len {
@@ -220,8 +224,12 @@ impl tokio::io::AsyncRead for MemStream {
 }
 
 impl SocketHint for MemStream {
-    fn set_rcv_lowat(&self, n: usize) {
+    fn set_rcv_lowat(&self, n: usize) -> Result<(), crate::s3::row_get::LowatError> {
         self.lowat.lock().unwrap().push(n);
+        Ok(())
+    }
+    fn rcv_lowat(&self) -> usize {
+        *self.lowat.lock().unwrap().last().unwrap_or(&1)
     }
 }
 
@@ -353,6 +361,13 @@ fn dp13_kernel_forced_env_parsing() {
     // select_kernel must return a valid kernel regardless of environment.
     let k = select_kernel();
     assert!(matches!(k, Kernel::Avx2 | Kernel::Portable));
+    // C079: with_kernel(Avx2) must not retain an unavailable AVX2 kernel.
+    let h = RowXxh3::with_kernel(1024, Kernel::Avx2);
+    if crate::xxh3::avx2_available() {
+        assert_eq!(h.kernel(), Kernel::Avx2);
+    } else {
+        assert_eq!(h.kernel(), Kernel::Portable);
+    }
 }
 
 async fn spawn_put_stub(
@@ -686,4 +701,73 @@ async fn c067_default_put_conditional_is_unsupported_and_memory_store_is_atomic(
     }
     assert_eq!(winners, 1);
     assert_eq!(conflicts, 7);
+}
+
+#[tokio::test]
+async fn c071_lowat_reset_failure_is_detected_and_reported() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct FailingReset {
+        data: Vec<u8>,
+        pos: usize,
+        lowat: AtomicUsize,
+    }
+    impl tokio::io::AsyncRead for FailingReset {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let n = (self.data.len() - self.pos).min(buf.remaining()).min(64);
+            if n > 0 {
+                let start = self.pos;
+                buf.put_slice(&self.data[start..start + n]);
+                self.pos += n;
+            }
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+    impl SocketHint for FailingReset {
+        fn set_rcv_lowat(&self, n: usize) -> Result<(), crate::s3::row_get::LowatError> {
+            if n == 1 {
+                Err(crate::s3::row_get::LowatError)
+            } else {
+                self.lowat.store(n, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+        fn rcv_lowat(&self) -> usize {
+            self.lowat.load(Ordering::Relaxed)
+        }
+    }
+    let row = vec![5u8; 128];
+    let mut dst = vec![0u8; row.len()];
+    let mut s = FailingReset {
+        data: row.clone(),
+        pos: 0,
+        lowat: AtomicUsize::new(1),
+    };
+    let mut sink = RowSink::new(&mut dst, row.len());
+    let mut watch = Watch::new(0, 5000, 800, None, true);
+    let r = recv_body(&mut s, &mut sink, row.len(), &mut watch, true).await;
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(sink.filled(), row.len());
+    assert_eq!(sink.take_lowat_leaks(), 1);
+    assert_ne!(s.rcv_lowat(), 1);
+    assert!(sink.take_rx_wakeups() >= 1);
+    // Healthy mock reports no leak and resets to 1.
+    let lowats = Arc::new(Mutex::new(Vec::new()));
+    let mut s2 = MemStream {
+        data: row.clone(),
+        pos: 0,
+        step: 32,
+        lowat: lowats.clone(),
+    };
+    let mut dst2 = vec![0u8; row.len()];
+    let mut sink2 = RowSink::new(&mut dst2, row.len());
+    let mut watch2 = Watch::new(0, 5000, 800, None, true);
+    recv_body(&mut s2, &mut sink2, row.len(), &mut watch2, true)
+        .await
+        .unwrap();
+    assert_eq!(sink2.take_lowat_leaks(), 0);
+    assert_eq!(*lowats.lock().unwrap().last().unwrap(), 1);
 }

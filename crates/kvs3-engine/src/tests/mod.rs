@@ -4285,614 +4285,6 @@ pub(crate) fn ensure_python() {
     INIT.get_or_init(pyo3::prepare_freethreaded_python);
 }
 
-fn prefetch_test_body(i: u8) -> Vec<u8> {
-    (0..8)
-        .map(|j| i.wrapping_mul(17).wrapping_add(j as u8))
-        .collect()
-}
-
-async fn wait_prefetch_ready(inner: &Arc<EngineInner>, key: &[u8], timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    loop {
-        let ready = {
-            let c = inner.prefetch.lock().unwrap();
-            matches!(
-                c.entries.get(key).map(|e| &e.state),
-                Some(PrefetchState::Ready { .. })
-            )
-        };
-        if ready {
-            return true;
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-}
-
-async fn wait_prefetch_absent(inner: &Arc<EngineInner>, key: &[u8], timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    loop {
-        let absent = {
-            let c = inner.prefetch.lock().unwrap();
-            !c.entries.contains_key(key)
-        };
-        if absent {
-            return true;
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-}
-
-#[tokio::test]
-async fn prefetch_hits_serve_get_without_second_s3_request() {
-    ensure_python();
-    let b0 = prefetch_test_body(1);
-    let b1 = prefetch_test_body(2);
-    let k0 = offload_key(40);
-    let k1 = offload_key(41);
-    let (kb, ko) = pack_keys(vec![k0.clone(), k1.clone()]);
-    let (pb, po) = pack_keys(vec![Vec::new(), k0.clone()]);
-    let engine = make_engine();
-    let inner = engine.inner.clone();
-    inner.ready.store(true, Ordering::SeqCst);
-    *inner.rt_handle.lock().unwrap() = Some(tokio::runtime::Handle::current());
-    let ns_id = inner.current_ns_id();
-    let kid0 = key_id_string(&k0).unwrap();
-    let kid1 = key_id_string(&k1).unwrap();
-    let obj0 = kvs3_common::key::object_key_from_offload(&ns_id, &k0).unwrap();
-    let obj1 = kvs3_common::key::object_key_from_offload(&ns_id, &k1).unwrap();
-    let xxh0 = kvs3_common::xxh3::xxh3_hex(&b0);
-    let xxh1 = kvs3_common::xxh3::xxh3_hex(&b1);
-    let entries = vec![
-        (
-            obj0.clone(),
-            kid0.clone(),
-            "-".to_string(),
-            b0.clone(),
-            xxh0,
-        ),
-        (obj1.clone(), kid1.clone(), kid0.clone(), b1.clone(), xxh1),
-    ];
-    let ns_srv = ns_id.clone();
-    let (url, seen) = spawn_full_http_server(move |req| {
-        for (obj, kid, parent, body, xxh) in &entries {
-            if req.path.contains(obj.as_str()) {
-                return FullResp::new(200)
-                    .header("Content-Length", body.len().to_string())
-                    .header("x-amz-meta-kv-ns", ns_srv.clone())
-                    .header("x-amz-meta-kv-key", kid.clone())
-                    .header("x-amz-meta-kv-parent", parent.clone())
-                    .header("x-amz-meta-kv-xxh3", xxh.clone())
-                    .body(body.clone());
-            }
-        }
-        FullResp::new(404).header("Content-Length", "0")
-    })
-    .await;
-    inner.control.lock().unwrap().s3 = Some(Arc::new(S3Store::new(
-        vec![url],
-        "kv-test-bucket",
-        "us-east-1",
-        s3_creds(),
-    )));
-    let mut buf = vec![0u8; 16];
-    let region = Arc::new(unsafe { SlotRegion::new(buf.as_mut_ptr(), 2, 8) });
-    *inner.slot_region.write().unwrap() = Some(region);
-
-    // Submit twice: duplicate keys are skipped without extra S3 GETs.
-    Python::with_gil(|py| {
-        let kbpy = PyBytes::new(py, &kb);
-        let pbpy = PyBytes::new(py, &pb);
-        engine
-            .submit_prefetch("req-w8".into(), &kbpy, ko.clone(), &pbpy, po.clone())
-            .unwrap();
-        engine
-            .submit_prefetch("req-w8".into(), &kbpy, ko.clone(), &pbpy, po.clone())
-            .unwrap();
-    });
-    assert!(wait_prefetch_ready(&inner, &k0, Duration::from_secs(2)).await);
-    assert!(wait_prefetch_ready(&inner, &k1, Duration::from_secs(2)).await);
-    assert_eq!(seen.lock().unwrap().len(), 2);
-    assert_eq!(inner.metrics.prefetch_requests.load(Ordering::Relaxed), 4);
-    assert_eq!(inner.metrics.prefetch_drops.load(Ordering::Relaxed), 0);
-
-    // submit_get via the FFI queue path, then run the queued job.
-    engine
-        .submit_get(
-            5,
-            vec![0, 1],
-            vec![k0.clone(), k1.clone()],
-            vec![4, 8],
-            vec![Vec::new(), k0.clone()],
-            0,
-            5.0,
-        )
-        .unwrap();
-    let job = {
-        let mut q = inner.queue.lock().unwrap();
-        q.reads.remove(0)
-    };
-    let comp = get::run_get_job(inner.clone(), job).await;
-    assert_eq!(comp.failures, vec![FAIL_OK, FAIL_OK]);
-    assert_eq!(comp.ok, vec![true, true]);
-    assert_eq!(comp.bytes, 16);
-    assert_eq!(comp.release_token, 0);
-    assert_eq!(&buf[0..8], &b0[..]);
-    assert_eq!(&buf[8..16], &b1[..]);
-    // No normal S3 GET was issued after the two prefetch requests.
-    assert_eq!(seen.lock().unwrap().len(), 2);
-    assert_eq!(inner.metrics.prefetch_hits.load(Ordering::Relaxed), 2);
-    assert_eq!(inner.metrics.prefetch_drops.load(Ordering::Relaxed), 0);
-    assert_eq!(inner.metrics.bytes_get.load(Ordering::Relaxed), 16);
-    // Cache hit copies into the slot, so it is not counted as zero-copy.
-    assert_eq!(inner.metrics.zero_copy_objects.load(Ordering::Relaxed), 0);
-    assert_eq!(inner.metrics.zero_copy_bytes.load(Ordering::Relaxed), 0);
-    assert_eq!(inner.control.lock().unwrap().report_buf.access.len(), 2);
-    assert!(inner.prefetch.lock().unwrap().entries.is_empty());
-    let stats = inner.stats_map();
-    assert_eq!(stats.get("prefetch_requests"), Some(&4.0));
-    assert_eq!(stats.get("prefetch_hits"), Some(&2.0));
-    assert_eq!(stats.get("prefetch_drops"), Some(&0.0));
-}
-
-#[tokio::test]
-async fn prefetch_failures_are_not_cached_and_normal_get_succeeds() {
-    ensure_python();
-    for case in 0..3u8 {
-        let body = prefetch_test_body(60 + case);
-        let k = offload_key(60 + case);
-        let kid = key_id_string(&k).unwrap();
-        let engine = make_engine();
-        let inner = engine.inner.clone();
-        inner.ready.store(true, Ordering::SeqCst);
-        *inner.rt_handle.lock().unwrap() = Some(tokio::runtime::Handle::current());
-        let ns_id = inner.current_ns_id();
-        let obj_key = kvs3_common::key::object_key_from_offload(&ns_id, &k).unwrap();
-        let calls = Arc::new(AtomicUsize::new(0));
-        let calls_srv = calls.clone();
-        let body_srv = body.clone();
-        let ns_srv = ns_id.clone();
-        let kid_srv = kid.clone();
-        let obj_srv = obj_key.clone();
-        let (url, seen) = spawn_full_http_server(move |req| {
-            if !req.path.contains(obj_srv.as_str()) {
-                return FullResp::new(404).header("Content-Length", "0");
-            }
-            let xxh = kvs3_common::xxh3::xxh3_hex(&body_srv);
-            let n = calls_srv.fetch_add(1, Ordering::SeqCst);
-            if n == 0 {
-                match case {
-                    0 => {
-                        let mut bad = body_srv.clone();
-                        bad[0] ^= 0xFF;
-                        FullResp::new(200)
-                            .header("Content-Length", bad.len().to_string())
-                            .header("x-amz-meta-kv-ns", ns_srv.clone())
-                            .header("x-amz-meta-kv-key", kid_srv.clone())
-                            .header("x-amz-meta-kv-parent", "-")
-                            .header("x-amz-meta-kv-xxh3", xxh)
-                            .body(bad)
-                    }
-                    1 => {
-                        let bad = vec![0u8; body_srv.len() - 1];
-                        FullResp::new(200)
-                            .header("Content-Length", bad.len().to_string())
-                            .header("x-amz-meta-kv-ns", ns_srv.clone())
-                            .header("x-amz-meta-kv-key", kid_srv.clone())
-                            .header("x-amz-meta-kv-parent", "-")
-                            .header("x-amz-meta-kv-xxh3", xxh)
-                            .body(bad)
-                    }
-                    _ => FullResp::new(200)
-                        .header("Content-Length", body_srv.len().to_string())
-                        .header("x-amz-meta-kv-ns", ns_srv.clone())
-                        .header("x-amz-meta-kv-key", kid_srv.clone())
-                        .header("x-amz-meta-kv-parent", "wrong-parent")
-                        .header("x-amz-meta-kv-xxh3", xxh)
-                        .body(body_srv.clone()),
-                }
-            } else {
-                FullResp::new(200)
-                    .header("Content-Length", body_srv.len().to_string())
-                    .header("x-amz-meta-kv-ns", ns_srv.clone())
-                    .header("x-amz-meta-kv-key", kid_srv.clone())
-                    .header("x-amz-meta-kv-parent", "-")
-                    .header("x-amz-meta-kv-xxh3", xxh)
-                    .body(body_srv.clone())
-            }
-        })
-        .await;
-        inner.control.lock().unwrap().s3 = Some(Arc::new(S3Store::new(
-            vec![url],
-            "kv-test-bucket",
-            "us-east-1",
-            s3_creds(),
-        )));
-        let mut buf = vec![0u8; 8];
-        let region = Arc::new(unsafe { SlotRegion::new(buf.as_mut_ptr(), 1, 8) });
-        *inner.slot_region.write().unwrap() = Some(region);
-        let (kb, ko) = pack_keys(vec![k.clone()]);
-        let (pb, po) = pack_keys(vec![Vec::new()]);
-        Python::with_gil(|py| {
-            let kbpy = PyBytes::new(py, &kb);
-            let pbpy = PyBytes::new(py, &pb);
-            engine
-                .submit_prefetch("req-bad".into(), &kbpy, ko.clone(), &pbpy, po.clone())
-                .unwrap();
-        });
-        assert!(wait_prefetch_absent(&inner, &k, Duration::from_secs(2)).await);
-        // Give the task a moment to account its drop and ensure it stays
-        // absent (no failure marking/ready promotion).
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        assert!(wait_prefetch_absent(&inner, &k, Duration::from_millis(50)).await);
-        assert_eq!(inner.metrics.prefetch_drops.load(Ordering::Relaxed), 1);
-        assert_eq!(inner.metrics.prefetch_hits.load(Ordering::Relaxed), 0);
-        // Prefetch failure must not mark absent/cooldown/corrupt or poison
-        // the breaker; a normal GET still fetches the valid body.
-        {
-            let now = mono_now_ms();
-            let p = inner.presence.read().unwrap();
-            assert!(!p.is_absent(&kid, now));
-            assert!(!p.in_cooldown(&kid, now));
-        }
-        {
-            let ctrl = inner.control.lock().unwrap();
-            assert!(ctrl.report_buf.corrupt.is_empty());
-            assert!(ctrl.report_buf.absent.is_empty());
-        }
-        let now_s = mono_now_ms() as f64 / 1000.0;
-        assert_eq!(inner.breaker.lock().unwrap().window_counts(now_s).1, 0);
-        let job = make_get_job(&inner, vec![k.clone()]);
-        let comp = get::run_get_job(inner.clone(), job).await;
-        assert_eq!(comp.failures, vec![FAIL_OK], "case {case}");
-        assert_eq!(comp.release_token, 0);
-        assert_eq!(&buf[..8], &body[..], "case {case}");
-        assert_eq!(seen.lock().unwrap().len(), 2, "case {case}");
-        assert_eq!(inner.metrics.prefetch_hits.load(Ordering::Relaxed), 0);
-        assert_eq!(inner.metrics.zero_copy_objects.load(Ordering::Relaxed), 1);
-        assert_eq!(inner.metrics.bytes_get.load(Ordering::Relaxed), 8);
-    }
-}
-
-#[test]
-fn prefetch_cache_ttl_capacity_and_ns_rules() {
-    let now = Instant::now();
-    let mut c = PrefetchCache::new(8);
-    // Expired entries are purged on query/insertion paths.
-    c.entries.insert(
-        b"old".to_vec(),
-        PrefetchEntry {
-            state: PrefetchState::InFlight,
-            ns_id: "ns".into(),
-            expires_at: now - Duration::from_secs(1),
-            req_id: "r".into(),
-            token: 99,
-        },
-    );
-    assert_eq!(c.purge_expired(now), 1);
-    assert!(c.entries.is_empty());
-    // In-flight entries count against the row_bytes budget.
-    c.insert_in_flight(b"a".to_vec(), "ns".into(), "r".into(), now, 1);
-    assert_eq!(c.used_bytes(), 8);
-    assert!(c.has_live_key(b"a", "ns", now));
-    assert!(matches!(
-        c.take_ready(b"a", "ns", now),
-        PrefetchTake::InFlight
-    ));
-    // Wrong namespace is discarded.
-    assert!(matches!(
-        c.take_ready(b"a", "other", now),
-        PrefetchTake::Discard
-    ));
-    assert!(c.entries.is_empty());
-    // Wrong length Ready entry is discarded.
-    c.entries.insert(
-        b"b".to_vec(),
-        PrefetchEntry {
-            state: PrefetchState::Ready {
-                data: Arc::new(vec![0u8; 7]),
-            },
-            ns_id: "ns".into(),
-            expires_at: now + PREFETCH_TTL,
-            req_id: "r".into(),
-            token: 2,
-        },
-    );
-    assert!(matches!(
-        c.take_ready(b"b", "ns", now),
-        PrefetchTake::Discard
-    ));
-    assert!(c.entries.is_empty());
-    // Valid Ready entry is returned once and removed.
-    c.entries.insert(
-        b"c".to_vec(),
-        PrefetchEntry {
-            state: PrefetchState::Ready {
-                data: Arc::new(vec![7u8; 8]),
-            },
-            ns_id: "ns".into(),
-            expires_at: now + PREFETCH_TTL,
-            req_id: "r".into(),
-            token: 3,
-        },
-    );
-    match c.take_ready(b"c", "ns", now) {
-        PrefetchTake::Ready(d) => assert_eq!(*d, vec![7u8; 8]),
-        _ => panic!("expected ready hit"),
-    }
-    assert!(c.entries.is_empty());
-
-    // Entry-count cap evicts the earliest-expiring Ready entry.
-    let mut cap = PrefetchCache::new(8);
-    for i in 0..PREFETCH_MAX_ENTRIES {
-        cap.entries.insert(
-            format!("k{i:02}").into_bytes(),
-            PrefetchEntry {
-                state: PrefetchState::Ready {
-                    data: Arc::new(vec![i as u8; 8]),
-                },
-                ns_id: "ns".into(),
-                expires_at: now + Duration::from_millis(i as u64 + 1),
-                req_id: "r".into(),
-                token: i as u64,
-            },
-        );
-    }
-    assert_eq!(cap.entries.len(), PREFETCH_MAX_ENTRIES);
-    assert!(cap.make_room(now));
-    cap.insert_in_flight(b"new".to_vec(), "ns".into(), "r".into(), now, 1000);
-    assert_eq!(cap.entries.len(), PREFETCH_MAX_ENTRIES);
-    assert!(!cap.entries.contains_key(b"k00".as_slice()));
-    assert!(cap.entries.contains_key(b"k63".as_slice()));
-    assert!(cap.entries.contains_key(b"new".as_slice()));
-
-    // Byte cap: in-flight reservations can make the next entry not fit;
-    // in-flight entries are never evicted, so make_room skips instead.
-    let big_row = PREFETCH_MAX_BYTES / 2 + 1;
-    let mut big = PrefetchCache::new(big_row);
-    assert!(big.make_room(now));
-    big.insert_in_flight(b"x".to_vec(), "ns".into(), "r".into(), now, 1);
-    assert_eq!(big.used_bytes(), big_row);
-    assert!(!big.make_room(now));
-    let mut too_big = PrefetchCache::new(PREFETCH_MAX_BYTES + 1);
-    assert!(!too_big.make_room(now));
-}
-
-#[test]
-fn prefetch_ffi_validation_clear_and_close_invalidation() {
-    ensure_python();
-    let engine = make_engine();
-    let inner = engine.inner.clone();
-    let k0 = offload_key(70);
-    let k1 = offload_key(71);
-    let (kb, ko) = pack_keys(vec![k0.clone(), k1.clone()]);
-    let (pb, po) = pack_keys(vec![Vec::new(), k0.clone()]);
-    Python::with_gil(|py| {
-        let kbpy = PyBytes::new(py, &kb);
-        let pbpy = PyBytes::new(py, &pb);
-        // Valid layout accepted; without a runtime handle keys are dropped
-        // safely instead of blocking/panicking.
-        engine
-            .submit_prefetch("r0".into(), &kbpy, ko.clone(), &pbpy, po.clone())
-            .unwrap();
-        assert_eq!(inner.metrics.prefetch_requests.load(Ordering::Relaxed), 2);
-        assert_eq!(inner.metrics.prefetch_drops.load(Ordering::Relaxed), 2);
-        // Fewer parents than keys pads empty parents.
-        let empty_pb = PyBytes::new(py, b"");
-        engine
-            .submit_prefetch("r0b".into(), &kbpy, ko.clone(), &empty_pb, vec![0u32])
-            .unwrap();
-        // Invalid packed layouts -> PyValueError.
-        let err = engine
-            .submit_prefetch(
-                "bad".into(),
-                &kbpy,
-                vec![1, kb.len() as u32],
-                &pbpy,
-                po.clone(),
-            )
-            .unwrap_err();
-        assert!(err.is_instance_of::<pyo3::exceptions::PyValueError>(py));
-        let err2 = engine
-            .submit_prefetch("bad2".into(), &kbpy, vec![0], &pbpy, po.clone())
-            .unwrap_err();
-        assert!(err2.is_instance_of::<pyo3::exceptions::PyValueError>(py));
-        let err3 = engine
-            .submit_prefetch(
-                "bad3".into(),
-                &kbpy,
-                ko.clone(),
-                &pbpy,
-                vec![1, pb.len() as u32],
-            )
-            .unwrap_err();
-        assert!(err3.is_instance_of::<pyo3::exceptions::PyValueError>(py));
-        let (pb2, po2) = pack_keys(vec![Vec::new(), k0.clone(), k1.clone()]);
-        let pb2py = PyBytes::new(py, &pb2);
-        let err4 = engine
-            .submit_prefetch("bad4".into(), &kbpy, ko.clone(), &pb2py, po2)
-            .unwrap_err();
-        assert!(err4.is_instance_of::<pyo3::exceptions::PyValueError>(py));
-    });
-    // clear_prefetch only removes entries tagged with that req_id.
-    {
-        let mut c = inner.prefetch.lock().unwrap();
-        let now = Instant::now();
-        for (key, req) in [(&k0, "r1"), (&k1, "r2")] {
-            c.entries.insert(
-                key.clone(),
-                PrefetchEntry {
-                    state: PrefetchState::Ready {
-                        data: Arc::new(vec![1u8; 8]),
-                    },
-                    ns_id: inner.current_ns_id(),
-                    expires_at: now + PREFETCH_TTL,
-                    req_id: req.into(),
-                    token: 1,
-                },
-            );
-        }
-    }
-    engine.clear_prefetch("r1".into());
-    {
-        let c = inner.prefetch.lock().unwrap();
-        assert!(!c.entries.contains_key(&k0));
-        assert!(c.entries.contains_key(&k1));
-    }
-    // Global invalidation (ns switch/drain/close helper) clears + bumps epoch.
-    let epoch_before = inner.prefetch.lock().unwrap().epoch;
-    inner.clear_prefetch_cache();
-    {
-        let c = inner.prefetch.lock().unwrap();
-        assert!(c.entries.is_empty());
-        assert_eq!(c.epoch, epoch_before + 1);
-    }
-}
-
-#[test]
-fn prefetch_cleared_on_close() {
-    ensure_python();
-    let engine = make_engine();
-    let inner = engine.inner.clone();
-    let k = offload_key(72);
-    {
-        let mut c = inner.prefetch.lock().unwrap();
-        c.entries.insert(
-            k.clone(),
-            PrefetchEntry {
-                state: PrefetchState::Ready {
-                    data: Arc::new(vec![1u8; 8]),
-                },
-                ns_id: inner.current_ns_id(),
-                expires_at: Instant::now() + PREFETCH_TTL,
-                req_id: "r".into(),
-                token: 1,
-            },
-        );
-    }
-    Python::with_gil(|py| engine.close(py));
-    assert!(inner.closed.load(Ordering::Relaxed));
-    assert!(inner.prefetch.lock().unwrap().entries.is_empty());
-}
-
-#[tokio::test]
-async fn prefetch_wrong_ns_discard_and_inflight_clear() {
-    ensure_python();
-    // Wrong-namespace Ready entry is discarded and normal GET runs.
-    let body = prefetch_test_body(73);
-    let k = offload_key(73);
-    let kid = key_id_string(&k).unwrap();
-    let engine = make_engine();
-    let inner = engine.inner.clone();
-    inner.ready.store(true, Ordering::SeqCst);
-    let ns_id = inner.current_ns_id();
-    let obj_key = kvs3_common::key::object_key_from_offload(&ns_id, &k).unwrap();
-    let body_srv = body.clone();
-    let ns_srv = ns_id.clone();
-    let kid_srv = kid.clone();
-    let obj_srv = obj_key.clone();
-    let (url, seen) = spawn_full_http_server(move |req| {
-        if req.path.contains(obj_srv.as_str()) {
-            let xxh = kvs3_common::xxh3::xxh3_hex(&body_srv);
-            FullResp::new(200)
-                .header("Content-Length", body_srv.len().to_string())
-                .header("x-amz-meta-kv-ns", ns_srv.clone())
-                .header("x-amz-meta-kv-key", kid_srv.clone())
-                .header("x-amz-meta-kv-parent", "-")
-                .header("x-amz-meta-kv-xxh3", xxh)
-                .body(body_srv.clone())
-        } else {
-            FullResp::new(404).header("Content-Length", "0")
-        }
-    })
-    .await;
-    inner.control.lock().unwrap().s3 = Some(Arc::new(S3Store::new(
-        vec![url],
-        "kv-test-bucket",
-        "us-east-1",
-        s3_creds(),
-    )));
-    let mut buf = vec![0u8; 8];
-    let region = Arc::new(unsafe { SlotRegion::new(buf.as_mut_ptr(), 1, 8) });
-    *inner.slot_region.write().unwrap() = Some(region);
-    {
-        let mut c = inner.prefetch.lock().unwrap();
-        c.entries.insert(
-            k.clone(),
-            PrefetchEntry {
-                state: PrefetchState::Ready {
-                    data: Arc::new(vec![0xEEu8; 8]),
-                },
-                ns_id: "stale-ns".into(),
-                expires_at: Instant::now() + PREFETCH_TTL,
-                req_id: "stale".into(),
-                token: 1,
-            },
-        );
-    }
-    let job = make_get_job(&inner, vec![k.clone()]);
-    let comp = get::run_get_job(inner.clone(), job).await;
-    assert_eq!(comp.failures, vec![FAIL_OK]);
-    assert_eq!(&buf[..8], &body[..]);
-    assert_eq!(seen.lock().unwrap().len(), 1);
-    assert_eq!(inner.metrics.prefetch_hits.load(Ordering::Relaxed), 0);
-    assert_eq!(inner.metrics.prefetch_drops.load(Ordering::Relaxed), 1);
-    assert!(inner.prefetch.lock().unwrap().entries.is_empty());
-
-    // clear_prefetch removes in-flight entries; late results are discarded.
-    *inner.rt_handle.lock().unwrap() = Some(tokio::runtime::Handle::current());
-    let body2 = prefetch_test_body(74);
-    let k2 = offload_key(74);
-    let kid2 = key_id_string(&k2).unwrap();
-    let ns2 = inner.current_ns_id();
-    let obj2 = kvs3_common::key::object_key_from_offload(&ns2, &k2).unwrap();
-    let body2_srv = body2.clone();
-    let ns2_srv = ns2.clone();
-    let obj2_srv = obj2.clone();
-    let (url2, _seen2) = spawn_full_http_server(move |req| {
-        if req.path.contains(obj2_srv.as_str()) {
-            let xxh = kvs3_common::xxh3::xxh3_hex(&body2_srv);
-            FullResp::new(200)
-                .header("Content-Length", body2_srv.len().to_string())
-                .header("x-amz-meta-kv-ns", ns2_srv.clone())
-                .header("x-amz-meta-kv-key", kid2.clone())
-                .header("x-amz-meta-kv-parent", "-")
-                .header("x-amz-meta-kv-xxh3", xxh)
-                .body(body2_srv.clone())
-                .delay(Duration::from_millis(20))
-        } else {
-            FullResp::new(404).header("Content-Length", "0")
-        }
-    })
-    .await;
-    inner.control.lock().unwrap().s3 = Some(Arc::new(S3Store::new(
-        vec![url2],
-        "kv-test-bucket",
-        "us-east-1",
-        s3_creds(),
-    )));
-    let (kb, ko) = pack_keys(vec![k2.clone()]);
-    let (pb, po) = pack_keys(vec![Vec::new()]);
-    let drops_before = inner.metrics.prefetch_drops.load(Ordering::Relaxed);
-    Python::with_gil(|py| {
-        let kbpy = PyBytes::new(py, &kb);
-        let pbpy = PyBytes::new(py, &pb);
-        engine
-            .submit_prefetch("req-clear".into(), &kbpy, ko.clone(), &pbpy, po.clone())
-            .unwrap();
-    });
-    engine.clear_prefetch("req-clear".into());
-    assert!(!inner.prefetch.lock().unwrap().entries.contains_key(&k2));
-    tokio::time::sleep(Duration::from_millis(60)).await;
-    assert!(!inner.prefetch.lock().unwrap().entries.contains_key(&k2));
-    assert!(inner.metrics.prefetch_drops.load(Ordering::Relaxed) > drops_before);
-}
-
 #[test]
 fn rdma_adaptive_state_machine_threshold_cooldown_and_half_open() {
     let engine = make_engine_v(cfg_with_rdma_adaptive(2, 30_000, true));
@@ -6269,6 +5661,62 @@ async fn get_segment_416_500_and_timeout_are_transient_without_absent() {
 }
 
 #[tokio::test]
+async fn c023_segment_partial_body_timeout_clears_slots() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let ns_id = "ns-placeholder";
+    let k1 = offload_key(161);
+    let k2 = offload_key(162);
+    let kid1 = key_id_string(&k1).unwrap();
+    let kid2 = key_id_string(&k2).unwrap();
+    let seg = test_segment_key(ns_id, &k1, 0);
+    let row0: Vec<u8> = (0..8).map(|i| 0x91u8 + i).collect();
+    let row1: Vec<u8> = (0..8).map(|i| 0xA1u8 + i).collect();
+    let h0 = kvs3_common::xxh3::xxh3_hex(&row0);
+    let h1 = kvs3_common::xxh3::xxh3_hex(&row1);
+    let mut object = row0.clone();
+    object.extend_from_slice(&row1);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let body = object.clone();
+    tokio::spawn(async move {
+        if let Ok((mut s, _)) = listener.accept().await {
+            let mut tmp = [0u8; 4096];
+            let _ = s.read(&mut tmp).await;
+            let head = "HTTP/1.1 206 Partial Content\r\nContent-Length: 16\r\nContent-Range: bytes 0-15/16\r\nConnection: close\r\n\r\n";
+            let _ = s.write_all(head.as_bytes()).await;
+            // Partial body then stall past the 100 ms GET timeout.
+            let _ = s.write_all(&body[..4]).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    });
+    let entries = vec![
+        seg_entry(&kid1, &seg, 0, &h0, "", ""),
+        seg_entry(&kid2, &seg, 8, &h1, "", ""),
+    ];
+    let mut cfg = set_segment_io(base_cfg(), 2, 268_435_456, 4);
+    cfg["io"]["get_timeout_ms"] = json!(100);
+    let mut buf = Vec::new();
+    let (_engine, inner) = setup_get_engine(cfg, format!("http://{addr}"), 2, &mut buf);
+    {
+        let region = inner.slot_region.read().unwrap().clone().unwrap();
+        region.write_slot(0, &[0xAAu8; 8]).unwrap();
+        region.write_slot(1, &[0xBBu8; 8]).unwrap();
+    }
+    attach_segmap_kvcat(&inner, 200, segmap_body(entries), 0).await;
+    let job = make_get_job(&inner, vec![k1, k2]);
+    let comp = get::run_get_job(inner.clone(), job).await;
+    assert!(
+        comp.failures.iter().all(|&c| c != FAIL_OK),
+        "{:?}",
+        comp.failures
+    );
+    assert_eq!(comp.bytes, 0);
+    assert_eq!(comp.ok, vec![false, false]);
+    assert_eq!(&buf[0..8], &[0u8; 8], "partial row 0 slot not cleared");
+    assert_eq!(&buf[8..16], &[0u8; 8], "partial row 1 slot not cleared");
+}
+
+#[tokio::test]
 async fn get_segment_404_marks_absent_not_found() {
     let ns_id = "ns-placeholder";
     let k1 = offload_key(141);
@@ -6344,6 +5792,8 @@ async fn get_segment_partial_row_xxh3_and_mac_verify() {
         assert_eq!(inner.metrics.verify_fail_count("seg_mac"), 0);
         assert_eq!(inner.metrics.zero_copy_objects.load(Ordering::Relaxed), 1);
         assert_eq!(&buf[8..16], row1.as_slice());
+        // C023: the corrupt row's slot is zeroed despite the 206 body hit.
+        assert_eq!(&buf[0..8], &[0u8; 8]);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
     // Row 0 bad MAC, row 1 good MAC (both xxh3 correct).
@@ -8969,4 +8419,486 @@ fn c269_drain_flush_ms_preserves_buffered_puts_and_publishes() {
         .count();
     assert!(publishes >= 1, "drain did not flush pending publishes");
     *inner.rt_handle.lock().unwrap() = None;
+}
+
+#[test]
+fn c016_batch_access_report_enqueues_under_cap_and_counts_drops() {
+    let engine = make_engine();
+    let inner = engine.inner.clone();
+    let k1 = offload_key(1);
+    let k2 = offload_key(2);
+    inner.queue_access_raw_batch([k1.as_slice(), k2.as_slice(), &[1u8, 2, 3]]);
+    {
+        let ctrl = inner.control.lock().unwrap();
+        assert_eq!(ctrl.report_buf.access.len(), 2);
+    }
+    assert_eq!(
+        inner.metrics.report_access_dropped.load(Ordering::Relaxed),
+        1
+    );
+    // Batch overflow is counted once with the exact excess count.
+    let inner2 = make_engine().inner.clone();
+    let batch: Vec<Vec<u8>> = (0..(REPORT_ACCESS_CAP + 5))
+        .map(|i| offload_key((i % 250) as u8))
+        .collect();
+    inner2.queue_access_raw_batch(batch.iter().map(|k| k.as_slice()));
+    assert_eq!(
+        inner2.control.lock().unwrap().report_buf.access.len(),
+        REPORT_ACCESS_CAP
+    );
+    assert_eq!(
+        inner2.metrics.report_access_dropped.load(Ordering::Relaxed),
+        5
+    );
+}
+
+#[tokio::test]
+async fn c032_exact_overdraft_job_uploads_instead_of_skipping() {
+    let (s3_url, s3_seen) = spawn_http_server(|req| {
+        if req.method == "PUT" {
+            (200, Vec::new())
+        } else {
+            (404, b"{}".to_vec())
+        }
+    })
+    .await;
+    let mut cfg = base_cfg();
+    cfg["write_policy"]["static_rate_bytes_s"] = json!(1);
+    cfg["write_policy"]["write_burst_bytes"] = json!(8);
+    cfg["write_policy"]["allow_unclaimed_writes"] = json!(true);
+    let (_engine, inner, _buf) = put_test_engine(cfg, None, &s3_url, 2);
+    let keys = vec![offload_key(1), offload_key(2)];
+    let job = make_put_job(&inner, keys);
+    let comp = put::run_put_job(inner.clone(), job).await;
+    assert_eq!(comp.failures, vec![FAIL_OK, FAIL_OK]);
+    assert_eq!(comp.bytes, 16);
+    let puts = s3_seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.method == "PUT")
+        .count();
+    assert_eq!(puts, 2, "exact-overdraft job must attempt both uploads");
+}
+
+#[tokio::test]
+async fn c033_prepaid_tokens_refunded_on_early_closed_return() {
+    let mut cfg = base_cfg();
+    cfg["features"] = json!({"write_partial_grant": true});
+    cfg["write_policy"]["static_rate_bytes_s"] = json!(1);
+    cfg["write_policy"]["write_burst_bytes"] = json!(16);
+    let engine = make_engine_v(cfg);
+    let inner = engine.inner.clone();
+    inner.ready.store(true, Ordering::SeqCst);
+    let keys = vec![offload_key(1), offload_key(2)];
+    let k = {
+        let mut b = inner.budget.lock().unwrap();
+        b.take_rows(2, inner.row_bytes, mono_now_ms())
+    };
+    assert_eq!(k, 2);
+    inner.draining.store(true, Ordering::SeqCst);
+    inner.drain_cancel_queued.store(true, Ordering::SeqCst);
+    inner.drain_flush_until_ms.store(0, Ordering::SeqCst);
+    let job = make_put_job(&inner, keys);
+    let comp = put::run_put_job_inner(inner.clone(), job, Some(2 * inner.row_bytes as u64)).await;
+    assert_eq!(comp.failures, vec![FAIL_CANCELLED, FAIL_CANCELLED]);
+    let avail = inner.budget.lock().unwrap().available_write(mono_now_ms());
+    assert!(
+        (avail - 16.0).abs() < 0.1,
+        "prepaid tokens leaked: available={avail}"
+    );
+    assert_eq!(
+        inner
+            .metrics
+            .write_budget_refunded_bytes
+            .load(Ordering::Relaxed),
+        16
+    );
+}
+
+#[test]
+fn c034_partial_grant_deadline_counts_job_bytes_once() {
+    let mut cfg = base_cfg();
+    cfg["features"] = json!({"write_partial_grant": true});
+    cfg["row_bytes"] = json!(20 * 1024 * 1024);
+    cfg["write_policy"]["static_rate_bytes_s"] = json!(125_000_000);
+    cfg["write_policy"]["max_pending_bytes"] = json!(64u64 * 1024 * 1024 * 1024);
+    let ns = json!({
+        "ns_id": "ns-placeholder",
+        "fields": {
+            "model_fp": "aa",
+            "hash_algo": "sha256_cbor",
+            "weights_epoch": "static"
+        }
+    });
+    let engine = Engine::new(&cfg.to_string(), &ns.to_string(), 20 * 1024 * 1024).unwrap();
+    let inner = engine.inner.clone();
+    let n = 64usize;
+    let keys: Vec<Vec<u8>> = (0..n).map(|i| offload_key(i as u8)).collect();
+    let pos: Vec<u32> = (0..n as u32).collect();
+    let parents = vec![Vec::new(); n];
+    let meta = typed_meta(&keys, &pos, &parents, "auto");
+    let mut debt = CompletionDebt::new(inner.clone(), 1, n, JobKind::Store, Instant::now());
+    let before = Instant::now();
+    engine
+        .submit_put_items(1, (0..n as i32).collect(), keys, meta, &mut debt)
+        .unwrap();
+    debt.pay();
+    let secs = {
+        let q = inner.queue.lock().unwrap();
+        let d = q.puts.back().unwrap().deadline;
+        d.saturating_duration_since(before).as_secs_f64()
+    };
+    // 3 * (64*20 MiB) / 125 MB/s ~= 32.2 s; double-counting would give ~64 s.
+    assert!(
+        secs > 29.0 && secs < 36.0,
+        "DP-14 deadline double-counted job bytes: {secs}s"
+    );
+}
+
+#[test]
+fn c035_note_put_congestion_never_raises_limit() {
+    let mut cfg = base_cfg();
+    cfg["io"]["max_inflight_puts"] = json!(4);
+    let engine = make_engine_v(cfg);
+    let inner = engine.inner.clone();
+    let now = mono_now_ms();
+    if now < 300 {
+        std::thread::sleep(Duration::from_millis(300 - now));
+    }
+    inner.put_gate.set_limit(1);
+    inner.last_put_cut_ms.store(0, Ordering::Relaxed);
+    inner.note_put_congestion();
+    assert_eq!(
+        inner.put_gate.limit(),
+        1,
+        "congestion must not raise 1 -> 2"
+    );
+    inner.put_gate.set_limit(4);
+    inner.last_put_cut_ms.store(0, Ordering::Relaxed);
+    inner.note_put_congestion();
+    let lim = inner.put_gate.limit();
+    assert!(
+        (2..4).contains(&lim),
+        "limit 4 must shrink to 2..3, got {lim}"
+    );
+}
+
+#[test]
+fn c059_engine_failed_logs_panic_text_as_msg_and_reason_as_status() {
+    let engine = make_engine();
+    let inner = engine.inner.clone();
+    let reason = "c059_reason_loop_give_up";
+    let msg = "panic payload c059 full detail beyond 32 chars";
+    inner.fail(reason, msg);
+    let captured = crate::logging::test_captured();
+    assert!(
+        captured
+            .iter()
+            .any(|l| { l.event == "engine_failed" && l.msg == msg && l.status == reason }),
+        "engine_failed fields swapped"
+    );
+}
+
+#[test]
+fn c266_completion_data_has_merged_field_and_getter() {
+    use pyo3::types::PyAnyMethods;
+    use pyo3::Python;
+    ensure_python();
+    let mut c = complete(
+        JobKind::Store,
+        21,
+        Instant::now(),
+        None,
+        vec![true],
+        vec![FAIL_OK],
+        8,
+        false,
+        None,
+        0,
+    );
+    assert!(!c.merged, "merged defaults to false");
+    c.merged = true;
+    let py_c = Completion::from(c);
+    assert!(py_c.merged);
+    Python::with_gil(|py| {
+        let obj = Py::new(py, py_c).unwrap();
+        let bound = obj.bind(py);
+        assert!(bound.hasattr("merged").unwrap());
+        let merged: bool = bound.getattr("merged").unwrap().extract().unwrap();
+        assert!(merged);
+        let obj2 = Py::new(
+            py,
+            Completion::from(complete(
+                JobKind::Load,
+                22,
+                Instant::now(),
+                None,
+                vec![true],
+                vec![FAIL_OK],
+                8,
+                false,
+                None,
+                0,
+            )),
+        )
+        .unwrap();
+        let bound2 = obj2.bind(py);
+        let b: bool = bound2.getattr("merged").unwrap().extract().unwrap();
+        assert!(!b);
+    });
+}
+
+#[tokio::test]
+async fn c039_dp14_e1_partial_grant_invalid_key_suffix_reports_local() {
+    let (kv_url, _kv_seen) = spawn_http_server(|req| {
+        if req.path.ends_with("/claim") {
+            let v: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+            let n = v["keys"].as_array().map(|a| a.len()).unwrap_or(1);
+            (
+                200,
+                serde_json::to_vec(&json!({"results": vec!["granted"; n]})).unwrap(),
+            )
+        } else if req.path.ends_with("/publish") {
+            (
+                200,
+                br#"{"published":1,"skipped":0,"seq":1,"timeline":0}"#.to_vec(),
+            )
+        } else {
+            (404, b"{}".to_vec())
+        }
+    })
+    .await;
+    let (s3_url, s3_seen) = spawn_http_server(|req| {
+        if req.method == "PUT" {
+            (200, Vec::new())
+        } else {
+            (404, b"{}".to_vec())
+        }
+    })
+    .await;
+    let mut cfg = base_cfg();
+    cfg["write_policy"]["static_rate_bytes_s"] = json!(1);
+    cfg["write_policy"]["write_burst_bytes"] = json!(8);
+    cfg["features"] = json!({"write_partial_grant": true});
+    let (_engine, inner, _buf) = put_test_engine(cfg, Some(&kv_url), &s3_url, 4);
+    let keys = vec![
+        offload_key(1),
+        offload_key(2),
+        offload_key(3),
+        b"bad".to_vec(),
+    ];
+    let job = make_put_job(&inner, keys);
+    let comp = put::run_put_job(inner.clone(), job).await;
+    assert_eq!(
+        comp.failures,
+        vec![FAIL_OK, FAIL_OK, FAIL_SKIPPED, FAIL_LOCAL]
+    );
+    assert_eq!(comp.ok, vec![true, true, false, false]);
+    assert_eq!(comp.bytes, 16);
+    assert_eq!(comp.outcome, Outcome::Partial);
+    assert_eq!(inner.metrics.write_rows_budget.load(Ordering::Relaxed), 1);
+    assert_eq!(inner.metrics.write_rows_error.load(Ordering::Relaxed), 1);
+    assert_eq!(inner.control.lock().unwrap().pending_publishes.len(), 2);
+    assert_eq!(
+        s3_seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.method == "PUT")
+            .count(),
+        2
+    );
+    assert_eq!(inner.budget.lock().unwrap().inflight_write_bytes, 0);
+}
+
+#[tokio::test]
+async fn c039_dp14_e2_claim_retry_after_spacing_and_4xx_no_retry() {
+    // 503 + Retry-After: 1 then granted; assert ~1s spacing and success.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let times = Arc::new(Mutex::new(Vec::<Instant>::new()));
+    let calls_h = calls.clone();
+    let times_h = times.clone();
+    let (kv_url, _kv_seen) = spawn_full_http_server(move |req| {
+        if req.path.ends_with("/claim") {
+            times_h.lock().unwrap().push(Instant::now());
+            let n = calls_h.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                FullResp::new(503)
+                    .header("Retry-After", "1")
+                    .body(br#"{"error":"overloaded"}"#.to_vec())
+            } else {
+                FullResp::new(200).body(br#"{"results":["granted"]}"#.to_vec())
+            }
+        } else if req.path.ends_with("/publish") {
+            FullResp::new(200).body(br#"{"published":1,"skipped":0,"seq":1,"timeline":0}"#.to_vec())
+        } else {
+            FullResp::new(404)
+        }
+    })
+    .await;
+    let (s3_url, s3_seen) = spawn_http_server(|req| {
+        if req.method == "PUT" {
+            (200, Vec::new())
+        } else {
+            (404, b"{}".to_vec())
+        }
+    })
+    .await;
+    let mut cfg = base_cfg();
+    cfg["features"] = json!({"write_partial_grant": true});
+    let (_engine, inner, _buf) = put_test_engine(cfg, Some(&kv_url), &s3_url, 1);
+    let mut job = make_put_job(&inner, vec![offload_key(1)]);
+    job.deadline = Instant::now() + Duration::from_secs(10);
+    let comp = put::run_put_job(inner.clone(), job).await;
+    assert_eq!(comp.failures, vec![FAIL_OK]);
+    assert_eq!(comp.bytes, 8);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    {
+        let t = times.lock().unwrap();
+        assert_eq!(t.len(), 2);
+        let gap = t[1].saturating_duration_since(t[0]).as_secs_f64();
+        assert!(
+            (0.75..=1.35).contains(&gap),
+            "Retry-After spacing expected ~1s, got {gap}s"
+        );
+    }
+    assert_eq!(inner.metrics.claim_retries.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        s3_seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.method == "PUT")
+            .count(),
+        1
+    );
+
+    // 400 is fatal: exactly one claim attempt, no retry, no upload.
+    let calls4 = Arc::new(AtomicUsize::new(0));
+    let calls4_h = calls4.clone();
+    let (kv_url4, _seen4) = spawn_http_server(move |req| {
+        if req.path.ends_with("/claim") {
+            calls4_h.fetch_add(1, Ordering::SeqCst);
+            (400, b"{}".to_vec())
+        } else {
+            (404, b"{}".to_vec())
+        }
+    })
+    .await;
+    let (s3_url4, s3_seen4) = spawn_http_server(|req| {
+        if req.method == "PUT" {
+            (200, Vec::new())
+        } else {
+            (404, b"{}".to_vec())
+        }
+    })
+    .await;
+    let mut cfg4 = base_cfg();
+    cfg4["features"] = json!({"write_partial_grant": true});
+    cfg4["write_policy"]["allow_unclaimed_writes"] = json!(false);
+    let (_engine4, inner4, _buf4) = put_test_engine(cfg4, Some(&kv_url4), &s3_url4, 1);
+    let mut job4 = make_put_job(&inner4, vec![offload_key(2)]);
+    job4.deadline = Instant::now() + Duration::from_secs(10);
+    let comp4 = put::run_put_job(inner4.clone(), job4).await;
+    assert_eq!(comp4.failures, vec![FAIL_SKIPPED]);
+    assert_eq!(calls4.load(Ordering::SeqCst), 1, "4xx must not retry claim");
+    assert_eq!(inner4.metrics.claim_retries.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        s3_seen4
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.method == "PUT")
+            .count(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn c039_dp14_e4_upload_failure_hole_stops_later_rows_and_refunds() {
+    let keys: Vec<Vec<u8>> = (1..=6u8).map(offload_key).collect();
+    let kids: Vec<String> = keys.iter().map(|k| key_id_string(k).unwrap()).collect();
+    let fail_kid = kids[2].clone();
+    let (kv_url, _kv_seen) = spawn_http_server(|req| {
+        if req.path.ends_with("/claim") {
+            let v: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+            let n = v["keys"].as_array().map(|a| a.len()).unwrap_or(1);
+            (
+                200,
+                serde_json::to_vec(&json!({"results": vec!["granted"; n]})).unwrap(),
+            )
+        } else {
+            (404, b"{}".to_vec())
+        }
+    })
+    .await;
+    let (s3_url, s3_seen) = spawn_http_server(move |req| {
+        if req.method == "PUT" {
+            if req.path.contains(&fail_kid) {
+                (500, b"{}".to_vec())
+            } else {
+                (200, Vec::new())
+            }
+        } else {
+            (404, b"{}".to_vec())
+        }
+    })
+    .await;
+    let mut cfg = base_cfg();
+    cfg["features"] = json!({"write_partial_grant": true});
+    let (_engine, inner, _buf) = put_test_engine(cfg, Some(&kv_url), &s3_url, 6);
+    let job = make_put_job(&inner, keys);
+    let comp = put::run_put_job(inner.clone(), job).await;
+    assert_eq!(comp.failures[0], FAIL_OK);
+    assert_eq!(comp.failures[1], FAIL_OK);
+    assert_eq!(comp.failures[2], FAIL_TRANSIENT);
+    assert_eq!(comp.failures[4], FAIL_SKIPPED);
+    assert_eq!(comp.failures[5], FAIL_SKIPPED);
+    assert!(comp.failures[3] == FAIL_OK || comp.failures[3] == FAIL_SKIPPED);
+    let recs = s3_seen.lock().unwrap();
+    let puts: Vec<&ReqRecord> = recs.iter().filter(|r| r.method == "PUT").collect();
+    assert!(puts.len() >= 3 && puts.len() < 6, "puts={}", puts.len());
+    assert!(!puts.iter().any(|r| r.path.contains(&kids[4])));
+    assert!(!puts.iter().any(|r| r.path.contains(&kids[5])));
+    assert_eq!(inner.metrics.write_rows_error.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        inner
+            .metrics
+            .write_budget_refunded_bytes
+            .load(Ordering::Relaxed),
+        48 - comp.bytes
+    );
+    assert_eq!(inner.budget.lock().unwrap().inflight_write_bytes, 0);
+}
+
+#[test]
+fn c039_dp14_e5_drain_and_close_return_accounting_to_zero() {
+    use pyo3::Python;
+    ensure_python();
+    let engine = make_engine();
+    let inner = engine.inner.clone();
+    inner.ready.store(true, Ordering::SeqCst);
+    let k = offload_key(1);
+    let meta = json!([{"key": key_id_string(&k).unwrap(), "pos": 0}]).to_string();
+    engine
+        .submit_put(100, vec![0], vec![k.clone()], &meta)
+        .unwrap();
+    assert!(inner.budget.lock().unwrap().inflight_write_bytes >= 8);
+    Python::with_gil(|py| engine.drain(py, true, 0));
+    assert!(inner.queue.lock().unwrap().puts.is_empty());
+    assert_eq!(inner.budget.lock().unwrap().inflight_write_bytes, 0);
+    assert!(inner.drain_flush_until_ms.load(Ordering::Relaxed) == 0);
+    let comps: Vec<CompletionData> = inner.completions.lock().unwrap().drain(..).collect();
+    assert_eq!(comps.len(), 1);
+    assert_eq!(comps[0].failures, vec![FAIL_SKIPPED]);
+    assert_eq!(comps[0].outcome, Outcome::Skipped);
+    // Submit again and close: queued write accounting must also return to 0.
+    engine
+        .submit_put(101, vec![0], vec![k.clone()], &meta)
+        .unwrap();
+    assert!(inner.budget.lock().unwrap().inflight_write_bytes >= 8);
+    Python::with_gil(|py| engine.close(py));
+    assert!(inner.queue.lock().unwrap().puts.is_empty());
+    assert_eq!(inner.budget.lock().unwrap().inflight_write_bytes, 0);
 }

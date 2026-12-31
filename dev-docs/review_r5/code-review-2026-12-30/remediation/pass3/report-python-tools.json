@@ -1,0 +1,91 @@
+{
+  "lane": "python-tools",
+  "status": "completed",
+  "summary": "Implemented remaining Pass 3 python-tools findings across tools, doctor/CLI, state/probe, rootfs and package assets. Moved doctor implementation into python/kvs3/tools/doctor.py with lazy CLI registry and console script; bundled keyspace as package data; fixed credential scan, configure exit/collision handling, doctor budget skipping, probe single-flight/token updates, describe/logs exit semantics, and serve ELOOP/dry-run safety. Regression tests added in tests/unit/test_pass3_python_tools.py and tests/unit/test_configure.py; doctor contract tests now load the package module. Full test-python wheel build was blocked by concurrent rust-core compile errors in crates/kvs3-engine; targeted tests were run in the dev container against the source tree instead. Exact requested ruff check on tests/unit reports pre-existing unrelated test lint debt while python/kvs3 and touched files pass.",
+  "claims": [
+    {
+      "id": "C168",
+      "status": "fixed",
+      "summary": "kvs3-lint now flags access_key/secret_key/aws_* credential variants via normalized key matching.",
+      "behavior_changes": "Nested config keys such as access_key, secret_key, aws_secret_key, aws_access_key and *_access_key/_secret_key/_session_token suffixes are rejected as plaintext credentials; non-credential aws_region is not flagged.",
+      "tests_added": "test_c168_lint_flags_access_key_and_secret_key_variants in tests/unit/test_pass3_python_tools.py"
+    },
+    {
+      "id": "C169",
+      "status": "fixed",
+      "summary": "configure catches OSError alongside FingerprintError during fingerprint computation at both plan/generate and check sites; fingerprint helpers wrap shard/index/config OSErrors as FingerprintError.",
+      "behavior_changes": "Unreadable/disappearing model shards now produce configure: error text and exit code 2 instead of a traceback/exit 1.",
+      "tests_added": "test_c169_fingerprint_oserror_returns_configure_error in tests/unit/test_configure.py"
+    },
+    {
+      "id": "C171",
+      "status": "fixed",
+      "summary": "configure generate validates --kvcat-out against --out/--report/stdout and applies --force/existing-file policy before writing any output.",
+      "behavior_changes": "--out==--kvcat-out, --report==--kvcat-out and multiple '-' targets fail with exit 2; an existing kvcat output requires --force and is not overwritten after --out is written.",
+      "tests_added": "test_c171_kvcat_out_path_collisions_and_force in tests/unit/test_configure.py"
+    },
+    {
+      "id": "C196",
+      "status": "fixed",
+      "summary": "Doctor budget now bounds RealContext collection: _http refuses calls once remaining budget is exhausted, kvcat/S3 collection skips further probes, and doctor implementation moved to the package module with tests.",
+      "behavior_changes": "Slow/hung endpoints cannot consume time beyond --budget-s before checks run; remaining findings are marked SKIP as budget expires.",
+      "tests_added": "test_c196_doctor_budget_bounds_real_context_collection in tests/unit/test_pass3_python_tools.py"
+    },
+    {
+      "id": "C200",
+      "status": "fixed",
+      "summary": "Rootfs kvs3-serve delegates to package write_serve_state/probe, using the same monotonic started_at, freed field, probe fields and KVS3_SERVE_STATE_DIR/FILE env handling; legacy wall-clock rootfs state is normalized in probe_live.",
+      "behavior_changes": "Mixed rootfs/package state uses one schema and clock basis; startup timeout expires on rootfs-written and legacy wall-clock state; both env vars resolve identically in rootfs and package.",
+      "tests_added": "test_c200_state_schema_env_and_rootfs_writer in tests/unit/test_pass3_python_tools.py"
+    },
+    {
+      "id": "C201",
+      "status": "fixed",
+      "summary": "probe_live reserves deep-probe ownership and last_probe_at under the state lock, reuses cached results for concurrent callers (UNKNOWN while in-flight), and guards completion/timeout updates with a probe token.",
+      "behavior_changes": "Concurrent probe_live callers launch at most one /health_generate per 60 s cache window; /health timeouts are cached atomically and stale completions cannot overwrite newer state.",
+      "tests_added": "test_c201_probe_live_single_flight_and_token_guard in tests/unit/test_pass3_python_tools.py"
+    },
+    {
+      "id": "C202",
+      "status": "fixed",
+      "summary": "serve drain keeps --port optional and resolves the port from state.json/env; no-arg kvs3 drain CLI path verified with regression test.",
+      "behavior_changes": "serve.main(['drain']) reads the port from KVS3_SERVE_STATE_DIR/FILE state instead of exiting argparse 2 and drains against that port.",
+      "tests_added": "test_c202_drain_cli_without_port_reads_state in tests/unit/test_pass3_python_tools.py"
+    },
+    {
+      "id": "C204",
+      "status": "fixed",
+      "summary": "Bundled ci/keyspace.toml as package data python/kvs3/data/keyspace.toml and added package-resource fallback when repo root/ci asset is absent; no Dockerfile copy is required because it ships in the wheel.",
+      "behavior_changes": "python -m kvs3.tools.describe works in image/wheel layouts without /opt/kvs3/ci/keyspace.toml; repo checkout still uses authoritative ci/keyspace.toml; parity test guards drift.",
+      "tests_added": "test_c204_describe_packaged_keyspace_fallback in tests/unit/test_pass3_python_tools.py"
+    },
+    {
+      "id": "C205",
+      "status": "fixed",
+      "summary": "Added lazy-dispatch python/kvs3/tools/cli.py registry, moved doctor implementation to python/kvs3/tools/doctor.py (scripts/kvs3_doctor.py compatibility wrapper), registered [project.scripts] kvs3 = kvs3.tools.cli:main, and added logs/describe/issue_token/doctor rootfs dispatch and entrypoint routing.",
+      "behavior_changes": "Wheel console script provides kvs3 doctor/logs/describe/issue_token; rootfs kvs3 and entrypoint accept those commands and forward to the CLI registry; doctor no longer depends on a script fallback.",
+      "tests_added": "test_c205_cli_registry_doctor_and_rootfs_commands in tests/unit/test_pass3_python_tools.py; test_doctor.py/test_pass2_doctor.py load package doctor module"
+    },
+    {
+      "id": "C207",
+      "status": "fixed",
+      "summary": "describe.main returns EXIT_CODES['bad_config'] (78) for keyspace OSError/parse errors and EXIT_CODES now includes delivery codes 3 and 4.",
+      "behavior_changes": "Missing or invalid keyspace TOML exits 78 instead of 2 and describe emits the full exit-code table including 3/4.",
+      "tests_added": "test_c207_describe_bad_config_returns_78 in tests/unit/test_pass3_python_tools.py; updated test_en25_describe_outputs_keyspace_and_metadata expectation to 78"
+    },
+    {
+      "id": "C208",
+      "status": "fixed",
+      "summary": "logs.main now returns 1 when a --req/--event filter matches nothing, 0 on matches or when no filter is given, with documented exit semantics.",
+      "behavior_changes": "No-match filtered log queries exit 1 (grep-like); unfiltered reads remain 0; dead identical-branch conditional removed.",
+      "tests_added": "test_c208_logs_no_match_exit_semantics in tests/unit/test_pass3_python_tools.py"
+    },
+    {
+      "id": "C210",
+      "status": "fixed",
+      "summary": "prepare_serve catches lock OSError/ELOOP with a controlled exit code and dry-run skips lock acquisition, stale shm sweeping and state writes.",
+      "behavior_changes": "Symlinked engine lock paths return 78 with a clear message instead of a traceback; --dry-run prints argv without deleting shm, creating locks or writing state.json.",
+      "tests_added": "test_c210_prepare_serve_eloop_and_dry_run_no_mutation in tests/unit/test_pass3_python_tools.py"
+    }
+  ]
+}

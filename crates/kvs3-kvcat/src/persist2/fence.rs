@@ -31,43 +31,46 @@ pub fn encode_fence_record(r: &FenceRecord) -> Result<Vec<u8>, String> {
     if holder.len() > 256 {
         return Err("fence holder exceeds 256 bytes".into());
     }
-    let payload_len = 8 + 8 + 8 + 8 + holder.len();
-    let mut out = Vec::with_capacity(4 + payload_len);
-    out.push(FENCE_TYPE);
-    out.push(0);
-    out.extend_from_slice(&(payload_len as u16).to_le_bytes());
-    out.extend_from_slice(&r.seq.to_le_bytes());
-    out.extend_from_slice(&r.at_ms.to_le_bytes());
-    out.extend_from_slice(&r.writer_epoch.to_le_bytes());
-    out.extend_from_slice(&r.nonce.to_le_bytes());
-    out.extend_from_slice(holder);
-    Ok(out)
+    let mut payload = Vec::with_capacity(16 + holder.len());
+    payload.extend_from_slice(&r.writer_epoch.to_le_bytes());
+    payload.extend_from_slice(&r.nonce.to_le_bytes());
+    payload.extend_from_slice(holder);
+    super::wal::WalRecord {
+        kind: FENCE_TYPE,
+        flags: 0,
+        seq: r.seq,
+        at_ms: r.at_ms,
+        payload,
+    }
+    .encode()
 }
 
 pub fn decode_fence_record(bytes: &[u8]) -> Result<FenceRecord, FenceDecodeError> {
-    if bytes.len() < 36 {
-        return Err(FenceDecodeError::Truncated);
-    }
-    if bytes[0] != FENCE_TYPE {
+    let (rec, used) = super::wal::WalRecord::decode(bytes).map_err(|e| {
+        if e.contains("truncated") {
+            FenceDecodeError::Truncated
+        } else if e.contains("kind") {
+            FenceDecodeError::BadType
+        } else {
+            FenceDecodeError::BadLength
+        }
+    })?;
+    if rec.kind != FENCE_TYPE {
         return Err(FenceDecodeError::BadType);
     }
-    if bytes[1] != 0 {
+    if rec.flags != 0 {
         return Err(FenceDecodeError::BadFlags);
     }
-    let len = u16::from_le_bytes([bytes[2], bytes[3]]) as usize;
-    if len < 32 || bytes.len() < 4 + len {
+    if used != bytes.len() || rec.payload.len() < 16 {
         return Err(FenceDecodeError::BadLength);
     }
-    let g = |o: usize| -> u64 { u64::from_le_bytes(bytes[o..o + 8].try_into().unwrap_or([0; 8])) };
-    let seq = g(4);
-    let at_ms = g(12);
-    let writer_epoch = g(20);
-    let nonce = g(28);
-    let holder_bytes = &bytes[36..4 + len];
-    let holder = String::from_utf8(holder_bytes.to_vec()).map_err(|_| FenceDecodeError::BadUtf8)?;
+    let writer_epoch = u64::from_le_bytes(rec.payload[0..8].try_into().unwrap());
+    let nonce = u64::from_le_bytes(rec.payload[8..16].try_into().unwrap());
+    let holder =
+        String::from_utf8(rec.payload[16..].to_vec()).map_err(|_| FenceDecodeError::BadUtf8)?;
     Ok(FenceRecord {
-        seq,
-        at_ms,
+        seq: rec.seq,
+        at_ms: rec.at_ms,
         writer_epoch,
         nonce,
         holder,

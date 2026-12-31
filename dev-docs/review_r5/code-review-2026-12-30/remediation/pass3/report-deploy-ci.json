@@ -1,0 +1,91 @@
+{
+  "lane": "deploy-ci",
+  "status": "completed",
+  "summary": "Pass 3 deploy-ci: fixed all 12 low-severity claims with code/config fixes and contract regression tests. C027 adds engine s3:AbortMultipartUpload on kv/ rows and regenerates IAM/matrix; C185 updates sig v2/tenant docs; C209 adds probe timeoutSeconds; C217 adds probe-live HEALTHCHECK; C218 makes migrate-owner restart failures/budget aborts fail-closed; C221 fails closed on non-JSON 200 durability probe unless KVS3_RUSTFS_COMPAT_1_0=1; C229 narrows check_claims exemption to generated blocks and tightens no-claim/completion rules; C231 main-lane fetches/installs artifacts fail-closed with KVS3_BIN_DIR/KVS3_ARTIFACTS_DIR; C233 adds version parity + pip-audit coverage + pytest 9.2.0 alignment; C234 refreshes fuzz/Cargo.lock and adds locked fetch/metadata checks + offline fuzz; C235 makes perf_guard --test real and tightens loom assertions; C236 validates MANIFEST files map/version and rejects empty SHA256SUMS. Bonus C114 docs updated for temp_ttl_s=3600/temp_grace_s=60 bounds and max_objects>=10000.",
+  "claims": [
+    {
+      "id": "C027",
+      "status": "fixed",
+      "summary": "ci/keyspace.toml row family engine grants now include Abort (Get, Put, Abort); deploy/iam/instance-policy.json and tests/iam/matrix.json regenerated with gen_iam; docs updated. kvcat and metadata keys remain without Abort.",
+      "behavior_changes": "Instance IAM allows s3:AbortMultipartUpload on kv/* row keys for RDMA multipart abort/fallback cleanup; kvcat/meta/seg2 unaffected.",
+      "tests_added": "tests/contract/test_iam_matrix.py::test_c027_engine_abort_multipart_on_row_keys_only"
+    },
+    {
+      "id": "C185",
+      "status": "fixed",
+      "summary": "docs/config-reference.md and docs/migration-r3.md now document the real signed hint v2 fields (v, class, tenant, persist, max_offload_tokens, ts, nonce, digest, rid, sig), state gateway_sig does not exist, describe ±60s/replay/rid binding and 2-line HMAC key rotation, and state tenant is only parsed for validation/selection and never written to metadata/metrics.",
+      "behavior_changes": "Documentation corrected to match python/kvs3/hints.py and request_state.py.",
+      "tests_added": "tests/contract/test_deploy_contract.py::test_c185_docs_use_sig_not_gateway_sig_and_tenant_not_metadata"
+    },
+    {
+      "id": "C209",
+      "status": "fixed",
+      "summary": "deploy/vllm/k8s/statefulset.yaml startup/liveness/readiness exec probes now set timeoutSeconds: 25 above the rootfs 3s / package ~21s probe budgets instead of kubelet's 1s default.",
+      "behavior_changes": "Kubernetes exec probes allow multi-second /health and deep probe responses.",
+      "tests_added": "tests/contract/test_en28_supervision.py::test_en28_k8s_manifest_fields (asserts three timeoutSeconds: 25)"
+    },
+    {
+      "id": "C217",
+      "status": "fixed",
+      "summary": "Dockerfile now includes HEALTHCHECK using the probe-live shell wrapper (matching k8s probe semantics) with CMD [serve] and entrypoint default serve already present; hold remains explicit.",
+      "behavior_changes": "Built image exposes HEALTHCHECK and defaults to serve.",
+      "tests_added": "tests/contract/test_deploy_contract.py::test_dockerfile_default_command_is_serve_not_hold (asserts HEALTHCHECK, probe-live wrapper, entrypoint serve default)"
+    },
+    {
+      "id": "C218",
+      "status": "fixed",
+      "summary": "migrate-owner.sh now treats rustfs restart failure as fatal (with systemctl status/journalctl hint, no done message), and restarts rustfs before exiting 1 on maintenance-window abort or chown failure.",
+      "behavior_changes": "Failed restarts/aborted migrations no longer mask a stopped RustFS service or print success.",
+      "tests_added": "tests/contract/test_deploy_contract.py::test_c218_migrate_owner_restart_failure_and_budget_abort"
+    },
+    {
+      "id": "C221",
+      "status": "fixed",
+      "summary": "bucket-init.sh now fails closed when the durability admin GET returns HTTP 200 with non-JSON body (potential proxy/misroute on 1.1.0), requiring explicit KVS3_RUSTFS_COMPAT_1_0=1 for 1.0.7; 404/405/501 still auto-skip with WARN. Docs updated.",
+      "behavior_changes": "Non-JSON 200 no longer silently skips durability/etag configuration and exits 0.",
+      "tests_added": "tests/contract/test_deploy_contract.py::test_c221_bucket_init_fails_on_non_json_200_unless_compat"
+    },
+    {
+      "id": "C229",
+      "status": "fixed",
+      "summary": "check_claims.py no longer exempts whole docs/config-reference.md: only generated CONFIG SCHEMA and FEATURES marker blocks are skipped; hand-written lines are scanned and annotated/marked (line 148 uses h2d-large-block claim). No-claim reasons require >=6 chars and reject generic boilerplate; completion/verification claims cannot use no-claim; handoff blanket completion statement rewritten; duplicate-id test added.",
+      "behavior_changes": "Narrower generated-block exemption and stricter no-claim/completion validation; config-reference hand-written performance text is now traceable.",
+      "tests_added": "tests/contract/test_claims.py::test_c229_check_claims_narrow_exemption_and_no_claim_rules, ::test_en10_1_registry_structure_rejects_bad_gate_unit_duplicate"
+    },
+    {
+      "id": "C231",
+      "status": "fixed",
+      "summary": "nightly-contract main-lane now grants actions: read, fetches artifacts with ci/fetch_artifacts.sh, passes KVS3_BUILD_ID/KVS3_BIN_DIR/KVS3_ARTIFACTS_DIR into the container, checks wheel existence, and fails on pip install/import errors (no || true).",
+      "behavior_changes": "Advisory main-lane runs with built wheel/binaries and no longer masks install failure.",
+      "tests_added": "tests/contract/test_deploy_contract.py::test_c231_nightly_contract_main_lane_fetches_and_installs_artifacts"
+    },
+    {
+      "id": "C233",
+      "status": "fixed",
+      "summary": "Added cargo_deny/pip_audit pins to tool-versions.toml/versions.env and gate.py parity mapping (along with nightly/cargo_fuzz); dependency-gate loads versions.env and audits all ci/requirements-*.txt instead of hardcoded versions/two files; requirements-contract pytest aligned to 9.2.0 with hash.",
+      "behavior_changes": "Version parity covers all pinned tools; dependency-gate pins come from versions.env and pip-audit covers all requirement sets; pytest version consistent.",
+      "tests_added": "tests/contract/test_deploy_contract.py::test_c233_version_parity_pip_audit_and_pytest_alignment"
+    },
+    {
+      "id": "C234",
+      "status": "fixed",
+      "summary": "Regenerated fuzz/Cargo.lock (cargo metadata --locked now passes; root deps include futures/crc32fast/hmac/sha2). ci.yml fuzz-smoke and nightly-robust fuzz add cargo fetch --locked + metadata --locked for fuzz/Cargo.toml and run fuzz with CARGO_NET_OFFLINE=true (cargo-fuzz has no --locked flag).",
+      "behavior_changes": "Fuzz builds use a current lockfile and fail before fuzzing if stale/unfetchable.",
+      "tests_added": "tests/contract/test_deploy_contract.py::test_c234_fuzz_lock_is_current_and_ci_checks_it"
+    },
+    {
+      "id": "C235",
+      "status": "fixed",
+      "summary": "perf_guard.py --test now runs real self-test assertions and returns non-zero on regression; nightly-robust loom normal run asserts test count/result and planted-defect run rejects compile errors and requires slot_lease_model FAILED.",
+      "behavior_changes": "Perf and loom self-tests are no longer vacuous.",
+      "tests_added": "tests/contract/test_claims.py::test_c235_perf_guard_self_test_and_loom_assertions"
+    },
+    {
+      "id": "C236",
+      "status": "fixed",
+      "summary": "check_prebuilt.py now requires explicit MANIFEST version, non-empty well-formed SHA256SUMS, non-empty MANIFEST files map with per-file sha256/bytes verification, consistency between files map and SHA256SUMS, and required files listed in both; negative tests added.",
+      "behavior_changes": "Empty SHA256SUMS/missing version/missing files map or mismatch fails prebuilt image validation.",
+      "tests_added": "tests/contract/test_en30_release.py::test_en30_compare_and_prebuilt_reject_old_build (expanded negative coverage)"
+    }
+  ]
+}

@@ -14,6 +14,23 @@ pub const REC_RESET: u8 = 9;
 pub const REC_SEG_NEW: u8 = 10;
 pub const REC_FENCE: u8 = 11;
 
+/// Known WAL record kinds (type 8 is intentionally reserved/unknown).
+pub fn is_known_kind(kind: u8) -> bool {
+    matches!(
+        kind,
+        REC_PUT
+            | REC_TOMB
+            | REC_DEL_INTENT
+            | REC_PURGE
+            | REC_PLACE
+            | REC_HEAT
+            | REC_DESCRIPTOR
+            | REC_RESET
+            | REC_SEG_NEW
+            | REC_FENCE
+    )
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WalHeader {
     pub format: u16,
@@ -98,6 +115,9 @@ impl WalRecord {
         let len = u16::from_le_bytes([b[2], b[3]]) as usize;
         if b.len() < 20 + len {
             return Err("WAL record payload truncated".into());
+        }
+        if !is_known_kind(b[0]) {
+            return Err(format!("unknown WAL record kind {}", b[0]));
         }
         let seq = u64::from_le_bytes(b[4..12].try_into().unwrap());
         let at_ms = u64::from_le_bytes(b[12..20].try_into().unwrap());

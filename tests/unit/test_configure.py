@@ -1240,3 +1240,65 @@ def test_qwen35_nested_hybrid_support(tmp_path, creds_file, capsys):
     rc, out, err = run_cli(capsys, "check", "--config", str(out_cfg), "--model-dir", m,
                            "--revision", "r", "--quant", "gptq-int4", "--calibration", str(cal), "--json")
     assert rc == 0
+
+
+def test_c169_fingerprint_oserror_returns_configure_error(tmp_path, capsys, creds_file, monkeypatch):
+    m8 = mkd(tmp_path, CFG8B)
+    cal = tmp_path / "cal.json"
+    wj(cal, calib_dict(a=5.05e-5, b=4.73e-10))
+    bpath = wj(tmp_path / "base.json", base_cfg(creds_file))
+    out_cfg = tmp_path / "cfg.json"
+    rc, out, err = run_cli(capsys, "generate", "--base", bpath, "--model-dir", m8,
+                           "--revision", "r", "--quant", "q", "--calibration", str(cal),
+                           "--out", str(out_cfg))
+    assert rc == 0
+
+    def boom(*args, **kwargs):
+        raise PermissionError(13, "Permission denied", "model.safetensors")
+
+    monkeypatch.setattr(c.fingerprint, "compute_fingerprint", boom)
+    monkeypatch.setattr(c.fingerprint, "fingerprint_report", boom)
+    rc, out, err = run_cli(capsys, "plan", "--model-dir", m8,
+                           "--revision", "r", "--quant", "q")
+    assert rc == 2 and "configure:" in err and "Traceback" not in err
+    rc, out, err = run_cli(capsys, "check", "--config", str(out_cfg),
+                           "--model-dir", m8, "--revision", "r", "--quant", "q")
+    assert rc == 2 and "configure:" in err and "Traceback" not in err
+
+
+def test_c171_kvcat_out_path_collisions_and_force(tmp_path, capsys, creds_file):
+    import tomllib
+    m8 = mkd(tmp_path, CFG8B)
+    cal = tmp_path / "cal.json"
+    wj(cal, calib_dict(a=5.05e-5, b=4.73e-10))
+    bpath = wj(tmp_path / "base.json", base_cfg(creds_file))
+    common = ["generate", "--base", bpath, "--model-dir", m8,
+              "--revision", "r", "--quant", "q", "--calibration", str(cal)]
+
+    same = tmp_path / "same.out"
+    rc, out, err = run_cli(capsys, *common, "--out", str(same),
+                           "--kvcat-out", str(same))
+    assert rc == 2 and "must be different" in err and not same.exists()
+
+    rc, out, err = run_cli(capsys, *common, "--out", "-", "--kvcat-out", "-")
+    assert rc == 2 and "cannot both be '-'" in err
+
+    rep = tmp_path / "rep.json"
+    rc, out, err = run_cli(capsys, *common, "--out", str(tmp_path / "cfg.json"),
+                           "--report", str(rep), "--kvcat-out", str(rep))
+    assert rc == 2 and "must be different" in err and not rep.exists()
+
+    # Existing --kvcat-out needs --force and must not overwrite --out first.
+    kvout = tmp_path / "kvcat.toml"
+    kvout.write_text("keep = true\n", encoding="utf-8")
+    out_cfg = tmp_path / "cfg-out.json"
+    rc, out, err = run_cli(capsys, *common, "--out", str(out_cfg),
+                           "--kvcat-out", str(kvout))
+    assert rc == 2 and "output exists (use --force)" in err
+    assert kvout.read_text(encoding="utf-8") == "keep = true\n"
+    assert not out_cfg.exists()
+    rc, out, err = run_cli(capsys, *common, "--out", str(out_cfg),
+                           "--kvcat-out", str(kvout), "--force")
+    assert rc == 0 and out_cfg.exists()
+    parsed = tomllib.loads(kvout.read_text(encoding="utf-8"))
+    assert "temp_ttl_s" in parsed and "s3_bucket" in parsed

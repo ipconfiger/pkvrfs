@@ -28,8 +28,13 @@ purpose = "prefix scan entry point on the manager"
 [[symbol]]
 name = "vllm._private._offload_key_positions"
 private = true
-used_by = ["python/kvs3/compat.py", "python/kvs3/request_state.py", "python/kvs3/vllm_tier.py"]
+used_by = ["python/kvs3/compat.py", "python/kvs3/request_state.py"]
 purpose = "per-block positions stored on the request context"
+
+[[symbol]]
+name = "vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics.OffloadingConnectorStats"
+private = false
+used_by = ["tests/vllm_contract/conftest.py"]
 
 [[symbol]]
 name = "vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector.OffloadingConnector"
@@ -85,7 +90,6 @@ used_by = ["python/kvs3/namespace.py"]
 name = "vllm.v1.kv_offload.tiering.base.JobResult"
 private = false
 used_by = ["python/kvs3/compat.py", "python/kvs3/vllm_tier.py"]
-
 
 [[symbol]]
 name = "vllm.v1.kv_offload.tiering.base.ReqContext"

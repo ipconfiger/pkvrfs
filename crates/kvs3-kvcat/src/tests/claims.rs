@@ -39,6 +39,28 @@ fn grant_ttl_clamp_reclaim_and_release() {
 }
 
 #[test]
+fn duplicate_claim_keys_do_not_leak_open_bits() {
+    let mut ct = ClaimTable::new();
+    let r = ct.grant_full("a", "b1", &keys(&["k1", "k1", "k1"]), 60, 0, |_| None, 1000);
+    assert_eq!(r, vec!["granted"]);
+    assert_eq!(ct.open_count(), 1);
+    assert!(!ct.tentative_segments(1000, 100).is_empty());
+    assert!(ct.on_published("k1"));
+    assert_eq!(ct.open_count(), 0);
+    assert!(ct.tentative_segments(1000, 100).is_empty());
+
+    // Same for release and expire.
+    ct.grant_full("a", "b1", &keys(&["k2", "k2"]), 60, 0, |_| None, 1000);
+    assert_eq!(ct.open_count(), 1);
+    assert_eq!(ct.release("a", &keys(&["k2"])), 1);
+    assert_eq!(ct.open_count(), 0);
+    ct.grant_full("a", "b1", &keys(&["k3", "k3"]), 1, 0, |_| None, 1000);
+    assert_eq!(ct.expire(2000), 1);
+    assert_eq!(ct.open_count(), 0);
+    assert!(ct.tentative_segments(1000, 100).is_empty());
+}
+
+#[test]
 fn revoke_expire_and_present_verdict() {
     let mut ct = ClaimTable::new();
     let r = ct.grant_full("a", "boot1", &keys(&["k1"]), 60, 0, |_| None, 1000);

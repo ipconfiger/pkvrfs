@@ -6,15 +6,17 @@ Return codes: 0 condition true, 10 confirmed false, 3 unknown/undecidable.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import fcntl
 import json
 import os
 import re
+import secrets
 import socket
 import time
 import urllib.error
 import urllib.request
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterator, Optional
 
 DEFAULT_STATE_DIR = "/run/kvs3-serve"
 UNKNOWN = 3
@@ -62,26 +64,32 @@ def write_state(state_dir: str, state: dict[str, Any]) -> None:
     os.replace(tmp, path)
 
 
-def update_state(state_dir: str, mutator: Callable[[dict[str, Any]], None]) -> Optional[dict[str, Any]]:
+@contextlib.contextmanager
+def state_lock(state_dir: str) -> Iterator[None]:
     os.makedirs(state_dir, exist_ok=True)
     lpath = lock_path(state_dir)
-    try:
-        fd = os.open(lpath, os.O_CREAT | os.O_RDWR, 0o600)
-    except OSError:
-        return None
+    fd = os.open(lpath, os.O_CREAT | os.O_RDWR, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        state = read_state(state_dir)
-        if state is None:
-            return None
-        mutator(state)
-        write_state(state_dir, state)
-        return state
+        yield
     finally:
         try:
             fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
             os.close(fd)
+
+
+def update_state(state_dir: str, mutator: Callable[[dict[str, Any]], None]) -> Optional[dict[str, Any]]:
+    try:
+        with state_lock(state_dir):
+            state = read_state(state_dir)
+            if state is None:
+                return None
+            mutator(state)
+            write_state(state_dir, state)
+            return state
+    except OSError:
+        return None
 
 
 def default_http_get(url: str, timeout: float = 2.0) -> tuple[int, str]:
@@ -145,6 +153,76 @@ def _deep_probe(base: str, http_get: Callable[[str, float], tuple[int, str]],
     return "error"
 
 
+def _claim_deep_probe(state_dir: str, now: float, cache_s: float,
+                      token: str) -> tuple[str, Optional[dict[str, Any]]]:
+    """Atomically check the 60 s cache and reserve deep-probe ownership."""
+    try:
+        with state_lock(state_dir):
+            state = read_state(state_dir)
+            if state is None:
+                return "missing", None
+            if state.get("probe_in_flight"):
+                return "busy", state
+            cached_raw = state.get("last_probe_at")
+            try:
+                cached_at = float(cached_raw) if cached_raw is not None else None
+            except (TypeError, ValueError):
+                cached_at = None
+            cached_result = state.get("last_probe_result")
+            if (cached_at is not None and now - cached_at < cache_s
+                    and cached_result in ("ok", "timeout")):
+                return "cached", state
+            state["probe_in_flight"] = True
+            state["probe_token"] = token
+            state["last_probe_at"] = now
+            state["last_probe_result"] = "pending"
+            write_state(state_dir, state)
+            return "claimed", state
+    except (OSError, TypeError, ValueError):
+        return "missing", None
+
+
+def _finish_deep_probe(state_dir: str, token: str, started: float,
+                       outcome: str) -> Optional[dict[str, Any]]:
+    def upd(s: dict[str, Any]) -> None:
+        if s.get("probe_token") != token:
+            return
+        s["probe_in_flight"] = False
+        s["probe_token"] = None
+        s["last_probe_at"] = started
+        if outcome == "error":
+            s["last_probe_result"] = ""
+            return
+        s["last_probe_result"] = outcome
+        if outcome == "ok":
+            s["deep_ok"] = True
+            s["deep_first_timeout_at"] = None
+        elif s.get("deep_first_timeout_at") is None:
+            s["deep_first_timeout_at"] = started
+
+    try:
+        updated = update_state(state_dir, upd)
+    except Exception:  # noqa: BLE001
+        updated = None
+    return updated if updated is not None else read_state(state_dir)
+
+
+def _record_health_timeout(state_dir: str, now: float) -> Optional[dict[str, Any]]:
+    def upd(s: dict[str, Any]) -> None:
+        if s.get("probe_in_flight"):
+            return
+        s["last_probe_at"] = now
+        s["last_probe_result"] = "timeout"
+        if s.get("deep_first_timeout_at") is None:
+            s["deep_first_timeout_at"] = now
+
+    try:
+        updated = update_state(state_dir, upd)
+    except Exception:  # noqa: BLE001
+        updated = None
+    return updated if updated is not None else read_state(state_dir)
+
+
 def probe_live(state_dir: Optional[str] = None, *,
                now_fn: Callable[[], float] = time.monotonic,
                http_get: Callable[[str, float], tuple[int, str]] = default_http_get,
@@ -167,6 +245,10 @@ def probe_live(state_dir: Optional[str] = None, *,
         port = int(state.get("port") or 0)
         started_raw = state.get("started_at")
         started = float(started_raw) if started_raw is not None else now
+        # Legacy rootfs state used wall-clock seconds; normalize it onto the
+        # current (monotonic) clock timeline so startup timeout still expires.
+        if started_raw is not None and started > 1e9 and now < 1e9:
+            started = now - max(0.0, time.time() - started)
         if not is_listening(port):
             if now - started <= startup_timeout_s:
                 return 0
@@ -179,43 +261,39 @@ def probe_live(state_dir: Optional[str] = None, *,
         except Exception:  # noqa: BLE001
             return UNKNOWN
         if status is None:
-            # Treat a hung /health like a deep timeout but keep 180 s grace.
+            # Treat a hung /health like a deep timeout but keep 180 s grace,
+            # and record it in the shared cache atomically.
             outcome = "timeout"
+            state = _record_health_timeout(state_dir, now) or state
         elif status != 200:
             return 10
         else:
-            outcome = None
-        cached_raw = state.get("last_probe_at")
-        cached_at = float(cached_raw) if cached_raw is not None else None
-        cached_result = state.get("last_probe_result")
-        if outcome is None:
-            if cached_at is not None and now - cached_at < cache_s and cached_result in ("ok", "timeout"):
-                outcome = str(cached_result)
+            token = secrets.token_hex(8)
+            claim, state_after_claim = _claim_deep_probe(state_dir, now, cache_s, token)
+            if claim == "missing":
+                return UNKNOWN
+            if claim == "busy":
+                # Another caller owns the in-flight deep probe; do not launch
+                # a second /health_generate.  Unknown is safe (never kills).
+                return UNKNOWN
+            if claim == "cached":
+                assert state_after_claim is not None
+                state = state_after_claim
+                outcome = str(state.get("last_probe_result"))
             else:
                 outcome = _deep_probe(base, http_get, deep_timeout_s)
+                state = _finish_deep_probe(state_dir, token, now, outcome) or state_after_claim
                 if outcome == "error":
                     return UNKNOWN
-
-                def upd(s: dict[str, Any]) -> None:
-                    s["last_probe_at"] = now
-                    s["last_probe_result"] = outcome
-                    if outcome == "ok":
-                        s["deep_first_timeout_at"] = None
-                        s["deep_ok"] = True
-                    elif s.get("deep_first_timeout_at") is None:
-                        s["deep_first_timeout_at"] = now
-                try:
-                    update_state(state_dir, upd)
-                except Exception:  # noqa: BLE001
-                    pass
-                state = read_state(state_dir) or state
         if outcome == "ok":
             return 0
-        first_raw = state.get("deep_first_timeout_at")
+        first_raw = state.get("deep_first_timeout_at") if state else None
         if first_raw is None:
             first_to = now
             try:
                 def set_first(s: dict[str, Any]) -> None:
+                    if s.get("probe_in_flight"):
+                        return
                     if s.get("deep_first_timeout_at") is None:
                         s["deep_first_timeout_at"] = now
                 update_state(state_dir, set_first)

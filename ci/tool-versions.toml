@@ -15,6 +15,8 @@ pytest-cov = "7.1.0"
 numpy = "2.5.5"
 nightly = "nightly-2026-12-01"
 cargo_fuzz = "0.13.2"
+cargo_deny = "0.19.4"
+pip_audit = "2.9.0"
 rustup_init_sha256 = "dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13"
 llvm_cov = "0.9.4"
 

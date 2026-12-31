@@ -1,0 +1,396 @@
+[
+  {
+    "title": "kvcat never installs DP-06 endpoint health and feature registry lacks endpoint_health",
+    "severity": "medium",
+    "category": "endpoint-health / design gap / kvcat",
+    "area": "kvcat S3Store wiring + features registry",
+    "claim": "kvcat constructs S3Store in main.rs but never calls install_endpoint_health or set_probe_target, and kvcat features.rs has no endpoint_health entry, so kvcat's S3Store has endpoint_set=None and uses round-robin with no ejection/recovery despite DP-06 #9.",
+    "evidence": "crates/kvs3-kvcat/src/main.rs:199-207 S3Store::with_http_config only; grep no install_endpoint_health/EndpointSet in kvcat; crates/kvs3-kvcat/src/features.rs:48-260 SPECS without endpoint_health; http1.rs:1675-1699 install API; design data-plane.md:968, R5_DEV_PLAN.md:504, DP06-C1.",
+    "source_findings": [
+      "R06-F12"
+    ],
+    "source_claim_ids": [
+      "B2-C26"
+    ],
+    "merge_reason": "singleton",
+    "impact": "DP06-C1 unimplemented: blackholed kvcat S3 endpoint still waits full s3_timeout (default multi-second) per request instead of failing fast after ejection; kvcat cannot react to endpoint failure with shared health mechanism.",
+    "recommended_fix": "Add endpoint_health to kvcat feature specs/config, call set_probe_target(kv/_kvs3_probe/inst16) and install_endpoint_health with recovery_get=false (HEAD-only), add DP06-C1 test.",
+    "verification": "Start kvcat with blackhole S3 endpoint: current request latency stays at s3_timeout; after installing EndpointSet ejects and fails fast.",
+    "id": "C070",
+    "verdict": {
+      "claim_id": "C070",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "kvcat main.rs builds S3Store::with_http_config with a single endpoint and never calls install_endpoint_health or set_probe_target; no EndpointSet reference exists in kvcat; features.rs SPECS has no endpoint_health entry. The engine does install it (lib.rs:2780). Design data-plane.md DP-06 #9 and R5_DEV_PLAN.md:504 list endpoint_health for kvcat.",
+      "corrected_claim": "kvcat never installs EndpointSet (no install_endpoint_health call, no endpoint_health feature), so DP-06 #9 is unimplemented for kvcat.",
+      "evidence": "crates/kvs3-kvcat/src/main.rs:199-207; crates/kvs3-kvcat/src/features.rs:47-260 (no endpoint entry); crates/kvs3-engine/src/lib.rs:2775-2780",
+      "notes": "grep install_endpoint_health|EndpointSet in crates/kvs3-kvcat: none. Severity low: kvcat uses one endpoint, so the benefit is fail-fast rather than failover."
+    }
+  },
+  {
+    "title": "Memory conditional-write concurrency test is false-green",
+    "severity": "low",
+    "category": "test-quality / conditional-put",
+    "area": "kvcat/s3 memory conditional test",
+    "claim": "The test memory_conditional_writes_are_atomic is a single join_all polled on one task for one round, not 64 concurrent tasks x 1000 rounds; put_if_match runs synchronously without yielding, so even non-atomic check-then-write passes, contrary to AV02-U1.",
+    "evidence": "crates/kvs3-kvcat/src/tests/lease.rs:5-48 64 futures in one join_all one round; crates/kvs3-common/src/tests/s3_memory.rs:97-115 still tests legacy put_conditional; design fleet.md:572 AV02-U1 requires 64x1000 and old put_conditional multiple winners.",
+    "source_findings": [
+      "R06-F15"
+    ],
+    "source_claim_ids": [
+      "B2-C29"
+    ],
+    "merge_reason": "singleton",
+    "impact": "False confidence in conditional-put atomicity; does not exercise claimed race; regressions in MemoryStore::put_sync_if locking or future async check/write not caught.",
+    "recommended_fix": "Spawn real concurrent tasks on multi-thread tokio runtime for many rounds, assert exactly one Written per round for both put_if_match/put_if_absent, add negative control proving old put_conditional has multiple winners.",
+    "verification": "Replace put_sync_if with yield/check-then-write: current test falsely passes; new test fails it.",
+    "id": "C072",
+    "verdict": {
+      "claim_id": "C072",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "memory_conditional_writes_are_atomic builds 64 futures over put_if_match and polls them with one join_all on a single #[tokio::test] task for one round; put_if_match runs synchronously (put_sync_if, no await), so exactly-one-winner holds trivially. No put_if_absent contention, no multi-thread runtime, no 64x1000 rounds, no negative control. s3_memory.rs still tests legacy put_conditional.",
+      "corrected_claim": "The MemoryStore conditional-write test is a single-round join_all on one task and cannot detect a non-atomic check-then-write, contrary to AV02-U1.",
+      "evidence": "crates/kvs3-kvcat/src/tests/lease.rs:4-48; crates/kvs3-common/src/s3/memory.rs:355-368; crates/kvs3-common/src/tests/s3_memory.rs:97-115; dev-docs/review_r5/design/fleet.md:572",
+      "notes": "AV02-U1 requires 64 tasks x 1,000 rounds for both methods plus a red negative control on old put_conditional."
+    }
+  },
+  {
+    "title": "Duplicate claim keys corrupt ClaimTable bitmaps",
+    "severity": "medium",
+    "category": "claims/protocol",
+    "area": "kvcat/claims",
+    "claim": "ClaimTable::grant_full treats duplicate keys in one request as independent indices, marking both; by_key.insert keeps only the last index, so on_published/release clears only that one and leaves the first open bit. API does not deduplicate.",
+    "evidence": "claims.rs:242-288,304-313; api.rs:539-559.",
+    "source_findings": [
+      "R08-F11"
+    ],
+    "source_claim_ids": [
+      "B3a-C11"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Duplicate-key claim returns multiple grants, inflates open_count, advertises published key in tentative segments until expiry, wrong gone_ver/accounting.",
+    "recommended_fix": "Deduplicate/normalize keys per request or reject 400; ensure one index/bit/result per unique key; property tests.",
+    "verification": "Test grant_full([k,k]) then on_published(k): open_count==0, no tentative entry; same for release/expire.",
+    "id": "C091",
+    "verdict": {
+      "claim_id": "C091",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "ClaimTable::grant_full loops keys by index, marks open bit for every occurrence (by_key is updated only after the loop), then by_key.insert keeps the last (bid,idx). on_published/release remove by_key and clear only that idx; the first bit stays open until TTL expiry. state.rs claim_full and api.rs claim (518-560) do no dedup.",
+      "corrected_claim": "Duplicate keys in one claim request produce two open bits but one by_key mapping; publish/release clears only the last index, leaving a stale open bit (inflated open_count, key advertised as tentative, legacy st.claims re-synced) until batch TTL expiry. Bounded, client-triggered.",
+      "evidence": "claims.rs:242-288 (mark_granted idx at 281, by_key.insert at 287), on_published 304-313, release 319-343, open_count 620; state.rs:2788-2843 claim_full; api.rs:518-560",
+      "notes": "Read grant_full/on_published/release/expire; grep found no dedup in api.rs/claims.rs; no duplicate-key test in src/tests/claims.rs or api.rs."
+    }
+  },
+  {
+    "title": "settle_permits returns early when get_total==0, skipping PUT ledger",
+    "severity": "medium",
+    "category": "shares/protocol",
+    "area": "kvcat/shares",
+    "claim": "Arbiter::settle_permits returns immediately when get_total==0 after clearing GET fields, before the PUT ledger block, even though get_permits_total=0 and put_permits_total are independently valid.",
+    "evidence": "shares.rs:598-606 early return; PUT ledger shares.rs:712; features.rs:381-385 allows 0.",
+    "source_findings": [
+      "R08-F13"
+    ],
+    "source_claim_ids": [
+      "B3a-C13"
+    ],
+    "merge_reason": "singleton",
+    "impact": "With get_total=0 and put_total=28, settle_permits never writes last_put_give; put_permits stays None, silently breaking PUT permit control.",
+    "recommended_fix": "Skip only GET computation when get_total==0; continue to PUT ledger; test get_total=0/put_total>0.",
+    "verification": "Arbiter get_total=0/put_total=28, heartbeat put_backlog>0; assert put_permits Some(expected).",
+    "id": "C093",
+    "verdict": {
+      "claim_id": "C093",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "settle_permits returns when cfg.get_total==0 after resetting GET fields, before the PUT ledger block; output() then yields put_permits=None for put_controlled members since last_put_give is never set. features allow get_permits_total=0 with put_permits_total>0 (independent 0..=1024 ranges). Tests only use get_total=56.",
+      "corrected_claim": "With get_permits_total=0 and put_permits_total>0, PUT permit ledger is never computed and put_permits stays None (non-default config edge case).",
+      "evidence": "shares.rs:598-606 early return; PUT ledger 697-753; output 760-770; features.rs:381-385; state.rs:1673-1674",
+      "notes": "Read settle_permits/output; grep get_total in src/tests/shares.rs shows only 56. Non-default config required, hence low severity."
+    }
+  },
+  {
+    "title": "WAL/checkpoint decoders ignore min_reader and unknown record kinds",
+    "severity": "medium",
+    "category": "corrupted-input/format",
+    "area": "kvcat/persist2",
+    "claim": "decode_wal_body and decode_checkpoint check format/features but not min_reader; WalRecord::decode accepts any kind and apply_record's catch-all ignores unknown kinds including reserved type 8.",
+    "evidence": "codec.rs:49-55,158-164; wal.rs:94-116; runtime.rs:788.",
+    "source_findings": [
+      "R09-F7"
+    ],
+    "source_claim_ids": [
+      "B3a-C27"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Segments requiring newer reader silently parsed; garbled/reserved WAL record types accepted as valid prefix, hiding corruption.",
+    "recommended_fix": "Reject min_reader>1 in both codecs; validate known kinds in decode_wal_body rejecting 8/unknown; make apply_record error on unknown kinds.",
+    "verification": "min_reader=2 valid header must Err; kind 8 record must fail decode/apply.",
+    "id": "C104",
+    "verdict": {
+      "claim_id": "C104",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "decode_wal_body checks format==1 and features==0 only; decode_checkpoint checks format, rec_size and features; neither inspects min_reader. WalRecord::decode accepts any kind byte and apply_record's catch-all (_ => {}) silently ignores unknown kinds including undefined type 8 (REC_RESET=9).",
+      "corrected_claim": "WAL/checkpoint decoders do not enforce min_reader and unknown/reserved WAL record kinds are silently skipped during replay.",
+      "evidence": "codec.rs:49-55, 158-164; wal.rs:94-116, 9-19; runtime.rs:788",
+      "notes": "Code read. CRC and count checks still guard corruption, hence low."
+    }
+  },
+  {
+    "title": "FENCE record codec disagrees with WAL record layout",
+    "severity": "medium",
+    "category": "protocol/codec",
+    "area": "kvcat/persist2",
+    "claim": "encode_fence_record sets len=32+holder and places holder at offset 36, but WAL record layout uses payload len=16+holder; decode_fence_record rejects real fence_ns records when holder<16 and drops first 16 holder bytes when len>=32; golden test round-trips the mutually wrong pair.",
+    "evidence": "persist2/fence.rs:26-75,119-130; persist2/wal.rs:80-116; tests/persist2_fence.rs:12-21.",
+    "source_findings": [
+      "R09-F17"
+    ],
+    "source_claim_ids": [
+      "B3a-C35"
+    ],
+    "merge_reason": "singleton",
+    "impact": "encode output fails WalRecord::decode; decoding fence_ns WAL records yields BadLength/BadUtf8 or truncated holder, breaking fencing/takeover tooling.",
+    "recommended_fix": "Emit payload len=16+holder and parse via WalRecord layout/offsets; reject UTF-8 truncation; update golden test and add decode_wal_body round-trip.",
+    "verification": "encode_fence_record then WalRecord::decode fails currently; fence_ns record decoded currently BadLength/truncated.",
+    "id": "C112",
+    "verdict": {
+      "claim_id": "C112",
+      "verdict": "PARTIAL",
+      "severity_assessment": "low",
+      "fact_check": "Core defect holds: encode_fence_record sets len=32+holder (holder at offset 36) so WalRecord::decode rejects its output ('payload truncated'); real fence_ns records carry payload len=16+holder, which decode_fence_record rejects with BadLength when holder<16 and otherwise truncates. But it drops the LAST 16 holder bytes (keeps the first len-16), not the first 16. The golden test only round-trips the encoder with its own decoder.",
+      "corrected_claim": "FENCE codec disagrees with WAL layout: encode_fence_record output fails WalRecord::decode; decode_fence_record returns BadLength for real fence_ns records with holder<16 bytes and otherwise returns only the first holder_len-16 bytes (drops trailing 16).",
+      "evidence": "persist2/fence.rs:27-43 (encode), :45-72 (decode, holder=&bytes[36..4+len]), :116-119 (fence_ns payload epoch+nonce+holder); wal.rs:75-116; tests/persist2_fence.rs:12-21.",
+      "notes": "Standalone rustc replica of both codecs: decode(encode)=Err('WAL record payload truncated'); holder 'stor01/kvcat-a' -> BadLength; 17-byte holder -> '0'. decode_fence_record/fence_ns have no production callers (tests only), hence low severity."
+    }
+  },
+  {
+    "title": "V2Runtime open/recover mishandles prev_crc/next_wal and WAL LIST errors",
+    "severity": "medium",
+    "category": "concurrency/recovery",
+    "area": "kvcat/persist2",
+    "claim": "open initializes prev_crc=0 despite existing WAL, sets next_wal=max+1 ignoring higher manifest.wal_floor when max_existing exists, and treats LIST error as None; recover_v2 on Damaged sets next_wal=last_good+1 and prev_crc=0, breaking the prev_crc chain.",
+    "evidence": "runtime.rs:80-82,122-137,460-474,620-623; io.rs:272-280,286-294.",
+    "source_findings": [
+      "R09-F18"
+    ],
+    "source_claim_ids": [
+      "B3a-C36"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Reopened namespace appends segments with prev_crc=0 later marked Damaged; transient LIST error picks wal_id=1/floor and collides; damaged recovery cannot resume at max+1.",
+    "recommended_fix": "Derive next_wal=max(wal_floor,max_existing+1), read last segment tail crc, return Err on LIST failure, on Damaged use max_seen+1; add reopen-append-recover tests.",
+    "verification": "Open, append seg1, reopen, append seg2: seg2 must not be Damaged; list error must Err not collide at id1.",
+    "id": "C113",
+    "verdict": {
+      "claim_id": "C113",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "open() sets prev_crc=0 regardless of existing segments; next_wal=max_existing+1 ignores a higher manifest.wal_floor; list_max_wal_id returns None on LIST error/non-200 (so falls back to wal_floor or 1). read_wal flags any segment with id>floor whose header prev_crc != chained crc as Damaged. recover_v2 on Damaged returns next_wal=last_good+1, prev_crc=0.",
+      "corrected_claim": "As stated; impact is currently latent because no production code appends v2 WAL segments (append_wal/flush_journal/fence_ns are test-only; persist_v2_ns only checkpoints shards).",
+      "evidence": "persist2/runtime.rs:80-82,122-137 (prev_crc:0 at :136), :460-474 (.ok()?, None), :620-623; io.rs:272-280, :286-294.",
+      "notes": "grep append_wal|flush_journal|fence_ns callers: only persist2 internal + tests."
+    }
+  },
+  {
+    "title": "Config validation omits CS-04 temp_grace_s and max_objects bounds; docs stale",
+    "severity": "medium",
+    "category": "config/validation",
+    "area": "kvcat/config",
+    "claim": "Config::validate accepts temp_grace_s<60 and does not enforce max_objects>=10000 (parser min 0); docs/config-reference.md still shows 300/5 defaults and omits grace lower bound while code defaults are 3600/60.",
+    "evidence": "config.rs:24-29,448-596; features.rs:121-126,421-422; tests/config.rs:146-152; docs/config-reference.md:356-357,400.",
+    "source_findings": [
+      "R09-F19"
+    ],
+    "source_claim_ids": [
+      "B3a-C37"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Durability-violating temp grace and below-bound max_objects accepted at startup/--check-config; operators see wrong defaults/validation.",
+    "recommended_fix": "Reject temp_grace_s<60 in validate; enforce max_objects>=10000; update config-reference defaults/validation; test 59/60 and bounds.",
+    "verification": "temp_grace_s=59 validate must Err; max_objects below 10000 rejected; docs match code defaults.",
+    "id": "C114",
+    "verdict": {
+      "claim_id": "C114",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "Config::validate has no temp_grace_s or max_objects check; max_objects parses with min 0. Docs config-reference.md:356-357 list temp_ttl_s=300/temp_grace_s=5 while code defaults are 3600/60; the validation paragraph (:400) mentions no grace bound or max_objects. CHANGELOG says CS-04 landed in R5.2, whose plan requires rejecting temp_grace_s<60 and max_objects>=10,000.",
+      "corrected_claim": "As stated.",
+      "evidence": "config.rs:448-596 validate (no temp_grace_s/max_objects), :23-28 defaults; features.rs:121-126, :421-422; tests/config.rs:146-152 (temp_grace_s=0 accepted); docs/config-reference.md:356-357,400; tier-policy.md:1470; R5_DEV_PLAN.md:540.",
+      "notes": "target/debug/kvcat --check-config with temp_grace_s=0 and max_objects=1 prints 'config ok' exit 0."
+    }
+  },
+  {
+    "title": "Non-boot loader skips v2-only namespaces and ignores WAL errors; test loads v1",
+    "severity": "medium",
+    "category": "test-quality/loader",
+    "area": "kvcat/persist2",
+    "claim": "load_all_persisted_checked treats absent state-latest/legacy as success/continue and never recovers v2-only namespaces; replay_wal_for_ns silently treats WAL LIST/GET failures as no WAL. The 'v2 boot/list' test passes only because persist_all also wrote v1 state-latest.",
+    "evidence": "snapshot.rs:1509-1517,1112-1130,1518-1534; tests/persist2_runtime.rs:114-162.",
+    "source_findings": [
+      "R09-F20"
+    ],
+    "source_claim_ids": [
+      "B3a-C38"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Audit/test callers drop v2-only namespaces and silently lose WAL changes on transient errors; test falsely confirms v2 loading.",
+    "recommended_fix": "Delegate loader to state_format-aware boot logic or recover v2 for 404-v1 namespaces; propagate transient WAL errors; rewrite test without v1 state-latest.",
+    "verification": "Write only v2 MANIFEST/checkpoint; load_all_persisted_checked must load ns (currently 0); transient WAL list error must surface.",
+    "id": "C115",
+    "verdict": {
+      "claim_id": "C115",
+      "verdict": "PARTIAL",
+      "severity_assessment": "low",
+      "fact_check": "load_all_persisted_checked returns early on state-latest+legacy 404 (clear_ns_failed; continue) and never calls recover_v2, so v2-only namespaces are skipped. replay_wal_for_ns/load_wal_at turn WAL LIST/GET failures into a no-WAL outcome, but not silently: each failure is logged via eprintln and the behavior is documented as intentional v1 fallback. The test passes via the v1 path because persist_all_locked always writes state-latest.",
+      "corrected_claim": "Non-boot loader skips v2-only namespaces; v1 WAL LIST/GET failures are logged and deliberately treated as 'no WAL' (data loss is silent in the API result). Test v2_live_persist_and_load_paths exercises the v1 path since persist_all also writes state-latest.",
+      "evidence": "snapshot.rs:1514-1517 (404 -> continue), :1099-1127 (list errors -> wal_present:false with eprintln), :1024-1050 load_wal_at; snapshot.rs:735 persist_state_inner in persist_all_locked; tests/persist2_runtime.rs:113-162.",
+      "notes": "load_all_persisted(_checked) has no production callers (tests only) -> low severity."
+    }
+  },
+  {
+    "title": "Secret redaction incomplete: Config serializable and Debug leaks tokens",
+    "severity": "medium",
+    "category": "security/SE-03",
+    "area": "kvcat API/fleet",
+    "claim": "Config derives Serialize with plaintext token/key Strings and its Debug prints access_key; SecretFile derives Debug exposing current/previous token strings, contrary to SE-03 Secret redaction. ALSO: kvs3_common::s3::sigv4::Credentials derives Debug and prints secret_access_key/session_token in cleartext; SE-03's Secret newtype/redaction across Credentials/kvcat/engine tokens was not implemented (only Kvcat Config has manual Debug redaction).",
+    "evidence": "config.rs:141-142,166-182,255-275; secret.rs:5-6; design/fleet.md SE-03 section 5. | crates/kvs3-common/src/s3/sigv4.rs:8-12; crates/kvs3-kvcat/src/config.rs:255-277; no crates/kvs3-common/src/secret.rs; design fleet.md:1585-1595.",
+    "source_findings": [
+      "R10-F13",
+      "R20-F22"
+    ],
+    "source_claim_ids": [
+      "B3b-C13",
+      "B5c-C22"
+    ],
+    "merge_reason": "Same SE-03 incomplete secret redaction leaks credentials via Debug/Serialize.",
+    "impact": "Diagnostic serialization, Debug, or panic formatting can leak bearer tokens and S3 credentials; SE03-U1 secret scan fails. | Debug formatting/logging/panic capture of Credentials can leak the S3 secret or session token; SE-03 credential boundary and SE03-U1 assertions unmet.",
+    "recommended_fix": "Use Secret(Box<str>) with redacted Debug/expose(), remove Serialize from Config, replace secret fields, add scan tests. | Introduce redacted Secret wrapper (no Display/Serialize, Debug=***, constant-time compare) for Credentials and token/key fields; add test Debug output contains no secret.",
+    "verification": "Assert Debug and serde_json of Config/SecretFile never contain access_key, auth_token, or token values. | Format {:?} of Credentials with known secret and assert absent; grep no raw String secret fields in Credentials.",
+    "id": "C126",
+    "verdict": {
+      "claim_id": "C126",
+      "verdict": "PARTIAL",
+      "severity_assessment": "low",
+      "fact_check": "Derives are as claimed: Config derives Serialize with plaintext token Strings; manual Debug redacts auth_token/admin_token/secret_key but prints access_key; SecretFile derives Debug; Credentials derives Debug; no kvs3-common/src/secret.rs exists. However no production call site serializes a populated Config or Debug-prints Credentials/SecretFile was found.",
+      "corrected_claim": "SE-03 redaction is unimplemented (no Secret newtype; Credentials and SecretFile derive Debug; Config is Serialize with plaintext tokens; Config Debug exposes access_key). Exposure is latent: the only Config serialization is Config::default() in --describe.",
+      "evidence": "crates/kvs3-kvcat/src/config.rs:141 (derive Serialize), 166-171 (token fields), 255-277 (Debug); secret.rs:5-11; crates/kvs3-common/src/s3/sigv4.rs:8-12; main.rs:98-100 (only to_value(&cfg) on default); ls crates/kvs3-common/src → no secret.rs.",
+      "notes": "Downgraded to low: defense-in-depth gap versus design SE-03 §5 (fleet.md:1585-1595), not an active leak path. grep for {:?} of Credentials/SecretFile in production code found none."
+    }
+  },
+  {
+    "title": "Report uses boot.check_read despite mutating state",
+    "severity": "low",
+    "category": "API gate status",
+    "area": "kvcat API/fleet",
+    "claim": "POST /v1/ns/{ns}/report takes the write lane but checks boot.check_read, so it is accepted under Gate::ReadOnly/truncated while state.report mutates tombstones, verification queue, access and applied_seq.",
+    "evidence": "api.rs:666-682 (admit_lane write at 675, check_read at 679); boot.rs:114-129; state.rs:2987-3050.",
+    "source_findings": [
+      "R10-F16"
+    ],
+    "source_claim_ids": [
+      "B3b-C16"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Recovery/frozen ReadOnly namespaces still accept mutating reports that enqueue deletions or alter applied_seq/access state.",
+    "recommended_fix": "Use check_write for report or explicitly restrict a documented frontier-only fast path; test against Gate::ReadOnly/Failed.",
+    "verification": "With Gate::ReadOnly, corrupt-key report expected 503/read_only, currently 200.",
+    "id": "C129",
+    "verdict": {
+      "claim_id": "C129",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "report handler takes the write lane (admit_lane \"write\") but calls boot.check_read, which permits Gate::ReadOnly. state.report mutates t_access/hits, tomb at_ms/due indexes, verify queue and instance applied_seq (frontier-only fast path is non-mutating for ns state).",
+      "corrected_claim": "As stated; note the applied_seq change is on the Instance record, not namespace seq.",
+      "evidence": "api.rs:664-682 (admit_lane write at 675, check_read at 679); boot.rs:114-129 (check_read allows ReadOnly); state.rs:2987-3060 (report mutations).",
+      "notes": "Low severity: ReadOnly namespaces accepting access reports is a consistency smell, not data loss."
+    }
+  },
+  {
+    "title": "role_mw predates authentication and leaks leader/holder on 407/421",
+    "severity": "low",
+    "category": "security/error boundary",
+    "area": "kvcat API/fleet",
+    "claim": "role_mw is outermost for protected routes and returns 421 with lease_state.addr() and holder() for Standby (and 503 for other states) before check_auth, exposing role and leader identity to unauthenticated clients.",
+    "evidence": "api.rs:48-50,70-107 (leader/holder JSON at 89-97); design/fleet.md SE-03 trust boundary.",
+    "source_findings": [
+      "R10-F17"
+    ],
+    "source_claim_ids": [
+      "B3b-C17"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Unauthenticated data-port clients can distinguish standby/loading/draining and harvest leader address/holder strings.",
+    "recommended_fix": "Authenticate before returning role/leader details or redact leader/holder for unauthenticated probes.",
+    "verification": "Standby snapshot without Authorization must return 401 or redacted body, not leader/holder.",
+    "id": "C130",
+    "verdict": {
+      "claim_id": "C130",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "role_mw is layered on the router (only metrics_mw is outside it) and returns 421 with lease_state.addr()/holder() for Standby, 503 for Loading/Draining/lease_expired, before any handler's check_auth. healthz/readyz/metrics are exempt.",
+      "corrected_claim": "As stated.",
+      "evidence": "api.rs:48-50 (layer order), 70-107 role_mw, 89-97 (leader/holder JSON).",
+      "notes": "Information disclosure only (role + leader address/holder string); low."
+    }
+  },
+  {
+    "title": "DWPD/capacity calibration uses hardcoded 20x7.68 TB default vs measured statvfs",
+    "severity": "low",
+    "category": "quotas/capacity",
+    "area": "kvcat fleet",
+    "claim": "w_avg defaults to 20*7.68 TB and main calibrates DWPD using cfg.total_capacity_bytes(), while GC effective_total uses min(total_bytes, statvfs); smaller measured capacity is overstated in write budget.",
+    "evidence": "config.rs:399-408; main.rs:629-645; gc.rs:72-90; design AV-05 §4.",
+    "source_findings": [
+      "R11-F20"
+    ],
+    "source_claim_ids": [
+      "B3b-C37"
+    ],
+    "merge_reason": "singleton",
+    "impact": "On smaller arrays GC and DWPD disagree: DWPD understated and write rate over-allowed; seven-day alert threshold uses wrong capacity.",
+    "recommended_fix": "Compute effective capacity once per tick as min(statvfs, total_bytes) and use it for GC, DWPD calibration, and w_avg derivation.",
+    "verification": "With total_bytes=None and smaller fake statvfs, GC and DWPD capacities must match.",
+    "id": "C145",
+    "verdict": {
+      "claim_id": "C145",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "Config::total_capacity_bytes() defaults to 20*7.68TB and w_avg() derives from 20*7.68e12 (config.rs:399-410). The DWPD loop (main.rs:629-645) calls calibrate/seven_day_alert with cfg.total_capacity_bytes() and cfg.w_avg(), never the statvfs-measured capacity. gc::effective_total (gc.rs:72-90) uses min(total_bytes, statvfs_total). Design AV-05(4) requires min(statvfs,total_bytes) and w_avg derived from measured capacity.",
+      "corrected_claim": "As stated.",
+      "evidence": "config.rs:399-410; main.rs:629-645; gc.rs:72-90",
+      "notes": "Only applies when total_bytes/w_avg_bytes_per_s are unset; low severity agrees with reviewer."
+    }
+  },
+  {
+    "title": "Duplicate claim reaper/verify loops in production",
+    "severity": "low",
+    "category": "lifecycle/performance",
+    "area": "kvcat background loops",
+    "claim": "main.rs spawns 500ms claim_reaper and verify_interval_ms loops while also spawning kvs3_kvcat::runtime::run, which every 500ms calls claim_reaper_tick and verify_pending_tombstones again; verify_interval_ms is ignored by the runtime loop.",
+    "evidence": "crates/kvs3-kvcat/src/main.rs:463-507,728-735; crates/kvs3-kvcat/src/runtime.rs:22-47.",
+    "source_findings": [
+      "R20-F21"
+    ],
+    "source_claim_ids": [
+      "B5c-C21"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Claim revocation and tombstone HEAD verification run at double cadence with possible concurrency above verify_concurrency, wasting S3 HEAD traffic and duplicating loop age metrics.",
+    "recommended_fix": "Pick one owner: keep main loops and restrict runtime::run to simulation Env, or remove duplicate main loops; respect verify_interval_ms.",
+    "verification": "Instrument claim_reaper/verify counters per second under production config; compare to configured intervals; count duplicate calls.",
+    "id": "C270",
+    "verdict": {
+      "claim_id": "C270",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "main.rs spawns a 500 ms claim_reaper loop (463-481) and a verify loop at cfg.verify_interval_ms.max(50) (482-506), and additionally at 728-736 spawns kvs3_kvcat::runtime::run with Env::production() (deterministic=false -> 500 ms tick), which each tick calls claim_reaper_tick and gc::verify_pending_tombstones again (runtime.rs:27-38). runtime.rs:3 says production tasks are spawned by main and run() is for simulation, contradicting main. verify_pending_tombstones (gc.rs:189-212) takes a batch under lock without an in-flight guard, so two callers can exceed verify_concurrency.",
+      "corrected_claim": "Production runs duplicate 500 ms claim-reaper and tombstone-verify loops (main.rs plus runtime::run), ignoring verify_interval_ms and allowing concurrency above verify_concurrency.",
+      "evidence": "crates/kvs3-kvcat/src/main.rs:463-506,728-736; crates/kvs3-kvcat/src/runtime.rs:3,22-47; crates/kvs3-kvcat/src/env.rs:31-41; crates/kvs3-kvcat/src/gc.rs:189-212",
+      "notes": "grep runtime::run -> only main.rs:734 caller; Env::production sets deterministic:false (env.rs:39)."
+    }
+  }
+]

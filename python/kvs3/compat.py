@@ -69,7 +69,7 @@ def stored_event(keys, medium, locality, ctx) -> OffloadingEvent:
     return OffloadingEvent(
         keys=keys, medium=medium, removed=False, locality=locality,
         req_id=ctx.req_id,
-        positions=[ctx.get_offload_key_position(k) for k in keys],
+        positions=[job_position(None, ctx, k) for k in keys],
     )
 
 
@@ -266,6 +266,70 @@ def backpressure_config(detector: Any) -> Optional[dict]:
     }
 
 
+def job_position_or_none(job, ctx, key) -> Optional[int]:
+    """Resolve a key's token position from job.positions, then ctx getter."""
+    positions = getattr(job, "positions", None)
+    raw = None
+    if isinstance(positions, dict):
+        raw = positions.get(key)
+    elif isinstance(positions, (list, tuple)):
+        keys = getattr(job, "keys", None)
+        if isinstance(keys, (list, tuple)) and key in keys:
+            idx = keys.index(key)
+            if idx < len(positions):
+                raw = positions[idx]
+    if raw is not None and not isinstance(raw, bool):
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            pass
+    getter = getattr(ctx, "get_offload_key_position", None)
+    if callable(getter):
+        try:
+            raw = getter(key)
+        except Exception:  # noqa: BLE001
+            raw = None
+        if raw is not None and not isinstance(raw, bool):
+            try:
+                return int(raw)
+            except (TypeError, ValueError):
+                pass
+    return None
+
+
+def job_position(job, ctx, key) -> int:
+    pos = job_position_or_none(job, ctx, key)
+    return int(pos or 0)
+
+
+def job_ordered_keys(job) -> list[bytes]:
+    """Return job.positions keys ordered by token position (contiguous view)."""
+    posd = getattr(job, "positions", None)
+    if not isinstance(posd, dict):
+        return []
+    pairs: list[tuple[int, bytes]] = []
+    for k, raw in posd.items():
+        if not isinstance(k, (bytes, bytearray, memoryview)) or isinstance(raw, bool):
+            continue
+        try:
+            pos = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if pos <= 0:
+            continue
+        kb = bytes(k)
+        if len(kb) == 36:
+            pairs.append((pos, kb))
+    pairs.sort(key=lambda item: item[0])
+    out: list[bytes] = []
+    seen: set[bytes] = set()
+    for _pos, kb in pairs:
+        if kb not in seen:
+            seen.add(kb)
+            out.append(kb)
+    return out
+
+
 class V035:
     """vLLM 0.35.0 data source: private positions map on ReqContext."""
     PUSHES_KEYS = False
@@ -279,8 +343,7 @@ class V035:
 
     @staticmethod
     def job_position(job, ctx, key):
-        pos = ctx.get_offload_key_position(key)
-        return int(pos or 0)
+        return job_position(job, ctx, key)
 
 
 class VMain:
@@ -293,11 +356,7 @@ class VMain:
 
     @staticmethod
     def job_position(job, ctx, key):
-        positions = getattr(job, "positions", None)
-        if isinstance(positions, dict) and key in positions:
-            return int(positions[key] or 0)
-        pos = ctx.get_offload_key_position(key) if hasattr(ctx, "get_offload_key_position") else None
-        return int(pos or 0)
+        return job_position(job, ctx, key)
 
 
 def _select_api():

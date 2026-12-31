@@ -47,6 +47,10 @@ def test_en28_k8s_manifest_fields():
         "drop: [\"ALL\"]", "add: [\"SYS_NICE\"]",
     ):
         assert needle in sts, needle
+    # C209: every exec probe must allow the multi-second rootfs/package probe
+    # budget (kubelet defaults to 1s).
+    assert sts.count("timeoutSeconds: 25") == 3
+    assert "timeoutSeconds" in sts
 
 
 def test_en28_serve_sweep_and_probe_codes(tmp_path):

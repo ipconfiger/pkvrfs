@@ -111,6 +111,7 @@ class PrefixChain:
         self.index = {}
         self.blob = bytearray()
         self.seen = 0
+        self.single_group = True
         self.revision += 1
 
     def truncate_at(self, pos_idx: int) -> None:
@@ -207,6 +208,9 @@ class PrefixChain:
             if pos != want or len(kb) != STRIDE or kb[-4:] != self.group:
                 return self._rebuild(positions)
             if kb not in self.index:
+                if not self.keys:
+                    self.group = kb[-4:]
+                    self.single_group = True
                 self.index[kb] = len(self.keys)
                 self.keys.append(kb)
                 self.blob += kb
@@ -239,6 +243,7 @@ class PrefixChain:
         group = items[0][1][-4:]
         for _pos, kb in items:
             if kb[-4:] != group:
+                self._clear()
                 self.single_group = False
                 return False
         # Same position: later entry wins.
@@ -247,6 +252,7 @@ class PrefixChain:
             dedup[pos] = kb
         ordered = [dedup[pos] for pos in sorted(dedup)]
         self._clear()
+        self.single_group = True
         self.group = group
         for kb in ordered:
             if kb in self.index:

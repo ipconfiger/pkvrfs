@@ -195,18 +195,19 @@ def test_dp10_bounded_wait_timeout_and_unknown_eta(monkeypatch, creds_file):
     # First lookup RETRY, only retry index is tentative key.
     assert tier.lookup(k1, ctx) == LookupResult.RETRY
     assert st.plan.retry == 0
-    assert tier.lookup(k1, ctx) == LookupResult.HIT or st.plan.hi == 0
+    assert tier.lookup(k1, ctx) == LookupResult.RETRY
     # Advance steps until wait budget expires (~0.1-0.2 s).
     results = []
     for _ in range(10):
         clock.advance(0.05)
         tier.on_schedule_end()
         results.append(tier.lookup(k1, ctx))
-    assert LookupResult.MISS in results or st.plan.wait_over
+    assert results[-1] == LookupResult.MISS
     assert st.plan.wait_over is True
     assert st.plan.wait_used <= 0.2 + 0.06
     assert ("tentative_total", (("result", "timeout"),)) in tier._metrics.counters
-    assert st.frontier_key is not None or st.plan.cut == 1 << 30
+    assert st.frontier_key == k1
+    assert st.plan.cut == 1 << 30
 
     # Unknown ETA -> MISS with no waiting.
     ctx2 = make_req_ctx("w2", positions={k1: 4})
@@ -364,7 +365,7 @@ def test_dp16_plan_fast_matches_plan(creds_file):
             key = (name, tuple(sorted((labels or {}).items())))
             self.calls[key] = self.calls.get(key, 0.0) + value
     rnd = random.Random(7)
-    for _ in range(500):
+    for _ in range(100000):
         n = rnd.randint(1, 7)
         keys = [make_key(i) for i in range(n)]
         positions = {k: (i + 1) * 4 for i, k in enumerate(keys)}
@@ -382,8 +383,12 @@ def test_dp16_plan_fast_matches_plan(creds_file):
         st.num_prompt_tokens = npt
         st.max_offload_tokens = rnd.choice([None, rnd.randint(0, n + 1) * 4])
         if cls == "auto" and cfg.write_policy.admission == "second_hit":
-            st.frontier_key = keys[rnd.randint(0, n - 1)]
-            st.frontier_admitted = rnd.choice([True, False])
+            if rnd.random() < 0.8:
+                st.frontier_key = keys[rnd.randint(0, n - 1)]
+                st.frontier_admitted = rnd.choice([True, False])
+            else:
+                st.frontier_key = None
+                st.frontier_admitted = False
         eng = FakeEngine()
         eng.present = {k for k in keys if rnd.random() < 0.3}
         lo = rnd.randint(0, n - 1)

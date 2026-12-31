@@ -80,19 +80,55 @@ def test_en30_compare_and_prebuilt_reject_old_build(tmp_path):
     (d / "bin" / "mocks3").write_text("mocks")
     (d / "wheel" / "kvs3-1.0.whl").write_text("whl")
     files = ["bin/kvcat", "bin/mocks3", "wheel/kvs3-1.0.whl"]
-    sums = []
+    files_map = {}
     for rel in files:
-        digest = hashlib.sha256((d / rel).read_bytes()).hexdigest()
-        sums.append(f"{digest}  {rel}")
-    (d / "SHA256SUMS").write_text("\n".join(sums) + "\n")
-    (d / "MANIFEST.json").write_text(json.dumps({"build_id": "b" * 40, "version": "1.0"}))
+        data = (d / rel).read_bytes()
+        files_map[rel] = {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
+
+    def write_manifest(**over):
+        doc = {"build_id": BID, "version": "1.0", "files": files_map}
+        doc.update(over)
+        (d / "MANIFEST.json").write_text(json.dumps(doc), encoding="utf-8")
+        rows = []
+        for rel in sorted(set(files_map) | {"MANIFEST.json"}):
+            rows.append(f"{hashlib.sha256((d / rel).read_bytes()).hexdigest()}  {rel}")
+        (d / "SHA256SUMS").write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+    write_manifest(build_id="b" * 40)
     errs = check_prebuilt.check_dir(d, BID, "1.0")
     assert any("build_id" in e and "b" * 40 in e for e in errs), errs
-    (d / "MANIFEST.json").write_text(json.dumps({"build_id": BID, "version": "1.0"}))
+    write_manifest()
     assert check_prebuilt.check_dir(d, BID, "1.0") == []
     (d / "bin" / "kvcat").write_text("tampered")
     errs = check_prebuilt.check_dir(d, BID, "1.0")
     assert any("sha256 mismatch" in e for e in errs), errs
+    # C236 negatives: empty SHA256SUMS, missing version, missing files map,
+    # and MANIFEST/SHA256SUMS file-map mismatch.
+    write_manifest()
+    (d / "SHA256SUMS").write_text("", encoding="utf-8")
+    errs = check_prebuilt.check_dir(d, BID, "1.0")
+    assert any("SHA256SUMS is empty" in e for e in errs), errs
+    write_manifest()
+    doc = json.loads((d / "MANIFEST.json").read_text(encoding="utf-8"))
+    doc.pop("version", None)
+    (d / "MANIFEST.json").write_text(json.dumps(doc), encoding="utf-8")
+    rows = [f"{hashlib.sha256((d / rel).read_bytes()).hexdigest()}  {rel}"
+            for rel in sorted(set(files_map) | {"MANIFEST.json"})]
+    (d / "SHA256SUMS").write_text("\n".join(rows) + "\n", encoding="utf-8")
+    errs = check_prebuilt.check_dir(d, BID, "1.0")
+    assert any("explicit version" in e for e in errs), errs
+    write_manifest()
+    doc = json.loads((d / "MANIFEST.json").read_text(encoding="utf-8"))
+    doc.pop("files", None)
+    (d / "MANIFEST.json").write_text(json.dumps(doc), encoding="utf-8")
+    rows = [f"{hashlib.sha256((d / rel).read_bytes()).hexdigest()}  {rel}"
+            for rel in sorted(set(files_map) | {"MANIFEST.json"})]
+    (d / "SHA256SUMS").write_text("\n".join(rows) + "\n", encoding="utf-8")
+    errs = check_prebuilt.check_dir(d, BID, "1.0")
+    assert any("missing files map" in e for e in errs), errs
+    write_manifest(files={k: v for k, v in files_map.items() if k != "bin/kvcat"})
+    errs = check_prebuilt.check_dir(d, BID, "1.0")
+    assert any("missing from MANIFEST files map" in e for e in errs), errs
 
 
 def test_en30_5_preflight_version_changelog_build_and_ga(tmp_path):

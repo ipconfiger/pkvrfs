@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use axum::body::{to_bytes, Body};
+use axum::body::{to_bytes, Body, Bytes};
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, Request, Uri};
 use axum::middleware::{from_fn, Next};
@@ -21,8 +21,8 @@ use crate::faults::{FaultAction, FaultsDoc};
 use crate::iam::{Account, Auth};
 use crate::rdma_sim::{self, Behavior, RdmaSim, RdmaSimDoc};
 use crate::rustfs_rules::{
-    delete_result_xml_entries, error_code_for_status, error_message, error_xml, list_xml,
-    strip_meta_prefix, validate_object_name, DeleteError,
+    delete_result_xml_entries, error_code_for_status, error_message, error_xml, strip_meta_prefix,
+    validate_object_name, DeleteError,
 };
 use crate::store::{CondFail, MockStore, Upload};
 
@@ -41,6 +41,16 @@ pub type Shared = Arc<AppState>;
 
 static REQUEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
+tokio::task_local! {
+    static REQUEST_ID: String;
+}
+
+fn current_request_id() -> String {
+    REQUEST_ID
+        .try_with(|id| id.clone())
+        .unwrap_or_else(|_| "mocks3".to_string())
+}
+
 fn next_request_id() -> String {
     let n = REQUEST_SEQ.fetch_add(1, Ordering::Relaxed);
     let t = SystemTime::now()
@@ -53,7 +63,7 @@ fn next_request_id() -> String {
 async fn add_request_id(mut req: Request<Body>, next: Next) -> Response {
     let id = next_request_id();
     req.extensions_mut().insert(RequestId(id.clone()));
-    let mut resp = next.run(req).await;
+    let mut resp = REQUEST_ID.scope(id.clone(), next.run(req)).await;
     if let Ok(v) = id.parse() {
         resp.headers_mut().insert("x-amz-request-id", v);
     }
@@ -215,15 +225,32 @@ async fn acquire_read_permit(state: &AppState) -> Result<Option<OwnedSemaphorePe
 }
 
 fn body_with_permit(body: Vec<u8>, permit: Option<OwnedSemaphorePermit>) -> Body {
+    body_with_bytes_permit(Bytes::from(body), permit)
+}
+
+fn body_with_bytes_permit(bytes: Bytes, permit: Option<OwnedSemaphorePermit>) -> Body {
     match permit {
-        None => Body::from(body),
+        None => Body::from(bytes),
         Some(p) => {
             let stream = futures::stream::once(async move {
                 let _permit = p;
-                Ok::<Vec<u8>, std::io::Error>(body)
+                Ok::<Bytes, std::io::Error>(bytes)
             });
             Body::from_stream(stream)
         }
+    }
+}
+
+/// Zero-copy owner for a slice of a shared object body (`Bytes::from_owner`).
+struct BodyOwner {
+    obj: Arc<kvs3_common::s3::memory::StoredObject>,
+    start: usize,
+    len: usize,
+}
+
+impl AsRef<[u8]> for BodyOwner {
+    fn as_ref(&self) -> &[u8] {
+        &self.obj.body[self.start..self.start + self.len]
     }
 }
 
@@ -241,7 +268,8 @@ fn xml_response(status: u16, body: String) -> Response {
 
 fn s3_error(status: u16, code: &str, key: Option<&str>) -> Response {
     let msg = error_message(code, key.unwrap_or(""));
-    xml_response(status, error_xml(code, &msg, key))
+    let rid = current_request_id();
+    xml_response(status, error_xml(code, &msg, key, &rid))
 }
 
 fn headers_map(headers: &HeaderMap) -> BTreeMap<String, String> {
@@ -538,7 +566,7 @@ async fn get_object_inner(st: Shared, uri: Uri, headers: HeaderMap) -> HandlerRe
     if let Some(r) = action_status_response(&action, Some(&key)) {
         return (r, 0);
     }
-    let Some(obj) = st.store.get(&bucket, &key) else {
+    let Some(obj) = st.store.get_ref(&bucket, &key) else {
         return (missing_key(&st, account, &bucket, &key), 0);
     };
     let mut meta = obj.meta.clone();
@@ -556,15 +584,17 @@ async fn get_object_inner(st: Shared, uri: Uri, headers: HeaderMap) -> HandlerRe
     let full_len = obj.body.len();
     let mut status = 200u16;
     let mut base_len = full_len;
+    let mut body_start = 0usize;
+    let mut send_len = full_len;
     let mut content_range: Option<String> = None;
-    let mut body = obj.body.clone();
     if let Some(rh) = headers.get("range").and_then(|v| v.to_str().ok()) {
         match parse_range_header(rh, full_len) {
             Ok(Some((rs, re))) => {
                 status = 206;
                 base_len = re - rs + 1;
                 content_range = Some(format!("bytes {rs}-{re}/{full_len}"));
-                body = obj.body[rs..=re].to_vec();
+                body_start = rs;
+                send_len = base_len;
             }
             Ok(None) => {}
             Err(()) => {
@@ -579,20 +609,23 @@ async fn get_object_inner(st: Shared, uri: Uri, headers: HeaderMap) -> HandlerRe
     }
     let mut chunked = false;
     let mut force_len: Option<usize> = None;
+    let mut owned_body: Option<Vec<u8>> = None;
     if let Some(a) = &action {
         if a.zero_body {
-            body.clear();
+            send_len = 0;
             force_len = Some(0);
         }
         if let Some(n) = a.truncate_bytes {
-            body.truncate(n);
+            send_len = send_len.min(n);
         }
         if let Some(n) = a.drop_after_bytes {
-            body.truncate(n);
+            send_len = send_len.min(n);
         }
         if let Some(idx) = a.corrupt_at {
-            if idx < body.len() {
-                body[idx] ^= 0xFF;
+            if idx < send_len {
+                let mut v = obj.body[body_start..body_start + send_len].to_vec();
+                v[idx] ^= 0xFF;
+                owned_body = Some(v);
             }
         }
         chunked = a.chunked;
@@ -610,16 +643,20 @@ async fn get_object_inner(st: Shared, uri: Uri, headers: HeaderMap) -> HandlerRe
             force_len.unwrap_or(base_len).to_string(),
         );
     }
-    if body.len() < base_len && !chunked {
+    if send_len < base_len && !chunked {
         hdrs.insert("connection".into(), "close".into());
     }
+    let payload_slice: &[u8] = match &owned_body {
+        Some(v) => v.as_slice(),
+        None => &obj.body[body_start..body_start + send_len],
+    };
     if rdma_sim::has_nixl_headers(&headers) {
         let target = match rdma_sim::parse_request(&headers) {
             Ok(Some(t)) => t,
             Ok(None) => return (s3_error(400, "InvalidRequest", Some(&key)), 0),
             Err(e) => return (s3_error(400, "InvalidArgument", Some(&e.0)), 0),
         };
-        if target.len != body.len() {
+        if target.len != payload_slice.len() {
             return (s3_error(400, "InvalidArgument", Some(&key)), 0);
         }
         let plan = st
@@ -629,16 +666,16 @@ async fn get_object_inner(st: Shared, uri: Uri, headers: HeaderMap) -> HandlerRe
             Behavior::Ignore => {}
             Behavior::Refuse => return (rdma_refuse(plan.status, &key), 0),
             Behavior::Partial500 => {
-                let half = body.len() / 2;
+                let half = payload_slice.len() / 2;
                 if half > 0 {
-                    let _ = rdma_sim::write_peer(&target, &body[..half]);
+                    let _ = rdma_sim::write_peer(&target, &payload_slice[..half]);
                 }
                 return (s3_error(500, "InternalError", Some(&key)), 0);
             }
             Behavior::Short => {
-                let n = body.len().saturating_sub(1);
+                let n = payload_slice.len().saturating_sub(1);
                 if n > 0 {
-                    let _ = rdma_sim::write_peer(&target, &body[..n]);
+                    let _ = rdma_sim::write_peer(&target, &payload_slice[..n]);
                 }
                 return (rdma_get_response(hdrs, n), base_len as u64);
             }
@@ -646,8 +683,13 @@ async fn get_object_inner(st: Shared, uri: Uri, headers: HeaderMap) -> HandlerRe
                 if plan.behavior == Behavior::LateWrite && plan.delay_ms > 0 {
                     tokio::time::sleep(Duration::from_millis(plan.delay_ms)).await;
                 }
-                match rdma_sim::write_peer(&target, &body) {
-                    Ok(_) => return (rdma_get_response(hdrs, body.len()), base_len as u64),
+                match rdma_sim::write_peer(&target, payload_slice) {
+                    Ok(_) => {
+                        return (
+                            rdma_get_response(hdrs, payload_slice.len()),
+                            base_len as u64,
+                        )
+                    }
                     Err(e) => return (s3_error(500, "InternalError", Some(&e.0)), 0),
                 }
             }
@@ -657,7 +699,15 @@ async fn get_object_inner(st: Shared, uri: Uri, headers: HeaderMap) -> HandlerRe
     for (k, v) in &hdrs {
         builder = builder.header(k, v);
     }
-    let resp = builder.body(body_with_permit(body, permit)).unwrap();
+    let body = match owned_body {
+        Some(v) => Bytes::from(v),
+        None => Bytes::from_owner(BodyOwner {
+            obj,
+            start: body_start,
+            len: send_len,
+        }),
+    };
+    let resp = builder.body(body_with_bytes_permit(body, permit)).unwrap();
     (resp, base_len as u64)
 }
 
@@ -696,7 +746,7 @@ async fn head_object_inner(st: Shared, uri: Uri, headers: HeaderMap) -> HandlerR
     if let Some(r) = action_status_response(&action, Some(&key)) {
         return (r, 0);
     }
-    let Some(obj) = st.store.get(&bucket, &key) else {
+    let Some(obj) = st.store.get_ref(&bucket, &key) else {
         return (missing_key(&st, account, &bucket, &key), 0);
     };
     let mut meta = obj.meta.clone();
@@ -926,6 +976,16 @@ async fn multipart_post(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
+    let g = st.store.stats.begin("POST");
+    let resp = multipart_post_inner(st.clone(), uri, headers, body).await;
+    let err = resp.status().is_client_error() || resp.status().is_server_error();
+    let mut g = g;
+    g.error = err;
+    g.finish();
+    resp
+}
+
+async fn multipart_post_inner(st: Shared, uri: Uri, headers: HeaderMap, body: Body) -> Response {
     let data = match to_bytes(body, 64 * 1024 * 1024).await {
         Ok(b) => b.to_vec(),
         Err(e) => return s3_error(400, "InvalidRequest", Some(&e.to_string())),
@@ -952,6 +1012,11 @@ async fn multipart_post(
         return denied();
     }
     if let Some(r) = bucket_missing(&st, &bucket) {
+        return r;
+    }
+    let action = st.store.faults.match_rule("POST", &key);
+    apply_action_delay(&st, &action).await;
+    if let Some(r) = action_status_response(&action, Some(&key)) {
         return r;
     }
     if has_uploads {
@@ -1055,6 +1120,16 @@ async fn delete_object_or_abort(
     uri: Uri,
     headers: HeaderMap,
 ) -> Response {
+    let g = st.store.stats.begin("DELETE");
+    let resp = delete_object_or_abort_inner(st.clone(), uri, headers).await;
+    let err = resp.status().is_client_error() || resp.status().is_server_error();
+    let mut g = g;
+    g.error = err;
+    g.finish();
+    resp
+}
+
+async fn delete_object_or_abort_inner(st: Shared, uri: Uri, headers: HeaderMap) -> Response {
     let account = match authorize(&st, "DELETE", &uri, &headers, &[]) {
         Ok(a) => a,
         Err(r) => return r,
@@ -1066,6 +1141,11 @@ async fn delete_object_or_abort(
         return s3_error(status, &code, Some(&key));
     }
     if let Some(r) = bucket_missing(&st, &bucket) {
+        return r;
+    }
+    let action = st.store.faults.match_rule("DELETE", &key);
+    apply_action_delay(&st, &action).await;
+    if let Some(r) = action_status_response(&action, Some(&key)) {
         return r;
     }
     let query = uri.query().unwrap_or("");
@@ -1167,9 +1247,8 @@ async fn delete_bucket_objects_inner(
     if !has_checksum {
         return (s3_error(400, "InvalidRequest", None), 0);
     }
-    if !can(&st, account, "s3:ListBucket", &arn_bucket(&bucket)) {
-        return (denied(), 0);
-    }
+    // EN-12 action map: DeleteObjects authorizes per-key s3:DeleteObject only;
+    // no bucket-level s3:ListBucket gate ahead of per-key checks.
     if let Some(r) = bucket_missing(&st, &bucket) {
         return (r, 0);
     }
@@ -1182,16 +1261,6 @@ async fn delete_bucket_objects_inner(
         return (s3_error(400, "MalformedXML", None), 0);
     }
     let quiet = parsed.quiet.unwrap_or(false);
-    let first_key = parsed
-        .objects
-        .first()
-        .map(|o| o.key.clone())
-        .unwrap_or_default();
-    let action = st.store.faults.match_rule("DELETE", &first_key);
-    apply_action_delay(&st, &action).await;
-    if let Some(r) = action_status_response(&action, None) {
-        return (r, 0);
-    }
     let mut deleted = Vec::new();
     let mut errors: Vec<DeleteError> = Vec::new();
     let mut candidates: Vec<(String, Option<String>)> = Vec::new();
@@ -1213,6 +1282,22 @@ async fn delete_bucket_objects_inner(
                 message: "Access Denied".to_string(),
             });
             continue;
+        }
+        let action = st.store.faults.match_rule("DELETE", &key);
+        apply_action_delay(&st, &action).await;
+        if let Some(status) = action.as_ref().and_then(|a| a.status) {
+            if status != 200 {
+                let code = action
+                    .as_ref()
+                    .and_then(|a| a.code.clone())
+                    .unwrap_or_else(|| error_code_for_status(status).to_string());
+                errors.push(DeleteError {
+                    message: error_message(&code, &key),
+                    key,
+                    code,
+                });
+                continue;
+            }
         }
         let etag = obj
             .etag
@@ -1272,6 +1357,7 @@ async fn list_bucket_inner(st: Shared, uri: Uri, headers: HeaderMap) -> HandlerR
         },
     };
     let max_keys = (requested.min(1000)) as usize;
+    let delimiter = query_param(&query, "delimiter").unwrap_or_default();
     let token = query_param(&query, "continuation-token");
     let start_after = match token {
         Some(t) => Some(t),
@@ -1282,15 +1368,26 @@ async fn list_bucket_inner(st: Shared, uri: Uri, headers: HeaderMap) -> HandlerR
     if let Some(r) = action_status_response(&action, None) {
         return (r, 0);
     }
-    let (entries, next) =
-        st.store
-            .memory
-            .list_sync(&bucket, &prefix, start_after.as_deref(), max_keys);
-    let rows: Vec<(String, u64, String)> = entries
+    let page = st.store.list_meta(
+        &bucket,
+        &prefix,
+        start_after.as_deref(),
+        &delimiter,
+        max_keys,
+    );
+    let rows: Vec<(String, u64, String, u64)> = page
+        .entries
         .iter()
-        .map(|(k, o)| (k.clone(), o.body.len() as u64, o.etag.clone()))
+        .map(|e| (e.key.clone(), e.size, e.etag.clone(), e.last_modified_ms))
         .collect();
-    let body = list_xml(&bucket, &rows, next.as_deref(), &prefix, max_keys);
+    let body = crate::rustfs_rules::list_xml_full(
+        &bucket,
+        &rows,
+        &page.common_prefixes,
+        page.next.as_deref(),
+        &prefix,
+        max_keys,
+    );
     let n = body.len() as u64;
     (xml_response(200, body), n)
 }
@@ -1328,7 +1425,6 @@ async fn create_bucket(State(st): State<Shared>, uri: Uri, headers: HeaderMap) -
         return denied();
     }
     st.store.create_bucket(&bucket);
-    st.store.save();
     Response::builder()
         .status(200)
         .header("content-length", "0")
@@ -1350,7 +1446,7 @@ async fn delete_bucket(State(st): State<Shared>, uri: Uri, headers: HeaderMap) -
     if let Some(r) = bucket_missing(&st, &bucket) {
         return r;
     }
-    if !st.store.memory.all_keys(&bucket).is_empty() {
+    if !st.store.all_keys(&bucket).is_empty() {
         return s3_error(409, "BucketNotEmpty", None);
     }
     st.store.remove_bucket(&bucket);
@@ -1671,11 +1767,14 @@ mod tests {
     #[tokio::test]
     async fn ms02_key_name_validation() {
         let (app, _) = build_app(true, None);
-        let (s, _, b) = call(&app, "PUT", "/b//bad//key", HeaderMap::new(), b"x".to_vec()).await;
+        let (s, rh, b) = call(&app, "PUT", "/b//bad//key", HeaderMap::new(), b"x".to_vec()).await;
         assert_eq!(s, 400);
-        assert_eq!(
-            String::from_utf8_lossy(&b),
-            crate::rustfs_rules::SAMPLE_BAD_NAME_BODY
+        let body = String::from_utf8_lossy(&b);
+        assert!(body.contains("<Code>InvalidObjectName</Code>"));
+        let rid = rh.get("x-amz-request-id").unwrap().to_str().unwrap();
+        assert!(
+            body.contains(&format!("<RequestId>{rid}</RequestId>")),
+            "{body}"
         );
         let (s, _, _) = call(&app, "GET", "/b/a//b", HeaderMap::new(), vec![]).await;
         assert_eq!(s, 400);
@@ -1724,7 +1823,7 @@ mod tests {
         assert!(b.is_empty());
         assert_eq!(rh.get("content-length").unwrap(), "5");
         assert_eq!(rh.get("x-amz-meta-kv-ns").unwrap(), "ns1");
-        let (s, _, b) = call(
+        let (s, rh, b) = call(
             &app,
             "GET",
             "/bucket/kv/ns/a/b/k.kv",
@@ -1733,9 +1832,12 @@ mod tests {
         )
         .await;
         assert_eq!(s, 404);
-        assert_eq!(
-            String::from_utf8_lossy(&b),
-            crate::rustfs_rules::SAMPLE_404_BODY
+        let body = String::from_utf8_lossy(&b);
+        assert!(body.contains("<Code>NoSuchKey</Code>"));
+        let rid = rh.get("x-amz-request-id").unwrap().to_str().unwrap();
+        assert!(
+            body.contains(&format!("<RequestId>{rid}</RequestId>")),
+            "{body}"
         );
     }
 
@@ -2874,5 +2976,168 @@ mod tests {
         );
         let stored = _store.get("b", "kv/rdma-part");
         assert!(stored.is_none(), "part is only committed on complete");
+    }
+
+    #[tokio::test]
+    async fn error_body_request_id_matches_header_and_is_unique() {
+        let (app, _store) = build_app(false, None);
+        let h = signed_headers("GET", "/b/kv/missing", &[], BTreeMap::new());
+        let (s, rh, b) = call(&app, "GET", "/b/kv/missing", h, vec![]).await;
+        assert_eq!(s, 404);
+        let body = String::from_utf8_lossy(&b).to_string();
+        let rid1 = rh
+            .get("x-amz-request-id")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            body.contains(&format!("<RequestId>{rid1}</RequestId>")),
+            "{body}"
+        );
+        assert!(!body.contains("<RequestId>mocks3</RequestId>"));
+        let h = signed_headers("GET", "/b/kv/missing", &[], BTreeMap::new());
+        let (_, rh2, _) = call(&app, "GET", "/b/kv/missing", h, vec![]).await;
+        let rid2 = rh2.get("x-amz-request-id").unwrap().to_str().unwrap();
+        assert_ne!(rid1, rid2);
+    }
+
+    #[tokio::test]
+    async fn delete_objects_requires_only_per_key_delete_object_grant() {
+        use crate::iam::{Account, Auth, Policy};
+        let policy = Policy::parse(
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:DeleteObject","Resource":"arn:aws:s3:::b/*"}]}"#,
+        )
+        .unwrap();
+        let auth = Auth {
+            accounts: vec![Account {
+                access_key: TEST_ACCESS_KEY.into(),
+                secret_key: TEST_SECRET_KEY.into(),
+                policy,
+            }],
+            enforce: true,
+        };
+        let store = Arc::new(MockStore::new(None, Arc::new(FaultEngine::new())));
+        store.put("b", "kv/x", b"1".to_vec(), BTreeMap::new());
+        let app = router(Arc::new(AppState::with_auth(
+            store.clone(),
+            false,
+            auth,
+            "us-east-1".into(),
+        )));
+        let body = b"<Delete><Object><Key>kv/x</Key></Object></Delete>".to_vec();
+        let mut h = signed_headers("POST", "/b?delete=", &body, BTreeMap::new());
+        h.insert("content-md5", "abc".parse().unwrap());
+        let (s, _, b) = call(&app, "POST", "/b?delete=", h, body).await;
+        assert_eq!(s, 200, "{}", String::from_utf8_lossy(&b));
+        assert!(String::from_utf8_lossy(&b).contains("<Deleted><Key>kv/x</Key></Deleted>"));
+        assert!(store.get_ref("b", "kv/x").is_none());
+    }
+
+    #[tokio::test]
+    async fn faults_and_stats_cover_single_delete_multipart_post_and_batch_keys() {
+        let (app, store) = build_app(true, None);
+        store.put("b", "kv/k1", b"1".to_vec(), BTreeMap::new());
+        store.put("b", "kv/k2", b"2".to_vec(), BTreeMap::new());
+
+        // Single DELETE fault + stats.
+        let rules = r#"{"rules":[{"id":"del","op":"DELETE","key":"kv/k1","status":503,"code":"SlowDown","times":1}]}"#;
+        assert_eq!(
+            admin(&app, "POST", "/_mock/faults", Some(rules)).await.0,
+            200
+        );
+        let (s, _, b) = call(&app, "DELETE", "/b/kv/k1", HeaderMap::new(), vec![]).await;
+        assert_eq!(s, 503, "{}", String::from_utf8_lossy(&b));
+        assert_eq!(store.stats.snapshot().ops["DELETE"].count, 1);
+        assert_eq!(store.stats.snapshot().ops["DELETE"].errors, 1);
+        admin(&app, "DELETE", "/_mock/faults", None).await;
+        assert_eq!(
+            call(&app, "DELETE", "/b/kv/k1", HeaderMap::new(), vec![])
+                .await
+                .0,
+            204
+        );
+        assert_eq!(store.stats.snapshot().ops["DELETE"].count, 2);
+
+        // Multipart POST fault + stats.
+        let rules = r#"{"rules":[{"id":"mp","op":"POST","key":"kv/mp","status":500,"code":"InternalError","times":1}]}"#;
+        assert_eq!(
+            admin(&app, "POST", "/_mock/faults", Some(rules)).await.0,
+            200
+        );
+        let (s, _, _) = call(&app, "POST", "/b/kv/mp?uploads", HeaderMap::new(), vec![]).await;
+        assert_eq!(s, 500);
+        assert_eq!(store.stats.snapshot().ops["POST"].count, 1);
+        admin(&app, "DELETE", "/_mock/faults", None).await;
+        assert_eq!(
+            call(&app, "POST", "/b/kv/mp?uploads", HeaderMap::new(), vec![])
+                .await
+                .0,
+            200
+        );
+        assert_eq!(store.stats.snapshot().ops["POST"].count, 2);
+
+        // DeleteObjects evaluates DELETE rules per key (second key matches).
+        store.put("b", "kv/k1", b"1".to_vec(), BTreeMap::new());
+        store.put("b", "kv/k2", b"2".to_vec(), BTreeMap::new());
+        let rules =
+            r#"{"rules":[{"id":"d2","op":"DELETE","key":"kv/k2","status":503,"code":"SlowDown"}]}"#;
+        assert_eq!(
+            admin(&app, "POST", "/_mock/faults", Some(rules)).await.0,
+            200
+        );
+        let body =
+            b"<Delete><Object><Key>kv/k1</Key></Object><Object><Key>kv/k2</Key></Object></Delete>"
+                .to_vec();
+        let mut h = HeaderMap::new();
+        h.insert("content-md5", "abc".parse().unwrap());
+        let (s, _, b) = call(&app, "POST", "/b?delete=", h, body).await;
+        assert_eq!(s, 200);
+        let xml = String::from_utf8_lossy(&b);
+        assert!(xml.contains("<Deleted><Key>kv/k1</Key></Deleted>"), "{xml}");
+        assert!(
+            xml.contains("<Error><Key>kv/k2</Key><Code>SlowDown</Code>"),
+            "{xml}"
+        );
+        assert!(store.get_ref("b", "kv/k1").is_none());
+        assert!(store.get_ref("b", "kv/k2").is_some());
+        assert_eq!(store.stats.snapshot().ops["DELETE"].count, 3);
+    }
+
+    #[tokio::test]
+    async fn list_emits_last_modified_and_common_prefixes() {
+        let (app, _store) = build_app(true, None);
+        for key in ["kv/rootfile", "kv/dir1/x", "kv/dir1/y"] {
+            assert_eq!(
+                call(
+                    &app,
+                    "PUT",
+                    &format!("/b/{key}"),
+                    HeaderMap::new(),
+                    b"x".to_vec()
+                )
+                .await
+                .0,
+                200
+            );
+        }
+        let (s, _, b) = call(
+            &app,
+            "GET",
+            "/b?list-type=2&prefix=kv%2F&delimiter=%2F",
+            HeaderMap::new(),
+            vec![],
+        )
+        .await;
+        assert_eq!(s, 200);
+        let xml = String::from_utf8_lossy(&b);
+        assert!(xml.contains("<Key>kv/rootfile</Key>"), "{xml}");
+        assert!(
+            xml.contains("<CommonPrefixes><Prefix>kv/dir1/</Prefix></CommonPrefixes>"),
+            "{xml}"
+        );
+        assert!(xml.contains("<LastModified>20"), "{xml}");
+        assert!(xml.contains("Z</LastModified>"), "{xml}");
+        assert!(!xml.contains("<Key>kv/dir1/x</Key>"), "{xml}");
     }
 }

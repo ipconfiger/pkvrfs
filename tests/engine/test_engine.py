@@ -275,6 +275,11 @@ def test_en20_claim_results_and_degradation(harness):
 def test_en11_410_snapshot_reload_and_en22_bandwidth_fallback(harness):
     h = harness()
     assert h.eng.read_ready() is True
+    assert h.eng.stats()["filter_keys"] == 0.0
+    # Serve a valid binary KVS3SNP2 snapshot with 7 keys after 410; the
+    # applied snapshot must be observable in engine presence stats.
+    h.fake.snapshot_seq = 5
+    h.fake.snapshot_keys = 7
     h.fake.delta_410_remaining = 1
     start_snaps = h.fake.snapshot_calls
     deadline = time.time() + 4.0
@@ -282,6 +287,24 @@ def test_en11_410_snapshot_reload_and_en22_bandwidth_fallback(harness):
         assert h.eng.read_ready() is True
         time.sleep(0.05)
     assert h.fake.snapshot_calls > start_snaps
+    deadline = time.time() + 4.0
+    while time.time() < deadline and h.eng.stats()["filter_keys"] != 7.0:
+        assert h.eng.read_ready() is True
+        time.sleep(0.05)
+    assert h.eng.stats()["filter_keys"] == 7.0, h.eng.stats()
+    assert h.eng.read_ready() is True
+    # A corrupt snapshot must not be accepted as applied (no false green).
+    h.fake.snapshot_body = b"not-a-kvs3snapshot"
+    h.fake.snapshot_keys = 99
+    h.fake.delta_410_remaining = 1
+    before = h.fake.snapshot_calls
+    deadline = time.time() + 4.0
+    while time.time() < deadline and h.fake.snapshot_calls <= before:
+        assert h.eng.read_ready() is True
+        time.sleep(0.05)
+    assert h.fake.snapshot_calls > before
+    time.sleep(0.2)
+    assert h.eng.stats()["filter_keys"] == 7.0
     assert h.eng.read_ready() is True
     # EN-22: idle B_share takes grant; unreachable falls back to C/N.
     h.fake.heartbeat_read_grant = 12345.0

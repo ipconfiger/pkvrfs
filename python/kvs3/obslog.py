@@ -42,7 +42,7 @@ _EVENT_KV: dict[str, set[str]] = {
                     "tp_size", "mla_single_copy", "row_bytes", "instance_id", "miss_only"},
     "config_note": {"kind", "path", "detail"},
     "unsafe_feature_enabled": {"feature"},
-    "weights_verdict": {"verdict", "expected", "actual", "latency_ms"},
+    "weights_verdict": {"verdict", "expected", "actual", "content", "dir", "latency_ms"},
     "ffi_contract_broken": {"type"},
     "fence_changed": {"decision", "why", "epoch", "version", "fp", "drain_no"},
     "register_rejected": {"reason", "instance_id"},

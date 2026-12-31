@@ -20,6 +20,7 @@ import datetime
 import hashlib
 import json
 import os
+import re
 import time
 import tomllib
 import urllib.parse
@@ -278,6 +279,18 @@ def test_basic_06_request_id_present(sem, key):
 def test_basic_07_missing_object_404_nosuchkey(sem, key):
     s, _, b = sem.s3("GET", BUCKET, key, creds=INSTANCE)
     assert s == 404 and b"NoSuchKey" in b
+
+
+def test_basic_07b_error_request_id_matches_header(sem, key):
+    s, h, b = sem.s3("GET", BUCKET, key, creds=INSTANCE)
+    assert s == 404
+    rid = h.get("x-amz-request-id")
+    assert rid, h
+    assert f"<RequestId>{rid}</RequestId>".encode() in b, (rid, b[:400])
+    # Unique per response.
+    s2, h2, b2 = sem.s3("GET", BUCKET, key, creds=INSTANCE)
+    assert s2 == 404 and h2.get("x-amz-request-id") != rid
+    assert f"<RequestId>{h2['x-amz-request-id']}</RequestId>".encode() in b2
     s, _, b = sem.s3("HEAD", BUCKET, key, creds=INSTANCE)
     assert s == 404
 
@@ -548,6 +561,25 @@ def test_list_09_empty_bucket(sem, key):
     prefix = urllib.parse.quote(key + "/empty/", safe="")
     s, _, b = _list(sem, f"list-type=2&prefix={prefix}")
     assert s == 200 and b"<KeyCount>0</KeyCount>" in b
+
+
+def test_list_10_last_modified_and_common_prefixes(sem, key):
+    base = key + "/"
+    sem.s3("PUT", BUCKET, base + "a", creds=INSTANCE, body=b"x")
+    sem.s3("PUT", BUCKET, base + "dir/b", creds=INSTANCE, body=b"y")
+    sem.s3("PUT", BUCKET, base + "dir/c", creds=INSTANCE, body=b"z")
+    prefix = urllib.parse.quote(base, safe="")
+    s, _, body = _list(sem, f"list-type=2&prefix={prefix}&delimiter=%2F")
+    assert s == 200
+    xml = body.decode()
+    assert f"<Key>{base}a</Key>" in xml
+    assert f"<CommonPrefixes><Prefix>{base}dir/</Prefix></CommonPrefixes>" in xml
+    assert f"<Key>{base}dir/b</Key>" not in xml
+    m = re.search(r"<Key>" + re.escape(base + "a") + r"</Key>.*?<LastModified>([^<]+)</LastModified>", xml)
+    assert m, xml
+    ts = m.group(1)
+    assert ts.endswith("Z") and "T" in ts, ts
+    datetime.datetime.fromisoformat(ts.replace("Z", "+00:00"))
 
 
 # --------------------------------------------------------------- delete 8

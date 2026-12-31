@@ -19,14 +19,24 @@ from conftest import (
 
 
 def test_prefetch_removed_config_and_attributes(monkeypatch, creds_file):
+    from kvs3 import _native, features as F
     with pytest.raises(ConfigError) as ei:
         TierConfig.parse(tier_cfg_dict(creds_file, read_policy={"prefetch_window": 2}))
     assert "removed" in str(ei.value)
+    assert "prefetch_unsafe" not in F.REGISTRY
+    assert "prefetch_unsafe" not in F.markdown()
+    notes: list[F.Note] = []
+    F.parse_features({"prefetch_unsafe": True}, notes)
+    assert any(n.kind == "unknown" and n.path == "features.prefetch_unsafe" for n in notes)
     tier, eng, _ = build_tier(monkeypatch, creds_file)
     assert not hasattr(tier, "_maybe_prefetch")
     assert not hasattr(tier, "_prefetched")
     assert not hasattr(tier, "likely_cold_hit")
-    assert not hasattr(eng, "submit_prefetch") or True
+    assert not hasattr(eng, "submit_prefetch")
+    engine_cls = getattr(_native, "Engine", None)
+    assert engine_cls is not None
+    assert not hasattr(engine_cls, "submit_prefetch")
+    assert not hasattr(engine_cls, "clear_prefetch")
 
 
 def test_off_thread_polling_env_helper(monkeypatch):

@@ -228,18 +228,27 @@ impl ClaimTable {
     ) -> Vec<&'static str> {
         let ttl_s = ttl_s.clamp(CLAIM_TTL_MIN_S, CLAIM_TTL_MAX_S);
         let ttl_ms = ttl_s.saturating_mul(1000);
-        let mut results: Vec<&'static str> = Vec::with_capacity(keys.len());
+        // Duplicate keys in one request must map to a single batch index/bit;
+        // otherwise by_key keeps only the last index and earlier bits leak
+        // open until TTL expiry.
+        let mut seen = std::collections::HashSet::new();
+        let uniq: Vec<String> = keys
+            .iter()
+            .filter(|k| seen.insert((*k).clone()))
+            .cloned()
+            .collect();
+        let mut results: Vec<&'static str> = Vec::with_capacity(uniq.len());
         let bid = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
         let mut batch = ClaimBatch::new(
             Arc::from(owner),
             boot.to_string(),
-            keys.to_vec(),
+            uniq.clone(),
             now,
             ttl_ms,
             est_ms,
         );
-        for (idx, key) in keys.iter().enumerate() {
+        for (idx, key) in uniq.iter().enumerate() {
             // First expire stale ownership for this key so expired claims do
             // not keep reporting busy.
             if let Some(&(eb, eidx)) = self.by_key.get(key) {

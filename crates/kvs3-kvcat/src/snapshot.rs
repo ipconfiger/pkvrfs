@@ -1336,35 +1336,14 @@ async fn load_wal_at(
     key: &str,
     timeout_ms: u64,
     ns: &str,
-) -> (bool, Option<PersistedWal>) {
+) -> Result<(bool, Option<PersistedWal>), String> {
     let ms = timeout_ms.max(1);
     match tokio::time::timeout(Duration::from_millis(ms), store.get(meta_bucket, key)).await {
-        Ok(Ok(r)) if r.status == 404 => (false, None),
-        Ok(Ok(r)) if r.status == 200 => (true, decode_wal_bytes(&r.body, ns)),
-        Ok(Ok(r)) => {
-            crate::logging::emit_auto(
-                "warn",
-                format!(
-                    "kvs3-kvcat warning: WAL get for ns {ns} status {}; ignoring WAL",
-                    r.status
-                ),
-            );
-            (true, None)
-        }
-        Ok(Err(e)) => {
-            crate::logging::emit_auto(
-                "error",
-                format!("kvs3-kvcat warning: WAL get for ns {ns} failed: {e}; ignoring WAL"),
-            );
-            (true, None)
-        }
-        Err(_) => {
-            crate::logging::emit_auto(
-                "warn",
-                format!("kvs3-kvcat warning: WAL get for ns {ns} timed out; ignoring WAL"),
-            );
-            (true, None)
-        }
+        Ok(Ok(r)) if r.status == 404 => Ok((false, None)),
+        Ok(Ok(r)) if r.status == 200 => Ok((true, decode_wal_bytes(&r.body, ns))),
+        Ok(Ok(r)) => Err(format!("WAL get for ns {ns} status {} ({key})", r.status)),
+        Ok(Err(e)) => Err(format!("WAL get for ns {ns} failed: {e}")),
+        Err(_) => Err(format!("WAL get for ns {ns} timed out ({key})")),
     }
 }
 
@@ -1408,7 +1387,7 @@ async fn replay_wal_for_ns(
     ns_state: &mut NsState,
     timeout_ms: u64,
     now_ms: u64,
-) -> WalReplayOutcome {
+) -> Result<WalReplayOutcome, String> {
     let base_seq = ns_state.seq;
     let prefix = wal_prefix(bucket, ns);
     let timeout = timeout_ms.max(1);
@@ -1428,35 +1407,19 @@ async fn replay_wal_for_ns(
                 }
             }
             Ok(res) => {
-                crate::logging::emit_auto(
-                    "warn",
-                    format!(
-                        "kvs3-kvcat warning: WAL list for ns {ns} status {}; using base state only",
-                        res.status
-                    ),
-                );
-                return WalReplayOutcome {
-                    wal_present: false,
-                    replayed: false,
-                };
+                return Err(format!(
+                    "WAL list for ns {ns} status {} (base state preserved)",
+                    res.status
+                ));
             }
             Err(e) => {
-                crate::logging::emit_auto(
-                    "error",
-                    format!(
-                    "kvs3-kvcat warning: WAL list for ns {ns} failed: {e}; using base state only"
-                ),
-                );
-                return WalReplayOutcome {
-                    wal_present: false,
-                    replayed: false,
-                };
+                return Err(format!("WAL list for ns {ns} failed: {e}"));
             }
         }
     }
     if keys.is_empty() {
         let (existed, wal) =
-            load_wal_at(store, meta_bucket, &wal_key(bucket, ns), timeout, ns).await;
+            load_wal_at(store, meta_bucket, &wal_key(bucket, ns), timeout, ns).await?;
         let mut replayed = false;
         if let Some(wal) = wal {
             match apply_wal_to_ns(ns_state, &wal, now_ms) {
@@ -1475,10 +1438,10 @@ async fn replay_wal_for_ns(
         if replayed {
             debug_verify_indexes(ns_state);
         }
-        return WalReplayOutcome {
+        return Ok(WalReplayOutcome {
             wal_present: existed,
             replayed,
-        };
+        });
     }
     let mut segs: Vec<WalSegmentRef> = Vec::new();
     for key in keys {
@@ -1514,7 +1477,8 @@ async fn replay_wal_for_ns(
             );
             continue;
         }
-        let (_existed, maybe_wal) = load_wal_at(store, meta_bucket, &seg.key, timeout_ms, ns).await;
+        let (_existed, maybe_wal) =
+            load_wal_at(store, meta_bucket, &seg.key, timeout_ms, ns).await?;
         let Some(wal) = maybe_wal else {
             crate::logging::emit_auto("error", format!(
                 "kvs3-kvcat warning: WAL segment for ns {ns} missing/corrupt: {}; stopping WAL replay",
@@ -1596,22 +1560,25 @@ async fn replay_wal_for_ns(
     if replayed {
         debug_verify_indexes(ns_state);
     }
-    WalReplayOutcome {
+    Ok(WalReplayOutcome {
         wal_present: true,
         replayed,
-    }
+    })
 }
 
-pub async fn load_state(
+pub async fn load_state_checked(
     store: &Arc<dyn ObjectStore>,
     meta_bucket: &str,
     bucket: &str,
     ns: &str,
-) -> Option<NsState> {
+) -> Result<Option<NsState>, String> {
     let primary = load_state_at(store, meta_bucket, &state_key(bucket, ns)).await;
     let mut ns_state = match primary {
         Some(s) => s,
-        None => load_state_at(store, meta_bucket, &legacy_state_key(ns)).await?,
+        None => match load_state_at(store, meta_bucket, &legacy_state_key(ns)).await {
+            Some(s) => s,
+            None => return Ok(None),
+        },
     };
     replay_wal_for_ns(
         store,
@@ -1622,8 +1589,20 @@ pub async fn load_state(
         10_000,
         real_now_ms(),
     )
-    .await;
-    Some(ns_state)
+    .await?;
+    Ok(Some(ns_state))
+}
+
+pub async fn load_state(
+    store: &Arc<dyn ObjectStore>,
+    meta_bucket: &str,
+    bucket: &str,
+    ns: &str,
+) -> Option<NsState> {
+    load_state_checked(store, meta_bucket, bucket, ns)
+        .await
+        .ok()
+        .flatten()
 }
 
 /// List namespaces persisted for `bucket`. Any LIST error is returned as Err so
@@ -1931,6 +1910,58 @@ pub async fn load_all_persisted_checked(state: &Arc<KvcatState>) -> Result<usize
             None => primary_resp,
         };
         if resp.status == 404 {
+            if state.cfg.parsed_features.state_format != "v1" {
+                use crate::persist2::runtime::V2LoadError;
+                match crate::persist2::runtime::recover_v2_typed(
+                    store.clone(),
+                    &state.cfg.kvcat_meta_bucket,
+                    &state.cfg.s3_bucket,
+                    &ns,
+                    real_now_ms(),
+                )
+                .await
+                {
+                    Ok(loaded_v2) => {
+                        let now_ms = real_now_ms();
+                        let mut ns_state =
+                            crate::persist2::runtime::loaded_to_ns_state(&loaded_v2, now_ms);
+                        state.configure_log(&mut ns_state);
+                        ns_state.ensure_filter();
+                        if ns_state.last_active_ms == 0 {
+                            ns_state.last_active_ms = now_ms;
+                        }
+                        let loaded_seq = ns_state.seq;
+                        {
+                            let mut map = state.namespaces.write().unwrap();
+                            map.insert(ns.clone(), ns_state);
+                            state
+                                .metrics
+                                .namespaces
+                                .store(map.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        state.mark_loaded_persisted(&ns, loaded_seq);
+                        state.clear_ns_failed(&ns);
+                        loaded += 1;
+                        continue;
+                    }
+                    Err(V2LoadError::NoManifest) => {
+                        state.clear_ns_failed(&ns);
+                        continue;
+                    }
+                    Err(V2LoadError::Transient(e)) => {
+                        let msg = format!("v2 load {ns}: {e}");
+                        state.mark_ns_failed(&ns, &msg);
+                        errors.push(msg);
+                        continue;
+                    }
+                    Err(V2LoadError::Corrupt(e)) => {
+                        let msg = format!("v2 load {ns}: {e}");
+                        state.mark_ns_failed(&ns, &msg);
+                        errors.push(msg);
+                        continue;
+                    }
+                }
+            }
             state.clear_ns_failed(&ns);
             continue;
         }
@@ -1960,7 +1991,7 @@ pub async fn load_all_persisted_checked(state: &Arc<KvcatState>) -> Result<usize
             ns_state.last_active_ms = now_ms;
         }
         let base_seq = ns_state.seq;
-        let outcome = replay_wal_for_ns(
+        let outcome = match replay_wal_for_ns(
             &store,
             &state.cfg.kvcat_meta_bucket,
             &state.cfg.s3_bucket,
@@ -1969,7 +2000,15 @@ pub async fn load_all_persisted_checked(state: &Arc<KvcatState>) -> Result<usize
             state.cfg.s3_timeout_ms,
             now_ms,
         )
-        .await;
+        .await
+        {
+            Ok(o) => o,
+            Err(e) => {
+                state.mark_ns_failed(&ns, &e);
+                errors.push(e);
+                continue;
+            }
+        };
         let loaded_seq = ns_state.seq;
         {
             let mut map = state.namespaces.write().unwrap();

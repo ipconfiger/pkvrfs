@@ -333,3 +333,109 @@ fn c074_canonical_key_id_and_ns_id_types() {
         let _ = parse_key_id(s);
     }
 }
+
+#[test]
+fn c076_describe_key_matches_registry_epoch_and_v1_frozen() {
+    use crate::key::describe_key;
+    assert_eq!(describe_key("_epoch/kv-tier1.json"), Some("epoch"));
+    assert_eq!(describe_key("kvcat-meta/_epoch.json"), Some("epoch-legacy"));
+    assert_eq!(
+        describe_key("kvcat-meta/kv-x/abc/v1-frozen/ns/state-latest.zst"),
+        Some("v1-frozen")
+    );
+    assert_eq!(
+        describe_key("kvcat-meta/kv-x/abc/state-latest.zst"),
+        Some("meta-state-v1")
+    );
+    assert_eq!(
+        describe_key("kvcat-meta/kv-x/abc/snap-latest"),
+        Some("meta-snap-v1")
+    );
+    assert_eq!(
+        describe_key("kvcat-meta/kv-x/abc/v2/state-latest.zst"),
+        Some("meta-v2-state")
+    );
+    assert_eq!(
+        describe_key("kvcat-meta/kv-x/abc/v2/snap-latest"),
+        Some("meta-v2-snap")
+    );
+    assert_eq!(
+        describe_key("kvcat-meta/kv-x/abc/wal/7.zst"),
+        Some("meta-wal-v1")
+    );
+    assert_eq!(
+        describe_key("kvcat-meta/kv-x/_probe/0123456789abcdef"),
+        Some("meta-probe")
+    );
+    assert_eq!(describe_key("kvcat-meta/kv-x/LEASE"), Some("lease"));
+    assert_eq!(describe_key("kvcat-meta/kv-x/RULES"), Some("rules"));
+    // Negative/non-registry cases.
+    assert_eq!(describe_key("_epoch/kv-tier1.txt"), None);
+    assert_eq!(describe_key("_epoch/sub/kv-tier1.json"), None);
+    assert_eq!(describe_key("kvcat-meta/other/_epoch.json"), None);
+    assert_eq!(describe_key("some_epoch.json"), None);
+    assert_eq!(describe_key("kvcat-meta/kv-x/_epoch/foo.json"), None);
+    assert_eq!(describe_key("unrelated/key"), None);
+}
+
+#[test]
+fn c077_deletable_seg_key_rejects_non_canonical_segment_keys() {
+    use crate::key::{deletable_seg_key, segment_object_key};
+    let h = [0xab, 0xcd];
+    let canon =
+        segment_object_key("ns", &h, 1_700_000_000_000, "0123456789abcdef", "job-5", 3).unwrap();
+    assert!(deletable_seg_key("ns", &canon).is_ok());
+    for bad in [
+        "seg/ns/AB/CD/1699999999999-0123456789abcdef-job-5-3.seg",
+        "seg/ns/ab/cd/0001-0123456789abcdef-job-5-3.seg",
+        "seg/ns/ab/cd/+1-0123456789abcdef-job-5-3.seg",
+        "seg/ns/ab/cd/1-0123456789abcdef-job-5-03.seg",
+        "seg/ns/ab/cd/1-0123456789abcdef-job-5-+3.seg",
+        "seg/other/ab/cd/1-0123456789abcdef-job-5-3.seg",
+        "seg/ns/ab/cd/../1-0123456789abcdef-job-5-3.seg",
+    ] {
+        assert!(
+            deletable_seg_key("ns", bad).is_err(),
+            "non-canonical key accepted: {bad}"
+        );
+    }
+    // Valid namespace/hash canonical input still works.
+    let h2 = [0x01, 0x02];
+    let canon2 = segment_object_key("ns2", &h2, 5, "inst", "j", 0).unwrap();
+    assert_eq!(deletable_seg_key("ns2", &canon2).unwrap().as_str(), canon2);
+}
+
+#[test]
+fn c077_cp01_constructors_only_approve_canonical_keys() {
+    use crate::key::{deletable_meta_key, deletable_probe_key, deletable_row_key, object_key};
+    let h = [0x12u8; 32];
+    let row = object_key("ns1", &h, 5).unwrap();
+    assert_eq!(deletable_row_key("ns1", &row).unwrap().as_str(), row);
+    assert!(deletable_row_key("ns1", &row.replace("-g5", "-g05")).is_err());
+    assert!(deletable_row_key("ns1", &row.to_uppercase()).is_err());
+    assert!(deletable_row_key("ns2", &row).is_err());
+    let bucket = "kv-test";
+    for key in [
+        format!("kvcat-meta/{bucket}/abc/state-latest.zst"),
+        format!("kvcat-meta/{bucket}/abc/snap-latest"),
+        format!("kvcat-meta/{bucket}/abc/wal/7.zst"),
+        format!("kvcat-meta/{bucket}/v1-frozen/abc/state-latest.zst"),
+    ] {
+        assert_eq!(
+            deletable_meta_key(bucket, "abc", &key).unwrap().as_str(),
+            key
+        );
+    }
+    assert!(deletable_meta_key(bucket, "abc", &format!("kvcat-meta/{bucket}/abc/../x")).is_err());
+    assert!(deletable_meta_key(
+        bucket,
+        "abc",
+        &format!("kvcat-meta/{bucket}/other/snap-latest")
+    )
+    .is_err());
+    let p = deletable_probe_key(bucket, 0x2a);
+    assert_eq!(
+        p.as_str(),
+        format!("kvcat-meta/{bucket}/_probe/000000000000002a")
+    );
+}

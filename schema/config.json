@@ -92,7 +92,7 @@
       "type": "str_list",
       "required": true,
       "min_items": 1,
-      "item_pattern": "^http://[^/\\s]+$",
+      "item_pattern": "^http://[^/\\s]+\\Z",
       "consumer": "engine",
       "since": "HEAD",
       "doc": "S3/RustFS data endpoints (http only)"
@@ -101,7 +101,7 @@
       "path": "bucket",
       "type": "str",
       "required": true,
-      "pattern": "^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$",
+      "pattern": "^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]\\Z",
       "consumer": "engine",
       "since": "HEAD",
       "doc": "Main S3 bucket"
@@ -129,7 +129,7 @@
       "path": "catalog_url",
       "type": "str",
       "required": true,
-      "pattern": "^https?://[^/\\s]+:\\d+$",
+      "pattern": "^https?://[^/\\s]+:\\d+\\Z",
       "consumer": "engine",
       "since": "HEAD",
       "doc": "Primary kvcat control URL"
@@ -160,7 +160,7 @@
       "path": "catalog_meta_bucket",
       "type": "str",
       "default": "kvcat-meta",
-      "pattern": "^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$",
+      "pattern": "^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]\\Z",
       "consumer": "engine",
       "since": "HEAD",
       "doc": "kvcat metadata bucket"
@@ -218,6 +218,7 @@
       "type": "float",
       "required": true,
       "min": 0,
+      "exclusive_min": 0,
       "consumer": "none",
       "since": "HEAD",
       "doc": "High water mark seconds"
@@ -253,7 +254,7 @@
       "path": "namespace.model_fp",
       "type": "str",
       "required": true,
-      "pattern": "^[0-9a-fA-F]{16}$",
+      "pattern": "^[0-9a-fA-F]{16}\\Z",
       "deny": [
         "0123456789abcdef"
       ],
@@ -448,6 +449,7 @@
       "type": "float",
       "default": 2,
       "min": 0,
+      "exclusive_min": 0,
       "consumer": "engine",
       "since": "HEAD",
       "doc": "Breaker p99 latency threshold"
@@ -457,6 +459,7 @@
       "type": "float",
       "default": 30,
       "min": 0,
+      "exclusive_min": 0,
       "consumer": "engine",
       "since": "HEAD",
       "doc": "Breaker open duration"
@@ -504,6 +507,7 @@
       "type": "float",
       "default": 1,
       "min": 0,
+      "exclusive_min": 0,
       "consumer": "both",
       "since": "HEAD",
       "doc": "Deadline scale factor"
@@ -532,6 +536,7 @@
       "type": "float",
       "default": 10,
       "min": 0,
+      "exclusive_min": 0,
       "consumer": "tier",
       "since": "HEAD",
       "doc": "Throughput-mode TTFT budget"
@@ -579,6 +584,7 @@
     {
       "path": "read_policy.prefill_cost.a_s_per_tok",
       "type": "float",
+      "required": true,
       "default": 0,
       "min": 0,
       "consumer": "both",
@@ -588,6 +594,7 @@
     {
       "path": "read_policy.prefill_cost.b_s_per_tok2",
       "type": "float",
+      "required": true,
       "default": 0,
       "min": 0,
       "consumer": "both",
@@ -733,7 +740,7 @@
       "type": "str",
       "nullable": true,
       "default": null,
-      "pattern": "^\\s*[a-z0-9][a-z0-9-]{1,61}[a-z0-9]\\s*$",
+      "pattern": "^[ \\t]*[a-z0-9][a-z0-9-]{1,61}[a-z0-9][ \\t]*\\Z",
       "consumer": "both",
       "since": "HEAD",
       "doc": "Optional temp bucket"
@@ -793,7 +800,7 @@
       "default": null,
       "min_len": 1,
       "max_len": 128,
-      "pattern": "^[\\x20-\\x7e]+$",
+      "pattern": "^[\\x20-\\x7e]+\\Z",
       "consumer": "engine",
       "since": "HEAD",
       "doc": "RDMA agent name"

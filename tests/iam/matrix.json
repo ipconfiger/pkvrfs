@@ -35,8 +35,8 @@
     {
       "account": "engine",
       "action": "Abort",
-      "allowed": false,
-      "expected": false,
+      "allowed": true,
+      "expected": true,
       "family": "row",
       "resource": "arn:aws:s3:::kv-tier1/kv/0123456789abcdef/00/00/0000000000000000000000000000000000000000000000000000000000000000-g0.kv"
     },

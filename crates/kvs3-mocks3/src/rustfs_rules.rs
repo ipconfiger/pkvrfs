@@ -47,15 +47,38 @@ pub fn error_message(code: &str, _key: &str) -> String {
     }
 }
 
-pub fn error_xml(code: &str, message: &str, key: Option<&str>) -> String {
+pub fn error_xml(code: &str, message: &str, key: Option<&str>, request_id: &str) -> String {
     let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error>");
     out.push_str(&format!("<Code>{}</Code>", xml_escape(code)));
     out.push_str(&format!("<Message>{}</Message>", xml_escape(message)));
     if let Some(k) = key {
         out.push_str(&format!("<Key>{}</Key>", xml_escape(k)));
     }
-    out.push_str("<RequestId>mocks3</RequestId></Error>");
+    out.push_str(&format!(
+        "<RequestId>{}</RequestId></Error>",
+        xml_escape(request_id)
+    ));
     out
+}
+
+/// Convert epoch milliseconds to S3 LastModified (`YYYY-MM-DDTHH:MM:SS.mmmZ`).
+pub fn format_last_modified(ms: u64) -> String {
+    let secs = ms / 1000;
+    let millis = ms % 1000;
+    let days = secs / 86400;
+    let rem = secs % 86400;
+    let (h, mi, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    let z = days as i64 + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}T{h:02}:{mi:02}:{s:02}.{millis:03}Z")
 }
 
 pub fn xml_escape(s: &str) -> String {
@@ -72,24 +95,46 @@ pub fn list_xml(
     prefix: &str,
     max_keys: usize,
 ) -> String {
+    let rows: Vec<(String, u64, String, u64)> = entries
+        .iter()
+        .map(|(k, s, e)| (k.clone(), *s, e.clone(), 0))
+        .collect();
+    list_xml_full(bucket, &rows, &[], next_token, prefix, max_keys)
+}
+
+pub fn list_xml_full(
+    bucket: &str,
+    entries: &[(String, u64, String, u64)],
+    common_prefixes: &[String],
+    next_token: Option<&str>,
+    prefix: &str,
+    max_keys: usize,
+) -> String {
     let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult>");
     out.push_str(&format!(
         "<Name>{}</Name><Prefix>{}</Prefix><KeyCount>{}</KeyCount>",
         xml_escape(bucket),
         xml_escape(prefix),
-        entries.len()
+        entries.len() + common_prefixes.len()
     ));
     out.push_str(&format!(
         "<MaxKeys>{}</MaxKeys><IsTruncated>{}</IsTruncated>",
         max_keys,
         next_token.is_some()
     ));
-    for (key, size, etag) in entries {
+    for (key, size, etag, last_modified_ms) in entries {
         out.push_str(&format!(
-            "<Contents><Key>{}</Key><Size>{}</Size><ETag>&quot;{}&quot;</ETag></Contents>",
+            "<Contents><Key>{}</Key><Size>{}</Size><ETag>&quot;{}&quot;</ETag><LastModified>{}</LastModified></Contents>",
             xml_escape(key),
             size,
-            xml_escape(etag)
+            xml_escape(etag),
+            format_last_modified(*last_modified_ms)
+        ));
+    }
+    for cp in common_prefixes {
+        out.push_str(&format!(
+            "<CommonPrefixes><Prefix>{}</Prefix></CommonPrefixes>",
+            xml_escape(cp)
         ));
     }
     if let Some(t) = next_token {
@@ -144,8 +189,8 @@ pub fn strip_meta_prefix(name: &str) -> Option<String> {
 /// RustFS recordings; real RustFS 1.1.0 responses are captured by
 /// tests/mocks3/record_fixtures.py into tests/mocks3/fixtures/recorded and
 /// compared against mocks3 by tests/mocks3/test_recorded_fixtures.py.
-pub const SAMPLE_404_BODY: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>NoSuchKey</Code><Message>The specified key does not exist.</Message><Key>kv/ns/a/b/k.kv</Key><RequestId>mocks3</RequestId></Error>";
-pub const SAMPLE_BAD_NAME_BODY: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>InvalidObjectName</Code><Message>The object name is invalid.</Message><Key>/bad//key</Key><RequestId>mocks3</RequestId></Error>";
+pub const SAMPLE_404_BODY: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>NoSuchKey</Code><Message>The specified key does not exist.</Message><Key>kv/ns/a/b/k.kv</Key><RequestId>REQUEST_ID</RequestId></Error>";
+pub const SAMPLE_BAD_NAME_BODY: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>InvalidObjectName</Code><Message>The object name is invalid.</Message><Key>/bad//key</Key><RequestId>REQUEST_ID</RequestId></Error>";
 
 #[cfg(test)]
 mod tests {
@@ -194,7 +239,8 @@ mod tests {
             error_xml(
                 "NoSuchKey",
                 &error_message("NoSuchKey", "kv/ns/a/b/k.kv"),
-                Some("kv/ns/a/b/k.kv")
+                Some("kv/ns/a/b/k.kv"),
+                "REQUEST_ID"
             ),
             include_str!("../../../tests/mocks3/fixtures/sample_404.xml")
         );
@@ -202,7 +248,8 @@ mod tests {
             error_xml(
                 "InvalidObjectName",
                 &error_message("InvalidObjectName", "/bad//key"),
-                Some("/bad//key")
+                Some("/bad//key"),
+                "REQUEST_ID"
             ),
             include_str!("../../../tests/mocks3/fixtures/sample_bad_name.xml")
         );
@@ -244,7 +291,8 @@ mod tests {
             error_xml(
                 "NoSuchKey",
                 "The specified key does not exist.",
-                Some("kv/ns/a/b/k.kv")
+                Some("kv/ns/a/b/k.kv"),
+                "REQUEST_ID"
             ),
             SAMPLE_404_BODY
         );
@@ -252,11 +300,13 @@ mod tests {
             error_xml(
                 "InvalidObjectName",
                 "The object name is invalid.",
-                Some("/bad//key")
+                Some("/bad//key"),
+                "REQUEST_ID"
             ),
             SAMPLE_BAD_NAME_BODY
         );
-        assert!(error_xml("X", "m", None).contains("<Code>X</Code>"));
+        assert!(error_xml("X", "m", None, "id-1").contains("<RequestId>id-1</RequestId>"));
+        assert_eq!(format_last_modified(0), "1970-01-01T00:00:00.000Z");
         assert_eq!(xml_escape("a&b<c>\"d\""), "a&amp;b&lt;c&gt;&quot;d&quot;");
     }
 

@@ -34,6 +34,124 @@ def test_kvcat_service_restart_and_ordering():
     assert "StartLimitIntervalSec=0" in svc
 
 
+def test_c221_bucket_init_fails_on_non_json_200_unless_compat(tmp_path):
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    log = tmp_path / "curl.log"
+    _write_fake_tool(bindir / "curl", '''#!/usr/bin/env python3
+import sys
+from pathlib import Path
+from urllib.parse import urlparse
+argv = sys.argv[1:]
+if "--version" in argv:
+    print("curl 8.10.0"); sys.exit(0)
+out = None; write_out = None; method = "GET"; url = ""
+i = 0
+while i < len(argv):
+    a = argv[i]
+    if a == "-o": out = argv[i+1]; i += 2
+    elif a == "-w": write_out = argv[i+1]; i += 2
+    elif a == "-X": method = argv[i+1]; i += 2
+    elif a in ("-H", "--aws-sigv4", "-K", "--data-binary"): i += 2
+    elif a.startswith("-"): i += 1
+    else: url = a; i += 1
+sys.stdin.read()
+path = urlparse(url).path
+with open("__LOG__", "a", encoding="utf-8") as fh:
+    fh.write(f"{method} {path}\\n")
+status = 403
+body = "{}"
+if path == "/":
+    status = 403
+elif path.startswith("/rustfs/admin/v3/bucket-durability/"):
+    status = 200
+    body = "<html>proxy error page</html>"
+else:
+    status = 200
+if out and out != "/dev/null":
+    Path(out).write_text(body, encoding="utf-8")
+if write_out is not None:
+    sys.stdout.write(str(status))
+else:
+    sys.stdout.write(body)
+'''.replace("__LOG__", str(log)))
+    _write_fake_tool(bindir / "aws", "#!/bin/sh\nexit 0\n")
+    script = str(DEPLOY / "rustfs" / "bucket-init.sh")
+    env = {
+        **os.environ,
+        "PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}",
+        "RUSTFS_ENDPOINT": "http://fake-rustfs:9000",
+        "RUSTFS_ADMIN_AK": "admin-ak-12345",
+        "RUSTFS_ADMIN_SK": "admin-secret-0123456789abcdef0123456789",
+        "KVS3_BUCKETS": "kv-tier1",
+        "KVS3_CHECK_CREDENTIALS": str(DEPLOY / "rustfs" / "check-credentials.sh"),
+    }
+    env.pop("KVS3_RUSTFS_COMPAT_1_0", None)
+    res = subprocess.run(["bash", script], env=env, capture_output=True, text=True)
+    assert res.returncode != 0
+    assert "non-JSON" in res.stderr and "KVS3_RUSTFS_COMPAT_1_0" in res.stderr
+    log_text = log.read_text(encoding="utf-8")
+    assert "GET /rustfs/admin/v3/bucket-durability/kv-tier1" in log_text
+    assert "PUT /rustfs/admin/v3/bucket-durability" not in log_text
+    # Explicit 1.0.7 compat flag skips admin durability/etag calls and succeeds.
+    log.write_text("", encoding="utf-8")
+    res = subprocess.run(["bash", script], env={**env, "KVS3_RUSTFS_COMPAT_1_0": "1"},
+                         capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+    assert "WARN" in res.stderr
+    assert "/rustfs/admin/" not in log.read_text(encoding="utf-8")
+
+
+def test_c218_migrate_owner_restart_failure_and_budget_abort(tmp_path):
+    calls = tmp_path / "calls.log"
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    _write_fake_tool(bindir / "systemctl", """#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "$FAKE_SYSTEMCTL_LOG"
+case "$1" in
+  stop) exit 0 ;;
+  start) exit "${FAKE_SYSTEMCTL_START_RC:-0}" ;;
+esac
+exit 0
+""")
+    _write_fake_tool(bindir / "chown", """#!/usr/bin/env bash
+printf 'chown %s\\n' "$*" >> "$FAKE_SYSTEMCTL_LOG"
+exit 0
+""")
+    disk = tmp_path / "disk0"
+    disk.mkdir()
+    script = str(DEPLOY / "rustfs" / "migrate-owner.sh")
+    base_env = {
+        **os.environ,
+        "PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}",
+        "FAKE_SYSTEMCTL_LOG": str(calls),
+    }
+    user = subprocess.check_output(["id", "-un"], text=True).strip()
+    # Restart failure is fatal and must not print success.
+    res = subprocess.run(
+        ["bash", script, "--user", user, "--disks", str(disk), "--max-seconds", "9999"],
+        env={**base_env, "FAKE_SYSTEMCTL_START_RC": "1"},
+        capture_output=True, text=True)
+    assert res.returncode != 0
+    out = res.stdout + res.stderr
+    assert "done" not in res.stdout
+    assert "failed to start rustfs.service" in out and "journalctl" in out
+    log = calls.read_text(encoding="utf-8").splitlines()
+    assert any(ln.startswith("stop rustfs.service") for ln in log)
+    assert any(ln.startswith("start rustfs.service") for ln in log)
+    # Exceeding the budget attempts to restart rustfs before exiting 1.
+    calls.write_text("", encoding="utf-8")
+    res = subprocess.run(
+        ["bash", script, "--user", user, "--disks", str(disk), "--max-seconds", "-1"],
+        env={**base_env, "FAKE_SYSTEMCTL_START_RC": "0"},
+        capture_output=True, text=True)
+    assert res.returncode == 1
+    assert "exceeds maintenance window" in res.stderr
+    log = calls.read_text(encoding="utf-8").splitlines()
+    assert any(ln.startswith("start rustfs.service") for ln in log)
+    assert "done" not in res.stdout + res.stderr
+
+
 def test_bucket_init_uses_json_bodies_and_readback():
     sh = (DEPLOY / "rustfs" / "bucket-init.sh").read_text(encoding="utf-8")
     assert "--data-binary" in sh
@@ -48,7 +166,6 @@ def test_c163_c263_templates_explicit_durability_and_features():
     expected_tier_features = {
         "segment_v1_unsafe": False,
         "rdma_unsafe": False,
-        "prefetch_unsafe": False,
         "fenced_unversioned_unsafe": False,
         "read_exec": "v1",
         "read_stop": False,
@@ -77,16 +194,33 @@ def test_c163_c263_templates_explicit_durability_and_features():
             checked += 1
             assert tier["write_policy"]["durability_by_class"] == all_durable, path.name
             assert tier.get("features") == expected_tier_features, path.name
+            assert "prefetch_unsafe" not in tier.get("features", {}), path.name
             normalized = json.loads(json.dumps(tier))
             normalized["namespace"]["model_fp"] = "9f8e7d6c5b4a3210"
             cfg = TierConfig.parse(normalized, require_credentials_file=False,
                                    check_credentials_file=False)
             assert cfg.write_policy.durability_by_class == all_durable
             for name, value in expected_tier_features.items():
-                if name == "prefetch_unsafe":
-                    continue
                 assert getattr(cfg.features, name) == value, (path.name, name)
     assert checked == 5, checked
+    # C159: removed prefetch_unsafe is no longer a feature; legacy input only
+    # yields an unknown-feature note, and nonzero prefetch_window is rejected.
+    from kvs3.features import parse_features
+    from kvs3.config import ConfigError
+    notes = []
+    parsed = parse_features({"prefetch_unsafe": True}, notes)
+    assert any(n.kind == "unknown" and n.path == "features.prefetch_unsafe" for n in notes)
+    assert "prefetch_unsafe" not in parsed.as_dict()
+    assert "prefetch_unsafe" not in json.dumps(expected_tier_features)
+    bad = json.loads((DEPLOY / "vllm" / "llama31-8b.json").read_text(encoding="utf-8"))
+    tier = bad["kv_connector_extra_config"]["secondary_tiers"][0]
+    tier["namespace"]["model_fp"] = "9f8e7d6c5b4a3210"
+    tier.setdefault("read_policy", {})["prefetch_window"] = 1
+    try:
+        TierConfig.parse(tier, require_credentials_file=False, check_credentials_file=False)
+        raise AssertionError("prefetch_window > 0 must be rejected")
+    except ConfigError as exc:
+        assert "prefetch" in str(exc).lower()
     # Non-kvs3 obj baseline is not forced into the kvs3 tier schema.
     obj = json.loads((DEPLOY / "vllm" / "obj-baseline.json").read_text(encoding="utf-8"))
     assert obj["kv_connector_extra_config"]["secondary_tiers"][0]["type"] == "obj"
@@ -118,8 +252,16 @@ def test_dockerfile_default_command_is_serve_not_hold():
     text = (DEPLOY / "docker" / "Dockerfile").read_text(encoding="utf-8")
     assert 'CMD ["serve"]' in text
     assert 'CMD ["hold"]' not in text
-    # The entrypoint keeps hold as an explicit opt-in compat mode only.
-    assert "hold" in (DEPLOY / "docker" / "rootfs" / "usr" / "local" / "bin" / "kvs3-entrypoint").read_text(encoding="utf-8")
+    # C217: EN-28 probe-live HEALTHCHECK (non-zero other than probe 10 matches
+    # kubelet/systemd liveness semantics: any non-zero except 10? No: sh wrapper
+    # treats anything other than 10 as healthy; see EN-28 design table).
+    assert "HEALTHCHECK" in text
+    assert "kvs3 probe live; [ $? -ne 10 ]" in text
+    assert 'ENTRYPOINT ["/usr/local/bin/kvs3-entrypoint"]' in text
+    # The entrypoint defaults to serve with no args and keeps hold explicit.
+    entry = (DEPLOY / "docker" / "rootfs" / "usr" / "local" / "bin" / "kvs3-entrypoint").read_text(encoding="utf-8")
+    assert 'set -- serve' in entry
+    assert "hold" in entry
 
 
 def test_vllm_templates_new_config_and_backpressure_watermarks():
@@ -891,3 +1033,81 @@ def test_fetch_artifacts_baseline_binds_commit_and_requires_artifacts_toml(tmp_p
     rel = _write_baseline_bundle(case, base, other)
     res, _ = _run_fetch_artifacts(case, rel, base)
     assert res.returncode != 0 and "build_id" in res.stderr, res.stderr
+
+
+def test_c185_docs_use_sig_not_gateway_sig_and_tenant_not_metadata():
+    ref = (ROOT / "docs" / "config-reference.md").read_text(encoding="utf-8")
+    mig = (ROOT / "docs" / "migration-r3.md").read_text(encoding="utf-8")
+    for text in (ref, mig):
+        assert "sig" in text and "nonce" in text and "rid" in text
+        assert "kv_transfer_params.kvs3.gateway_sig" not in text
+        assert "字段中的 `gateway_sig`" not in text
+    assert "不存在 `gateway_sig` 字段" in ref
+    assert "不写入对象 metadata" in ref
+    assert "不写入 metadata/tenant 维度" not in ref
+
+
+def test_c114_docs_temp_grace_and_max_objects_match_kvcat_code():
+    ref = (ROOT / "docs" / "config-reference.md").read_text(encoding="utf-8")
+    assert "| temp_ttl_s | 3600 |" in ref
+    assert "| temp_grace_s | 60 |" in ref
+    assert "temp_grace_s >= 60" in ref
+    assert "features.max_objects >= 10000" in ref
+    cfg = (ROOT / "crates" / "kvs3-kvcat" / "src" / "config.rs").read_text(encoding="utf-8")
+    assert "self.temp_grace_s < 60" in cfg
+    assert "self.parsed_features.max_objects < 10_000" in cfg
+
+
+def test_c231_nightly_contract_main_lane_fetches_and_installs_artifacts():
+    wf = (ROOT / ".github" / "workflows" / "nightly-contract.yml").read_text(encoding="utf-8")
+    main = wf.split("  main-lane:", 1)[1]
+    assert "ci/fetch_artifacts.sh dist" in main
+    assert "actions: read" in main
+    assert "KVS3_BIN_DIR=/workspace/dist/bin" in main
+    assert "KVS3_ARTIFACTS_DIR=/workspace/dist" in main
+    assert "KVS3_BUILD_ID" in main
+    assert "pip install --no-deps --no-index" in main
+    assert "dist/wheel/kvs3-*.whl || true" not in main
+    assert '"$wheel" || exit 1' in main
+    assert "import kvs3._native" in main
+
+
+def test_c233_version_parity_pip_audit_and_pytest_alignment():
+    import tomllib as _tomllib
+    tv = _tomllib.loads((ROOT / "ci" / "tool-versions.toml").read_text(encoding="utf-8"))
+    env = {}
+    for line in (ROOT / "ci" / "versions.env").read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            k, v = line.split("=", 1); env[k] = v
+    for env_key, field in (("KVS3_NIGHTLY_VERSION", "nightly"),
+                           ("KVS3_CARGO_FUZZ_VERSION", "cargo_fuzz"),
+                           ("KVS3_CARGO_DENY_VERSION", "cargo_deny"),
+                           ("KVS3_PIP_AUDIT_VERSION", "pip_audit")):
+        assert env[env_key] == tv[field], (env_key, field)
+    gate = (ROOT / "ci" / "gate.py").read_text(encoding="utf-8")
+    for key in ("KVS3_NIGHTLY_VERSION", "KVS3_CARGO_FUZZ_VERSION"):
+        assert key in gate
+    dep = (ROOT / ".github" / "workflows" / "dependency-gate.yml").read_text(encoding="utf-8")
+    assert "KVS3_CARGO_DENY_VERSION" in dep and "KVS3_PIP_AUDIT_VERSION" in dep
+    assert "ci/requirements-*.txt" in dep
+    assert "0.19.4" not in dep and "2.9.0" not in dep
+    req = (ROOT / "ci" / "requirements-contract.txt").read_text(encoding="utf-8")
+    assert f"pytest=={tv['pytest']}" in req
+    assert "pytest==9.1.1" not in req
+
+
+def test_c234_fuzz_lock_is_current_and_ci_checks_it():
+    import tomllib as _tomllib
+    lock = _tomllib.loads((ROOT / "fuzz" / "Cargo.lock").read_text(encoding="utf-8"))
+    pkgs = {p["name"]: p for p in lock.get("package", [])}
+    assert "kvs3-fuzz" in pkgs
+    assert "futures" in pkgs["kvs3-common"].get("dependencies", [])
+    for dep in ("crc32fast", "hmac", "sha2"):
+        assert dep in pkgs["kvs3-kvcat"].get("dependencies", [])
+    for wf_path in (ROOT / ".github" / "workflows" / "ci.yml",
+                    ROOT / ".github" / "workflows" / "nightly-robust.yml"):
+        wf = wf_path.read_text(encoding="utf-8")
+        assert "cargo +\"$KVS3_NIGHTLY_VERSION\" metadata --locked --manifest-path fuzz/Cargo.toml" in wf
+        assert "cargo +\"$KVS3_NIGHTLY_VERSION\" fetch --locked --manifest-path fuzz/Cargo.toml" in wf
+        assert "CARGO_NET_OFFLINE" in wf

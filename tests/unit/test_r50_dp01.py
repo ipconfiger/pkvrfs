@@ -9,7 +9,8 @@ import pytest
 from kvs3 import vllm_tier
 from kvs3.vllm_tier import FAIL_CANCELLED, FAIL_CORRUPT, FAIL_OK, FAIL_SKIPPED, FAIL_TRANSIENT, _store_success
 from vllm.v1.kv_offload.tiering.base import Completion
-from conftest import ROW_BYTES, build_tier, make_job, make_key, make_req_ctx
+from conftest import (FakeTypedEngine, ROW_BYTES, build_tier, make_job, make_key,
+                      make_req_ctx, make_spec)
 
 
 def test_mock_completion_fields_contract_types():
@@ -43,20 +44,26 @@ def test_store_success_matrix():
 def test_codes_validates_tuple_and_reports_once(monkeypatch, caplog, creds_file):
     tier, _eng, _ = build_tier(monkeypatch, creds_file)
     monkeypatch.setattr(vllm_tier, "_CONTRACT_BROKEN_REPORTED", False)
-    caplog.set_level(logging.WARNING, logger="kvs3.tier")
-    c_bytes = SimpleNamespace(failures=b"\x01\x02", ok=[True, False])
-    assert tier._codes(c_bytes) == (1, 2)
-    assert "event=ffi_contract_broken type=bytes" in caplog.text
-    caplog.clear()
-    c_list = SimpleNamespace(failures=[0, 7], ok=[True, False])
-    assert tier._codes(c_list) == (0, 7)
-    assert "event=ffi_contract_broken" not in caplog.text  # once per process
-    c_bad = SimpleNamespace(failures=("bad",), ok=[False])
-    assert tier._codes(c_bad) == (FAIL_TRANSIENT,)
-    c_none = SimpleNamespace(failures=None, ok=[True, False])
-    assert tier._codes(c_none) == (FAIL_OK, FAIL_TRANSIENT)
-    c_tuple = SimpleNamespace(failures=(0, 1), ok=[True, False])
-    assert tier._codes(c_tuple) == (0, 1)
+    logger = logging.getLogger("kvs3.tier")
+    monkeypatch.setattr(logger, "propagate", True)
+    logger.addHandler(caplog.handler)
+    try:
+        caplog.set_level(logging.WARNING, logger="kvs3.tier")
+        c_bytes = SimpleNamespace(failures=b"\x01\x02", ok=[True, False])
+        assert tier._codes(c_bytes) == (1, 2)
+        assert "event=ffi_contract_broken type=bytes" in caplog.text
+        caplog.clear()
+        c_list = SimpleNamespace(failures=[0, 7], ok=[True, False])
+        assert tier._codes(c_list) == (0, 7)
+        assert "event=ffi_contract_broken" not in caplog.text  # once per process
+        c_bad = SimpleNamespace(failures=("bad",), ok=[False])
+        assert tier._codes(c_bad) == (FAIL_TRANSIENT,)
+        c_none = SimpleNamespace(failures=None, ok=[True, False])
+        assert tier._codes(c_none) == (FAIL_OK, FAIL_TRANSIENT)
+        c_tuple = SimpleNamespace(failures=(0, 1), ok=[True, False])
+        assert tier._codes(c_tuple) == (0, 1)
+    finally:
+        logger.removeHandler(caplog.handler)
 
 
 def test_load_ok_fast_path_and_outcome_metrics(monkeypatch, creds_file):
@@ -125,3 +132,86 @@ def test_store_result_clean_outcomes_success(monkeypatch, creds_file):
         assert res.success is expect_success, (outcome, codes)
         key = ("store_jobs_total", (("result", result),))
         assert key in tier._metrics.counters
+
+
+
+def _ctx(req_id, keys, cls="shared", num_prompt_tokens=100):
+    positions = {k: (i + 1) * 4 for i, k in enumerate(keys)}
+    return make_req_ctx(
+        req_id, positions=positions,
+        kv_transfer_params={"kvs3": {"class": cls}},
+        num_prompt_tokens=num_prompt_tokens,
+    )
+
+
+def _seg_tier(monkeypatch, creds_file, max_chunks=4, engine_cls=FakeTypedEngine):
+    overrides = {"io": {"segment_max_chunks": max_chunks},
+                 "features": {"segment_v1_unsafe": True}}
+    return build_tier(
+        monkeypatch, creds_file, cfg_overrides=overrides,
+        spec=make_spec(), engine_cls=engine_cls,
+    )
+
+
+def test_real_native_completion_exposes_merged_getter():
+    from kvs3 import _native
+    assert hasattr(_native.Completion, "merged")
+    fields = dir(_native.Completion)
+    for name in ("job_id", "ok", "failures", "outcome", "bytes", "seconds",
+                 "queue_seconds", "service_seconds", "retries", "finished_at",
+                 "release_token", "merged"):
+        assert name in fields, name
+
+
+def test_merged_store_completion_reports_zero_transfer_bytes(monkeypatch, creds_file):
+    tier, eng, _ = build_tier(monkeypatch, creds_file, engine_cls=FakeTypedEngine)
+    k1 = make_key(1)
+    ctx = _ctx("merged1", [k1])
+    tier.on_new_request(ctx)
+    tier.submit_store(make_job(120, [k1], chunk_ids=[1], ctx=ctx))
+    job_id = eng.puts_typed[0].job_id
+    eng.polled.append(Completion(
+        job_id, [True], bytes=ROW_BYTES, seconds=0.1, finished_at=1.0,
+        failures=(0,), outcome="ok", merged=True,
+    ))
+    done = tier.get_finished_jobs()
+    assert len(done) == 1 and done[0].success is True
+    assert done[0].transfer_bytes == 0
+    # Real transferred bytes are still accounted in the tier metric.
+    assert tier._metrics.counters[("bytes_total", (("op", "put"),))] == ROW_BYTES
+
+    # Default merged=False preserves per-store byte reporting.
+    k2 = make_key(2)
+    ctx2 = _ctx("merged2", [k2])
+    tier.on_new_request(ctx2)
+    tier.submit_store(make_job(121, [k2], chunk_ids=[2], ctx=ctx2))
+    job_id2 = eng.puts_typed[1].job_id
+    eng.polled.append(Completion(
+        job_id2, [True], bytes=ROW_BYTES, seconds=0.1, finished_at=2.0,
+        failures=(0,), outcome="ok",
+    ))
+    done2 = tier.get_finished_jobs()
+    assert done2[0].transfer_bytes == ROW_BYTES
+    assert tier._metrics.counters[("bytes_total", (("op", "put"),))] == 2 * ROW_BYTES
+
+
+def test_coalesced_merged_segment_store_reports_zero_per_part(monkeypatch, creds_file):
+    monkeypatch.setattr(vllm_tier, "SEGMENT_COALESCE_S", 100.0)
+    tier, eng, _ = _seg_tier(monkeypatch, creds_file, max_chunks=2)
+    k1, k2 = make_key(1), make_key(2)
+    ctx1, ctx2 = _ctx("cm1", [k1]), _ctx("cm2", [k2])
+    tier.on_new_request(ctx1)
+    tier.on_new_request(ctx2)
+    tier.submit_store(make_job(201, [k1], chunk_ids=[1], ctx=ctx1))
+    tier.submit_store(make_job(202, [k2], chunk_ids=[2], ctx=ctx2))
+    assert len(eng.puts_typed) == 1
+    call = eng.puts_typed[0]
+    eng.polled.append(Completion(
+        call.job_id, [True, True], bytes=2 * ROW_BYTES, seconds=0.2,
+        finished_at=3.0, failures=(0, 0), outcome="ok", merged=True,
+    ))
+    done = tier.get_finished_jobs()
+    assert [r.job_id for r in done] == [201, 202]
+    assert [r.transfer_bytes for r in done] == [0, 0]
+    assert all(r.success for r in done)
+    assert tier._metrics.counters[("bytes_total", (("op", "put"),))] == 2 * ROW_BYTES

@@ -37,7 +37,7 @@
 
 1. 所有 vllm/*.json 中的 endpoints、bucket、catalog_url、credentials_file、catalog_token_file、catalog_meta_bucket、namespace.model_fp（必须用 python -m kvs3.tools.fingerprint 生成）；catalog_meta_bucket 必须与 kvcat 的 kvcat_meta_bucket 一致。
 2. deploy/kvcat/kvcat.toml 中的 s3_endpoint、s3_bucket、kvcat_meta_bucket、volumes、auth_token_file/admin_token_file；access_key/secret_key 建议改用环境变量（AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY）。
-3. deploy/rustfs/rustfs.env 中的 RUSTFS_VOLUMES、RUSTFS_ADDRESS（存储网卡）、RUSTFS_LOCKLESS_CACHE_BUCKETS 与磁盘/NIC/NUMA 参数；/etc/rustfs/credentials/{access-key,secret-key}（root:root 0400）与 check-credentials.sh；bucket-init.sh / iam-init.sh 的 KVS3_BUCKETS（及可选 KVS3_TEMP_BUCKET）。RustFS 1.0.7 兼容环境设 KVS3_RUSTFS_COMPAT_1_0=1（跳过 durability/etag admin 设置并打印 WARN）；1.1.0 需要 admin 步骤全部成功。
+3. deploy/rustfs/rustfs.env 中的 RUSTFS_VOLUMES、RUSTFS_ADDRESS（存储网卡）、RUSTFS_LOCKLESS_CACHE_BUCKETS 与磁盘/NIC/NUMA 参数；/etc/rustfs/credentials/{access-key,secret-key}（root:root 0400）与 check-credentials.sh；bucket-init.sh / iam-init.sh 的 KVS3_BUCKETS（及可选 KVS3_TEMP_BUCKET）。RustFS 1.0.7 兼容环境设 KVS3_RUSTFS_COMPAT_1_0=1（跳过 durability/etag admin 设置并打印 WARN）；1.1.0 需要 admin 步骤全部成功，HTTP 200 非 JSON 会失败而不是静默跳过。
 4. 凭据文件权限严格 0600 且属主为运行服务用户（生成 token 前先 umask 077）；不要把 AK/SK 写入 JSON 配置或提交到仓库。
 5. 生产/跨主机拓扑中 kvcat listen 显式绑定内网可达地址（如 0.0.0.0:7070），RustFS 与 kvcat 端口限制到 GPU 节点安全组；默认 127.0.0.1:7070。
 6. bucket-init.sh 只保留 AbortIncompleteMultipartUpload 生命周期规则（覆盖移除旧 30 天 Expiration）；kvcat-meta 桶保持 strict，不调用 durability/etag admin。
@@ -53,7 +53,7 @@
 | sysusers.d/kvs3.conf | /etc/sysusers.d/kvs3.conf | 创建 kvs3-kvcat 与 rustfs 服务用户（非 root 运行，SE-04） |
 | tmpfiles.d/kvs3.conf | /etc/tmpfiles.d/kvs3.conf | /etc/kvs3、/var/log/kvs3、/var/lib/kvs3、/run/kvs3-serve 目录与属主 |
 | rustfs/migrate-owner.sh | 运维脚本 | 停 rustfs、第一块盘计时并外推，超维护窗口即停；并行 chown 到 rustfs 用户；支持 --dry-run |
-| vllm/kvs3-vllm@.service | /etc/systemd/system/kvs3-vllm@.service | 受监管的 vLLM 服务模板（EN-28）：Restart=always、journald 日志、三类探测、240s 停机预算 <!-- no-claim: 配置说明 --> |
-| vllm/kvs3-vllm-live@.timer | systemd timer | 每 60s 用 docker exec --user 2000:0 在容器内执行 kvs3 probe live，仅在返回 10 时重启 <!-- no-claim: 配置说明 --> |
+| vllm/kvs3-vllm@.service | /etc/systemd/system/kvs3-vllm@.service | 受监管的 vLLM 服务模板（EN-28）：Restart=always、journald 日志、三类探测、240s 停机预算 <!-- no-claim: systemd 服务配置说明 --> |
+| vllm/kvs3-vllm-live@.timer | systemd timer | 每 60s 用 docker exec --user 2000:0 在容器内执行 kvs3 probe live，仅在返回 10 时重启 <!-- no-claim: systemd timer 配置说明 --> |
 | vllm/k8s/ | Kubernetes 清单 | StatefulSet + 探针 + emptyDir /dev/shm + runAsUser 2000 + preStop drain |
 | monitoring/ | Prometheus 规则/告警/看板 | 由 ci/gen_slo_rules.py 从 slo.toml 生成；见 deploy/monitoring/README.md |

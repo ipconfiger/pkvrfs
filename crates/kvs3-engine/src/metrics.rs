@@ -31,9 +31,6 @@ pub struct EngineMetrics {
     pub rdma_put_declines: AtomicU64,
     pub rdma_put_uncertain: AtomicU64,
     pub rdma_degraded: AtomicU64,
-    pub prefetch_requests: AtomicU64,
-    pub prefetch_hits: AtomicU64,
-    pub prefetch_drops: AtomicU64,
     pub put_seg_objects: AtomicU64,
     pub put_seg_chunks: AtomicU64,
     pub put_seg_fallbacks: AtomicU64,
@@ -64,6 +61,8 @@ pub struct EngineMetrics {
     pub claim_retries: AtomicU64,
     pub put_rate_bytes_per_s: AtomicU64,
     pub control_lock_hot: AtomicU64,
+    pub rx_wakeups: AtomicU64,
+    pub lowat_leak: AtomicU64,
 }
 
 impl EngineMetrics {
@@ -115,6 +114,17 @@ impl EngineMetrics {
 
     pub fn add_report_access_dropped(&self, n: u64) {
         self.report_access_dropped.fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// DP-12 receive-loop wakeups (chunk read iterations).
+    pub fn add_rx_wakeups(&self, n: u64) {
+        self.rx_wakeups.fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// DP-12 connections refused from the pool because SO_RCVLOWAT was not
+    /// reset to 1 (must stay 0).
+    pub fn add_lowat_leak(&self, n: u64) {
+        self.lowat_leak.fetch_add(n, Ordering::Relaxed);
     }
 
     pub fn verify_fail(&self, reason: &str) {
@@ -246,21 +256,6 @@ impl EngineMetrics {
     pub fn set_rdma_degraded(&self, degraded: bool) {
         self.rdma_degraded
             .store(if degraded { 1 } else { 0 }, Ordering::Relaxed);
-    }
-
-    /// Record one scratch-prefetch key request accepted for consideration.
-    pub fn inc_prefetch_request(&self) {
-        self.prefetch_requests.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Record one normal GET served from a ready prefetch cache entry.
-    pub fn inc_prefetch_hit(&self) {
-        self.prefetch_hits.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Record one prefetch key dropped (capacity/invalid/failed/stale).
-    pub fn inc_prefetch_drop(&self) {
-        self.prefetch_drops.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Record one successful packed segment PUT object and its row count.

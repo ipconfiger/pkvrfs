@@ -81,14 +81,12 @@ pub enum WalEnd {
     },
     Damaged {
         last_good: u64,
+        max_seen: u64,
         reason: String,
     },
     /// A transient GET failure (timeout/5xx/connection/403). Must not be
     /// treated as a truncated/damaged WAL; caller retries or stays Loading.
-    Transient {
-        last_good: u64,
-        reason: String,
-    },
+    Transient { last_good: u64, reason: String },
 }
 
 pub fn is_transient_store_error(e: &StoreError) -> bool {
@@ -301,6 +299,7 @@ impl NsIo {
                                 out,
                                 WalEnd::Damaged {
                                     last_good: id.saturating_sub(1),
+                                    max_seen: id,
                                     reason: "wal_id mismatch".into(),
                                 },
                             );
@@ -310,6 +309,7 @@ impl NsIo {
                                 out,
                                 WalEnd::Damaged {
                                     last_good: id.saturating_sub(1),
+                                    max_seen: id,
                                     reason: "prev_crc mismatch".into(),
                                 },
                             );
@@ -324,6 +324,7 @@ impl NsIo {
                             out,
                             WalEnd::Damaged {
                                 last_good: id.saturating_sub(1),
+                                max_seen: id,
                                 reason,
                             },
                         )
@@ -333,16 +334,13 @@ impl NsIo {
                     // If a later segment exists within the look-ahead window,
                     // this is a gap/damage. A transient error on the look-ahead
                     // must not be treated as a clean end.
+                    let mut max_seen = id.saturating_sub(1);
+                    let mut gap = false;
                     for ahead in 1..=64u64 {
                         match self.get_bytes(&self.paths.wal(id + ahead)).await {
                             Ok(Some(_)) => {
-                                return (
-                                    out,
-                                    WalEnd::Damaged {
-                                        last_good: id.saturating_sub(1),
-                                        reason: "gap in WAL".into(),
-                                    },
-                                );
+                                gap = true;
+                                max_seen = max_seen.max(id + ahead);
                             }
                             Ok(None) => continue,
                             Err(e) if is_transient_store_error(&e) => {
@@ -356,6 +354,16 @@ impl NsIo {
                             }
                             Err(_) => continue,
                         }
+                    }
+                    if gap {
+                        return (
+                            out,
+                            WalEnd::Damaged {
+                                last_good: id.saturating_sub(1),
+                                max_seen,
+                                reason: "gap in WAL".into(),
+                            },
+                        );
                     }
                     return (
                         out,
@@ -380,6 +388,7 @@ impl NsIo {
                         out,
                         WalEnd::Damaged {
                             last_good: id.saturating_sub(1),
+                            max_seen: id,
                             reason: e.to_string(),
                         },
                     );

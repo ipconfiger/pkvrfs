@@ -1,50 +1,110 @@
 use super::*;
 use kvs3_common::s3::memory::MemoryStore;
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn memory_conditional_writes_are_atomic() {
-    let store = MemoryStore::new();
-    let meta = BTreeMap::new();
-    let opts = CallOpts::default();
-    let e1 = match store
-        .put_if_absent("b", "k", b"one", &meta, &opts)
-        .await
-        .unwrap()
-    {
-        CondPut::Written { etag } => etag,
-        other => panic!("unexpected {other:?}"),
-    };
-    assert_eq!(
-        store
-            .put_if_absent("b", "k", b"two", &meta, &opts)
-            .await
-            .unwrap(),
-        CondPut::Conflict
-    );
-    assert_eq!(
-        store
-            .put_if_match("b", "k", b"x", &meta, "\"bad\"", &opts)
-            .await
-            .unwrap(),
-        CondPut::Conflict
-    );
-    // 64 concurrent writers on the same ETag: exactly one winner.
-    let futs = (0..64).map(|i| {
-        let store = &store;
-        let meta = &meta;
-        let e1 = &e1;
-        async move {
-            store
-                .put_if_match("b", "k", format!("v{i}").as_bytes(), meta, e1, &opts)
-                .await
+    const TASKS: usize = 64;
+    const ROUNDS: usize = 1000;
+    let store = Arc::new(MemoryStore::new());
+    let meta: Arc<BTreeMap<String, String>> = Arc::new(BTreeMap::new());
+    for round in 0..ROUNDS {
+        // put_if_absent: 64 real spawned tasks race for the same key.
+        let absent_key = format!("absent-{round}");
+        let mut set = tokio::task::JoinSet::new();
+        for i in 0..TASKS {
+            let store = store.clone();
+            let meta = meta.clone();
+            let key = absent_key.clone();
+            set.spawn(async move {
+                let opts = CallOpts::default();
+                store
+                    .put_if_absent("b", &key, format!("v{i}").as_bytes(), &meta, &opts)
+                    .await
+            });
         }
-    });
-    let res = futures::future::join_all(futs).await;
-    let wins = res
-        .iter()
-        .filter(|r| matches!(r, Ok(CondPut::Written { .. })))
-        .count();
-    assert_eq!(wins, 1);
+        let mut wins = 0usize;
+        while let Some(res) = set.join_next().await {
+            if matches!(res.unwrap().unwrap(), CondPut::Written { .. }) {
+                wins += 1;
+            }
+        }
+        assert_eq!(wins, 1, "put_if_absent round {round}: {wins} winners");
+
+        // put_if_match: seed once, then 64 real spawned tasks race on its ETag.
+        let match_key = format!("match-{round}");
+        let seed = store
+            .put_if_absent("b", &match_key, b"seed", &meta, &CallOpts::default())
+            .await
+            .unwrap();
+        let etag = match seed {
+            CondPut::Written { etag } => etag,
+            other => panic!("unexpected seed {other:?}"),
+        };
+        assert_eq!(
+            store
+                .put_if_match(
+                    "b",
+                    &match_key,
+                    b"bad",
+                    &meta,
+                    "\"bad\"",
+                    &CallOpts::default()
+                )
+                .await
+                .unwrap(),
+            CondPut::Conflict
+        );
+        let mut set = tokio::task::JoinSet::new();
+        for i in 0..TASKS {
+            let store = store.clone();
+            let meta = meta.clone();
+            let key = match_key.clone();
+            let etag = etag.clone();
+            set.spawn(async move {
+                let opts = CallOpts::default();
+                store
+                    .put_if_match("b", &key, format!("v{i}").as_bytes(), &meta, &etag, &opts)
+                    .await
+            });
+        }
+        let mut wins = 0usize;
+        while let Some(res) = set.join_next().await {
+            if matches!(res.unwrap().unwrap(), CondPut::Written { .. }) {
+                wins += 1;
+            }
+        }
+        assert_eq!(wins, 1, "put_if_match round {round}: {wins} winners");
+    }
+
+    // Red negative control: a non-atomic check-then-write loop lets multiple
+    // concurrent tasks win, proving the concurrency harness above has teeth.
+    let control = Arc::new(MemoryStore::new());
+    let seen_none = Arc::new(tokio::sync::Barrier::new(TASKS));
+    let mut set = tokio::task::JoinSet::new();
+    for i in 0..TASKS {
+        let control = control.clone();
+        let seen_none = seen_none.clone();
+        set.spawn(async move {
+            let check = control.get_sync("b", "neg").is_none();
+            seen_none.wait().await;
+            if check {
+                // All tasks observed absence before any write: the classic
+                // non-atomic check-then-write race produces TASKS winners.
+                control.put_sync("b", "neg", format!("v{i}").into_bytes(), BTreeMap::new());
+                1usize
+            } else {
+                0usize
+            }
+        });
+    }
+    let mut control_winners = 0usize;
+    while let Some(res) = set.join_next().await {
+        control_winners += res.unwrap();
+    }
+    assert_eq!(
+        control_winners, TASKS,
+        "negative control must show multiple winners, got {control_winners}"
+    );
 }
 
 #[test]

@@ -101,13 +101,16 @@ fn write_bucket_limits_and_allows_job_overdraft() {
     // Debt is now -3000, still within overdraft (>= -4000) for 1000 more.
     assert!(b.try_take_write(1000, 0));
     assert!(!b.try_take_write(1, 0));
-    // Debt hit the overdraft limit, so no further write may start.
-    assert!(!b.write_ready(0));
+    // C032: the job admitted at the exact overdraft boundary leaves a
+    // sub-row epsilon so its upload rechecks still observe write_ready=true;
+    // no further write can be admitted.
+    assert!(b.write_ready(0));
     // Heartbeat updates rate; refill after 1s.
     b.on_heartbeat_ok(500.0, 2000.0, true, 1000);
     assert_eq!(b.write_rate, 2000.0);
-    // One second of refill at the old rate moved debt from -4000 to -3000.
-    assert!((b.write_tokens + 3000.0).abs() < 1e-6);
+    // One second of refill at the old rate moved debt from about -4000 to
+    // about -3000 (the C032 sub-row epsilon remains).
+    assert!((b.write_tokens + 3000.0).abs() < 1e-2);
     assert!(b.try_take_write(1000, 2000));
     // Write disabled by heartbeat.
     b.on_heartbeat_ok(500.0, 2000.0, false, 2000);

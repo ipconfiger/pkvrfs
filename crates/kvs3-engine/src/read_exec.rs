@@ -854,6 +854,12 @@ impl ReadExec {
         }
         let ep_len = self.endpoints().len();
         let rj = Arc::new(ReadJob::new(job, ns, plan, ep_len));
+        // DP-04 §4: check feasibility once at submit (before any GET).
+        if !self.feasible_at_submit(inner, &rj) {
+            rj.set_end(End::Infeasible);
+            self.finish(inner, &rj);
+            return;
+        }
         {
             let mut c = self.core.lock();
             let no = if self.bits.load(Ordering::Relaxed) & (NO_ISSUE | EXEC_DRAIN) != 0
@@ -878,6 +884,69 @@ impl ReadExec {
         for _ in 0..n.min(self.lanes) {
             self.wake.notify_one();
         }
+    }
+
+    fn feasible_at_submit(&self, inner: &Arc<EngineInner>, j: &Arc<ReadJob>) -> bool {
+        let now_i = Instant::now();
+        let n = j.len() as u32;
+        let row = j.plan.row;
+        let b = {
+            let b = inner
+                .budget
+                .lock()
+                .unwrap_or_else(|p| {
+                    kvs3_sync::lock::note_poison();
+                    p.into_inner()
+                })
+                .admit_rate(mono_now_ms(), inner.feat.admission_v2);
+            if b > 0.0 {
+                b
+            } else {
+                inner.cfg.io.link_bytes_per_s as f64
+            }
+        };
+        let remaining = j
+            .plan
+            .deadline_at
+            .saturating_duration_since(now_i)
+            .as_secs_f64();
+        let job_bytes = (n as f64) * row;
+        let ahead = self.bytes_ahead(job_bytes) as f64;
+        let live = self.live_snapshot();
+        let others_inflight: f64 = live
+            .iter()
+            .map(|x| {
+                let w = x.st.word();
+                (w.inflight as f64 * x.plan.row)
+                    .min((x.len().saturating_sub(w.done as usize) as f64) * x.plan.row)
+            })
+            .sum();
+        let streams: usize = live.iter().map(|x| x.st.word().inflight as usize).sum();
+        let per_row = row / b.max(1e-9) + row / j.plan.h2d.max(1e-9);
+        let rows_fit = ((remaining - ahead / b.max(1e-9)) / per_row.max(1e-12)).floor();
+        if rows_fit < j.plan.min_rows as f64 {
+            return false;
+        }
+        if inner.feat.read_stop && j.plan.linear {
+            let view = View {
+                k: 0,
+                next: 0,
+                n,
+                bad: n,
+                halted: false,
+                own_left: 0.0,
+                max_left: row,
+                ahead,
+                others_inflight,
+                streams: streams.max(1) as f64,
+                b,
+                gap: 0.0,
+            };
+            if decide(&j.plan, &view) == Act::Abort {
+                return false;
+            }
+        }
+        true
     }
 
     fn refuse(self: &Arc<Self>, inner: &Arc<EngineInner>, job: GetJob, code: u8) {
@@ -947,10 +1016,14 @@ impl ReadExec {
         self.slots.release_all(&j.spec.slots);
         let ns_now = inner.current_ns_id();
         if ns_now == j.ns.as_ref() {
+            let mut keys: Vec<&[u8]> = Vec::new();
             for i in 0..j.len() {
                 if j.codes[i].load(Ordering::Acquire) == FAIL_OK {
-                    inner.queue_access_raw(j.spec.key(i));
+                    keys.push(j.spec.key(i));
                 }
+            }
+            if !keys.is_empty() {
+                inner.queue_access_raw_batch(keys);
             }
         }
         let started = *j.started.lock().unwrap_or_else(|p| {
@@ -1227,6 +1300,15 @@ impl ReadExec {
         true
     }
 
+    /// Current DP-06 congestion window floor (minimum 1).
+    pub(crate) fn cwnd_floor(&self) -> u32 {
+        let w = self.window.lock().unwrap_or_else(|p| {
+            kvs3_sync::lock::note_poison();
+            p.into_inner()
+        });
+        w.w.floor().max(1.0) as u32
+    }
+
     pub(crate) fn tick_window(&self, now: u64, busy: bool, congested: bool) {
         let mut w = self.window.lock().unwrap_or_else(|p| {
             kvs3_sync::lock::note_poison();
@@ -1278,6 +1360,11 @@ impl RowOut {
     }
 }
 
+#[cfg(test)]
+pub(crate) type RowLeaseDropHook = Arc<dyn Fn(&Arc<EngineInner>) + Send + Sync>;
+#[cfg(test)]
+pub(crate) static ROW_LEASE_DROP_HOOK: Mutex<Option<RowLeaseDropHook>> = Mutex::new(None);
+
 struct RowLease<'a> {
     inner: &'a Arc<EngineInner>,
     job: Arc<ReadJob>,
@@ -1287,6 +1374,16 @@ struct RowLease<'a> {
 
 impl Drop for RowLease<'_> {
     fn drop(&mut self) {
+        #[cfg(test)]
+        {
+            let hook = ROW_LEASE_DROP_HOOK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            if let Some(h) = hook {
+                h(self.inner);
+            }
+        }
         let out = self.out.take().unwrap_or_else(|| {
             self.inner.note_panic("read_row");
             RowOut::local()
@@ -1391,10 +1488,6 @@ async fn get_object(
         parent: expected_parent,
         mac_key,
     };
-    let first_get = (mono_now_ms().saturating_sub(j.submitted_ms) + 1) as u32;
-    let _ = j
-        .first_get_ms
-        .compare_exchange(0, first_get, Ordering::AcqRel, Ordering::Relaxed);
     let _ = slot;
 
     let mut sink = RowSink::new(dst, inner.row_bytes);
@@ -1411,6 +1504,14 @@ async fn get_object(
                     j2.first_byte_ms
                         .compare_exchange(0, rel, Ordering::AcqRel, Ordering::Relaxed);
             }
+        }));
+        let j3 = j.clone();
+        let base3 = j.submitted_ms;
+        sink.set_on_issue(Box::new(move || {
+            let first_get = (mono_now_ms().saturating_sub(base3) + 1) as u32;
+            let _ =
+                j3.first_get_ms
+                    .compare_exchange(0, first_get, Ordering::AcqRel, Ordering::Relaxed);
         }));
     }
 
@@ -1445,6 +1546,14 @@ async fn get_object(
             spec: &spec,
         };
         let res = s3.get_row(&req, &mut sink, &lease, &opts).await;
+        let wakeups = sink.take_rx_wakeups();
+        if wakeups > 0 {
+            inner.metrics.add_rx_wakeups(wakeups);
+        }
+        let lowat_leaks = sink.take_lowat_leaks();
+        if lowat_leaks > 0 {
+            inner.metrics.add_lowat_leak(lowat_leaks);
+        }
         let dup_now = sink.take_duplicate_bytes() as u64;
         if dup_now > 0 {
             j.retry_bytes.fetch_add(dup_now, Ordering::Relaxed);
@@ -1704,7 +1813,9 @@ pub(crate) async fn lane(inner: Arc<EngineInner>) {
             .catch_unwind()
             .await;
         lease.out = r.ok();
-        drop(permit);
+        // `lease` is declared after `permit`, so Rust drops it first here:
+        // RowLease settles the row (halt/settle/finish) before the permit is
+        // released (DP-03 settle-first ordering, C014).
     }
 }
 
@@ -1881,8 +1992,10 @@ pub(crate) async fn ticker(inner: Arc<EngineInner>) {
                     continue;
                 }
             }
-            // Feasibility trim before any GET was issued.
-            if first_get == 0 && !halted {
+            // Feasibility trim before any row was dispatched (C008: use
+            // JobState issue state, not first_get_ms, so a row already in
+            // slow endpoint preparation is not trimmed).
+            if w.next == 0 && w.inflight == 0 && !halted {
                 let remaining = j
                     .plan
                     .deadline_at
@@ -1914,7 +2027,12 @@ pub(crate) async fn ticker(inner: Arc<EngineInner>) {
                 j.act.store(new, Ordering::Release);
                 if code != 0 && pact == code && cnt >= 1 {
                     if act == Act::Abort {
-                        ex.end_job(&inner, j, End::Stopped, true);
+                        let why = if first_get == 0 {
+                            End::Infeasible
+                        } else {
+                            End::Stopped
+                        };
+                        ex.end_job(&inner, j, why, true);
                     } else {
                         ex.end_job(&inner, j, End::Stopped, false);
                     }

@@ -1004,7 +1004,7 @@ def build_plan_core(ns: argparse.Namespace, base_cfg: Optional[dict], base_tier:
             raise ConfigureError("model directory has no safetensors/index evidence; pass --model-fp explicitly")
         try:
             model_fp, full_hashes = _compute_model_fp(ns, ns.model_dir, fp_extras)
-        except fingerprint.FingerprintError as exc:
+        except (fingerprint.FingerprintError, OSError) as exc:
             raise ConfigureError(str(exc)) from exc
         fp_source = "computed"
     report = {
@@ -1185,11 +1185,17 @@ def _write_report(report_path: Optional[str], report: dict) -> None:
         atomic_write_text(report_path, text)
 
 
-def _check_output_paths(out: str, report: Optional[str]) -> None:
-    if out == "-" and report == "-":
-        raise ConfigureError("--out and --report cannot both be '-'")
-    if out != "-" and report and report != "-" and os.path.abspath(out) == os.path.abspath(report):
-        raise ConfigureError("--out and --report must be different files")
+def _check_output_paths(out: str, report: Optional[str],
+                        kvcat_out: Optional[str] = None) -> None:
+    targets = [("--out", out), ("--report", report), ("--kvcat-out", kvcat_out)]
+    stdout_targets = [flag for flag, path in targets if path == "-"]
+    if len(stdout_targets) > 1:
+        raise ConfigureError(f"{' and '.join(stdout_targets)} cannot both be '-'")
+    files = [(flag, path) for flag, path in targets if path and path != "-"]
+    for i, (flag_a, path_a) in enumerate(files):
+        for flag_b, path_b in files[i + 1:]:
+            if os.path.abspath(path_a) == os.path.abspath(path_b):
+                raise ConfigureError(f"{flag_a} and {flag_b} must be different files")
 
 
 def cmd_plan(ns: argparse.Namespace) -> int:
@@ -1210,7 +1216,7 @@ def cmd_plan(ns: argparse.Namespace) -> int:
 
 
 def cmd_generate(ns: argparse.Namespace) -> int:
-    _check_output_paths(ns.out, ns.report)
+    _check_output_paths(ns.out, ns.report, getattr(ns, "kvcat_out", None))
     base_cfg, _ = load_base_template(ns.base)
     cfg_copy = copy.deepcopy(base_cfg)
     tier_copy = _find_tier(cfg_copy)
@@ -1235,17 +1241,21 @@ def cmd_generate(ns: argparse.Namespace) -> int:
         sys.stderr.write(render_human(report))
         return 1
     text = json.dumps(out_cfg, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    kvcat_out = getattr(ns, "kvcat_out", None)
+    if ns.out != "-" and os.path.exists(ns.out) and not ns.force:
+        raise ConfigureError(f"output exists (use --force): {ns.out}")
+    if (kvcat_text is not None and kvcat_out and kvcat_out != "-"
+            and os.path.exists(kvcat_out) and not ns.force):
+        raise ConfigureError(f"output exists (use --force): {kvcat_out}")
     if ns.out == "-":
         sys.stdout.write(text)
     else:
-        if os.path.exists(ns.out) and not ns.force:
-            raise ConfigureError(f"output exists (use --force): {ns.out}")
         atomic_write_text(ns.out, text)
-    if kvcat_text is not None and getattr(ns, "kvcat_out", None):
-        if ns.kvcat_out == "-":
+    if kvcat_text is not None and kvcat_out:
+        if kvcat_out == "-":
             sys.stdout.write(kvcat_text)
         else:
-            atomic_write_text(ns.kvcat_out, kvcat_text)
+            atomic_write_text(kvcat_out, kvcat_text)
     sys.stderr.write(render_human(report))
     _write_report(ns.report, report)
     return 3 if report["status"] == "draft" else 0
@@ -1307,7 +1317,7 @@ def cmd_check(ns: argparse.Namespace) -> int:
             raise ConfigureError("model directory has no safetensors/index evidence; pass --model-fp explicitly")
         try:
             expected_fp, full_hashes = _compute_model_fp(ns, ns.model_dir, fp_extras)
-        except fingerprint.FingerprintError as exc:
+        except (fingerprint.FingerprintError, OSError) as exc:
             raise ConfigureError(str(exc)) from exc
     ns_obj = tier.get("namespace")
     actual_fp = ns_obj.get("model_fp") if isinstance(ns_obj, dict) else None

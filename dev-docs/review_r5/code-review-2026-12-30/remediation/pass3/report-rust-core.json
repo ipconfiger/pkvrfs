@@ -1,0 +1,147 @@
+{
+  "lane": "rust-core",
+  "status": "completed",
+  "summary": "Pass 3 rust-core low findings: implemented 19 rust-core claims (C008/C014/C016/C017/C022/C023/C032/C033/C034/C035/C037/C038/C039/C059/C071/C076/C077/C078/C079) and Rust side of C266 (marks partial pending Python consumption/CS-08 merged jobs). Fixed DP-04 first_get/feasibility/stop classification, DP-03 permit-lease ordering and batched access reporting, heartbeat permit cap with congestion window, probe 16-byte body validation, segment slot-zeroing RAII, write budget exact-overdraft and prepaid refund, DP-14 deadline/congestion/typed claim retry, partial-grant invalid-key reporting, DP-14 regression tests, engine_failed log field order, SO_RCVLOWAT reset tracking with lowat_leak/rx_wakeups metrics, key registry classification/canonical deletion, SlotLease sound claim/finish API, xxh3 non-x86/fallback dispatch, and Completion.merged field.",
+  "claims": [
+    {
+      "id": "C008",
+      "status": "fixed",
+      "summary": "first_get_ms is now recorded via RowSink::set_on_issue only after GET request bytes are written to the socket; ticker feasibility uses JobState next/inflight issue state instead of first_get_ms; pre-first-GET Abort is classified Infeasible; submit-time feasibility check (rows_fit and decide Abort) rejects infeasible jobs without GET.",
+      "behavior_changes": "Failed connects/no-write jobs keep first_get_ms=0 and Deadline maps to queue_expired; infeasible jobs at submit or pre-GET ticker abort end as Outcome::Infeasible with FAIL_CANCELLED rows and no GET; rows in slow endpoint preparation are no longer trimmed as infeasible.",
+      "tests_added": "kvs3-common s3_http1::c008_row_get_on_issue_fires_only_after_socket_write; kvs3-engine read_exec tests c008_submit_infeasible_job_ends_infeasible_without_get, c008_ticker_pre_get_abort_is_infeasible"
+    },
+    {
+      "id": "C014",
+      "status": "fixed",
+      "summary": "Removed the premature drop(permit) in the read lane so RowLease (declared after the permit) drops first and settles/halts/finishes the row before PermitGate releases the permit.",
+      "behavior_changes": "DP-03 settle-first-then-release-permit drop order restored; a woken lane can no longer observe an un-halted row or exceed gate concurrency in the settle window.",
+      "tests_added": "kvs3-engine read_exec tests::c014_permit_is_held_until_row_lease_settles (test hook observes gate.in_use during RowLease::drop)"
+    },
+    {
+      "id": "C016",
+      "status": "fixed",
+      "summary": "ReadExec::finish now collects successful raw keys and enqueues them via new EngineInner::queue_access_raw_batch under one control-lock acquisition, respecting REPORT_ACCESS_CAP and applying one dropped-count update.",
+      "behavior_changes": "Per-job access reporting uses one control lock instead of O(rows) locks; invalid/overflow keys still increment report_access_dropped by the exact dropped count.",
+      "tests_added": "kvs3-engine tests::c016_batch_access_report_enqueues_under_cap_and_counts_drops"
+    },
+    {
+      "id": "C017",
+      "status": "fixed",
+      "summary": "ReadExec exposes cwnd_floor() from ReadWindow; permit_report and heartbeat_ext now report get_permits_cap=min(local max_inflight_reads, congestion-window floor) while keeping get_permits_held as gate in_use.",
+      "behavior_changes": "Heartbeat GET permit cap shrinks with DP-06 congestion window so kvcat does not allocate permits the gate will not use; fleet-grant-limited gate.limit is still not advertised.",
+      "tests_added": "kvs3-engine read_exec tests::c017_permit_report_caps_at_congestion_window_floor"
+    },
+    {
+      "id": "C022",
+      "status": "fixed",
+      "summary": "probe_endpoint now returns Err(ProbeErr::NoReply) whenever a recovery GET returns HTTP 200 with body length !=16, in both the first GET and the 404/PUT-then-GET branches.",
+      "behavior_changes": "Empty/short/wrong-length 200 responses no longer mark an endpoint healthy or trigger recovery; only verified 16-byte 200 bodies recover.",
+      "tests_added": "kvs3-common s3_http1::c022_probe_endpoint_rejects_200_with_wrong_body_length"
+    },
+    {
+      "id": "C023",
+      "status": "fixed",
+      "summary": "Added SegSlotClear RAII guard for fetch_segment_span: declared before the RangeRowTarget list, zeroes every non-FAIL_OK target slot on verification failures, non-200/206 errors, timeout, deadline, cancellation and panic; only committed verified FAIL_OK rows stay intact.",
+      "behavior_changes": "Segment GET failures/timeouts/cancellations and xxh3/MAC mismatch rows now clear destination slots instead of leaving response bytes; FAIL_OK rows remain untouched.",
+      "tests_added": "kvs3-engine tests::c023_segment_partial_body_timeout_clears_slots; extended get_segment_partial_row_xxh3_and_mac_verify with corrupt-row zero assertion"
+    },
+    {
+      "id": "C032",
+      "status": "fixed",
+      "summary": "Budget::try_take_write now applies the same sub-row epsilon clamp as take_rows when a job lands exactly on the -overdraft boundary, keeping write_ready true for the admitted job's upload rechecks.",
+      "behavior_changes": "A job admitted at the exact overdraft boundary performs its PUTs instead of returning FAIL_SKIPPED; no further job can be admitted at the floor.",
+      "tests_added": "kvs3-engine tests::c032_exact_overdraft_job_uploads_instead_of_skipping; updated budget/tests write_bucket_limits and dp15 write_ok assertions"
+    },
+    {
+      "id": "C033",
+      "status": "fixed",
+      "summary": "run_put_job_inner now creates the Drop-safe WriteBudgetGuard for prepaid partial-grant tokens before the early closed/draining return path, so early exits/panics refund prepaid tokens exactly once.",
+      "behavior_changes": "Drain/close racing a partial-grant job no longer leaks prepaid tokens; available_write returns to pre-job level and write_budget_refunded_bytes accounts for the refund.",
+      "tests_added": "kvs3-engine tests::c033_prepaid_tokens_refunded_on_early_closed_return"
+    },
+    {
+      "id": "C034",
+      "status": "fixed",
+      "summary": "submit_put_items captures pending inflight_write_bytes as ahead before adding the submitting job's bytes, then computes 3*(ahead+job_bytes)/rate without double-counting the current job.",
+      "behavior_changes": "DP-14 shrinkable deadlines for single large jobs match the design formula instead of up to 2x longer.",
+      "tests_added": "kvs3-engine tests::c034_partial_grant_deadline_counts_job_bytes_once"
+    },
+    {
+      "id": "C035",
+      "status": "fixed",
+      "summary": "EngineInner::note_put_congestion clamps the new PUT permit limit to min(cur) so congestion can only shrink, never raise limit 1 to 2.",
+      "behavior_changes": "503/429 backoff on a limit of 1 keeps limit 1; higher limits shrink toward the floor of 2 without increasing.",
+      "tests_added": "kvs3-engine tests::c035_note_put_congestion_never_raises_limit"
+    },
+    {
+      "id": "C037",
+      "status": "fixed",
+      "summary": "Added typed KvcatError (Connect/Timeout/Overloaded{after_ms}/Status/Decode/Io) with Retry-After parsing through kvcat HTTP and TLS transports; sync claim retry breaks immediately on Connect/4xx, honors 503 Retry-After clamped 200-2000 ms with jitter, and still retries timeout/5xx.",
+      "behavior_changes": "4xx/connect claim errors no longer retry with fixed 200 ms backoff; 503 Retry-After is respected (~1 s for Retry-After: 1).",
+      "tests_added": "kvs3-engine tests::c039_dp14_e2_claim_retry_after_spacing_and_4xx_no_retry"
+    },
+    {
+      "id": "C038",
+      "status": "fixed",
+      "summary": "Partial-grant suffix codes now inspect each key and map invalid keys to FAIL_LOCAL (valid suffix rows remain FAIL_SKIPPED); both k==0 and k>0 budget-denial paths count skipped vs error rows correctly in write_rows_total.",
+      "behavior_changes": "Invalid keys in a truncated partial-grant suffix are reported FAIL_LOCAL and counted in write_rows_error, matching non-partial paths.",
+      "tests_added": "kvs3-engine tests::c039_dp14_e1_partial_grant_invalid_key_suffix_reports_local"
+    },
+    {
+      "id": "C039",
+      "status": "fixed",
+      "summary": "Added deterministic DP-14 engine coverage for E1 (partial grant + refund/suffix invalid key), E2 (claim timeout/Retry-After + 4xx fatal), E4 (upload failure prefix hole stop + refund), E5 (drain/close zero accounting), plus metric assertions; existing advisory+partial/busy/unclaimed tests complement coverage.",
+      "behavior_changes": "DP-14 partial-grant retry/hole/refund/drain/accounting behaviors are now regression-tested in engine tests.",
+      "tests_added": "kvs3-engine tests::c039_dp14_e1_partial_grant_invalid_key_suffix_reports_local, c039_dp14_e2_claim_retry_after_spacing_and_4xx_no_retry, c039_dp14_e4_upload_failure_hole_stops_later_rows_and_refunds, c039_dp14_e5_drain_and_close_return_accounting_to_zero, c032/c033/c034/c035 tests"
+    },
+    {
+      "id": "C059",
+      "status": "fixed",
+      "summary": "EngineInner::fail now calls logging::log_event with msg as parameter 3 and reason as status parameter 7, so panic/error text is logged in msg (256-char budget) and reason in status.",
+      "behavior_changes": "engine_failed structured log records panic text in msg and stable reason in status instead of truncating panic text into status.",
+      "tests_added": "kvs3-engine tests::c059_engine_failed_logs_panic_text_as_msg_and_reason_as_status (cfg(test) logging capture)"
+    },
+    {
+      "id": "C071",
+      "status": "fixed",
+      "summary": "SocketHint::set_rcv_lowat now returns Result and adds rcv_lowat(); TcpStream implements setsockopt error checking and getsockopt readback; recv_body tracks lowat state, notes reset failure, counts rx_wakeups/lowat_leak; get_row only pools connections with actual lowat==1 and records leak counter otherwise; engine exposes rx_wakeups and lowat_leak metrics/descriptors/stats.",
+      "behavior_changes": "Connections whose SO_RCVLOWAT reset fails (or reads back !=1) are dropped instead of pooled; metrics lowat_leak and rx_wakeups are emitted; pooling uses actual lowat state rather than literal 1.",
+      "tests_added": "kvs3-common dp_common::c071_lowat_reset_failure_is_detected_and_reported; kvs3-engine metrics::tests::counters extended"
+    },
+    {
+      "id": "C076",
+      "status": "fixed",
+      "summary": "describe_key classifies registry _epoch/{bucket}.json at bucket root, restricts epoch-legacy to exact kvcat-meta/_epoch.json, and checks v1-frozen before generic state/snap suffix arms; removed non-registry inner kvcat-meta/_epoch matching.",
+      "behavior_changes": "_epoch/{bucket}.json returns epoch; kvcat-meta/.../v1-frozen/.../state-latest.zst returns v1-frozen; non-registry *_epoch.json no longer misclassified.",
+      "tests_added": "kvs3-common key::tests::c076_describe_key_matches_registry_epoch_and_v1_frozen; kvs3-engine en25_key_constructors_describe_match_registry_families"
+    },
+    {
+      "id": "C077",
+      "status": "fixed",
+      "summary": "deletable_seg_key now decodes shard hex and re-encodes with segment_object_key, requiring canonical string equality before constructing DeletableKey (rejects uppercase shard hex, leading-zero/'+' ts/counter, '..', and other non-canonical forms).",
+      "behavior_changes": "CP-01 deletion approval for seg/* only accepts canonical segment object keys; non-canonical keys are rejected with InvalidObjectKey.",
+      "tests_added": "kvs3-common key::tests::c077_deletable_seg_key_rejects_non_canonical_segment_keys, c077_cp01_constructors_only_approve_canonical_keys"
+    },
+    {
+      "id": "C078",
+      "status": "fixed",
+      "summary": "Redesigned SlotLease safe API: per-row AtomicUsize claim CAS gives at most one RowSlot per cell (write/with_mut use &mut self), finish consumes the RowSlot and only the unique last writer yields a non-Clone FinishedLease with with_row/with_row_mut (&mut self for mutation); removed safe &self UnsafeCell mutation/aliasing methods.",
+      "behavior_changes": "Safe code can no longer alias &mut/& over the same cell, double-claim a row, mutate a finished lease concurrently, or trigger the prior UnsafeCell data races; loom handoff model still passes and preserves planted_early_release detection semantics.",
+      "tests_added": "kvs3-sync tests::slot_lease::c078_same_row_claim_is_unique_and_finished_lease_is_exclusive; rewritten finish_hands_off_once/two_writers_publish_one_winner and loom slot_lease_model"
+    },
+    {
+      "id": "C079",
+      "status": "fixed",
+      "summary": "xxh3 kernel dispatch now compiles on non-x86 via cfg-gated portable implementations of do_accumulate/do_scramble; with_kernel sanitizes AVX2 requests to Portable when avx2_available() is false (runtime is_x86_feature_detected); select_kernel shares the helper; tests skip AVX2 kernel when unavailable.",
+      "behavior_changes": "with_kernel(..., Kernel::Avx2) on non-AVX2/no-x86 hosts falls back to Portable instead of executing illegal instructions; non-x86 builds no longer fail non-exhaustive match.",
+      "tests_added": "kvs3-common dp_common::dp13_u1_golden_vectors_and_incremental_chunks (conditional AVX2) and dp13_kernel_forced_env_parsing fallback assertion"
+    },
+    {
+      "id": "C266",
+      "status": "fixed",
+      "summary": "Added merged: bool to CompletionData (default false in complete()) and #[pyo3(get)] merged field on _native.Completion, with From conversion carrying it; test verifies real pyclass exposes merged and default false. Actual merged/coalesced store jobs (CS-08 engine packer) are not implemented in this tree so no job sets merged=true, and Python _record_store_result still reads transfer bytes without checking c.merged. Cross-lane converged: real _native.Completion.merged getter added; Python _record_store_result consumes c.merged and reports 0 transfer bytes for merged completions with real-object/coalesced tests (python-core).",
+      "behavior_changes": "Rust FFI Completion contract now includes backward-compatible merged field defaulting false; future CS-08 merged jobs can set CompletionData.merged=true. Python cross-lane must consume c.merged to report 0 transfer bytes for merged completions.",
+      "tests_added": "kvs3-engine tests::c266_completion_data_has_merged_field_and_getter"
+    }
+  ]
+}

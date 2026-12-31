@@ -156,180 +156,6 @@ async fn fetch_one(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize) -> (
     (code, uncertain)
 }
 
-fn prefetch_fail(inner: &Arc<EngineInner>, key: &[u8], token: u64, epoch: u64) {
-    let _ = inner.fail_prefetch(key, token, epoch);
-    inner.metrics.inc_prefetch_drop();
-}
-
-/// W8 async scratch prefetch task for one key. Reuses the normal GET
-/// verification path (ns_id, canonical key id, object key, parent, MAC key,
-/// expected length) over plain HTTP into a scratch Vec<u8> (never RDMA and
-/// never a vLLM primary slot). Only validated data is promoted to Ready;
-/// failures remove the entry and count prefetch_drops without touching
-/// presence, cooldowns or breakers.
-pub(crate) async fn prefetch_one(
-    inner: Arc<EngineInner>,
-    key: Vec<u8>,
-    parent: Vec<u8>,
-    _req_id: String,
-    ns_id: String,
-    token: u64,
-    epoch: u64,
-) {
-    if inner.closed.load(std::sync::atomic::Ordering::Relaxed)
-        || inner.draining.load(std::sync::atomic::Ordering::Relaxed)
-        || inner.current_ns_id() != ns_id
-    {
-        prefetch_fail(&inner, &key, token, epoch);
-        return;
-    }
-    {
-        let c = inner.prefetch.lock().unwrap_or_else(|e| {
-            kvs3_sync::lock::note_poison();
-            e.into_inner()
-        });
-        let live = c.epoch == epoch
-            && matches!(
-                c.entries.get(&key),
-                Some(e)
-                    if e.token == token
-                        && e.ns_id == ns_id
-                        && e.expires_at > Instant::now()
-                        && matches!(e.state, crate::PrefetchState::InFlight)
-            );
-        if !live {
-            drop(c);
-            prefetch_fail(&inner, &key, token, epoch);
-            return;
-        }
-    }
-    let mut kid_buf = [0u8; 176];
-    let kid = match key_id_from_offload_into(&key, &mut kid_buf)
-        .ok()
-        .and_then(|n| std::str::from_utf8(&kid_buf[..n]).ok())
-    {
-        Some(k) => k,
-        None => {
-            prefetch_fail(&inner, &key, token, epoch);
-            return;
-        }
-    };
-    let mut parent_buf = [0u8; 176];
-    let expected_parent: &str = if parent.is_empty() {
-        "-"
-    } else {
-        match key_id_from_offload_into(&parent, &mut parent_buf)
-            .ok()
-            .and_then(|n| std::str::from_utf8(&parent_buf[..n]).ok())
-        {
-            Some(k) => k,
-            None => {
-                prefetch_fail(&inner, &key, token, epoch);
-                return;
-            }
-        }
-    };
-    let (s3, mac_key) = match inner.get_s3_and_mac_key() {
-        Ok(v) => v,
-        Err(_) => {
-            prefetch_fail(&inner, &key, token, epoch);
-            return;
-        }
-    };
-    let mut obj_buf = [0u8; 512];
-    let obj_owned: String;
-    let obj_key: &str = match object_key_from_offload_into(&ns_id, &key, &mut obj_buf) {
-        Ok(n) => match std::str::from_utf8(&obj_buf[..n]) {
-            Ok(s) => s,
-            Err(_) => {
-                prefetch_fail(&inner, &key, token, epoch);
-                return;
-            }
-        },
-        Err(kvs3_common::key::KeyError::BufferTooSmall(_)) => {
-            obj_owned = match object_key_from_offload(&ns_id, &key) {
-                Ok(k) => k,
-                Err(_) => {
-                    prefetch_fail(&inner, &key, token, epoch);
-                    return;
-                }
-            };
-            &obj_owned
-        }
-        Err(_) => {
-            prefetch_fail(&inner, &key, token, epoch);
-            return;
-        }
-    };
-    let row_bytes = inner.row_bytes;
-    let spec = GetSpec {
-        expected_len: row_bytes,
-        ns_id: &ns_id,
-        key_id: kid,
-        parent: expected_parent,
-        mac_key,
-    };
-    let mut buf = vec![0u8; row_bytes];
-    let deadline = Instant::now() + Duration::from_millis(inner.cfg.io.get_timeout_ms.max(1));
-    let mut outcome = match tokio::time::timeout_at(
-        deadline.into(),
-        s3.get_into_rdma(&inner.cfg.bucket, obj_key, &spec, &mut buf, None),
-    )
-    .await
-    {
-        Ok(o) => o,
-        Err(_) => {
-            prefetch_fail(&inner, &key, token, epoch);
-            return;
-        }
-    };
-    let prefetch_temp_miss = matches!(&outcome.result, Ok(r)
-        if r.status == 404
-            && s3_error_code(&r.error_body)
-                .map(|c| c.eq_ignore_ascii_case("NoSuchKey"))
-                .unwrap_or(false));
-    if prefetch_temp_miss {
-        if let Some(temp_bucket) = inner.get_temp_bucket().map(str::to_string) {
-            outcome = match tokio::time::timeout_at(
-                deadline.into(),
-                s3.get_into_rdma(&temp_bucket, obj_key, &spec, &mut buf, None),
-            )
-            .await
-            {
-                Ok(o) => o,
-                Err(_) => {
-                    prefetch_fail(&inner, &key, token, epoch);
-                    return;
-                }
-            };
-        }
-    }
-    let ok = match &outcome.result {
-        Ok(resp) => {
-            !outcome.uncertain
-                && !resp.rdma
-                && !resp.rdma_fallback
-                && resp.status == 200
-                && resp.bytes_read == row_bytes
-        }
-        Err(_) => false,
-    };
-    if !ok {
-        prefetch_fail(&inner, &key, token, epoch);
-        return;
-    }
-    if inner.closed.load(std::sync::atomic::Ordering::Relaxed)
-        || inner.draining.load(std::sync::atomic::Ordering::Relaxed)
-        || inner.current_ns_id() != ns_id
-    {
-        prefetch_fail(&inner, &key, token, epoch);
-        return;
-    }
-    if !inner.complete_prefetch(&key, token, epoch, &ns_id, buf) {
-        inner.metrics.inc_prefetch_drop();
-    }
-}
-
 async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize) -> (u8, bool) {
     if inner.exec.bits.load(std::sync::atomic::Ordering::Acquire) & crate::read_exec::EXEC_FAILED
         != 0
@@ -455,70 +281,6 @@ async fn fetch_one_inner(inner: &Arc<EngineInner>, job: &Arc<GetJob>, idx: usize
         }
     };
     let ns_id: &str = ns_borrow.as_ref();
-    // W8: consult the scratch prefetch cache after slot/budget/permit are
-    // secured and before constructing any S3 request. A Ready entry is copied
-    // into the slot and settled like a successful GET (counted as bytes_get,
-    // not zero-copy). InFlight falls through to a normal S3 GET without
-    // waiting; stale/wrong-ns/wrong-length entries are discarded.
-    match inner
-        .prefetch
-        .lock()
-        .unwrap_or_else(|e| {
-            kvs3_sync::lock::note_poison();
-            e.into_inner()
-        })
-        .take_ready(key, ns_id, Instant::now())
-    {
-        crate::PrefetchTake::Ready(data) => {
-            let dst = match unsafe { region.slot_mut(slot) } {
-                Ok(d) => d,
-                Err(_) => return (FAIL_LOCAL, false),
-            };
-            if dst.len() != data.len() {
-                inner.metrics.inc_prefetch_drop();
-            } else {
-                dst.copy_from_slice(&data);
-                let elapsed = start.elapsed().as_secs_f64();
-                let now_s = mono_now_ms() as f64 / 1000.0;
-                inner
-                    .breaker
-                    .lock()
-                    .unwrap_or_else(|e| {
-                        kvs3_sync::lock::note_poison();
-                        e.into_inner()
-                    })
-                    .record_success(now_s, elapsed);
-                if inner
-                    .presence
-                    .read()
-                    .unwrap_or_else(|e| {
-                        kvs3_sync::lock::note_poison();
-                        e.into_inner()
-                    })
-                    .has_cooldown_raw(key)
-                {
-                    inner
-                        .presence
-                        .write()
-                        .unwrap_or_else(|e| {
-                            kvs3_sync::lock::note_poison();
-                            e.into_inner()
-                        })
-                        .clear_cooldown_raw(key);
-                }
-                let bytes = data.len() as u64;
-                inner.metrics.inc_prefetch_hit();
-                inner.metrics.add_get_bytes(bytes);
-                read_guard.finish_success(bytes);
-                inner.queue_access_raw(key);
-                return (FAIL_OK, false);
-            }
-        }
-        crate::PrefetchTake::InFlight | crate::PrefetchTake::Miss => {}
-        crate::PrefetchTake::Discard => {
-            inner.metrics.inc_prefetch_drop();
-        }
-    }
     // One control-lock acquisition yields both the S3 store and the derived
     // MAC key (previously two separate control locks on every GET).
     let (mut s3, mac_key) = match inner.get_s3_and_mac_key() {
@@ -887,6 +649,50 @@ impl Drop for SlotClearOnFailure<'_> {
     }
 }
 
+/// Segment-range destination guard: zeroes every target slot unless the span
+/// was committed with that row verified FAIL_OK. Covers partial-body timeout,
+/// deadline/non-200 errors, per-row verification failures, cancellation and
+/// panic unwinding (C023).
+struct SegSlotClear {
+    region: Arc<crate::slots::SlotRegion>,
+    slots: Vec<i32>,
+    keep: Vec<bool>,
+    committed: bool,
+}
+
+impl SegSlotClear {
+    fn new(region: Arc<crate::slots::SlotRegion>) -> Self {
+        Self {
+            region,
+            slots: Vec::new(),
+            keep: Vec::new(),
+            committed: false,
+        }
+    }
+    fn track(&mut self, slot: i32) {
+        self.slots.push(slot);
+        self.keep.push(false);
+    }
+    fn commit_ok(&mut self, pos: usize) {
+        if pos < self.keep.len() {
+            self.keep[pos] = true;
+        }
+    }
+}
+
+impl Drop for SegSlotClear {
+    fn drop(&mut self) {
+        for (i, &slot) in self.slots.iter().enumerate() {
+            let keep = self.committed && self.keep.get(i).copied().unwrap_or(false);
+            if !keep {
+                if let Ok(dst) = unsafe { self.region.slot_mut(slot) } {
+                    dst.fill(0);
+                }
+            }
+        }
+    }
+}
+
 fn segment_reads_enabled(inner: &EngineInner) -> bool {
     inner.cfg.io.segment_max_chunks >= 2 && inner.cfg.rdma.resolved_mode == TransportMode::Http
 }
@@ -992,11 +798,14 @@ async fn fetch_segment_span(
     };
     let mut local_results: Vec<(usize, u8, bool)> = Vec::new();
     let mut target_indices: Vec<usize> = Vec::with_capacity(rows.len());
+    // Declared before `targets` so targets drop first on every exit/unwind.
+    let mut slot_clear = SegSlotClear::new(region.clone());
     let mut targets: Vec<RangeRowTarget<'_>> = Vec::with_capacity(rows.len());
     for (ri, row) in rows.iter().enumerate() {
         match unsafe { region.slot_mut(row.slot) } {
             Ok(dst) if dst.len() == inner.row_bytes => {
                 target_indices.push(ri);
+                slot_clear.track(row.slot);
                 targets.push(RangeRowTarget {
                     abs_off: row.off,
                     dst,
@@ -1218,6 +1027,7 @@ async fn fetch_segment_span(
                 let rb = inner.row_bytes as u64;
                 inner.metrics.add_get_bytes(rb);
                 inner.metrics.add_zero_copy_get(rb);
+                slot_clear.commit_ok(pos);
                 inner.queue_access_raw(key);
                 if inner
                     .presence
@@ -1249,6 +1059,7 @@ async fn fetch_segment_span(
                 })
                 .record_success(now_s, elapsed);
             read_guard.finish_success(ok_bytes);
+            slot_clear.committed = true;
             out
         }
         Ok(_) => {
@@ -1438,66 +1249,6 @@ async fn run_get_job_segment(inner: Arc<EngineInner>, job: GetJob) -> Completion
         if Instant::now() >= job.deadline {
             outcomes[idx] = FAIL_CANCELLED;
             continue;
-        }
-        let prefetch_take = inner
-            .prefetch
-            .lock()
-            .unwrap_or_else(|e| {
-                kvs3_sync::lock::note_poison();
-                e.into_inner()
-            })
-            .take_ready(key, &ns_id, Instant::now());
-        match prefetch_take {
-            crate::PrefetchTake::Ready(data) => {
-                let dst = match unsafe { region.slot_mut(slot) } {
-                    Ok(d) => d,
-                    Err(_) => {
-                        outcomes[idx] = FAIL_LOCAL;
-                        continue;
-                    }
-                };
-                if dst.len() == data.len() {
-                    dst.copy_from_slice(&data);
-                    let now_s = mono_now_ms() as f64 / 1000.0;
-                    inner
-                        .breaker
-                        .lock()
-                        .unwrap_or_else(|e| {
-                            kvs3_sync::lock::note_poison();
-                            e.into_inner()
-                        })
-                        .record_success(now_s, 0.0);
-                    if inner
-                        .presence
-                        .read()
-                        .unwrap_or_else(|e| {
-                            kvs3_sync::lock::note_poison();
-                            e.into_inner()
-                        })
-                        .has_cooldown_raw(key)
-                    {
-                        inner
-                            .presence
-                            .write()
-                            .unwrap_or_else(|e| {
-                                kvs3_sync::lock::note_poison();
-                                e.into_inner()
-                            })
-                            .clear_cooldown_raw(key);
-                    }
-                    let bytes = data.len() as u64;
-                    inner.metrics.inc_prefetch_hit();
-                    inner.metrics.add_get_bytes(bytes);
-                    inner.queue_access_raw(key);
-                    outcomes[idx] = FAIL_OK;
-                    continue;
-                }
-                inner.metrics.inc_prefetch_drop();
-            }
-            crate::PrefetchTake::Discard => {
-                inner.metrics.inc_prefetch_drop();
-            }
-            crate::PrefetchTake::InFlight | crate::PrefetchTake::Miss => {}
         }
         seg_rows_raw.push((
             entry.seg.clone(),

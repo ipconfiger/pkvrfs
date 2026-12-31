@@ -10,7 +10,8 @@ id = "row"
 bucket = "data"
 pattern = "kv/{ns16}/{h0h1}/{h2h3}/{hash64}-g{group}.kv"
 grant = "kv/*"
-engine = ["Get", "Put"]
+# AbortMultipartUpload is needed for the RDMA PUT multipart abort path.
+engine = ["Get", "Put", "Abort"]
 kvcat = ["Get", "Delete"]
 ctor = "kvs3_common::key::object_key"
 since = "R5.0"

@@ -126,7 +126,7 @@ $PY -m kvs3.tools.lint --config /opt/kvs3/env/vllm-config.json \
 # 键名 Day-1 冒烟（不应出现 // 或前导 /）
 $PY -m kvs3.tools.smoke_keyname 'kv/ns/ab/cd/hash-g0.kv'
 
-# 发送预取/暖身请求（class=prefetch, max_offload_tokens=0）
+# 发送暖身请求（class=prefetch, max_offload_tokens=0；不写冷层）
 $PY -m kvs3.tools.warmup --url http://127.0.0.1:8001/v1/chat/completions \
     --model qwen-kvs3 --prompt 'shared system prompt...'
 
@@ -192,7 +192,7 @@ persist_full_interval_s = 300  # 全量 state+snapshot 间隔（秒）；写 sta
 ~~~
 
 kvcat 各字段、默认值及 systemd 环境文件见 docs/config-reference.md；kvcat.service 模板在 deploy/kvcat/kvcat.service。
-若启用 `temp` durability（默认 `write_policy.durability_by_class` 为 `{"auto":"temp","session":"temp","shared":"durable"}`，也可按需覆盖或用 `{}` 关闭；fallback `write_policy.durability` 默认 `durable`，可选 `write_policy.temp_bucket`）：在 RustFS 创建 temp 桶并显式配置单副本（无 EC）、关闭 file-sync/同步复制及短生命周期（bucket-init.sh / admin API 或 RustFS 配置）；IAM 账号需要该桶同样可 LIST/GET/PUT/Delete（沿用 `kv-*` 桶级策略时请把 temp 桶命名为 `kv-` 前缀）。kvcat.toml 设置相同 `temp_bucket`、`temp_ttl_s`、`temp_grace_s`。不配置 `temp_bucket` 时 temp 对象仍在主桶，仅 TTL/grace 生效；回滚为 `durability_by_class={}` + `durability="durable"` + `temp_bucket=null`。监控 `write_durability_temp`（默认映射下为 1）、`put_temp_objects`/`put_durable_objects`。
+若启用 `temp` durability（默认 `write_policy.durability_by_class` 为全 durable `{"auto":"durable","session":"durable","shared":"durable"}`，按需覆盖或用 `{}` 关闭；fallback `write_policy.durability` 默认 `durable`，可选 `write_policy.temp_bucket`）：在 RustFS 创建 temp 桶并显式配置单副本（无 EC）、关闭 file-sync/同步复制及短生命周期（bucket-init.sh / admin API 或 RustFS 配置）；IAM 账号需要该桶同样可 LIST/GET/PUT/Delete（沿用 `kv-*` 桶级策略时请把 temp 桶命名为 `kv-` 前缀）。kvcat.toml 设置相同 `temp_bucket`、`temp_ttl_s`、`temp_grace_s`。不配置 `temp_bucket` 时 temp 对象仍在主桶，仅 TTL/grace 生效；回滚为 `durability_by_class={}` + `durability="durable"` + `temp_bucket=null`。监控 `write_durability_temp`（默认映射下为 1）、`put_temp_objects`/`put_durable_objects`。
 
 ## 5. 部署拓扑 A：Tier-1 本地 mock 环境（开发/CI/功能验证）
 
@@ -292,7 +292,7 @@ unset RUSTFS_ADMIN_AK RUSTFS_ADMIN_SK
 # systemd LoadCredential 重启使用，日常桶操作/引擎/kvcat 只用第 4 步生成的最小权限账号。
 ~~~
 
-IAM：deploy/iam/instance-policy.json（实例账号：`kv/*` Get/Put、`_ns/*` Get/Put、数据桶无条件 ListBucket、元数据桶仅 `snap-latest` Get），deploy/iam/kvcat-policy.json（kvcat 账号：`kv/*` Get/Delete、`_ns/*` Get、数据桶与 meta 桶无条件 ListBucket、`_epoch/*` Get/Put、`kvcat-meta/kvcat-meta/kv-*/*` Get/Put/Delete，并用显式 Deny 禁止删除 `LEASE` 与 `RULES`；不授权 kvcat 访问 `seg/*`/`seg2/*`，instance 策略含可选 `seg/*` Put/Delete（仅 `features.segment_v1_unsafe=true` 时使用），`seg2/*` 在 R5.5 前不授权；参数化说明见 deploy/iam/README.md）。ListBucket 不加 s3:prefix 条件，使缺失对象返回 404 而不是 403。请用 `iam-init.sh` 或真实 IAM 管理工具创建对应账号，不要把密钥写入仓库；旧策略保留在 `deploy/iam/archive/`。
+IAM：deploy/iam/instance-policy.json（实例账号：`kv/*` Get/Put/Abort、`_ns/*` Get/Put、数据桶无条件 ListBucket、元数据桶仅 `snap-latest` Get），deploy/iam/kvcat-policy.json（kvcat 账号：`kv/*` Get/Delete、`_ns/*` Get、数据桶与 meta 桶无条件 ListBucket、`_epoch/*` Get/Put、`kvcat-meta/kvcat-meta/kv-*/*` Get/Put/Delete，并用显式 Deny 禁止删除 `LEASE` 与 `RULES`；不授权 kvcat 访问 `seg/*`/`seg2/*`，instance 策略含可选 `seg/*` Put/Delete（仅 `features.segment_v1_unsafe=true` 时使用），`seg2/*` 在 R5.5 前不授权；参数化说明见 deploy/iam/README.md）。ListBucket 不加 s3:prefix 条件，使缺失对象返回 404 而不是 403。请用 `iam-init.sh` 或真实 IAM 管理工具创建对应账号，不要把密钥写入仓库；旧策略保留在 `deploy/iam/archive/`。
 
 ### 6.3 kvcat 节点
 
@@ -414,7 +414,7 @@ curl -fsS http://127.0.0.1:8001/metrics | grep -E 'kv_offload_(rustfs|tiering)'
 # 重点指标：kv_offload_tiering_chunk_hits_total / read_bytes_total /
 # promotion_latency_seconds / rustfs_request_seconds / bytes_total /
 # verify_fail_total / absent_keys / breaker_state / catalog_lag_seconds /
-# prefetch_requests / prefetch_hits / prefetch_drops / rdma_degraded
+# rdma_degraded（scratch prefetch 已移除，无 prefetch_* 指标）
 # 写放大/孤儿：put_attempts / put_attempt_bytes / put_orphan_bytes / put_physical_wa /
 # put_temp_objects / put_durable_objects / write_durability_temp
 # segment（启用时）：put_seg_objects / put_seg_chunks / put_seg_fallbacks /

@@ -131,9 +131,13 @@ pub struct RowSink<'a> {
     pub(crate) ident: Option<Ident>,
     hdr_xxh3: Option<[u8; 16]>,
     on_bytes: Option<Box<dyn Fn(usize) + Send + Sync>>,
+    on_issue: Option<Box<dyn Fn() + Send + Sync>>,
     /// Bytes that will be fetched a second time because a 200 response ignored
     /// Range and restarted the row from offset 0 (DP-05 retry accounting).
     duplicate_bytes: usize,
+    /// Receive-loop wakeup count and SO_RCVLOWAT leak refusals (DP-12).
+    rx_wakeups: u64,
+    lowat_leaks: u64,
 }
 
 impl<'a> RowSink<'a> {
@@ -146,7 +150,10 @@ impl<'a> RowSink<'a> {
             ident: None,
             hdr_xxh3: None,
             on_bytes: None,
+            on_issue: None,
             duplicate_bytes: 0,
+            rx_wakeups: 0,
+            lowat_leaks: 0,
         }
     }
 
@@ -159,6 +166,24 @@ impl<'a> RowSink<'a> {
     /// timestamps without changing the receive loop).
     pub fn set_on_bytes(&mut self, f: Box<dyn Fn(usize) + Send + Sync>) {
         self.on_bytes = Some(f);
+    }
+
+    /// Install a callback fired when the GET request bytes are actually
+    /// written to the socket (DP-04 §5 first-get accounting).
+    pub fn set_on_issue(&mut self, f: Box<dyn Fn() + Send + Sync>) {
+        self.on_issue = Some(f);
+    }
+
+    pub fn take_rx_wakeups(&mut self) -> u64 {
+        std::mem::take(&mut self.rx_wakeups)
+    }
+
+    pub fn take_lowat_leaks(&mut self) -> u64 {
+        std::mem::take(&mut self.lowat_leaks)
+    }
+
+    pub fn note_lowat_leak(&mut self) {
+        self.lowat_leaks += 1;
     }
 
     pub fn filled(&self) -> usize {
@@ -223,25 +248,61 @@ impl<'a> RowSink<'a> {
     }
 }
 
+/// SO_RCVLOWAT reset failure (DP-12 pool refusal).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LowatError;
+
 /// Socket option hook (SO_RCVLOWAT, DP-12).
 pub trait SocketHint {
-    fn set_rcv_lowat(&self, _n: usize) {}
+    fn set_rcv_lowat(&self, _n: usize) -> Result<(), LowatError> {
+        Ok(())
+    }
+    /// Actual kernel SO_RCVLOWAT (1 when the default is in effect).
+    fn rcv_lowat(&self) -> usize {
+        1
+    }
 }
 
 impl SocketHint for TcpStream {
-    fn set_rcv_lowat(&self, n: usize) {
+    fn set_rcv_lowat(&self, n: usize) -> Result<(), LowatError> {
         use std::os::unix::io::AsRawFd;
         let v: libc::c_int = n.max(1) as libc::c_int;
         // SAFETY: fd is valid for the lifetime of &self and v is a valid
         // c_int pointer for the duration of the call.
-        unsafe {
+        let rc = unsafe {
             libc::setsockopt(
                 self.as_raw_fd(),
                 libc::SOL_SOCKET,
                 libc::SO_RCVLOWAT,
                 &v as *const _ as *const libc::c_void,
                 std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            );
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(LowatError)
+        }
+    }
+
+    fn rcv_lowat(&self) -> usize {
+        use std::os::unix::io::AsRawFd;
+        let mut v: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: valid fd and output pointer for the call duration.
+        let rc = unsafe {
+            libc::getsockopt(
+                self.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVLOWAT,
+                &mut v as *mut _ as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        if rc == 0 && v >= 1 {
+            v as usize
+        } else {
+            usize::MAX
         }
     }
 }
@@ -351,14 +412,14 @@ pub async fn recv_body<S: AsyncRead + Unpin + SocketHint>(
     let mut starved = false;
     let mut result: Result<(), GetFail> = Ok(());
     while sink.filled < end {
+        sink.rx_wakeups = sink.rx_wakeups.saturating_add(1);
         let left = end - sink.filled;
         let want = if lowat && !starved {
             LOWAT.min(left).max(1)
         } else {
             1
         };
-        if want != cur {
-            s.set_rcv_lowat(want);
+        if want != cur && s.set_rcv_lowat(want).is_ok() {
             cur = want;
         }
         let upto = sink.filled + CHUNK.min(left);
@@ -397,8 +458,11 @@ pub async fn recv_body<S: AsyncRead + Unpin + SocketHint>(
             }
         }
     }
-    if cur != 1 {
-        s.set_rcv_lowat(1);
+    if cur != 1 && s.set_rcv_lowat(1).is_ok() {
+        cur = 1;
+    }
+    if cur != 1 || s.rcv_lowat() != 1 {
+        sink.note_lowat_leak();
     }
     result
 }
@@ -524,6 +588,11 @@ impl S3Store {
                 let refused = e.to_string().to_ascii_lowercase().contains("refused");
                 lease.set().on_connect_fail(idx, start_ms, refused);
                 return Err(GetErr::new(map_http_err(e, sink.filled)));
+            }
+            // The GET request bytes are now on the socket: record first_get
+            // at the real send point (DP-04 §5, C008).
+            if let Some(f) = sink.on_issue.as_ref() {
+                f();
             }
 
             // Header wait driven by the 100 ms watchdog: Phase::Header emits
@@ -707,10 +776,16 @@ impl S3Store {
                     let s3 = parse_s3_code(&body);
                     let now = now_ms();
                     lease.set().on_status(idx, eh.status, now);
-                    if eh.close || body.len() >= 64 * 1024 {
+                    let lowat = stream.rcv_lowat();
+                    if eh.close || body.len() >= 64 * 1024 || lowat != 1 {
+                        if lowat != 1 {
+                            sink.note_lowat_leak();
+                        }
                         drop(stream);
                     } else {
-                        self.client.return_pooled_lowat(&authority, stream, 1).await;
+                        self.client
+                            .return_pooled_lowat(&authority, stream, lowat)
+                            .await;
                     }
                     let kind = if eh.status == 412 {
                         GetFail::Changed
@@ -812,11 +887,15 @@ impl S3Store {
                 true,
             );
             watch.set_phase(Phase::Body);
+            let leaks_before = sink.lowat_leaks;
             let r = recv_body(&mut stream, sink, end, &mut watch, opts.lowat).await;
             if let Err(e) = r {
                 let now = now_ms();
                 if matches!(e, GetFail::Reset { .. }) {
                     lease.set().on_idle(idx, start_ms, now, true);
+                }
+                if stream.rcv_lowat() != 1 && sink.lowat_leaks == leaks_before {
+                    sink.note_lowat_leak();
                 }
                 drop(stream);
                 return Err(GetErr {
@@ -839,9 +918,15 @@ impl S3Store {
                     },
                 });
             }
-            if !close {
-                self.client.return_pooled_lowat(&authority, stream, 1).await;
+            let lowat = stream.rcv_lowat();
+            if !close && lowat == 1 {
+                self.client
+                    .return_pooled_lowat(&authority, stream, lowat)
+                    .await;
             } else {
+                if lowat != 1 && sink.lowat_leaks == leaks_before {
+                    sink.note_lowat_leak();
+                }
                 drop(stream);
             }
             lease.set().on_success(idx, now_ms());

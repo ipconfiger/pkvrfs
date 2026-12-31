@@ -2,7 +2,7 @@
 
 use sha2::{Digest, Sha256};
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct SecretFile {
     pub path: String,
     pub current: Option<String>,
@@ -11,6 +11,19 @@ pub struct SecretFile {
     last_sig: Option<(u64, u64, u64, u64, u32, u32, u32)>, // mtime, len, inode, mode, uid, gid
     pub last_error: Option<String>,
     pub fleet: bool,
+}
+
+impl std::fmt::Debug for SecretFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretFile")
+            .field("path", &self.path)
+            .field("current", &self.current.as_ref().map(|_| "<redacted>"))
+            .field("previous", &self.previous.as_ref().map(|_| "<redacted>"))
+            .field("generation", &self.generation)
+            .field("last_error", &self.last_error)
+            .field("fleet", &self.fleet)
+            .finish_non_exhaustive()
+    }
 }
 
 pub fn runtime_uid() -> u32 {

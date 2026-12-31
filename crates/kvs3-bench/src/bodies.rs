@@ -95,6 +95,25 @@ impl Drop for BodyStore {
 }
 
 fn write_body(fd: RawFd, row_bytes: usize, idx: usize) -> io::Result<String> {
+    write_body_with(fd, row_bytes, idx, |fd, ptr, len, off| unsafe {
+        libc::pwrite(fd, ptr as *const libc::c_void, len, off)
+    })
+}
+
+fn body_byte(idx: usize, chunk_no: usize, j: usize) -> u8 {
+    ((idx as u32).wrapping_mul(31)
+        ^ (chunk_no as u32).wrapping_mul(131)
+        ^ (j as u32).wrapping_mul(17)
+        ^ ((j >> 8) as u32).wrapping_mul(7)) as u8
+}
+
+/// Write the deterministic body using an injected pwrite implementation
+/// (tests force short writes). The offset always advances by exactly the
+/// number of bytes written and the buffer pointer advances in lockstep.
+fn write_body_with<F>(fd: RawFd, row_bytes: usize, idx: usize, mut pwrite: F) -> io::Result<String>
+where
+    F: FnMut(RawFd, *const u8, usize, libc::off_t) -> isize,
+{
     let len = row_bytes as libc::off_t;
     // SAFETY: fd is a fresh memfd; ftruncate with a non-negative length.
     if unsafe { libc::ftruncate(fd, len) } != 0 {
@@ -108,25 +127,17 @@ fn write_body(fd: RawFd, row_bytes: usize, idx: usize) -> io::Result<String> {
     while written < row_bytes {
         let n = (row_bytes - written).min(buf.len());
         for (j, b) in buf[..n].iter_mut().enumerate() {
-            // Deterministic non-trivial pattern, unique per body and chunk.
-            *b = ((idx as u32).wrapping_mul(31)
-                ^ (chunk_no as u32).wrapping_mul(131)
-                ^ (j as u32).wrapping_mul(17)
-                ^ ((j >> 8) as u32).wrapping_mul(7)) as u8;
+            *b = body_byte(idx, chunk_no, j);
         }
         hasher.update(&buf[..n]);
-        let mut off = written as libc::off_t;
-        let mut left = n;
-        while left > 0 {
-            // SAFETY: buf[..n] is valid, fd is writable at off.
-            let r = unsafe {
-                libc::pwrite(
-                    fd,
-                    buf.as_ptr() as *const libc::c_void,
-                    left,
-                    off + (n - left) as libc::off_t,
-                )
-            };
+        let mut done = 0usize;
+        while done < n {
+            let r = pwrite(
+                fd,
+                buf.as_ptr().wrapping_add(done),
+                n - done,
+                (written + done) as libc::off_t,
+            );
             if r < 0 {
                 let e = io::Error::last_os_error();
                 if e.kind() == io::ErrorKind::Interrupted {
@@ -140,8 +151,7 @@ fn write_body(fd: RawFd, row_bytes: usize, idx: usize) -> io::Result<String> {
                     "pwrite to memfd returned 0",
                 ));
             }
-            left -= r as usize;
-            off += r as libc::off_t;
+            done += r as usize;
         }
         written += n;
         chunk_no += 1;
@@ -211,5 +221,37 @@ mod tests {
         for h in store.xxh3_all() {
             assert_eq!(h.len(), 16);
         }
+    }
+
+    #[test]
+    fn short_pwrite_advances_offset_and_buffer_without_gaps() {
+        let row_bytes = 4096usize;
+        let idx = 3usize;
+        let path =
+            std::env::temp_dir().join(format!("kvs3-bench-short-write-{}.bin", std::process::id()));
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&file);
+        // Force at most 7 bytes per pwrite to exercise partial writes.
+        let hash = write_body_with(fd, row_bytes, idx, |fd, ptr, len, off| unsafe {
+            libc::pwrite(fd, ptr as *const libc::c_void, len.min(7), off)
+        })
+        .unwrap();
+        let mut actual = vec![0u8; row_bytes];
+        std::io::Read::read_exact(&mut std::fs::File::open(&path).unwrap(), &mut actual).unwrap();
+        let expected: Vec<u8> = (0..row_bytes)
+            .map(|j| body_byte(idx, j / (64 * 1024), j % (64 * 1024)))
+            .collect();
+        assert_eq!(actual, expected);
+        assert_eq!(
+            hash,
+            format!("{:016x}", xxhash_rust::xxh3::xxh3_64(&expected))
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }

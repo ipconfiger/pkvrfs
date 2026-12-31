@@ -2106,6 +2106,186 @@ async fn c021_probe_endpoint_404_xml_body_does_put_then_get() {
 }
 
 #[tokio::test]
+async fn c022_probe_endpoint_rejects_200_with_wrong_body_length() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    async fn scenario(
+        first_get: (u16, Vec<u8>),
+        put_status: u16,
+        second_get: (u16, Vec<u8>),
+    ) -> Result<u16, ProbeErr> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c2 = calls.clone();
+        let first_get = first_get.clone();
+        let second_get = second_get.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let calls = c2.clone();
+                let first_get = first_get.clone();
+                let second_get = second_get.clone();
+                tokio::spawn(async move {
+                    let req = read_full_http_request(&mut stream).await;
+                    let method = req
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .split(' ')
+                        .next()
+                        .unwrap_or("");
+                    let n = calls.fetch_add(1, Ordering::SeqCst);
+                    let (status, body) = if method == "PUT" {
+                        (put_status, Vec::new())
+                    } else if n == 0 {
+                        first_get.clone()
+                    } else {
+                        second_get.clone()
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                    let _ = stream.read(&mut [0u8; 1]).await;
+                });
+            }
+        });
+        let store = Arc::new(S3Store::new(
+            vec![format!("http://{addr}")],
+            "b",
+            "us-east-1",
+            creds(),
+        ));
+        store.set_probe_target("b", "kv/_kvs3_probe/inst");
+        store.probe_endpoint(&addr.to_string(), true).await
+    }
+    let ok_body = b"kvs3-probe-00001".to_vec();
+    assert_eq!(ok_body.len(), 16);
+    // HTTP 200 with a short/empty body is not a healthy recovery probe.
+    for bad in [Vec::new(), b"short".to_vec(), vec![0u8; 17]] {
+        let r = scenario((200, bad.clone()), 200, (200, ok_body.clone())).await;
+        assert_eq!(r, Err(ProbeErr::NoReply), "len {}", bad.len());
+    }
+    // 404 -> PUT 200 -> GET 200 with wrong length is also rejected.
+    assert_eq!(
+        scenario(
+            (404, b"<Error><Code>NoSuchKey</Code></Error>".to_vec()),
+            200,
+            (200, Vec::new())
+        )
+        .await,
+        Err(ProbeErr::NoReply)
+    );
+    // Correct 16-byte body still recovers (GET and PUT-then-GET paths).
+    assert_eq!(
+        scenario((200, ok_body.clone()), 200, (200, ok_body.clone())).await,
+        Ok(200)
+    );
+    assert_eq!(
+        scenario(
+            (404, b"<Error><Code>NoSuchKey</Code></Error>".to_vec()),
+            200,
+            (200, ok_body)
+        )
+        .await,
+        Ok(200)
+    );
+}
+
+#[tokio::test]
+async fn c008_row_get_on_issue_fires_only_after_socket_write() {
+    use crate::s3::endpoints::Mode;
+    use crate::s3::row_get::{GetRowRequest, RowGetOpts, RowSink};
+    use crate::s3::GetSpec;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // Refused port: no socket write happens, so on_issue must not fire.
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_addr = closed.local_addr().unwrap();
+    drop(closed);
+    let bad = Arc::new(S3Store::new(
+        vec![format!("http://{closed_addr}")],
+        "b",
+        "us-east-1",
+        creds(),
+    ));
+    bad.install_endpoint_health(Mode::Off, true);
+    let bad_set = bad.endpoint_set().unwrap();
+    let spec = GetSpec {
+        expected_len: 8,
+        ns_id: "ns",
+        key_id: "k",
+        parent: "-",
+        mac_key: None,
+    };
+    let req = GetRowRequest {
+        bucket: "b",
+        object_key: "obj",
+        spec: &spec,
+    };
+    let opts = RowGetOpts::default();
+    let fired = Arc::new(AtomicUsize::new(0));
+    let mut dst = [0u8; 8];
+    let mut sink = RowSink::new(&mut dst, 8);
+    let f2 = fired.clone();
+    sink.set_on_issue(Box::new(move || {
+        f2.fetch_add(1, Ordering::SeqCst);
+    }));
+    let lease = bad_set.pick(None).unwrap();
+    let err = bad.get_row(&req, &mut sink, &lease, &opts).await;
+    assert!(err.is_err());
+    assert_eq!(fired.load(Ordering::SeqCst), 0);
+
+    // Successful write fires once.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let full: Vec<u8> = (0..8u8).map(|i| 0x30 + i).collect();
+    let xxh = hex_xxh3(&full);
+    let body_srv = full.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let body = body_srv.clone();
+            let xxh = xxh.clone();
+            tokio::spawn(async move {
+                let _ = read_full_http_request(&mut stream).await;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: 8\r\netag: \"e1\"\r\nx-amz-meta-kv-ns: ns\r\nx-amz-meta-kv-key: k\r\nx-amz-meta-kv-parent: -\r\nx-amz-meta-kv-xxh3: {xxh}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+                let _ = stream.read(&mut [0u8; 1]).await;
+            });
+        }
+    });
+    let good = Arc::new(S3Store::new(
+        vec![format!("http://{addr}")],
+        "b",
+        "us-east-1",
+        creds(),
+    ));
+    good.install_endpoint_health(Mode::Off, true);
+    let good_set = good.endpoint_set().unwrap();
+    let mut dst2 = [0u8; 8];
+    let mut sink2 = RowSink::new(&mut dst2, 8);
+    let f3 = fired.clone();
+    sink2.set_on_issue(Box::new(move || {
+        f3.fetch_add(1, Ordering::SeqCst);
+    }));
+    let lease2 = good_set.pick(None).unwrap();
+    good.get_row(&req, &mut sink2, &lease2, &opts)
+        .await
+        .unwrap();
+    assert_eq!(fired.load(Ordering::SeqCst), 1);
+    assert_eq!(&dst2, full.as_slice());
+}
+
+#[tokio::test]
 async fn c013_row_get_resume_on_stale_pool_and_changed_etag() {
     use crate::s3::endpoints::Mode;
     use crate::s3::row_get::{GetFail, GetRowRequest, RowGetOpts, RowSink};

@@ -150,7 +150,7 @@ impl V2Runtime {
         io.nonce = now_ms.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (std::process::id() as u64);
         let nonce = io.nonce;
         let wal_prefix = format!("{}wal/", io.paths.v2_prefix());
-        let max_existing = list_max_wal_id(&store, meta_bucket, &wal_prefix).await;
+        let max_existing = list_max_wal_id(&store, meta_bucket, &wal_prefix).await?;
         let next_after = max_existing.map(|m| m + 1).unwrap_or(1);
         let (manifest, etag) = match load_manifest(&store, meta_bucket, bucket, ns).await? {
             Some((m, e)) => (m, Some(e)),
@@ -195,21 +195,39 @@ impl V2Runtime {
                 }
             }
         };
-        let next_wal = max_existing
-            .map(|m| m.saturating_add(1))
-            .unwrap_or_else(|| {
-                if manifest.wal_floor > 0 {
-                    manifest.wal_floor
-                } else {
-                    1
+        let next_wal = manifest
+            .wal_floor
+            .max(max_existing.map(|m| m.saturating_add(1)).unwrap_or(1))
+            .max(1);
+        let prev_crc = match max_existing {
+            Some(id) => {
+                let key = io.paths.wal(id);
+                let body = io
+                    .get_bytes(&key)
+                    .await
+                    .map_err(|e| format!("WAL tail get {id}: {e}"))?
+                    .ok_or_else(|| format!("WAL tail segment {id} missing after LIST"))?;
+                match codec::decode_wal_body(&body) {
+                    Ok((_, _, crc)) => crc,
+                    Err(e) => {
+                        // Corrupt tail is repairable by truncation/rewrite; it
+                        // cannot provide a prev_crc chain, so restart the chain.
+                        crate::logging::emit_auto(
+                            "warn",
+                            format!("WAL tail segment {id} undecodable ({e}); resetting prev_crc"),
+                        );
+                        0
+                    }
                 }
-            });
+            }
+            None => 0,
+        };
         Ok(Self {
             io,
             manifest,
             etag,
-            next_wal: next_wal.max(1),
-            prev_crc: 0,
+            next_wal,
+            prev_crc,
             nonce,
         })
     }
@@ -656,16 +674,16 @@ async fn list_max_wal_id(
     store: &Arc<dyn ObjectStore>,
     meta_bucket: &str,
     prefix: &str,
-) -> Option<u64> {
+) -> Result<Option<u64>, String> {
     let mut token: Option<String> = None;
     let mut max = None;
     loop {
         let res = store
             .list(meta_bucket, Some(prefix), Some(1000), token.as_deref())
             .await
-            .ok()?;
+            .map_err(|e| format!("WAL LIST {prefix}: {e}"))?;
         if res.status != 200 {
-            return None;
+            return Err(format!("WAL LIST {prefix} status {}", res.status));
         }
         for e in res.keys {
             if let Some(stem) = e
@@ -683,7 +701,7 @@ async fn list_max_wal_id(
             None => break,
         }
     }
-    max
+    Ok(max)
 }
 
 async fn load_latest_manifest_copy(
@@ -986,7 +1004,7 @@ pub async fn recover_v2_typed(
     let mut damaged = false;
     for (hdr, recs, _crc) in &segs {
         for r in recs {
-            apply_record(&mut records, &mut manifest, r, now_ms);
+            apply_record(&mut records, &mut manifest, r, now_ms).map_err(V2LoadError::Corrupt)?;
             last_seq = last_seq.max(r.seq);
         }
         last_seq = last_seq.max(hdr.last_seq);
@@ -1000,9 +1018,18 @@ pub async fn recover_v2_typed(
             last_seq = last_seq.max(wl);
             (next_id, prev_crc)
         }
-        WalEnd::Damaged { last_good, .. } => {
+        WalEnd::Damaged {
+            last_good,
+            max_seen,
+            ..
+        } => {
             damaged = true;
-            (last_good.saturating_add(1).max(1), 0)
+            let next = max_seen
+                .saturating_add(1)
+                .max(last_good.saturating_add(1))
+                .max(1);
+            let crc = segs.last().map(|(_, _, crc)| *crc).unwrap_or(0);
+            (next, crc)
         }
         WalEnd::Transient { .. } => unreachable!(),
     };
@@ -1026,13 +1053,13 @@ fn apply_record(
     manifest: &mut Manifest,
     rec: &WalRecord,
     now_ms: u64,
-) {
+) -> Result<(), String> {
     match rec.kind {
         REC_PUT => {
             if let Ok(obj) = ObjRec::decode(&rec.payload) {
                 if let Some(existing) = records.get(&obj.key) {
                     if rec.seq <= existing.mod_seq {
-                        return;
+                        return Ok(());
                     }
                 }
                 let mut o = obj;
@@ -1050,7 +1077,7 @@ fn apply_record(
                 let gen = u32::from_le_bytes(rec.payload[36..40].try_into().unwrap());
                 let reason = rec.payload[40];
                 if !records.contains_key(&key) && reason != super::format::TOMB_ORPHAN {
-                    return;
+                    return Ok(());
                 }
                 let entry = records.entry(key).or_insert_with(|| ObjRec {
                     key,
@@ -1174,7 +1201,10 @@ fn apply_record(
             records.retain(|_, r| r.mod_seq > rec.seq);
         }
         REC_SEG_NEW => {}
-        REC_FENCE if rec.payload.len() >= 16 => {
+        REC_FENCE => {
+            if rec.payload.len() < 16 {
+                return Err("FENCE payload truncated".into());
+            }
             let epoch = u64::from_le_bytes(rec.payload[0..8].try_into().unwrap());
             let fork = rec.seq;
             manifest.writer_epoch = manifest.writer_epoch.max(epoch);
@@ -1193,8 +1223,9 @@ fn apply_record(
                 }
             }
         }
-        _ => {}
+        _ => return Err(format!("unknown WAL record kind {}", rec.kind)),
     }
+    Ok(())
 }
 
 fn parse_key_gen<F>(rec: &WalRecord, mut f: F, records: &mut BTreeMap<[u8; 36], ObjRec>)
@@ -1323,7 +1354,7 @@ pub async fn rollback_ns(
                     continue;
                 }
             }
-            apply_record(&mut records, &mut manifest, r, until_ms.unwrap_or(now_ms));
+            apply_record(&mut records, &mut manifest, r, until_ms.unwrap_or(now_ms))?;
             last_seq = last_seq.max(r.seq);
         }
         if until_ms.is_none() {

@@ -95,7 +95,6 @@ REGISTRY: dict[str, FeatureSpec] = {
     for s in (
         FeatureSpec("segment_v1_unsafe", "bool", False),
         FeatureSpec("rdma_unsafe", "bool", False),
-        FeatureSpec("prefetch_unsafe", "bool", False),
         FeatureSpec("fenced_unversioned_unsafe", "bool", False),
         FeatureSpec("weights_dir", "str", ""),
         FeatureSpec("fp_extras", "object", {}),
@@ -198,7 +197,7 @@ def parse_features(raw: Any, notes: list[Note]) -> Features:
         raise ConfigError("features.catalog_urls: at most 8 URLs are allowed")
     if len(set(urls)) != len(urls):
         raise ConfigError("features.catalog_urls: URLs must be distinct")
-    cat_re = re.compile(r"^https?://[^/\s]+:\d+$")
+    cat_re = re.compile(r"^https?://[^/\s]+:\d+\Z")
     for i, url in enumerate(urls):
         if not cat_re.match(url):
             raise ConfigError(f"features.catalog_urls[{i}]: must look like http:// or https:// host:port")

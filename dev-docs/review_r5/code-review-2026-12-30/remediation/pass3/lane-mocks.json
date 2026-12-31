@@ -1,0 +1,254 @@
+[
+  {
+    "title": "mocks3 error body RequestId hardcoded to mocks3, disagrees with x-amz-request-id header",
+    "severity": "medium",
+    "category": "protocol/fidelity",
+    "area": "kvs3-mocks3",
+    "claim": "Every mocks3 error XML hardcodes <RequestId>mocks3</RequestId> while middleware emits a unique x-amz-request-id, violating delivery header/body consistency.",
+    "evidence": "crates/kvs3-mocks3/src/api.rs:42-59 unique header; rustfs_rules.rs:50-58 hardcoded RequestId; api.rs:230-233 error_xml omits id; delivery.md:667,792.",
+    "source_findings": [
+      "R18-F1"
+    ],
+    "source_claim_ids": [
+      "B5b-C01"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Error bodies cannot be correlated to response headers; any test asserting equality fails, and fixtures encode the wrong id.",
+    "recommended_fix": "Pass request id into error_xml (or rewrite placeholder) and assert header/body equality in tests.",
+    "verification": "Request a missing key; compare x-amz-request-id header with body RequestId in tests/mocks3.",
+    "id": "C237",
+    "verdict": {
+      "claim_id": "C237",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "add_request_id middleware inserts a unique id into request extensions and sets x-amz-request-id header (api.rs:51-58); the RequestId extension is never read elsewhere. error_xml always emits <RequestId>mocks3</RequestId> (rustfs_rules.rs:57), and SAMPLE_404_BODY/SAMPLE_BAD_NAME_BODY hardcode the same. Fixture recorder normalizes RequestId, so no test compares header vs body.",
+      "corrected_claim": "All mocks3 error bodies hardcode RequestId 'mocks3', inconsistent with the unique x-amz-request-id header, contrary to delivery.md:792.",
+      "evidence": "crates/kvs3-mocks3/src/api.rs:42-62; crates/kvs3-mocks3/src/rustfs_rules.rs:50-58,144-145; tests/mocks3/record_fixtures.py:26; design delivery.md:667,792",
+      "notes": "grep RequestId in crates → only api.rs:53,62 and rustfs_rules.rs:57,144,145. Fidelity gap; no client logic depends on body id."
+    }
+  },
+  {
+    "title": "DeleteObjects requires s3:ListBucket before per-key s3:DeleteObject",
+    "severity": "medium",
+    "category": "protocol/API",
+    "area": "kvs3-mocks3",
+    "claim": "mocks3 rejects DeleteObjects with 403 unless account has s3:ListBucket, before per-key s3:DeleteObject checks, contrary to EN-12 action map and verify->authz->object order.",
+    "evidence": "crates/kvs3-mocks3/src/api.rs:1050-1052 bucket ListBucket gate; per-key DeleteObject at api.rs:1088-1094; verification.md:1209.",
+    "source_findings": [
+      "R18-F2"
+    ],
+    "source_claim_ids": [
+      "B5b-C02"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Least-privilege DeleteObject-only credentials fail on mocks3 but succeed on RustFS/S3; fixtures grant ListBucket so suite cannot catch it.",
+    "recommended_fix": "Remove bucket-level ListBucket gate; rely on bucket existence and per-key s3:DeleteObject; add semantic case.",
+    "verification": "POST ?delete= with only s3:DeleteObject policy on mocks3 and RustFS; expect 200 with Deleted.",
+    "id": "C238",
+    "verdict": {
+      "claim_id": "C238",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "delete_bucket_objects_inner checks can(account,'s3:ListBucket',bucket) and returns 403 before bucket_missing and before per-key s3:DeleteObject. Design action map lists DeleteObjects → per-key s3:DeleteObject only. Both fixture policies (instance, kvcat) grant s3:ListBucket, so the suite cannot detect the extra gate.",
+      "corrected_claim": "mocks3 DeleteObjects adds an undocumented bucket-level s3:ListBucket requirement ahead of per-key s3:DeleteObject.",
+      "evidence": "crates/kvs3-mocks3/src/api.rs:1050-1052 (ListBucket gate), 1088-1094 (per-key); design verification.md:1209; deploy/iam/instance-policy.json, kvcat-policy.json",
+      "notes": "tests/mocks3/test_semantics.py test_delete_01..08 use INSTANCE/KVCAT creds, both with ListBucket. RustFS/S3 behavior for DeleteObject-only creds not executed here."
+    }
+  },
+  {
+    "title": "mocks3 fault injection and stats bypassed on DELETE, multipart POST, non-first DeleteObjects keys",
+    "severity": "medium",
+    "category": "fault-injection/fidelity",
+    "area": "kvs3-mocks3",
+    "claim": "Single-object DELETE and multipart POST skip stats guard and fault matching, and DeleteObjects evaluates DELETE rules only against the first key, so faults for other keys never fire.",
+    "evidence": "crates/kvs3-mocks3/src/api.rs:930-984 delete_object_or_abort; api.rs:800-928 multipart_post; api.rs:1065-1074 first_key-only matching.",
+    "source_findings": [
+      "R18-F3"
+    ],
+    "source_claim_ids": [
+      "B5b-C03"
+    ],
+    "merge_reason": "singleton",
+    "impact": "DELETE/multipart fault tests cannot inject failures; faults for later batch keys are silently ignored; _mock/stats omits DELETE/POST activity.",
+    "recommended_fix": "Add stats guard and match_rule/delay/status handling to both paths; evaluate DeleteObjects faults per key and test.",
+    "verification": "Set DELETE fault and issue single DELETE; send batch whose second key matches rule; assert status, delay, stats.",
+    "id": "C239",
+    "verdict": {
+      "claim_id": "C239",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "stats.begin/match_rule/apply_action_delay exist only for GET, HEAD, PUT, LIST and DeleteObjects. delete_object_or_abort (single DELETE/abort) and multipart_post have none; delete_bucket_objects matches the DELETE rule only against parsed.objects.first().",
+      "corrected_claim": "Single-object DELETE and multipart POST bypass stats and fault rules; DeleteObjects faults apply only to the first key.",
+      "evidence": "crates/kvs3-mocks3/src/api.rs:800-828 (multipart_post), 930-984 (delete_object_or_abort), 1065-1074 (first_key); stats/match_rule sites: 460,494,583,612,648,680,1008,1070,1113,1153",
+      "notes": "grep match_rule/stats.begin in api.rs. Feature gap in a test double; affected fault tests would fail loudly rather than pass falsely."
+    }
+  },
+  {
+    "title": "mocks3 does not persist bucket metadata across --data-dir restart",
+    "severity": "medium",
+    "category": "persistence/data-integrity",
+    "area": "kvs3-mocks3",
+    "claim": "Persistence stores only objects; buckets are rebuilt from objects on load, so empty/strict buckets disappear after restart, and admin create-bucket skips save().",
+    "evidence": "crates/kvs3-mocks3/src/store.rs:223-236,362-369; api.rs:1242-1245; persist.rs:52-83 saves only object files.",
+    "source_findings": [
+      "R18-F4"
+    ],
+    "source_claim_ids": [
+      "B5b-C04"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Strict-buckets restart before any write returns NoSuchBucket for existing buckets; lifecycle tests false-fail or hide missing persistence.",
+    "recommended_fix": "Persist an atomic bucket manifest, load in with_strict, and save on create/delete/admin create under persistence lock.",
+    "verification": "Create bucket via admin/signed PUT with strict_buckets and data_dir, restart, assert HEAD/LIST succeed and unknown bucket 404.",
+    "id": "C240",
+    "verdict": {
+      "claim_id": "C240",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "with_strict rebuilds the bucket set from snapshot.objects only (store.rs:223-232); persist::save_snapshot writes .meta.json seq and per-object files, nothing about buckets; create_bucket (api.rs:1242-1245) calls create_bucket without save(). Signed PUT bucket and remove_bucket do call save(), but save() cannot persist empty buckets anyway.",
+      "corrected_claim": "Bucket set is never persisted; empty buckets vanish after restart with --data-dir under strict_buckets, regardless of save().",
+      "evidence": "crates/kvs3-mocks3/src/store.rs:205-233,257-261; crates/kvs3-mocks3/src/persist.rs:38-83; crates/kvs3-mocks3/src/api.rs:1242-1245,1204-1205",
+      "notes": "Read-only inspection. Mocks3 fidelity gap affecting restart tests (would fail loudly with NoSuchBucket), hence low."
+    }
+  },
+  {
+    "title": "mocks3 LIST omits LastModified and delimiter/CommonPrefixes",
+    "severity": "medium",
+    "category": "protocol/API",
+    "area": "kvs3-mocks3",
+    "claim": "mocks3 LIST XML emits only Key/Size/ETag, ignores delimiter, and MemoryStore list_sync lacks options/last_modified, violating CP-13 ListOpts requirements.",
+    "evidence": "crates/kvs3-mocks3/src/rustfs_rules.rs:68-101; api.rs:1137-1166; crates/kvs3-common/src/s3/memory.rs:166-188; catalog.md:1522,1545.",
+    "source_findings": [
+      "R18-F6"
+    ],
+    "source_claim_ids": [
+      "B5b-C06"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Delimiter listings lack CommonPrefixes; kvcat WAL cleanup retention relying on ListEntry.last_modified is untestable against mocks3.",
+    "recommended_fix": "Extend store objects/listing with last_modified and delimiter/token; emit CommonPrefixes and LastModified XML; add semantic cases.",
+    "verification": "List with delimiter=/ against mocks3 and RustFS; assert LastModified parsed non-None and CommonPrefixes match.",
+    "id": "C242",
+    "verdict": {
+      "claim_id": "C242",
+      "verdict": "PARTIAL",
+      "severity_assessment": "low",
+      "fact_check": "list_xml emits only Key/Size/ETag (rustfs_rules.rs:68-101) and list_bucket_inner never reads delimiter (api.rs:1137-1166). MemoryStore::list sets last_modified: None (memory.rs:416-433); StoredObject has no timestamp, so kvcat WAL cleanup (snapshot.rs:413) treats every segment as expired against mocks3. However CP-13 is a planned, unlanded design item (catalog.md:1522/1545) that schedules ListOpts/common_prefixes/last_modified for mocks3; it is not an in-force requirement at HEAD.",
+      "corrected_claim": "mocks3 LIST lacks LastModified and delimiter/CommonPrefixes, and MemoryStore/mocks3 carry no last_modified, so ListEntry.last_modified is None against mocks3 and kvcat's 7-day WAL retention (snapshot.rs:413) is bypassed/untestable there. CP-13 (planned, not yet landed) schedules this fix.",
+      "evidence": "crates/kvs3-mocks3/src/rustfs_rules.rs:68-101; crates/kvs3-mocks3/src/api.rs:1137-1166; crates/kvs3-common/src/s3/memory.rs:166-188, 416-433; crates/kvs3-kvcat/src/snapshot.rs:405-420; dev-docs/review_r5/design/catalog.md:1522,1545",
+      "notes": "grep delimiter/CommonPrefixes/LastModified in mocks3: none. MemoryStore is used only by tests, mocks3 and loadgen. Overstated normative framing ('violating CP-13')."
+    }
+  },
+  {
+    "title": "mocks3 GET/LIST clone full object bodies despite EN12-6 storage requirement",
+    "severity": "medium",
+    "category": "performance/design-gap",
+    "area": "kvs3-mocks3",
+    "claim": "MemoryStore get_sync/list_sync clone full StoredObject Vec bodies, and GET clones the body again; LIST clones every row body though only size/etag are needed.",
+    "evidence": "crates/kvs3-common/src/s3/memory.rs:142-149,174-180; crates/kvs3-mocks3/src/api.rs:499,518,1158-1165; verification.md:1160-1172,1253.",
+    "source_findings": [
+      "R18-F7"
+    ],
+    "source_claim_ids": [
+      "B5b-C07"
+    ],
+    "merge_reason": "singleton",
+    "impact": "GET makes two full-body copies; a large LIST page allocates gigabytes transiently, risking OOM and contradicting claimed EN12-6 bound.",
+    "recommended_fix": "Use Bytes/Arc bodies and cheap handles in get/list so mocks3 streams without cloning; add memory check.",
+    "verification": "Measure RSS delta for 512 concurrent GETs and 1000-row LIST of large objects against design bound.",
+    "id": "C243",
+    "verdict": {
+      "claim_id": "C243",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "get_sync clones the whole StoredObject (memory.rs:142-149) and the GET handler clones the body again (api.rs:518) before range slicing. list_sync clones every matching object (memory.rs:179) before truncating to max_keys, so even a max-keys=1 page copies the entire prefix; api.rs:1158-1161 then uses only len/etag. StoredObject.body is Vec<u8> (no Bytes/Arc). verification.md:1253 documents this as the HEAD baseline EN12-6 must fix.",
+      "corrected_claim": "mocks3 GET copies each body twice and LIST clones all matching bodies before truncation although only size/etag are used; EN12-6's ≤64 MiB bound is not met at HEAD.",
+      "evidence": "crates/kvs3-common/src/s3/memory.rs:142-149, 166-188; crates/kvs3-mocks3/src/api.rs:499, 518, 1158-1161; dev-docs/review_r5/design/verification.md:1160-1172, 1253",
+      "notes": "Code reading. Test-infrastructure performance only; fix already planned in EN12 design item ① (Bytes/Arc)."
+    }
+  },
+  {
+    "title": "FakeKvcat returns JSON from /snapshot while engine expects binary KVS3SNP2, making reload test false-green",
+    "severity": "high",
+    "category": "test-double/false-green",
+    "area": "tests/engine",
+    "claim": "FakeKvcat /snapshot returns JSON, but the engine decodes KVS3SNP2 binary; the 410 reload test only checks snapshot_calls and read_ready, so it passes though decoding fails.",
+    "evidence": "tests/engine/fake_kvcat.py:74-78 returns JSON; crates/kvs3-engine/src/kvcat_client.rs:778-789 decode_snapshot_bytes; lib.rs:4073-4100 logs failure; tests/engine/test_engine.py:275-285.",
+    "source_findings": [
+      "R18-F9"
+    ],
+    "source_claim_ids": [
+      "B5b-C09"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Snapshot reload/apply path is never exercised; broken decoder or content type still passes and the engine enters catalog-down state invisibly.",
+    "recommended_fix": "Make FakeKvcat serve a valid minimal KVS3SNP2 snapshot; assert catalog_down_start cleared and expected presence applied.",
+    "verification": "Serve corrupt snapshot (test must fail), then valid binary snapshot and assert known key present after reload.",
+    "id": "C245",
+    "verdict": {
+      "claim_id": "C245",
+      "verdict": "REJECTED",
+      "severity_assessment": "low",
+      "fact_check": "decode_snapshot_bytes (snapfmt.rs:154-181) explicitly falls back to JSON when the body lacks the KVS3SNP2 magic ('JSON backward compatibility', line 1). FakeKvcat returns {ns,seq,keys,filter:null,built_at_ms}, which deserializes into proto::Snapshot; fetch_snapshot's ns check passes (lib.rs:2817-2823) and apply_decoded_snapshot runs (lib.rs:1525-1546). The reload/apply path is therefore exercised. Residual weakness: the test only asserts snapshot_calls and read_ready, not the applied result.",
+      "corrected_claim": "FakeKvcat's JSON snapshot is accepted via the engine's JSON fallback, so the 410 reload test does exercise snapshot decoding/apply; it merely fails to assert catalog_down_start/presence after reload (minor test-strength gap, not a decode false-green).",
+      "evidence": "crates/kvs3-common/src/snapfmt.rs:1, 154-181; crates/kvs3-common/src/proto.rs:23-30; crates/kvs3-engine/src/kvcat_client.rs:776-789; crates/kvs3-engine/src/lib.rs:1525-1546, 2808-2831",
+      "notes": "Refuted by reading the decoder; raw_timeout performs no content-type check (kvcat_client.rs:703-716). No test run needed."
+    }
+  },
+  {
+    "title": "benchpeer BodyStore::write_body double-advances pwrite offset on short writes",
+    "severity": "medium",
+    "category": "correctness/data-integrity",
+    "area": "kvs3-bench",
+    "claim": "write_body passes offset off + (n - left) to pwrite while also incrementing off += r, so a short pwrite writes subsequent data at a double-advanced offset and corrupts the body.",
+    "evidence": "crates/kvs3-bench/src/bodies.rs:118-145 pwrite offset and off increment; xxh3 computed from source buffer.",
+    "source_findings": [
+      "R18-F10"
+    ],
+    "source_claim_ids": [
+      "B5b-C10"
+    ],
+    "merge_reason": "singleton",
+    "impact": "On partial pwrite, benchmark object has gaps or wrong bytes mismatching advertised xxh3, causing false spot-check failures.",
+    "recommended_fix": "Use a single offset variable and add a forced short-write unit test.",
+    "verification": "Force short pwrite returns; assert generated file content equals expected pattern and xxh3.",
+    "id": "C246",
+    "verdict": {
+      "claim_id": "C246",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "In write_body's inner loop pwrite uses offset `off + (n - left)` and then both `left -= r` and `off += r` are updated, so after a short write of r the next offset is written+2r instead of written+r. The buffer pointer is also never advanced (always buf.as_ptr()), so bytes are re-sent from the chunk start. Only triggers on a partial pwrite, which does not occur in practice for ≤64 KiB writes to a memfd.",
+      "corrected_claim": "write_body double-advances the offset (and does not advance the buffer) after a short pwrite; latent because memfd writes of ≤64 KiB chunks do not return short.",
+      "evidence": "crates/kvs3-bench/src/bodies.rs:118-144 (pwrite at 123-128, `left -= r`/`off += r` at 143-144); memfd_create at :30; CHUNK at :103",
+      "notes": "Code reading; no forced short-write test exists. Practically unreachable, hence low severity."
+    }
+  },
+  {
+    "title": "EN-19 symbol snapshot drift undetected; snapshot contains extra OffloadingConnectorStats symbol",
+    "severity": "medium",
+    "category": "Claims/evidence mismatch",
+    "area": "tests/vllm_contract",
+    "claim": "README claims nightly/main-lane compare exports, but nightly only runs pytest; main-lane swallows --compare failure via || echo SYMBOL_DIFF; snapshot has 21 symbols vs 20 in used.toml.",
+    "evidence": "tests/vllm_contract/symbols/README.md:7-15; .github/workflows/nightly-contract.yml:36-46,129-141; ci/vllm_symbols.py:209-221; extra snapshot symbol; test checks only used subset snapshot.",
+    "source_findings": [
+      "R19-F8"
+    ],
+    "source_claim_ids": [
+      "B5b-C25"
+    ],
+    "merge_reason": "singleton",
+    "impact": "EN-19 drift detection is not enforced; snapshot cannot be regenerated from current used.toml and main-lane diff never fails.",
+    "recommended_fix": "Run export/compare in nightly and fail on diff; consume diff output; regenerate snapshot or remove stale symbol.",
+    "verification": "grep main-diff for consumers; compare snapshot symbols with used.toml; run export_snapshot and diff.",
+    "id": "C260",
+    "verdict": {
+      "claim_id": "C260",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "README lines 13-15 say nightly-contract and main-lane jobs compare exports against the snapshot. The GN-01 job (lines 36-46) only runs pytest; no --export/--compare. The main-lane job (138-140) exports and compares but `|| echo SYMBOL_DIFF > /out/main-diff.txt` swallows failure; main-diff.txt has no consumer and MAIN_STATUS reflects only pytest. export_snapshot() iterates used.toml (20 symbols); the snapshot has 21, the extra being ...offloading.metrics.OffloadingConnectorStats (imported dynamically at python/kvs3/metrics.py:345, so --write-used misses it). The only snapshot test checks 7 named symbols.",
+      "corrected_claim": "Nightly never runs the symbol compare, main-lane swallows compare failure (main-diff.txt unconsumed), and the 21-symbol snapshot cannot be regenerated from the 20-symbol used.toml because OffloadingConnectorStats is imported dynamically and missing from used.toml.",
+      "evidence": "tests/vllm_contract/symbols/README.md:13-15; .github/workflows/nightly-contract.yml:36-46,138-140; ci/vllm_symbols.py:209-221; tests/unit/test_r53_tools.py:276-294; python/kvs3/metrics.py:345-347",
+      "notes": "python3 json count -> 21; used.toml [[symbol]] count -> 20; grep main-diff -> writer only. Nuance: the extra symbol reflects a used.toml gap, not a fabricated entry."
+    }
+  }
+]

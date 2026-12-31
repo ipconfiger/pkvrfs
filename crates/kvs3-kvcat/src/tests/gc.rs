@@ -2369,3 +2369,33 @@ async fn gc_tombstone_delta_never_follows_concurrent_publish_add() {
         );
     }
 }
+
+#[tokio::test]
+async fn c145_effective_capacity_uses_measured_statvfs_for_gc_and_dwpd() {
+    let dir = std::env::temp_dir().join(format!("kvs3-cap-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut c = cfg(1);
+    c.total_bytes = None;
+    c.volumes = vec![dir.to_string_lossy().to_string()];
+    let measured = dwpd::statvfs_total(&c).expect("temp dir statvfs");
+    assert!(measured > 0);
+    assert!(measured < c.total_capacity_bytes());
+    let state = KvcatState::new(c.clone(), None);
+    assert_eq!(
+        crate::gc::effective_capacity_bytes(&state).await,
+        measured,
+        "total_bytes=None must use measured statvfs capacity"
+    );
+    // Configured total_bytes is capped by the measured capacity.
+    let mut cap_small = c.clone();
+    cap_small.total_bytes = Some(measured / 2);
+    let state_small = KvcatState::new(cap_small, None);
+    assert_eq!(
+        crate::gc::effective_capacity_bytes(&state_small).await,
+        measured / 2
+    );
+    let expected_w = measured as f64 * c.dwpd_budget * 0.7 / (1.25 * 86400.0);
+    assert!((c.w_avg_for_capacity(measured) - expected_w).abs() < 1e-3);
+    assert!(c.w_avg_for_capacity(measured) < c.w_avg());
+    let _ = std::fs::remove_dir_all(&dir);
+}

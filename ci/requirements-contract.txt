@@ -1,7 +1,7 @@
 # Contract-suite dependencies installed into the upstream vLLM 0.35.0 image.
 # Pure-Python only; install with: pip install --no-deps --require-hashes -r ci/requirements-contract.txt
-pytest==9.1.1 \
-    --hash=sha256:37a86b45efb9a47a61a36449063e8e18d0cab3161329fc099eb21783169c4f0c
+pytest==9.2.0 \
+    --hash=sha256:07acdcf88ec174f907dc01af70bf52d49b014bbab03faeeade31c96b18c2e588
 pluggy==1.6.0 \
     --hash=sha256:e920276dd6813095e9377c0bc5566d94c932c33b27a3e3945d8389c374dd4746
 iniconfig==2.3.0 \

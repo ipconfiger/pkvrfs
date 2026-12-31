@@ -17,6 +17,9 @@ classifiers = [
   "Topic :: System :: Distributed Computing",
 ]
 
+[project.scripts]
+kvs3 = "kvs3.tools.cli:main"
+
 [project.optional-dependencies]
 # Engine benchmark driver uses these hashes; keep versions in sync with
 # ci/requirements-bench.txt (hash-locked wheels).

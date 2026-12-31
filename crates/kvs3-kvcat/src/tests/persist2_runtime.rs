@@ -153,7 +153,14 @@ async fn v2_live_persist_and_load_paths() {
     assert_eq!(loaded.last_seq, state.namespaces.read().unwrap()["ns1"].seq);
     let recs = loaded.records.len();
     assert_eq!(recs, 1);
-    // Boot/list finds v2 namespace and loads it.
+    // Remove the v1 state-latest so the namespace is v2-only; the non-boot
+    // loader must recover it via v2 MANIFEST/checkpoint.
+    let state_latest = crate::snapshot::state_key("kv", "ns1");
+    store
+        .delete_objects("meta", std::slice::from_ref(&state_latest))
+        .await
+        .unwrap();
+    assert_eq!(store.get("meta", &state_latest).await.unwrap().status, 404);
     let loader = Arc::new(KvcatState::new(cfg, Some(store.clone())));
     let n = load_all_persisted_checked(&loader).await.unwrap();
     assert_eq!(n, 1);
@@ -628,7 +635,7 @@ fn apply_record_is_idempotent_monotonic_and_fence_updates_epoch() {
             r.encode().to_vec()
         },
     };
-    apply_record(&mut recs, &mut m, &stale, 100);
+    apply_record(&mut recs, &mut m, &stale, 100).unwrap();
     assert_eq!(recs[&[0x21u8; 36]].len, 111);
     // WAL-only PUT appears and sets mod_seq to the record seq.
     let fresh = WalRecord {
@@ -638,7 +645,7 @@ fn apply_record_is_idempotent_monotonic_and_fence_updates_epoch() {
         at_ms: 10,
         payload: obj(0x22, 11).encode().to_vec(),
     };
-    apply_record(&mut recs, &mut m, &fresh, 100);
+    apply_record(&mut recs, &mut m, &fresh, 100).unwrap();
     let got = &recs[&[0x22u8; 36]];
     assert_eq!(got.mod_seq, 11);
     // Stale PURGE must not remove newer record.
@@ -649,7 +656,7 @@ fn apply_record_is_idempotent_monotonic_and_fence_updates_epoch() {
         at_ms: 10,
         payload: crate::persist2::codec::payload_purge(0, &[([0x22u8; 36], 1, 0)]).unwrap(),
     };
-    apply_record(&mut recs, &mut m, &purge, 100);
+    apply_record(&mut recs, &mut m, &purge, 100).unwrap();
     assert!(recs.contains_key(&[0x22u8; 36]));
     // TOMB with non-orphan reason does not create a missing entry; orphan does.
     let tomb_lru = WalRecord {
@@ -659,7 +666,7 @@ fn apply_record_is_idempotent_monotonic_and_fence_updates_epoch() {
         at_ms: 10,
         payload: crate::persist2::codec::payload_tomb(&[0x23u8; 36], 1, 1),
     };
-    apply_record(&mut recs, &mut m, &tomb_lru, 100);
+    apply_record(&mut recs, &mut m, &tomb_lru, 100).unwrap();
     assert!(!recs.contains_key(&[0x23u8; 36]));
     let tomb_orphan = WalRecord {
         kind: REC_TOMB,
@@ -668,7 +675,7 @@ fn apply_record_is_idempotent_monotonic_and_fence_updates_epoch() {
         at_ms: 10,
         payload: crate::persist2::codec::payload_tomb(&[0x24u8; 36], 1, 5),
     };
-    apply_record(&mut recs, &mut m, &tomb_orphan, 100);
+    apply_record(&mut recs, &mut m, &tomb_orphan, 100).unwrap();
     assert!(recs.contains_key(&[0x24u8; 36]));
     // FENCE updates writer_epoch/timeline and history.
     let fence = WalRecord {
@@ -684,7 +691,7 @@ fn apply_record_is_idempotent_monotonic_and_fence_updates_epoch() {
             p
         },
     };
-    apply_record(&mut recs, &mut m, &fence, 100);
+    apply_record(&mut recs, &mut m, &fence, 100).unwrap();
     assert_eq!(m.writer_epoch, 7);
     assert_eq!(m.timeline, 7);
     assert!(m.history.iter().any(|h| h.t == 7 && h.f == 20));
@@ -696,7 +703,7 @@ fn apply_record_is_idempotent_monotonic_and_fence_updates_epoch() {
         at_ms: 10,
         payload: Vec::new(),
     };
-    apply_record(&mut recs, &mut m, &reset, 100);
+    apply_record(&mut recs, &mut m, &reset, 100).unwrap();
     assert!(recs.contains_key(&[0x22u8; 36]), "seq 11 record survives");
     assert!(!recs.contains_key(&[0x21u8; 36]), "older record cleared");
     // Replaying a stale descriptor is ignored.
@@ -707,7 +714,7 @@ fn apply_record_is_idempotent_monotonic_and_fence_updates_epoch() {
         at_ms: 10,
         payload: br#"{"model":"old"}"#.to_vec(),
     };
-    apply_record(&mut recs, &mut m, &desc_old, 100);
+    apply_record(&mut recs, &mut m, &desc_old, 100).unwrap();
     assert!(m.descriptor.is_null());
 }
 
@@ -1142,4 +1149,161 @@ fn c105_tomb_reason_and_deleting_flags_roundtrip() {
     assert_eq!(back.tomb_reason, "corrupt");
     assert!(back.deleting);
     assert_eq!(back.gen, 3);
+}
+
+#[test]
+fn c104_apply_record_rejects_unknown_kind() {
+    let mut recs: BTreeMap<[u8; 36], ObjRec> = BTreeMap::new();
+    let mut m = Manifest {
+        bucket: "b".into(),
+        ns: "n".into(),
+        shards: vec![Default::default(); 256],
+        ..Default::default()
+    };
+    let rec = WalRecord {
+        kind: 8,
+        flags: 0,
+        seq: 1,
+        at_ms: 1,
+        payload: vec![],
+    };
+    let err = apply_record(&mut recs, &mut m, &rec, 1).unwrap_err();
+    assert!(err.contains("unknown WAL record kind 8"), "{err}");
+}
+
+#[tokio::test]
+async fn c113_reopen_append_chain_and_list_error() {
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let mut rt = V2Runtime::open(store.clone(), "meta", "bkt", "ns", 1, 100, 128)
+        .await
+        .unwrap();
+    let rec1 = WalRecord {
+        kind: REC_PUT,
+        flags: 0,
+        seq: 1,
+        at_ms: 100,
+        payload: obj(0x11, 1).encode().to_vec(),
+    };
+    let (id1, crc1) = rt.append_wal(&[rec1], 100).await.unwrap();
+    assert_eq!(id1, 1);
+    assert_eq!(rt.next_wal, 2);
+    assert_eq!(rt.prev_crc, crc1);
+    drop(rt);
+    // Reopen must recover next_wal and prev_crc from the existing tail.
+    let mut rt2 = V2Runtime::open(store.clone(), "meta", "bkt", "ns", 1, 200, 128)
+        .await
+        .unwrap();
+    assert_eq!(rt2.next_wal, 2);
+    assert_eq!(rt2.prev_crc, crc1);
+    let rec2 = WalRecord {
+        kind: REC_PUT,
+        flags: 0,
+        seq: 2,
+        at_ms: 200,
+        payload: obj(0x22, 2).encode().to_vec(),
+    };
+    let (id2, _) = rt2.append_wal(&[rec2], 200).await.unwrap();
+    assert_eq!(id2, 2);
+    let loaded = recover_v2(store.clone(), "meta", "bkt", "ns", 300)
+        .await
+        .unwrap();
+    assert!(
+        !loaded.damaged_wal,
+        "reopen append must keep a valid prev_crc chain"
+    );
+    assert!(loaded.records.contains_key(&[0x11u8; 36]));
+    assert!(loaded.records.contains_key(&[0x22u8; 36]));
+
+    // LIST failure on v2/wal must surface as an error, not collide at id 1.
+    struct ListFailStore {
+        inner: MemoryStore,
+    }
+    #[async_trait::async_trait]
+    impl ObjectStore for ListFailStore {
+        async fn get(
+            &self,
+            b: &str,
+            k: &str,
+        ) -> Result<kvs3_common::s3::GetObject, kvs3_common::s3::StoreError> {
+            self.inner.get(b, k).await
+        }
+        async fn put(
+            &self,
+            b: &str,
+            k: &str,
+            body: &[u8],
+            m: &BTreeMap<String, String>,
+        ) -> Result<kvs3_common::s3::PutObjectResult, kvs3_common::s3::StoreError> {
+            self.inner.put(b, k, body, m).await
+        }
+        async fn head(
+            &self,
+            b: &str,
+            k: &str,
+        ) -> Result<kvs3_common::s3::GetObject, kvs3_common::s3::StoreError> {
+            self.inner.head(b, k).await
+        }
+        async fn delete_objects(
+            &self,
+            b: &str,
+            keys: &[String],
+        ) -> Result<kvs3_common::s3::DeleteResult, kvs3_common::s3::StoreError> {
+            self.inner.delete_objects(b, keys).await
+        }
+        async fn list(
+            &self,
+            b: &str,
+            prefix: Option<&str>,
+            max: Option<u32>,
+            token: Option<&str>,
+        ) -> Result<kvs3_common::s3::ListResult, kvs3_common::s3::StoreError> {
+            if prefix.map(|p| p.contains("/wal/")).unwrap_or(false) {
+                return Err(kvs3_common::s3::StoreError::Http("wal list down".into()));
+            }
+            self.inner.list(b, prefix, max, token).await
+        }
+    }
+    let failing: Arc<dyn ObjectStore> = Arc::new(ListFailStore {
+        inner: MemoryStore::new(),
+    });
+    let err = match V2Runtime::open(failing, "meta", "bkt", "ns", 1, 300, 128).await {
+        Err(e) => e,
+        Ok(_) => panic!("WAL LIST failure must fail open"),
+    };
+    assert!(err.contains("WAL LIST"), "{err}");
+}
+
+#[tokio::test]
+async fn c113_damaged_recovery_uses_max_seen_and_good_crc() {
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let mut rt = V2Runtime::open(store.clone(), "meta", "bkt", "ns", 1, 100, 128)
+        .await
+        .unwrap();
+    let rec1 = WalRecord {
+        kind: REC_PUT,
+        flags: 0,
+        seq: 1,
+        at_ms: 100,
+        payload: obj(0x11, 1).encode().to_vec(),
+    };
+    let (_id1, crc1) = rt.append_wal(&[rec1], 100).await.unwrap();
+    // Leave a gap (id 2 missing) and write id 3.
+    rt.next_wal = 3;
+    let rec3 = WalRecord {
+        kind: REC_PUT,
+        flags: 0,
+        seq: 3,
+        at_ms: 300,
+        payload: obj(0x33, 3).encode().to_vec(),
+    };
+    rt.append_wal(&[rec3], 300).await.unwrap();
+    let loaded = recover_v2(store.clone(), "meta", "bkt", "ns", 400)
+        .await
+        .unwrap();
+    assert!(loaded.damaged_wal);
+    assert_eq!(loaded.next_wal, 4, "next_wal must be max_seen+1");
+    assert_eq!(
+        loaded.prev_crc, crc1,
+        "prev_crc should chain from last good"
+    );
 }

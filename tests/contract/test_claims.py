@@ -155,6 +155,46 @@ def test_en10_1_registry_structure_rejects_bad_gate_unit_duplicate(tmp_path):
     _evidence(root)
     errors, _ = check_claims.run(root, TODAY, cp, ["README.md"])
     assert any("gate" in e for e in errors) and any("unit" in e for e in errors)
+    # Duplicate claim id is rejected explicitly.
+    doc = _claim_doc(status="target", evidence="", build_id="", measured_at="")
+    doc["claim"].append(dict(doc["claim"][0]))
+    root2, cp2 = _write(tmp_path / "dup", doc)
+    errors, _ = check_claims.run(root2, TODAY, cp2, ["README.md"])
+    assert any("重复" in e and "get-job" in e for e in errors), errors
+
+
+def test_c229_check_claims_narrow_exemption_and_no_claim_rules(tmp_path):
+    doc = _claim_doc(status="target", evidence="", build_id="", measured_at="")
+    root, cp = _write(tmp_path, doc, readme="historical 5 ms <!-- no-claim: ok -->\n")
+    errors, _ = check_claims.run(root, TODAY, cp, ["README.md"])
+    assert any("no-claim 理由过短" in e for e in errors), errors
+    (root / "README.md").write_text("historical 5 ms <!-- no-claim: 非性能/证明声明 -->\n", encoding="utf-8")
+    errors, _ = check_claims.run(root, TODAY, cp, ["README.md"])
+    assert any("过于笼统" in e for e in errors), errors
+    (root / "README.md").write_text(
+        "all code-level items are implemented and checked by local gates; 99% <!-- no-claim: 本地状态摘要 -->\n",
+        encoding="utf-8")
+    errors, _ = check_claims.run(root, TODAY, cp, ["README.md"])
+    assert any("完成/验收类陈述" in e for e in errors), errors
+    # Config-reference generated blocks are exempt but hand-written lines are not.
+    docs = root / "docs"
+    docs.mkdir()
+    (docs / "config-reference.md").write_text(
+        "<!-- BEGIN CONFIG SCHEMA -->\n| key | 5 GB/s |\n<!-- END CONFIG SCHEMA -->\n"
+        "hand-written claim 15 GB/s\n", encoding="utf-8")
+    (root / "README.md").write_text("clean\n", encoding="utf-8")
+    errors, _ = check_claims.run(root, TODAY, cp,
+                                 ["docs/config-reference.md", "README.md"])
+    assert any("config-reference.md:4" in e for e in errors), errors
+    (docs / "config-reference.md").write_text(
+        "<!-- BEGIN CONFIG SCHEMA -->\n| key | 5 GB/s |\n<!-- END CONFIG SCHEMA -->\n"
+        "目标 10.35 GB/s <!-- claim: get-job -->\n", encoding="utf-8")
+    errors, _ = check_claims.run(root, TODAY, cp,
+                                 ["docs/config-reference.md", "README.md"])
+    assert errors == [], errors
+    # The real repository passes with the narrowed exemption.
+    real_errors, _ = check_claims.run(ROOT, dt.date(2026, 12, 31))
+    assert real_errors == [], real_errors
 
 
 def test_en10_9_target_records_but_proven_is_red(tmp_path):
@@ -204,6 +244,19 @@ def test_en10_2_abba_synthetic_false_positive_and_detection():
     five = _simulate(0.015, 0.05, 0.03, 1000, reps=200)
     assert aa["red"] <= 1, aa
     assert five["red"] >= 990, five
+
+
+def test_c235_perf_guard_self_test_and_loom_assertions(monkeypatch):
+    assert perf_guard.main(["--test"]) == 0
+    # The self-test must return non-zero when a check regresses.
+    monkeypatch.setattr(perf_guard, "check", lambda *a, **k: (True, "broken"))
+    assert perf_guard.main(["--test"]) == 1
+    robust = (ROOT / ".github" / "workflows" / "nightly-robust.yml").read_text(encoding="utf-8")
+    assert "grep -Eq 'test result: ok\\. [1-9]' /tmp/loom-normal.log" in robust
+    assert "error\\[E[0-9]" in robust
+    assert "slot_lease_model.*FAILED" in robust
+    assert "grep -Eq 'running [1-9][0-9]* test' /tmp/loom-normal.log" in robust
+    assert "grep -Eq 'running [1-9][0-9]* test' /tmp/loom-planted.log" in robust
 
 
 def test_en10_6_7_perf_guard():

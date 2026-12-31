@@ -134,13 +134,9 @@ pub async fn current_usage(state: &KvcatState) -> f64 {
     dwpd::read_usage(&state.cfg).await.unwrap_or(0.0)
 }
 
-async fn effective_total(state: &KvcatState, usage_is_mock: bool) -> u64 {
-    if usage_is_mock {
-        return state
-            .cfg
-            .total_bytes
-            .unwrap_or_else(|| state.cfg.total_capacity_bytes());
-    }
+/// Effective capacity for GC/DWPD: min(statvfs measured, configured
+/// total_bytes), falling back to configured/default capacity when unavailable.
+pub async fn effective_capacity_bytes(state: &KvcatState) -> u64 {
     let measured = dwpd::statvfs_total(&state.cfg);
     match (state.cfg.total_bytes, measured) {
         (Some(c), Some(m)) if m > 0 => c.min(m),
@@ -148,6 +144,15 @@ async fn effective_total(state: &KvcatState, usage_is_mock: bool) -> u64 {
         (None, Some(m)) if m > 0 => m,
         _ => state.cfg.total_capacity_bytes(),
     }
+}
+
+async fn effective_total(state: &KvcatState, usage_is_mock: bool) -> u64 {
+    if usage_is_mock {
+        if let Some(c) = state.cfg.total_bytes {
+            return c;
+        }
+    }
+    effective_capacity_bytes(state).await
 }
 
 fn update_trash_pending(state: &KvcatState, usage: f64, total: u64, now_ms: u64) -> f64 {
@@ -652,7 +657,11 @@ pub async fn gc_tick(state: &KvcatState, now_ms: u64) -> GcReport {
                 continue;
             }
             let row_bytes = st.present_bytes.checked_div(st.present_count).unwrap_or(0);
-            let cap = interim_ttl_cap(row_bytes, state.cfg.w_avg(), state.cfg.temp_grace_s);
+            let cap = interim_ttl_cap(
+                row_bytes,
+                state.cfg.w_avg_for_capacity(total),
+                state.cfg.temp_grace_s,
+            );
             let eff_ttl_s = state.cfg.temp_ttl_s.min(cap);
             if eff_ttl_s < state.cfg.temp_ttl_s {
                 let mut warn = state.ttl_warn_last.lock().unwrap();

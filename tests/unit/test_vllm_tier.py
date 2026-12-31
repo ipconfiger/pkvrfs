@@ -240,7 +240,7 @@ def test_lookup_full_flow_and_metrics(monkeypatch, creds_file):
     assert tier.lookup(k1, ctx2) == LookupResult.MISS
     assert st2.decided[k1] is False
     assert ("lookup_decisions_total", (("decision", "absent"),)) in tier._metrics.counters
-    assert ("lookup_decisions_total", (("decision", "small"),)) in tier._metrics.counters or True
+    assert ("lookup_decisions_total", (("decision", "small"),)) not in tier._metrics.counters
 
     # New-engine lookup_probe path: bit1 absent invalidates, clear bit keeps HIT.
     ctxp = make_req_ctx("rp", positions={k1: 4})
@@ -341,7 +341,7 @@ def test_lookup_tentative_bounded_wait_rules(monkeypatch, creds_file):
     assert tier.lookup(k1, ctx) == LookupResult.RETRY
     assert st.plan.retry == 0
     assert st.cut_pos is None
-    assert ("lookup_decisions_total", (("decision", "tentative"),)) in tier._metrics.counters or True
+    assert ("lookup_decisions_total", (("decision", "tentative"),)) in tier._metrics.counters
     # Subsequent lookup in the same step is MISS, no further wait.
     assert tier.lookup(k1, ctx) == LookupResult.MISS
     # Publish observed after a step boundary: wait ends as hit and lookup is HIT.

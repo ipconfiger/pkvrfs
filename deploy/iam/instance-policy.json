@@ -33,9 +33,21 @@
       ]
     },
     {
+      "Sid": "Allow_probe",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject",
+        "s3:PutObject"
+      ],
+      "Resource": [
+        "arn:aws:s3:::kv-*/kv/*"
+      ]
+    },
+    {
       "Sid": "Allow_row",
       "Effect": "Allow",
       "Action": [
+        "s3:AbortMultipartUpload",
         "s3:GetObject",
         "s3:PutObject"
       ],
@@ -62,6 +74,16 @@
       ],
       "Resource": [
         "arn:aws:s3:::kv-*"
+      ]
+    },
+    {
+      "Sid": "Deny_probe",
+      "Effect": "Deny",
+      "Action": [
+        "s3:AbortMultipartUpload"
+      ],
+      "Resource": [
+        "arn:aws:s3:::kv-*/kv/_kvs3_probe/*"
       ]
     }
   ]

@@ -13,6 +13,7 @@ from .classify import PrefixRegistry, _body_text, _classify_full, _session_heade
 
 TENANT_KEY: dict[str, bytes] = {}
 VALID_CLASSES = {"auto", "session", "shared", "never", "prefetch"}
+_CLIENT_REPLAY = hints.ReplayTable()
 
 
 def _salt_for(tenant: str, tenant_keys: Optional[dict[str, bytes]]) -> str:
@@ -32,7 +33,9 @@ def _resolve_hmac_key(hmac_key: Optional[bytes]) -> Optional[bytes]:
 
 
 def _accept_client_hints(body: dict, tenant: str, hmac_key: Optional[bytes],
-                         trusted_source: bool, now: Optional[float] = None) -> Optional[dict]:
+                         trusted_source: bool, now: Optional[float] = None, *,
+                         rid: Optional[str] = None,
+                         replay: Optional[hints.ReplayTable] = None) -> Optional[dict]:
     params = body.get("kv_transfer_params")
     if not isinstance(params, dict):
         return None
@@ -44,9 +47,12 @@ def _accept_client_hints(body: dict, tenant: str, hmac_key: Optional[bytes],
         return None
     if trusted_source:
         return raw
-    if hmac_key is None:
+    if hmac_key is None or not rid:
         return None
-    ok, _reason = hints.verify_hint(raw, hmac_key, now=now)
+    # Signed client hints must bind to this request rid and be nonce-fresh;
+    # captured hints from another request are ignored (not re-signed).
+    ok, _reason = hints.verify_hint(
+        raw, hmac_key, now=now, req_id=rid, replay=replay if replay is not None else _CLIENT_REPLAY)
     return raw if ok else None
 
 
@@ -59,14 +65,16 @@ def rewrite(body: dict, tenant: str, *, headers: Optional[dict] = None,
             trusted_source: bool = False,
             now: Optional[float] = None,
             nonce: Optional[str] = None,
-            rid: Optional[str] = None) -> dict:
+            rid: Optional[str] = None,
+            replay: Optional[hints.ReplayTable] = None) -> dict:
     key = _resolve_hmac_key(hmac_key)
-    client = _accept_client_hints(body, tenant, key, trusted_source, now)
+    rid = rid if rid is not None else secrets.token_hex(16)
+    client = _accept_client_hints(
+        body, tenant, key, trusted_source, now, rid=rid, replay=replay)
     body.pop("cache_salt", None)
     body.pop("kv_transfer_params", None)
     body.pop("request_id", None)
     body["cache_salt"] = _salt_for(tenant, tenant_keys)
-    rid = rid if rid is not None else secrets.token_hex(16)
     if isinstance(headers, dict):
         for k in list(headers):
             if str(k).lower() == "x-request-id":

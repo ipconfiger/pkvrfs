@@ -90,7 +90,6 @@
         "features": {
           "segment_v1_unsafe": false,
           "rdma_unsafe": false,
-          "prefetch_unsafe": false,
           "fenced_unversioned_unsafe": false,
           "read_exec": "v1",
           "read_stop": false,

@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use kvs3_common::s3::memory::{MemorySnapshot, MemoryStore, StoredObject};
 use serde::Serialize;
@@ -164,6 +164,33 @@ pub struct Upload {
     pub parts: BTreeMap<u32, Vec<u8>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListMeta {
+    pub key: String,
+    pub size: u64,
+    pub etag: String,
+    pub last_modified_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListPage {
+    pub entries: Vec<ListMeta>,
+    pub common_prefixes: Vec<String>,
+    pub next: Option<String>,
+}
+
+struct SideObject {
+    obj: Arc<StoredObject>,
+    last_modified_ms: u64,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 /// Failure modes for conditional writes (RustFS 1.1.0 semantics).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CondFail {
@@ -184,6 +211,9 @@ pub struct MockStore {
     /// overwrite newer state with an older snapshot or share temp files.
     persist_lock: Mutex<()>,
     buckets: Mutex<BTreeSet<String>>,
+    /// Cheap-handle mirror of the memory store: GET/LIST clone only the Arc
+    /// metadata (never the body), and carry per-object LastModified.
+    objects: Mutex<BTreeMap<(String, String), SideObject>>,
     pub strict_buckets: bool,
     pub uploads: Mutex<HashMap<String, Upload>>,
     upload_seq: Mutex<u64>,
@@ -220,24 +250,43 @@ impl MockStore {
             cond_lock: Mutex::new(()),
             persist_lock: Mutex::new(()),
             buckets: Mutex::new(BTreeSet::new()),
+            objects: Mutex::new(BTreeMap::new()),
             strict_buckets,
             uploads: Mutex::new(HashMap::new()),
             upload_seq: Mutex::new(0),
         };
         if let Some(dir) = &store.data_dir {
-            if let Some(snap) = persist::load_snapshot(dir) {
+            let saved_buckets = persist::load_buckets(dir);
+            if let Some((snap, mut times)) = persist::load_snapshot_with_times(dir) {
                 store.memory.import_snapshot(&snap);
-                let mut buckets = store.buckets.lock().unwrap();
-                for (b, _, _) in &snap.objects {
+                let mut buckets: BTreeSet<String> =
+                    saved_buckets.unwrap_or_default().into_iter().collect();
+                let now = now_ms();
+                let mut side = BTreeMap::new();
+                for (b, k, o) in snap.objects {
                     buckets.insert(b.clone());
+                    let ts = times.remove(&(b.clone(), k.clone())).unwrap_or(now);
+                    side.insert(
+                        (b, k),
+                        SideObject {
+                            obj: Arc::new(o),
+                            last_modified_ms: ts,
+                        },
+                    );
                 }
+                *store.buckets.lock().unwrap() = buckets;
+                *store.objects.lock().unwrap() = side;
+            } else if let Some(saved) = saved_buckets {
+                *store.buckets.lock().unwrap() = saved.into_iter().collect();
             }
         }
         store
     }
 
     pub fn create_bucket(&self, bucket: &str) {
+        let _guard = self.cond_lock.lock().unwrap();
         self.buckets.lock().unwrap().insert(bucket.to_string());
+        self.save();
     }
 
     pub fn bucket_exists(&self, bucket: &str) -> bool {
@@ -262,7 +311,16 @@ impl MockStore {
         if let Some(dir) = &self.data_dir {
             let _guard = self.persist_lock.lock().unwrap();
             let snap = self.memory.snapshot();
-            let _ = persist::save_snapshot(dir, &snap);
+            let times: persist::ObjectTimes = self
+                .objects
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(k, v)| (k.clone(), v.last_modified_ms))
+                .collect();
+            let buckets = self.buckets.lock().unwrap().clone();
+            let _ = persist::save_snapshot_with_times(dir, &snap, &times);
+            let _ = persist::save_buckets(dir, &buckets);
         }
     }
 
@@ -272,12 +330,19 @@ impl MockStore {
         key: &str,
         body: Vec<u8>,
         meta: BTreeMap<String, String>,
-    ) -> StoredObject {
+    ) -> Arc<StoredObject> {
         let _guard = self.cond_lock.lock().unwrap();
         if !self.strict_buckets {
             self.buckets.lock().unwrap().insert(bucket.to_string());
         }
-        let obj = self.memory.put_sync(bucket, key, body, meta);
+        let obj = Arc::new(self.memory.put_sync(bucket, key, body, meta));
+        self.objects.lock().unwrap().insert(
+            (bucket.to_string(), key.to_string()),
+            SideObject {
+                obj: obj.clone(),
+                last_modified_ms: now_ms(),
+            },
+        );
         self.save();
         obj
     }
@@ -292,9 +357,9 @@ impl MockStore {
         meta: BTreeMap<String, String>,
         if_match: Option<&str>,
         if_none_match_star: bool,
-    ) -> Result<StoredObject, CondFail> {
+    ) -> Result<Arc<StoredObject>, CondFail> {
         let _guard = self.cond_lock.lock().unwrap();
-        let existing = self.memory.get_sync(bucket, key);
+        let existing = self.get_ref(bucket, key);
         if let Some(want) = if_match {
             match &existing {
                 None => return Err(CondFail::NoSuchKey),
@@ -311,7 +376,14 @@ impl MockStore {
         if !self.strict_buckets {
             self.buckets.lock().unwrap().insert(bucket.to_string());
         }
-        let obj = self.memory.put_sync(bucket, key, body, meta);
+        let obj = Arc::new(self.memory.put_sync(bucket, key, body, meta));
+        self.objects.lock().unwrap().insert(
+            (bucket.to_string(), key.to_string()),
+            SideObject {
+                obj: obj.clone(),
+                last_modified_ms: now_ms(),
+            },
+        );
         self.save();
         Ok(obj)
     }
@@ -322,7 +394,7 @@ impl MockStore {
         key: &str,
         if_match: Option<&str>,
     ) -> Result<bool, CondFail> {
-        let existing = self.memory.get_sync(bucket, key);
+        let existing = self.get_ref(bucket, key);
         if let Some(want) = if_match {
             if let Some(o) = &existing {
                 if !etag_matches(want, &o.etag) {
@@ -333,6 +405,10 @@ impl MockStore {
         let existed = existing.is_some();
         if existed {
             self.memory.delete_sync(bucket, &[key.to_string()]);
+            self.objects
+                .lock()
+                .unwrap()
+                .remove(&(bucket.to_string(), key.to_string()));
         }
         Ok(existed)
     }
@@ -383,13 +459,118 @@ impl MockStore {
         self.save();
     }
 
+    pub fn get_ref(&self, bucket: &str, key: &str) -> Option<Arc<StoredObject>> {
+        self.objects
+            .lock()
+            .unwrap()
+            .get(&(bucket.to_string(), key.to_string()))
+            .map(|s| s.obj.clone())
+    }
+
     pub fn get(&self, bucket: &str, key: &str) -> Option<StoredObject> {
-        self.memory.get_sync(bucket, key)
+        self.get_ref(bucket, key).map(|o| (*o).clone())
+    }
+
+    pub fn last_modified_ms(&self, bucket: &str, key: &str) -> Option<u64> {
+        self.objects
+            .lock()
+            .unwrap()
+            .get(&(bucket.to_string(), key.to_string()))
+            .map(|s| s.last_modified_ms)
+    }
+
+    pub fn all_keys(&self, bucket: &str) -> Vec<String> {
+        self.objects
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|(b, _)| b == bucket)
+            .map(|(_, k)| k.clone())
+            .collect()
+    }
+
+    /// S3-style LIST without cloning object bodies. Supports prefix,
+    /// start-after/continuation token, delimiter grouping into CommonPrefixes,
+    /// and max-keys pagination over the combined Content/CommonPrefixes set.
+    pub fn list_meta(
+        &self,
+        bucket: &str,
+        prefix: &str,
+        start_after: Option<&str>,
+        delimiter: &str,
+        max_keys: usize,
+    ) -> ListPage {
+        let objects = self.objects.lock().unwrap();
+        let mut contents: Vec<ListMeta> = Vec::new();
+        let mut common: BTreeSet<String> = BTreeSet::new();
+        for ((b, key), side) in objects.iter() {
+            if b != bucket || !key.starts_with(prefix) {
+                continue;
+            }
+            if let Some(t) = start_after {
+                if key.as_str() <= t {
+                    continue;
+                }
+            }
+            if !delimiter.is_empty() {
+                let rest = &key[prefix.len()..];
+                if let Some(pos) = rest.find(delimiter) {
+                    let cp = format!("{}{}", prefix, &rest[..pos + delimiter.len()]);
+                    common.insert(cp);
+                    continue;
+                }
+            }
+            contents.push(ListMeta {
+                key: key.clone(),
+                size: side.obj.body.len() as u64,
+                etag: side.obj.etag.clone(),
+                last_modified_ms: side.last_modified_ms,
+            });
+        }
+        // Merge Contents and CommonPrefixes in lexicographic order so
+        // max-keys counts both, as S3 does.
+        enum Item {
+            Entry(ListMeta),
+            Prefix(String),
+        }
+        let mut items: Vec<(String, Item)> = Vec::new();
+        for e in contents {
+            items.push((e.key.clone(), Item::Entry(e)));
+        }
+        for p in common {
+            items.push((p.clone(), Item::Prefix(p)));
+        }
+        items.sort_by(|a, b| a.0.cmp(&b.0));
+        let next = if items.len() > max_keys {
+            items.truncate(max_keys);
+            items.last().map(|(name, _)| name.clone())
+        } else {
+            None
+        };
+        let mut entries = Vec::new();
+        let mut common_prefixes = Vec::new();
+        for (_, item) in items {
+            match item {
+                Item::Entry(e) => entries.push(e),
+                Item::Prefix(p) => common_prefixes.push(p),
+            }
+        }
+        ListPage {
+            entries,
+            common_prefixes,
+            next,
+        }
     }
 
     pub fn delete(&self, bucket: &str, keys: &[String]) -> Vec<String> {
         let _guard = self.cond_lock.lock().unwrap();
         let deleted = self.memory.delete_sync(bucket, keys);
+        {
+            let mut objects = self.objects.lock().unwrap();
+            for k in keys {
+                objects.remove(&(bucket.to_string(), k.clone()));
+            }
+        }
         self.save();
         deleted
     }
@@ -397,6 +578,30 @@ impl MockStore {
     pub fn crash_lose_last(&self, n: usize) -> usize {
         let _guard = self.cond_lock.lock().unwrap();
         let lost = self.memory.crash_lose_last(n);
+        // Build records can restore previous bodies; mirror it cheaply by
+        // rebuilding the Arc map only on this admin/crash path.
+        let old: BTreeMap<(String, String), u64> = self
+            .objects
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.last_modified_ms))
+            .collect();
+        let snap = self.memory.snapshot();
+        let now = now_ms();
+        let mut objects = self.objects.lock().unwrap();
+        objects.clear();
+        for (b, k, o) in snap.objects {
+            let ts = old.get(&(b.clone(), k.clone())).copied().unwrap_or(now);
+            objects.insert(
+                (b, k),
+                SideObject {
+                    obj: Arc::new(o),
+                    last_modified_ms: ts,
+                },
+            );
+        }
+        drop(objects);
         self.save();
         lost
     }
@@ -408,11 +613,22 @@ impl MockStore {
     pub fn import_snapshot(&self, snap: &MemorySnapshot) {
         let _guard = self.cond_lock.lock().unwrap();
         self.memory.import_snapshot(snap);
+        let now = now_ms();
+        let mut side = BTreeMap::new();
         let mut buckets = self.buckets.lock().unwrap();
         buckets.clear();
-        for (b, _, _) in &snap.objects {
+        for (b, k, o) in &snap.objects {
             buckets.insert(b.clone());
+            side.insert(
+                (b.clone(), k.clone()),
+                SideObject {
+                    obj: Arc::new(o.clone()),
+                    last_modified_ms: now,
+                },
+            );
         }
+        drop(buckets);
+        *self.objects.lock().unwrap() = side;
         self.save();
     }
 
@@ -421,6 +637,7 @@ impl MockStore {
         self.memory.clear();
         self.faults.clear();
         self.buckets.lock().unwrap().clear();
+        self.objects.lock().unwrap().clear();
         self.uploads.lock().unwrap().clear();
         *self.usage_ratio.lock().unwrap() = 0.0;
         *self.write_bytes.lock().unwrap() = vec![0; 20];
@@ -507,6 +724,59 @@ mod tests {
         let st3 = MockStore::new(None, Arc::new(FaultEngine::new()));
         assert_eq!(st3.snapshot().objects.len(), 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bucket_manifest_persists_empty_and_strict_buckets_across_restart() {
+        let dir = std::env::temp_dir().join(format!("mocks3-store-buckets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let st = MockStore::with_strict(Some(dir.clone()), Arc::new(FaultEngine::new()), true);
+        st.create_bucket("empty-bucket");
+        st.create_bucket("full-bucket");
+        assert!(!st.bucket_exists("unknown"));
+        st.put("full-bucket", "k", b"v".to_vec(), BTreeMap::new());
+        let st2 = MockStore::with_strict(Some(dir.clone()), Arc::new(FaultEngine::new()), true);
+        assert!(st2.bucket_exists("empty-bucket"));
+        assert!(st2.bucket_exists("full-bucket"));
+        assert!(!st2.bucket_exists("unknown"));
+        assert_eq!(
+            st2.buckets(),
+            vec!["empty-bucket".to_string(), "full-bucket".to_string()]
+        );
+        assert_eq!(st2.get_ref("full-bucket", "k").unwrap().body, b"v");
+        st2.remove_bucket("empty-bucket");
+        let st3 = MockStore::with_strict(Some(dir.clone()), Arc::new(FaultEngine::new()), true);
+        assert!(!st3.bucket_exists("empty-bucket"));
+        assert!(st3.bucket_exists("full-bucket"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_meta_carries_last_modified_and_common_prefixes_without_body_clones() {
+        let st = MockStore::new(None, Arc::new(FaultEngine::new()));
+        st.put("b", "kv/a/1", b"one".to_vec(), BTreeMap::new());
+        st.put("b", "kv/a/2", b"two".to_vec(), BTreeMap::new());
+        st.put("b", "kv/a/x/3", b"three".to_vec(), BTreeMap::new());
+        // get_ref shares the same Arc body handle (no per-GET body copy).
+        let a1 = st.get_ref("b", "kv/a/1").unwrap();
+        let a2 = st.get_ref("b", "kv/a/1").unwrap();
+        assert!(Arc::ptr_eq(&a1, &a2));
+        assert!(st.last_modified_ms("b", "kv/a/1").unwrap() > 0);
+        let page = st.list_meta("b", "kv/a/", None, "/", 10);
+        let keys: Vec<&str> = page.entries.iter().map(|e| e.key.as_str()).collect();
+        assert_eq!(keys, vec!["kv/a/1", "kv/a/2"]);
+        assert_eq!(page.common_prefixes, vec!["kv/a/x/".to_string()]);
+        assert!(page.entries.iter().all(|e| e.last_modified_ms > 0));
+        assert!(page.next.is_none());
+        // max-keys accounts for both Contents and CommonPrefixes.
+        let p1 = st.list_meta("b", "kv/a/", None, "/", 2);
+        assert_eq!(p1.entries.len(), 2);
+        assert!(p1.common_prefixes.is_empty());
+        assert_eq!(p1.next.as_deref(), Some("kv/a/2"));
+        let p2 = st.list_meta("b", "kv/a/", p1.next.as_deref(), "/", 2);
+        assert!(p2.entries.is_empty());
+        assert_eq!(p2.common_prefixes, vec!["kv/a/x/".to_string()]);
+        assert!(p2.next.is_none());
     }
 
     #[test]

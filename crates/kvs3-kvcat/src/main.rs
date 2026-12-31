@@ -20,6 +20,19 @@ fn main() {
     rt.block_on(async_main());
 }
 
+/// DP-06: install the shared EndpointSet for kvcat with HEAD-only recovery
+/// probes and the probe target kv/_kvs3_probe/{inst16("kvcat-"+hostname)}.
+pub fn install_kvcat_endpoint_health(store: &Arc<S3Store>, cfg: &Config) {
+    let mode = kvs3_common::s3::endpoints::Mode::parse(&cfg.parsed_features.endpoint_health);
+    if mode == kvs3_common::s3::endpoints::Mode::Off {
+        return;
+    }
+    let host = std::env::var("HOSTNAME").unwrap_or_else(|_| "kvcat".to_string());
+    let inst = kvs3_common::key::inst16(&format!("kvcat-{host}"));
+    store.set_probe_target(cfg.s3_bucket.clone(), format!("kv/_kvs3_probe/{inst}"));
+    store.install_endpoint_health(mode, false);
+}
+
 fn max_ns_seq(st: &KvcatState) -> u64 {
     st.namespaces
         .read()
@@ -344,13 +357,15 @@ async fn async_main() {
         keepalive: cfg.s3_keepalive,
         ..HttpConfig::default()
     };
-    let s3: Arc<dyn ObjectStore> = Arc::new(S3Store::with_http_config(
+    let s3_store = Arc::new(S3Store::with_http_config(
         vec![cfg.s3_endpoint.trim_end_matches('/').to_string()],
         &cfg.s3_bucket,
         &cfg.region,
         creds,
         http_cfg,
     ));
+    install_kvcat_endpoint_health(&s3_store, &cfg);
+    let s3: Arc<dyn ObjectStore> = s3_store;
     let raw_store = s3.clone();
     if let Some(cmd) = subcommand {
         let code = run_cli(
@@ -801,6 +816,7 @@ async fn async_main() {
                 }
                 let now = real_now_ms();
                 let _ = st.claim_reaper_tick(now);
+                let _ = kvs3_kvcat::snapshot::flush_v2_journals(&st, now).await;
                 st.loops.done("claim_reaper", now);
             }
         });
@@ -948,6 +964,7 @@ async fn async_main() {
                 }
                 let now = real_now_ms();
                 let _ = st.meter_tick(now).await;
+                let effective_cap = gc::effective_capacity_bytes(&st).await;
                 match dwpd::read_write_meter(&st.cfg).await {
                     Ok(total) => {
                         let mut tracker = st.dwpd_tracker.lock().unwrap();
@@ -955,8 +972,8 @@ async fn async_main() {
                         let actual = tracker.calibrate(
                             now,
                             total,
-                            st.cfg.total_capacity_bytes(),
-                            st.cfg.w_avg(),
+                            effective_cap,
+                            st.cfg.w_avg_for_capacity(effective_cap),
                             st.cfg.dwpd_budget,
                             &mut bucket,
                         );
@@ -964,11 +981,7 @@ async fn async_main() {
                         st.metrics
                             .write_bytes_total
                             .store(total, std::sync::atomic::Ordering::Relaxed);
-                        if tracker.seven_day_alert(
-                            now,
-                            st.cfg.total_capacity_bytes(),
-                            st.cfg.dwpd_budget,
-                        ) {
+                        if tracker.seven_day_alert(now, effective_cap, st.cfg.dwpd_budget) {
                             kvs3_kvcat::logging::emit_auto("error", "kvs3-kvcat warning: 7-day write consumption exceeds budget by >20%".to_string());
                         }
                     }
@@ -1024,15 +1037,6 @@ async fn async_main() {
                 }
                 kvs3_kvcat::lease::FencingStatus::Unknown => {}
             }
-        });
-    }
-    // EN-20/EN-22: run extracted runtime loop with production Env.
-    {
-        let st = state.clone();
-        let env = kvs3_kvcat::env::Env::production();
-        let rx = shutdown_rx.clone();
-        tokio::spawn(async move {
-            kvs3_kvcat::runtime::run(st, env, rx).await;
         });
     }
     let app = router(Arc::new(AppState {
@@ -2268,6 +2272,47 @@ mod cli_tests {
         assert_eq!(
             run_cli("verify-shadow", &cfg, store.clone(), &one).await,
             70
+        );
+    }
+
+    #[test]
+    fn c070_kvcat_installs_endpoint_health_feature() {
+        let mut cfg = Config {
+            s3_endpoint: "http://127.0.0.1:1".into(),
+            s3_bucket: "kv".into(),
+            kvcat_meta_bucket: "meta".into(),
+            ..Default::default()
+        };
+        assert_eq!(cfg.parsed_features.endpoint_health, "observe");
+        let mk_store = || {
+            Arc::new(S3Store::with_http_config(
+                vec!["http://127.0.0.1:1".to_string()],
+                "kv",
+                "us-east-1",
+                Credentials {
+                    access_key_id: "ak".into(),
+                    secret_access_key: "sk".into(),
+                    session_token: None,
+                },
+                HttpConfig::default(),
+            ))
+        };
+        let s3 = mk_store();
+        install_kvcat_endpoint_health(&s3, &cfg);
+        assert!(
+            s3.endpoint_set().is_some(),
+            "observe mode installs EndpointSet"
+        );
+        cfg.parsed_features.endpoint_health = "off".into();
+        let s3_off = mk_store();
+        install_kvcat_endpoint_health(&s3_off, &cfg);
+        assert!(s3_off.endpoint_set().is_none(), "off mode installs nothing");
+        cfg.parsed_features.endpoint_health = "on".into();
+        let s3_on = mk_store();
+        install_kvcat_endpoint_health(&s3_on, &cfg);
+        assert!(
+            s3_on.endpoint_set().is_some(),
+            "on mode installs EndpointSet"
         );
     }
 }

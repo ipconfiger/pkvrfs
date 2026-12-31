@@ -170,6 +170,27 @@ fn defaults_and_validation() {
 }
 
 #[test]
+fn c114_temp_grace_and_max_objects_bounds() {
+    let base =
+        "s3_endpoint=\"http://x\"\ns3_bucket=\"b\"\nkvcat_meta_bucket=\"m\"\ninsecure=true\n";
+    let ok60 = Config::from_toml_str(&format!("{base}temp_grace_s=60\n")).unwrap();
+    assert!(ok60.validate().is_ok(), "temp_grace_s=60 accepted");
+    let bad59 = Config::from_toml_str(&format!("{base}temp_grace_s=59\n")).unwrap();
+    assert!(bad59
+        .validate()
+        .unwrap_err()
+        .contains("temp_grace_s must be >= 60"));
+    let ok_max = Config::from_toml_str(&format!("{base}[features]\nmax_objects=10000\n")).unwrap();
+    assert!(ok_max.validate().is_ok());
+    assert_eq!(ok_max.parsed_features.max_objects, 10_000);
+    assert!(Config::from_toml_str(&format!("{base}[features]\nmax_objects=9999\n")).is_err());
+    let default_docs = Config::default();
+    assert_eq!(default_docs.temp_ttl_s, 3600);
+    assert_eq!(default_docs.temp_grace_s, 60);
+    assert_eq!(crate::features::Features::default().max_objects, 10_000_000);
+}
+
+#[test]
 fn multi_bucket_config_fails_closed() {
     let cfg_toml = "s3_endpoint=\"http://x\"\ns3_bucket=\"b\"\nkvcat_meta_bucket=\"m\"\ninsecure=true\n[features]\nbuckets=[{name=\"b\"},{name=\"b2\"}]\n";
     let cfg = Config::from_toml_str(cfg_toml).unwrap();

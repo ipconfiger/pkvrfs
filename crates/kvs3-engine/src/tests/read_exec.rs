@@ -1485,8 +1485,13 @@ fn dp15_write_ok_atomic_updated_without_refresh() {
     // timestamp must update immediately (no refresh_hot call).
     let ok = inner.try_take_write_bytes(8);
     assert!(ok);
-    // tokens = 0, still > -8 overdraft; take the rest of overdraft.
+    // tokens = 0, still > -8 overdraft; take the rest of overdraft (C032
+    // keeps a sub-row epsilon so the admitted job remains write_ready).
     let _ = inner.try_take_write_bytes(8);
+    assert!(inner.is_write_ready());
+    // Auto-stop updates the shared write_ok_at immediately without refresh.
+    inner.budget.lock().unwrap().write_auto_stopped = true;
+    assert!(!inner.try_take_write_bytes(1));
     assert!(!inner.is_write_ready());
     assert_eq!(inner.hot.load(Ordering::Acquire) & HOT_FAILED, 0);
 }
@@ -2058,4 +2063,165 @@ async fn c015_truncated_resume_sends_range_if_match_and_charges_zero_retry_bytes
         "get object_seconds missing: {sids:?}"
     );
     let _ = &inner;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c008_submit_infeasible_job_ends_infeasible_without_get() {
+    let seen = Arc::new(AtomicUsize::new(0));
+    let seen_srv = seen.clone();
+    let server = spawn_row_server(move |_req| {
+        seen_srv.fetch_add(1, Ordering::SeqCst);
+        RowResp {
+            status: 200,
+            headers: Vec::new(),
+            body: vec![9u8; 8],
+        }
+    })
+    .await;
+    let mut cfg = v2_cfg(
+        &server,
+        json!({"read_exec": "v2", "read_stop": true, "endpoint_health": "off"}),
+    );
+    cfg["io"]["max_inflight_reads"] = json!(1);
+    // Slow link + long floor: rows_fit >= min_rows but decide() = Abort.
+    cfg["io"]["link_bytes_per_s"] = json!(1);
+    cfg["io"]["fleet_size"] = json!(1);
+    cfg["read_policy"] = json!({
+        "min_load_tokens": 1,
+        "deadline_beta": 1.0,
+        "deadline_floor_ms": 10_000,
+        "deadline_cap_ms": 20_000,
+        "h2d_bytes_per_s_per_gpu": 25_000_000_000.0,
+        "prefill_cost": {"a_s_per_tok": 0.001, "b_s_per_tok2": 0.0}
+    });
+    let (engine, _buf) = setup_v2(cfg, 4);
+    let inner = engine.inner.clone();
+    inner.exec.gate.set_limit(0); // lanes busy
+    spawn_exec(&inner);
+    let mut job = make_get_job(&inner, vec![offload_key(1); 4]);
+    job.deadline = Instant::now() + Duration::from_secs(10);
+    inner.exec.submit(&inner, job);
+    let comp = wait_completion(&inner).await;
+    assert_eq!(comp.outcome, Outcome::Infeasible);
+    assert_eq!(comp.failures, vec![FAIL_CANCELLED; 4]);
+    assert_eq!(
+        seen.load(Ordering::SeqCst),
+        0,
+        "infeasible job must not GET"
+    );
+    assert_eq!(inner.exec.rx_total.load(Ordering::Relaxed), 0);
+    assert_eq!(inner.metrics.bytes_get.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c014_permit_is_held_until_row_lease_settles() {
+    let server = spawn_row_server(row_server_handler(None, 0)).await;
+    let mut cfg = v2_cfg(
+        &server,
+        json!({"read_exec": "v2", "read_stop": false, "endpoint_health": "off"}),
+    );
+    cfg["io"]["max_inflight_reads"] = json!(1);
+    let (engine, _buf) = setup_v2(cfg, 1);
+    let inner = engine.inner.clone();
+    let target = inner.clone();
+    let observed = Arc::new(AtomicUsize::new(usize::MAX));
+    let obs2 = observed.clone();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls2 = calls.clone();
+    *crate::read_exec::ROW_LEASE_DROP_HOOK.lock().unwrap() = Some(Arc::new(move |i| {
+        if Arc::ptr_eq(i, &target) {
+            calls2.fetch_add(1, Ordering::SeqCst);
+            obs2.store(i.exec.gate.in_use() as usize, Ordering::SeqCst);
+        }
+    }));
+    spawn_exec(&inner);
+    inner
+        .exec
+        .submit(&inner, make_get_job(&inner, vec![offload_key(1)]));
+    let comp = wait_completion(&inner).await;
+    *crate::read_exec::ROW_LEASE_DROP_HOOK.lock().unwrap() = None;
+    assert_eq!(comp.failures, vec![FAIL_OK]);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    // DP-03 settle-first ordering: RowLease::drop runs while the permit is
+    // still held; the permit is released only afterwards.
+    assert_eq!(
+        observed.load(Ordering::SeqCst),
+        1,
+        "permit was released before RowLease settled"
+    );
+}
+
+#[test]
+fn c017_permit_report_caps_at_congestion_window_floor() {
+    let mut cfg = base_cfg();
+    cfg["io"]["max_inflight_reads"] = json!(32);
+    let engine = make_engine_v(cfg);
+    let inner = engine.inner.clone();
+    let ex = inner.exec.clone();
+    ex.set_fleet_limit(32);
+    let mut t = 1_000u64;
+    while ex.cwnd_floor() != 5 {
+        ex.tick_window(t, false, true);
+        t += 250;
+        assert!(t < 6_000, "window did not shrink to floor 5");
+    }
+    let (_, gc, _, _) = inner.permit_report();
+    assert_eq!(gc, 5, "get_permits_cap must report min(local, cwnd floor)");
+    assert_eq!(ex.cwnd_floor(), 5);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c008_ticker_pre_get_abort_is_infeasible() {
+    let seen = Arc::new(AtomicUsize::new(0));
+    let seen_srv = seen.clone();
+    let server = spawn_row_server(move |_req| {
+        seen_srv.fetch_add(1, Ordering::SeqCst);
+        RowResp {
+            status: 200,
+            headers: Vec::new(),
+            body: vec![9u8; 8],
+        }
+    })
+    .await;
+    let mut cfg = v2_cfg(
+        &server,
+        json!({"read_exec": "v2", "read_stop": true, "endpoint_health": "off"}),
+    );
+    cfg["io"]["max_inflight_reads"] = json!(1);
+    cfg["io"]["link_bytes_per_s"] = json!(1_000_000);
+    cfg["io"]["fleet_size"] = json!(1);
+    cfg["read_policy"] = json!({
+        "min_load_tokens": 1,
+        "deadline_beta": 1.0,
+        "deadline_floor_ms": 10_000,
+        "deadline_cap_ms": 20_000,
+        "h2d_bytes_per_s_per_gpu": 25_000_000_000.0,
+        "prefill_cost": {"a_s_per_tok": 0.001, "b_s_per_tok2": 0.0}
+    });
+    let (engine, _buf) = setup_v2(cfg, 4);
+    let inner = engine.inner.clone();
+    // Lanes busy: both the gate and fleet limit stay 0, so tick_window cannot
+    // reopen dispatch while the job is still undispatched.
+    inner.exec.gate.set_limit(0);
+    inner.exec.set_fleet_limit(0);
+    spawn_exec(&inner);
+    let mut job = make_get_job(&inner, vec![offload_key(1); 4]);
+    job.deadline = Instant::now() + Duration::from_secs(10);
+    inner.exec.submit(&inner, job);
+    // Submit check used the fast default share; now the admission share drops
+    // so the ticker's decide() returns Abort before any GET is sent.
+    inner
+        .budget
+        .lock()
+        .unwrap()
+        .on_heartbeat_ok(1.0, 1_000.0, true, mono_now_ms());
+    let comp = wait_completion(&inner).await;
+    assert_eq!(
+        comp.outcome,
+        Outcome::Infeasible,
+        "failures={:?}",
+        comp.failures
+    );
+    assert_eq!(comp.failures, vec![FAIL_CANCELLED; 4]);
+    assert_eq!(seen.load(Ordering::SeqCst), 0);
 }

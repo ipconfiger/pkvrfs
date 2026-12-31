@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
@@ -234,12 +234,6 @@ pub(crate) const REPORT_BUF_CAP: usize = 4096;
 pub(crate) const REPORT_ACCESS_CAP: usize = 16_384;
 pub(crate) const KEY_COOLDOWN_DEFAULT_MS: u64 = 60_000;
 
-/// W8 scratch prefetch cache limits. Entries (including in-flight reservations)
-/// are bounded both by count and by row_bytes * entries so concurrent prefetch
-/// requests cannot amplify engine memory use unboundedly.
-pub(crate) const PREFETCH_TTL: Duration = Duration::from_secs(10);
-pub(crate) const PREFETCH_MAX_ENTRIES: usize = 64;
-pub(crate) const PREFETCH_MAX_BYTES: usize = 256 * 1024 * 1024;
 /// Window covering the server's RDMA transfer timeout plus release margin.
 /// Uncertain RDMA GET/PUT outcomes must always wait this full window before a
 /// slot/buffer may be reused: RustFS NIXL S3-over-RDMA is server-initiated
@@ -482,6 +476,9 @@ pub(crate) struct CompletionData {
     pub retries: u32,
     pub finished_at: f64,
     pub release_token: u64,
+    /// True when this completion merges multiple original store jobs (CS-08);
+    /// Python reports zero transfer bytes for merged completions.
+    pub merged: bool,
 }
 
 /// Classify a finished job's outcome from its row codes (DP-01).
@@ -549,6 +546,7 @@ pub(crate) fn complete(
         retries: 0,
         finished_at: mono_finished_at(),
         release_token,
+        merged: false,
     }
 }
 
@@ -1052,164 +1050,6 @@ impl Default for ControlState {
     }
 }
 
-/// W8 prefetch entry state. In-flight entries still reserve row_bytes of the
-/// cache byte budget so concurrent submissions are bounded.
-#[derive(Clone)]
-pub(crate) enum PrefetchState {
-    InFlight,
-    Ready { data: Arc<Vec<u8>> },
-}
-
-#[derive(Clone)]
-pub(crate) struct PrefetchEntry {
-    pub state: PrefetchState,
-    pub ns_id: String,
-    pub expires_at: Instant,
-    pub req_id: String,
-    /// Unique per-entry token so a stale task cannot overwrite a newer entry
-    /// for the same key after clear_prefetch/resubmit.
-    pub token: u64,
-}
-
-/// Outcome of consulting the prefetch cache from the normal GET path.
-pub(crate) enum PrefetchTake {
-    Miss,
-    InFlight,
-    Ready(Arc<Vec<u8>>),
-    /// Present but expired (already purged), wrong namespace or wrong length;
-    /// the entry was discarded and the normal S3 GET must run.
-    Discard,
-}
-
-pub(crate) struct PrefetchCache {
-    pub entries: HashMap<Vec<u8>, PrefetchEntry>,
-    /// Bumped on global invalidation (ns switch, drain, close). Tasks capture
-    /// the epoch and discard results if it changed.
-    pub epoch: u64,
-    pub next_token: u64,
-    pub row_bytes: usize,
-}
-
-impl PrefetchCache {
-    pub(crate) fn new(row_bytes: usize) -> Self {
-        Self {
-            entries: HashMap::new(),
-            epoch: 0,
-            next_token: 0,
-            row_bytes,
-        }
-    }
-
-    pub(crate) fn purge_expired(&mut self, now: Instant) -> usize {
-        let before = self.entries.len();
-        self.entries.retain(|_, e| e.expires_at > now);
-        before - self.entries.len()
-    }
-
-    pub(crate) fn used_bytes(&self) -> usize {
-        // Ready entries always hold exactly row_bytes (validated before use);
-        // in-flight entries reserve the same amount.
-        self.entries.len().saturating_mul(self.row_bytes)
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.entries.clear();
-        self.epoch = self.epoch.wrapping_add(1);
-    }
-
-    pub(crate) fn clear_req(&mut self, req_id: &str) {
-        self.entries.retain(|_, e| e.req_id != req_id);
-    }
-
-    /// Reserve room for one new row-sized entry by evicting the earliest
-    /// expiring Ready entries. In-flight entries are never evicted because
-    /// their task still owns a pending row-sized allocation. Returns false
-    /// when the new entry cannot fit and the prefetch must be skipped.
-    pub(crate) fn make_room(&mut self, now: Instant) -> bool {
-        self.purge_expired(now);
-        let bytes = self.row_bytes;
-        if bytes > PREFETCH_MAX_BYTES {
-            return false;
-        }
-        loop {
-            let too_many = self.entries.len() >= PREFETCH_MAX_ENTRIES;
-            let too_big = self.used_bytes().saturating_add(bytes) > PREFETCH_MAX_BYTES;
-            if !too_many && !too_big {
-                return true;
-            }
-            let victim = self
-                .entries
-                .iter()
-                .filter(|(_, e)| matches!(e.state, PrefetchState::Ready { .. }))
-                .min_by_key(|(_, e)| e.expires_at)
-                .map(|(k, _)| k.clone());
-            match victim {
-                Some(k) => {
-                    self.entries.remove(&k);
-                }
-                None => return false,
-            }
-        }
-    }
-
-    pub(crate) fn has_live_key(&mut self, key: &[u8], ns_id: &str, now: Instant) -> bool {
-        self.purge_expired(now);
-        match self.entries.get(key) {
-            Some(e) if e.ns_id == ns_id && e.expires_at > now => true,
-            Some(_) => {
-                // Stale namespace or expired entry: discard and allow a fresh
-                // reservation for the current namespace.
-                self.entries.remove(key);
-                false
-            }
-            None => false,
-        }
-    }
-
-    pub(crate) fn insert_in_flight(
-        &mut self,
-        key: Vec<u8>,
-        ns_id: String,
-        req_id: String,
-        now: Instant,
-        token: u64,
-    ) {
-        self.entries.insert(
-            key,
-            PrefetchEntry {
-                state: PrefetchState::InFlight,
-                ns_id,
-                expires_at: now + PREFETCH_TTL,
-                req_id,
-                token,
-            },
-        );
-    }
-
-    pub(crate) fn take_ready(&mut self, key: &[u8], ns_id: &str, now: Instant) -> PrefetchTake {
-        self.purge_expired(now);
-        let Some(e) = self.entries.get(key) else {
-            return PrefetchTake::Miss;
-        };
-        if e.ns_id != ns_id {
-            self.entries.remove(key);
-            return PrefetchTake::Discard;
-        }
-        match &e.state {
-            PrefetchState::InFlight => PrefetchTake::InFlight,
-            PrefetchState::Ready { data } => {
-                if data.len() != self.row_bytes {
-                    self.entries.remove(key);
-                    return PrefetchTake::Discard;
-                }
-                let data = data.clone();
-                self.entries.remove(key);
-                PrefetchTake::Ready(data)
-            }
-        }
-    }
-}
-
 #[derive(Default)]
 pub(crate) struct CredRefreshState {
     last_ms: Option<u64>,
@@ -1259,7 +1099,6 @@ pub(crate) struct EngineInner {
     pub rdma: RwLock<Option<Arc<dyn rdma::RdmaTransport>>>,
     pub rdma_releases: Mutex<VecDeque<rdma::RdmaRelease>>,
     pub next_release_token: AtomicU64,
-    pub prefetch: Mutex<PrefetchCache>,
     pub rdma_degrade: Mutex<RdmaDegradeState>,
     pub budget: Mutex<Budget>,
     pub control: Mutex<ControlState>,
@@ -1423,7 +1262,7 @@ impl EngineInner {
         if !already {
             self.note_panic("ffi");
             self.metrics.config_error();
-            logging::log_event("engine_failed", "error", reason, "", "", "", msg);
+            logging::log_event("engine_failed", "error", msg, "", "", "", reason);
         }
         self.ready.store(false, Ordering::Release);
         // Poison recovery can run while the poisoned lock's guard is still
@@ -1633,7 +1472,10 @@ impl EngineInner {
         }
         let local = self.cfg.io.max_inflight_puts.max(1) as u32;
         let cur = self.put_gate.limit().min(local);
-        let next = ((cur as f64 * 0.7).floor() as u32).max(2.min(local));
+        // C035: never raise the limit on congestion (cur==1 must stay 1).
+        let next = ((cur as f64 * 0.7).floor() as u32)
+            .max(2.min(local))
+            .min(cur);
         self.put_gate.set_limit(next);
     }
 
@@ -1912,92 +1754,6 @@ impl EngineInner {
         self.metrics.set_rdma_enabled(false);
     }
 
-    /// Clear all prefetch entries and bump the cache epoch so in-flight tasks
-    /// discard their results. Called on ns switch, drain and close.
-    pub(crate) fn clear_prefetch_cache(&self) {
-        self.prefetch
-            .lock()
-            .unwrap_or_else(|e| {
-                kvs3_sync::lock::note_poison();
-                e.into_inner()
-            })
-            .clear();
-    }
-
-    /// Complete a prefetch task with validated row data. Returns false when
-    /// the entry was cleared/evicted/expired or the namespace/generation
-    /// changed; the caller accounts a prefetch drop.
-    pub(crate) fn complete_prefetch(
-        &self,
-        key: &[u8],
-        token: u64,
-        epoch: u64,
-        ns_id: &str,
-        data: Vec<u8>,
-    ) -> bool {
-        let now = Instant::now();
-        if self.closed.load(Ordering::Relaxed) || self.draining.load(Ordering::Relaxed) {
-            return false;
-        }
-        let mut c = self.prefetch.lock().unwrap_or_else(|e| {
-            kvs3_sync::lock::note_poison();
-            e.into_inner()
-        });
-        if c.epoch != epoch {
-            return false;
-        }
-        if c.row_bytes != data.len() {
-            if let Some(e) = c.entries.get(key) {
-                if e.token == token && matches!(e.state, PrefetchState::InFlight) {
-                    c.entries.remove(key);
-                }
-            }
-            return false;
-        }
-        let Some(e) = c.entries.get_mut(key) else {
-            return false;
-        };
-        if e.token != token
-            || e.ns_id != ns_id
-            || !matches!(e.state, PrefetchState::InFlight)
-            || e.expires_at <= now
-        {
-            let matches_token = e.token == token;
-            if matches_token {
-                c.entries.remove(key);
-            }
-            return false;
-        }
-        e.state = PrefetchState::Ready {
-            data: Arc::new(data),
-        };
-        e.expires_at = now + PREFETCH_TTL;
-        true
-    }
-
-    /// Remove an in-flight/ready prefetch entry after a failed task. Returns
-    /// true when an entry with the same token was actually removed.
-    pub(crate) fn fail_prefetch(&self, key: &[u8], token: u64, epoch: u64) -> bool {
-        let mut c = self.prefetch.lock().unwrap_or_else(|e| {
-            kvs3_sync::lock::note_poison();
-            e.into_inner()
-        });
-        if c.epoch != epoch {
-            return false;
-        }
-        match c.entries.get(key) {
-            Some(e) if e.token == token && matches!(e.state, PrefetchState::InFlight) => {
-                c.entries.remove(key);
-                true
-            }
-            Some(e) if e.token == token => {
-                c.entries.remove(key);
-                true
-            }
-            _ => false,
-        }
-    }
-
     /// Register a deferred slot release for an uncertain RDMA GET. The token
     /// becomes visible from released_tokens() only after the transfer timeout
     /// plus release margin have elapsed.
@@ -2088,6 +1844,32 @@ impl EngineInner {
         };
         if dropped {
             self.metrics.add_report_access_dropped(1);
+        }
+    }
+
+    /// Batch form for a completed job (DP-03): parse all successful keys and
+    /// enqueue them under one control lock, updating the dropped counter once.
+    pub(crate) fn queue_access_raw_batch<'a>(&self, keys: impl IntoIterator<Item = &'a [u8]>) {
+        let mut parsed: Vec<PresKey> = Vec::new();
+        let mut dropped: u64 = 0;
+        for key in keys {
+            match PresKey::from_raw_bytes(key) {
+                Some(pk) => parsed.push(pk),
+                None => dropped += 1,
+            }
+        }
+        if !parsed.is_empty() {
+            let mut ctrl = self.control.lock().unwrap_or_else(|e| {
+                kvs3_sync::lock::note_poison();
+                e.into_inner()
+            });
+            let room = REPORT_ACCESS_CAP.saturating_sub(ctrl.report_buf.access.len());
+            let take = parsed.len().min(room);
+            ctrl.report_buf.access.extend(parsed.drain(..take));
+            dropped += parsed.len() as u64;
+        }
+        if dropped > 0 {
+            self.metrics.add_report_access_dropped(dropped);
         }
     }
 
@@ -2385,9 +2167,13 @@ impl EngineInner {
     pub(crate) fn permit_report(&self) -> (u32, u32, u32, u32) {
         let local_get = self.cfg.io.max_inflight_reads.max(1) as u32;
         let local_put = self.cfg.io.max_inflight_puts.max(1) as u32;
+        // C017: advertise min(local cap, DP-06 congestion window floor) so a
+        // congested instance does not receive permits its gate will not use,
+        // while still avoiding the fleet-grant-limited gate.limit.
+        let get_cap = local_get.min(self.exec.cwnd_floor());
         (
             self.exec.gate.in_use(),
-            local_get,
+            get_cap,
             self.put_gate.in_use(),
             local_put,
         )
@@ -2648,18 +2434,6 @@ impl EngineInner {
             self.metrics.rdma_put_uncertain.load(Ordering::Relaxed) as f64,
         );
         map.insert(
-            "prefetch_requests".into(),
-            self.metrics.prefetch_requests.load(Ordering::Relaxed) as f64,
-        );
-        map.insert(
-            "prefetch_hits".into(),
-            self.metrics.prefetch_hits.load(Ordering::Relaxed) as f64,
-        );
-        map.insert(
-            "prefetch_drops".into(),
-            self.metrics.prefetch_drops.load(Ordering::Relaxed) as f64,
-        );
-        map.insert(
             "put_seg_objects".into(),
             self.metrics.put_seg_objects.load(Ordering::Relaxed) as f64,
         );
@@ -2852,6 +2626,14 @@ impl EngineInner {
         map.insert(
             "put_rate_bytes_per_s".into(),
             self.metrics.put_rate_bytes_per_s.load(Ordering::Relaxed) as f64,
+        );
+        map.insert(
+            "rx_wakeups".into(),
+            self.metrics.rx_wakeups.load(Ordering::Relaxed) as f64,
+        );
+        map.insert(
+            "lowat_leak".into(),
+            self.metrics.lowat_leak.load(Ordering::Relaxed) as f64,
         );
         for (reason, count) in self
             .exec
@@ -3886,8 +3668,6 @@ async fn initial_init(inner: &Arc<EngineInner>) -> Result<(), String> {
         kvs3_sync::lock::note_poison();
         e.into_inner()
     }) = new_ns;
-    // W8: a namespace change invalidates all scratch prefetch entries.
-    inner.clear_prefetch_cache();
     inner.apply_decoded_snapshot(snap)?;
     {
         let mut ctrl = inner.control.lock().unwrap_or_else(|e| {
@@ -4034,8 +3814,6 @@ async fn attempt_switch_impl(
         kvs3_sync::lock::note_poison();
         e.into_inner()
     }) = new_ns;
-    // W8: namespace switch invalidates prefetch entries whose ns_id is stale.
-    inner.clear_prefetch_cache();
     {
         let mut p = inner.presence.write().unwrap_or_else(|e| {
             kvs3_sync::lock::note_poison();
@@ -5048,6 +4826,7 @@ async fn heartbeat_loop(inner: Arc<EngineInner>) {
         };
         let local_get = inner.cfg.io.max_inflight_reads.max(1) as u32;
         let local_put = inner.cfg.io.max_inflight_puts.max(1) as u32;
+        let (get_held, get_cap, put_held, put_cap) = inner.permit_report();
         let ext = kvcat_client::HeartbeatExtFields {
             boot_id: inner.boot_id.clone(),
             caps,
@@ -5057,10 +4836,10 @@ async fn heartbeat_loop(inner: Arc<EngineInner>) {
             read_backlog_bytes: read_backlog,
             put_backlog_bytes: put_backlog,
             tentative_waiters,
-            get_permits_held: Some(inner.exec.gate.in_use()),
-            get_permits_cap: Some(local_get),
-            put_permits_held: Some(inner.put_gate.in_use()),
-            put_permits_cap: Some(local_put),
+            get_permits_held: Some(get_held),
+            get_permits_cap: Some(get_cap),
+            put_permits_held: Some(put_held),
+            put_permits_cap: Some(put_cap),
         };
         match kvcat
             .heartbeat_ext(&inner.cfg.instance_id, &req, &ext)
@@ -6200,6 +5979,8 @@ pub struct Completion {
     pub finished_at: f64,
     #[pyo3(get)]
     pub release_token: u64,
+    #[pyo3(get)]
+    pub merged: bool,
 }
 
 #[pymethods]
@@ -6229,6 +6010,7 @@ impl From<CompletionData> for Completion {
             retries: c.retries,
             finished_at: c.finished_at,
             release_token: c.release_token,
+            merged: c.merged,
         }
     }
 }
@@ -6657,7 +6439,8 @@ impl Engine {
             }
             let job_bytes = (n as u64).saturating_mul(self.inner.row_bytes as u64);
             let max_pending = self.inner.cfg.write_policy.max_pending_bytes;
-            {
+            let now = Instant::now();
+            let (ahead_for_deadline, write_rate_for_deadline) = {
                 let mut b = self.inner.budget.lock().unwrap_or_else(|e| {
                     kvs3_sync::lock::note_poison();
                     e.into_inner()
@@ -6683,25 +6466,21 @@ impl Engine {
                     debt.pay();
                     return Ok(());
                 }
+                // C034: `ahead` is bytes already pending ahead of this job;
+                // capture it before adding this job's bytes so the deadline
+                // formula does not double-count the submitting job.
+                let ahead = b.inflight_write_bytes as f64;
+                let rate = b.write_grant.unwrap_or(b.write_rate).max(50_000_000.0);
                 b.inflight_write_bytes = b.inflight_write_bytes.saturating_add(job_bytes);
-            }
-            let now = Instant::now();
+                (ahead, rate)
+            };
             let ns_id = self.inner.current_ns_id();
             let deadline = if self.inner.feat.write_partial_grant {
                 // DP-14 shrinkable deadline: clamp(3 * (ahead+job bytes) / r,
                 // 20 s, 120 s) with r from the current write grant (>= 50 MB/s).
-                let (ahead, rate) = {
-                    let b = self.inner.budget.lock().unwrap_or_else(|p| {
-                        kvs3_sync::lock::note_poison();
-                        p.into_inner()
-                    });
-                    (
-                        b.inflight_write_bytes,
-                        b.write_grant.unwrap_or(b.write_rate).max(50_000_000.0),
-                    )
-                };
-                let secs =
-                    (3.0 * (ahead.saturating_add(job_bytes)) as f64 / rate).clamp(20.0, 120.0);
+                let secs = (3.0 * (ahead_for_deadline + job_bytes as f64)
+                    / write_rate_for_deadline)
+                    .clamp(20.0, 120.0);
                 now + Duration::from_secs_f64(secs)
             } else {
                 now + Duration::from_millis(self.inner.cfg.io.put_timeout_ms)
@@ -6757,66 +6536,6 @@ impl Engine {
             drop(q);
             self.inner.notify_dispatcher.notify_one();
             Ok(())
-        }
-    }
-
-    /// W8: enqueue scratch prefetches for a batch of keys without touching
-    /// vLLM primary slots or blocking the calling Python thread. Each key is
-    /// reserved as an in-flight cache entry (counted against entries/bytes)
-    /// before its async HTTP GET task is spawned.
-    fn submit_prefetch_batch(&self, req_id: String, items: Vec<(Vec<u8>, Vec<u8>)>) {
-        let inner = &self.inner;
-        let handle = inner
-            .rt_handle
-            .lock()
-            .unwrap_or_else(|e| {
-                kvs3_sync::lock::note_poison();
-                e.into_inner()
-            })
-            .clone();
-        let ns_id = inner.current_ns_id();
-        let mut to_spawn: Vec<(Vec<u8>, Vec<u8>, u64, u64)> = Vec::new();
-        {
-            let mut c = inner.prefetch.lock().unwrap_or_else(|e| {
-                kvs3_sync::lock::note_poison();
-                e.into_inner()
-            });
-            let epoch = c.epoch;
-            let now = Instant::now();
-            for (key, parent) in items {
-                inner.metrics.inc_prefetch_request();
-                if handle.is_none()
-                    || inner.closed.load(Ordering::Relaxed)
-                    || inner.draining.load(Ordering::Relaxed)
-                {
-                    inner.metrics.inc_prefetch_drop();
-                    continue;
-                }
-                // Duplicate in-flight/ready entry for the same key in the
-                // current namespace is skipped without another S3 request.
-                if c.has_live_key(&key, &ns_id, now) {
-                    continue;
-                }
-                if !c.make_room(now) {
-                    inner.metrics.inc_prefetch_drop();
-                    continue;
-                }
-                c.next_token = c.next_token.wrapping_add(1);
-                let token = c.next_token;
-                c.insert_in_flight(key.clone(), ns_id.clone(), req_id.clone(), now, token);
-                to_spawn.push((key, parent, token, epoch));
-            }
-        }
-        let Some(handle) = handle else {
-            return;
-        };
-        for (key, parent, token, epoch) in to_spawn {
-            let inner2 = inner.clone();
-            let req2 = req_id.clone();
-            let ns2 = ns_id.clone();
-            handle.spawn(async move {
-                get::prefetch_one(inner2, key, parent, req2, ns2, token, epoch).await;
-            });
         }
     }
 }
@@ -6885,7 +6604,6 @@ impl Engine {
                 rdma: RwLock::new(None),
                 rdma_releases: Mutex::new(VecDeque::new()),
                 next_release_token: AtomicU64::new(0),
-                prefetch: Mutex::new(PrefetchCache::new(row_bytes)),
                 rdma_degrade: Mutex::new(RdmaDegradeState::default()),
                 budget: Mutex::new(Budget::new_shared(&cfg, mono_now_ms(), write_ok_at.clone())),
                 control: Mutex::new(ControlState {
@@ -7639,58 +7357,6 @@ impl Engine {
         res
     }
 
-    /// W8 scratch prefetch: warm the engine-side prefetch cache for packed
-    /// keys/parents without writing any vLLM primary slot memory.
-    fn submit_prefetch(
-        &self,
-        req_id: String,
-        keys_blob: &Bound<'_, PyBytes>,
-        keys_offsets: Vec<u32>,
-        parents_blob: &Bound<'_, PyBytes>,
-        parents_offsets: Vec<u32>,
-    ) -> PyResult<()> {
-        self.guard("ffi", Ok(()), || {
-            let kb = keys_blob.as_bytes();
-            let pb = parents_blob.as_bytes();
-            let nk = validate_packed_offsets(kb.len(), &keys_offsets)
-                .map_err(pyo3::exceptions::PyValueError::new_err)?;
-            let np = validate_packed_offsets(pb.len(), &parents_offsets)
-                .map_err(pyo3::exceptions::PyValueError::new_err)?;
-            if np > nk {
-                return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                    "parents length {np} > keys length {nk}"
-                )));
-            }
-            let mut items = Vec::with_capacity(nk);
-            for i in 0..nk {
-                let key = kb[keys_offsets[i] as usize..keys_offsets[i + 1] as usize].to_vec();
-                let parent = if i < np {
-                    pb[parents_offsets[i] as usize..parents_offsets[i + 1] as usize].to_vec()
-                } else {
-                    Vec::new()
-                };
-                items.push((key, parent));
-            }
-            self.submit_prefetch_batch(req_id, items);
-            Ok(())
-        })
-    }
-
-    /// W8 best-effort cleanup for finished requests: drop any in-flight or
-    /// ready prefetch entries tagged with req_id.
-    fn clear_prefetch(&self, req_id: String) {
-        self.guard("ffi", (), || {
-            self.inner
-                .prefetch
-                .lock()
-                .unwrap_or_else(|e| {
-                    kvs3_sync::lock::note_poison();
-                    e.into_inner()
-                })
-                .clear_req(&req_id);
-        })
-    }
-
     fn submit_put(
         &self,
         job: u64,
@@ -7909,7 +7575,6 @@ impl Engine {
             };
             inner.drain_flush_until_ms.store(flush_until, Ordering::SeqCst);
             inner.exec.set_bit(read_exec::EXEC_DRAIN);
-            inner.clear_prefetch_cache();
             if cancel_queued {
                 fail_queued_reads(&inner, FAIL_LOCAL);
                 if inner.feat.read_v2 {
@@ -8267,7 +7932,6 @@ impl Engine {
                 }
                 inner.draining.store(true, Ordering::SeqCst);
                 inner.exec.set_bit(read_exec::EXEC_CLOSED);
-                inner.clear_prefetch_cache();
                 fail_queued_reads(&inner, FAIL_LOCAL);
                 fail_queued_puts(&inner, FAIL_SKIPPED);
                 if inner.feat.read_v2 {
@@ -8616,6 +8280,7 @@ pub(crate) const ENGINE_METRIC_DESCS: &[(&str, &str, &str, &str)] = &[
         "",
         "Engine metric log_dropped_total",
     ),
+    ("lowat_leak", "counter", "", "Engine metric lowat_leak"),
     ("mac_enabled", "gauge", "", "Engine metric mac_enabled"),
     ("miss_only", "gauge", "", "Engine metric miss_only"),
     (
@@ -8892,6 +8557,7 @@ pub(crate) const ENGINE_METRIC_DESCS: &[(&str, &str, &str, &str)] = &[
         "Engine metric report_buf_frontier_len",
     ),
     ("retry_denied", "counter", "", "Engine metric retry_denied"),
+    ("rx_wakeups", "counter", "", "Engine metric rx_wakeups"),
     (
         "slot_conflict",
         "counter",

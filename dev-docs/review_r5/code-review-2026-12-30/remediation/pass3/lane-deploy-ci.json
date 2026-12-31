@@ -1,0 +1,340 @@
+[
+  {
+    "title": "Instance IAM omits s3:AbortMultipartUpload for RDMA PUT abort path",
+    "severity": "medium",
+    "category": "security/compatibility",
+    "area": "B1b/IAM",
+    "claim": "RDMA multipart abort calls DELETE ?uploadId (s3:AbortMultipartUpload), but ci/keyspace.toml and deploy/iam/instance-policy.json grant no abort permission to the instance account.",
+    "evidence": "put.rs:569-580 abort_best_effort -> s3.abort_multipart; callers put.rs:669,699,716,750,779; http1.rs:2388-2399 DELETE uploadId; ci/keyspace.toml:9-14 engine=[Get,Put]; instance-policy.json:25-35 kv/* only; matrix.json:36-41 Abort false; deploy READMEs rely on 1-day lifecycle.",
+    "source_findings": [
+      "R03-F1"
+    ],
+    "source_claim_ids": [
+      "B1b-C01"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Least-privilege RDMA upload declines/uncertain/4xx aborts return 403 and are ignored; incomplete uploads persist until 1-day lifecycle cleanup, defeating the documented abort+fallback safety path and leaking storage.",
+    "recommended_fix": "Grant s3:AbortMultipartUpload on engine/multipart keys in keyspace and regenerate policies/matrix, or disable RDMA multipart without permission; log/count non-2xx aborts.",
+    "verification": "Render instance policy, run an RDMA UploadPart decline/uncertain case against RustFS, assert abort DELETE returns 2xx and no incomplete multipart upload remains.",
+    "id": "C027",
+    "verdict": {
+      "claim_id": "C027",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "Verified at HEAD c207e92: every cited file/line matches. policy_allows(instance-policy, s3:AbortMultipartUpload, row ARN) returns False; only GetObject/PutObject/ListBucket are granted. The engine passes the same instance-account S3Store to abort and HTTP fallback. mocks3 and LP-08 both expect 403 for engine abort. Only nuance: data-path safety is unaffected; impact is orphan uploads and unlogged 403s, bounded by the 1-day lifecycle rule.",
+      "corrected_claim": "When rdma.mode=rdma, RDMA PUT decline/uncertain/complete-failure paths issue DELETE ?uploadId (s3:AbortMultipartUpload), but the generated instance policy (ci/keyspace.toml engine=[Get,Put] -> deploy/iam/instance-policy.json) omits that action, so under the least-privilege deployment every abort returns 403 and is silently discarded; orphaned uploads persist until the 1-day lifecycle rule. HTTP fallback correctness is unaffected.",
+      "evidence": "put.rs:569-580 abort_best_effort -> s3.abort_multipart (577); call sites 669,699,716,725,750,764,779; same store passed at put.rs:945-947. http1.rs:2388-2399 DELETE ?uploadId. ci/keyspace.toml:13,23 engine=[Get,Put]. deploy/iam/instance-policy.json:25-35 Get/PutObject only. tests/iam/matrix.json:36-41 Abort=false. deploy/rustfs/iam-init.sh:364-371 attaches only this policy. bucket-init.sh:215 1-day rule. mocks3 api.rs:950-961 enforces s3:AbortMultipartUpload.",
+      "notes": "Line refs accurate; 5 of 7 abort call sites listed (also 725, 764). Impact overstated: abort result is discarded by design and the key is only created by CompleteMultipartUpload, so HTTP fallback stays safe; real cost is silent 403s (no log/metric) and orphan parts until lifecycle. RDMA is opt-in (config.rs:253). RustFS 1.1.0 policy crate defines s3:AbortMultipartUpload as a distinct action; exact HTTP authz path not traced. LP-08 asserts 403 but no passing artifact exists in proof/red. Severity: low, not medium."
+    }
+  },
+  {
+    "title": "Docs still document gateway_sig and kvs3.tenant metadata",
+    "severity": "low",
+    "category": "documentation-vs-code",
+    "area": "B4b Python gateway/weights/obs",
+    "claim": "docs/config-reference.md documents gateway_sig signature field and kvs3.tenant metadata/tenant dimension; docs/migration-r3.md repeats gateway_sig. Code uses `sig` and parses tenant into ReqState but never writes it to metadata/metrics; design flags these as known doc defects.",
+    "evidence": "docs/config-reference.md:446,455; docs/migration-r3.md:63; design tier-policy.md:1800; python/kvs3/hints.py:16-17,54-63; request_state.py:365.",
+    "source_findings": [
+      "R14-F19"
+    ],
+    "source_claim_ids": [
+      "B4b-C19"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Operators/tooling may use nonexistent gateway_sig field and assume tenant metadata/auditing that does not exist, causing misconfigured trust modes and false isolation expectations.",
+    "recommended_fix": "Update docs to use `sig`, document v2 fields/rid/ts/nonce and key rotation, and state tenant is only validation/selection unless audit support is added.",
+    "verification": "grep docs for gateway_sig and tenant metadata finds stale lines; code shows tenant assigned only in request_state.py:365.",
+    "id": "C185",
+    "verdict": {
+      "claim_id": "C185",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "docs/config-reference.md:446 says kvs3.tenant is written to a metadata/tenant dimension and :455 names the signature field gateway_sig; docs/migration-r3.md:63 repeats gateway_sig. Code signs with 'sig' (hints.py:17,62); tenant is parsed into ReqState (request_state.py:365,396) and never written to any metadata or metric (no metadata writes in python/kvs3). Design tier-policy.md:1800 already flags both as doc defects.",
+      "corrected_claim": "Docs reference a nonexistent gateway_sig field and claim tenant is written to metadata; code uses 'sig' and tenant is only parsed into request state.",
+      "evidence": "docs/config-reference.md:446,455; docs/migration-r3.md:63; python/kvs3/hints.py:16-17,54-63; python/kvs3/request_state.py:365,396; dev-docs/review_r5/design/tier-policy.md:1800.",
+      "notes": "grep -rn gateway_sig python/ crates/ -> no code hits; grep '.tenant' python/kvs3 -> only warmup.py builder; no 'metadata[' writes in python/kvs3/*.py."
+    }
+  },
+  {
+    "title": "K8s exec probes omit timeoutSeconds for multi-second probes",
+    "severity": "medium",
+    "category": "compatibility/deployment",
+    "area": "B4c",
+    "claim": "StatefulSet probes omit timeoutSeconds (kubelet default 1s), while rootfs probe _health uses 3s urlopen and package probe_ready can take 2s plus a 20s deep probe, so slow responses cause kubelet probe timeouts.",
+    "evidence": "deploy/vllm/k8s/statefulset.yaml:46-59; rootfs kvs3:158-163; python/kvs3/tools/probe.py:229-249.",
+    "source_findings": [
+      "R15-F24"
+    ],
+    "source_claim_ids": [
+      "B4c-C23"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Readiness may never become Ready if first deep probe exceeds 1s; healthy instances can be failed/killed during slow responses.",
+    "recommended_fix": "Set timeoutSeconds above probe worst case (e.g. 25s) or shorten probe budgets; add manifest validation test.",
+    "verification": "Simulate /health sleeping 2s with default kubelet 1s timeout; observe failure; after fix passes.",
+    "id": "C209",
+    "verdict": {
+      "claim_id": "C209",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "statefulset.yaml startup/liveness (sh -c 'kvs3 probe live; [ $? -ne 10 ]') and readiness (kvs3 probe ready) set periodSeconds/failureThreshold but no timeoutSeconds (grep count 0), so kubelet's 1s default applies. Rootfs _health uses urlopen(timeout=3); package probe_ready allows 2s /health plus a deep probe of up to deep_timeout_s+1=21s. Any /health slower than ~1s (minus exec/Python startup) fails the probe.",
+      "corrected_claim": "StatefulSet exec probes omit timeoutSeconds (default 1s) while the probe scripts budget 3s (rootfs) to 21s (package) for /health and deep probes.",
+      "evidence": "deploy/vllm/k8s/statefulset.yaml:46-59; deploy/docker/rootfs/usr/local/bin/kvs3:158-163; python/kvs3/tools/probe.py:229-249",
+      "notes": "Manifest uses the rootfs probe (3s budget); the 21s package case applies only if the CLI is switched. vLLM /health is normally fast, hence low."
+    }
+  },
+  {
+    "title": "Dockerfile defaults to hold and lacks HEALTHCHECK despite EN-28 serve/probe design",
+    "severity": "low",
+    "category": "container/design-gap",
+    "area": "B5a (Deploy/CI)",
+    "claim": "Dockerfile still defaults CMD to hold, entrypoint defaults to hold with no args, and image has no HEALTHCHECK despite EN-28 design requiring serve default plus probe-live HEALTHCHECK.",
+    "evidence": "deploy/docker/Dockerfile:96-98 CMD [\"hold\"], no HEALTHCHECK; deploy/docker/rootfs/usr/local/bin/kvs3-entrypoint:3-4; design delivery.md:1291,1296,1302,1310.",
+    "source_findings": [
+      "R16-F10"
+    ],
+    "source_claim_ids": [
+      "B5a-C09"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Bare docker run starts an idle hold container instead of serving, and orchestrators get no liveness healthcheck.",
+    "recommended_fix": "Set CMD to serve, add HEALTHCHECK using probe-live wrapper, keep hold explicit, and update docs/contract tests.",
+    "verification": "Inspect built image Config.Cmd/Healthcheck; currently Cmd=hold and Healthcheck=null.",
+    "id": "C217",
+    "verdict": {
+      "claim_id": "C217",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "Dockerfile:98 is CMD [\"hold\"] with no HEALTHCHECK anywhere in the file; kvs3-entrypoint:3-4 defaults to hold with no args. delivery.md EN-28 states hold becomes an explicit debug mode, the default command becomes serve, and the Dockerfile change is CMD [\"serve\"] plus a probe-live HEALTHCHECK. No contract test pins CMD hold.",
+      "corrected_claim": "Image still defaults to hold and has no HEALTHCHECK, contrary to the EN-28 design (serve default + probe-live HEALTHCHECK).",
+      "evidence": "deploy/docker/Dockerfile:96-98; deploy/docker/rootfs/usr/local/bin/kvs3-entrypoint:3-4; dev-docs/review_r5/design/delivery.md:1291,1296,1302,1310",
+      "notes": "grep -n HEALTHCHECK deploy/docker/Dockerfile -> none; grep 'hold' tests/contract/*.py -> no assertion on CMD."
+    }
+  },
+  {
+    "title": "migrate-owner.sh masks RustFS restart failure and aborts with service stopped",
+    "severity": "low",
+    "category": "ops-script/rollback",
+    "area": "B5a (Deploy/CI)",
+    "claim": "migrate-owner.sh runs `systemctl start rustfs.service || true` and always echoes done/exit 0, masking restart failure; exceeding MAX_SECONDS exits 1 with rustfs still stopped.",
+    "evidence": "deploy/rustfs/migrate-owner.sh:25-27 stop, :46-50 budget abort before start, :62 start || true, :64 unconditional done; deploy/README.md:55.",
+    "source_findings": [
+      "R16-F11"
+    ],
+    "source_claim_ids": [
+      "B5a-C10"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Operator sees success while RustFS is down, or aborted migration leaves storage offline after chowning.",
+    "recommended_fix": "Make start failure fatal with status/journal hint; start rustfs or clearly report manual restart on budget abort; test with failing systemctl stub.",
+    "verification": "Use fake systemctl failing start with DRY_RUN=0 on temp disk list; script currently echoes done and exits 0.",
+    "id": "C218",
+    "verdict": {
+      "claim_id": "C218",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "migrate-owner.sh:26 stops rustfs with `|| true`; :46-49 exits 1 on budget overrun after the first disk was chowned, without restarting rustfs; :62 starts rustfs with `|| true`; :64 unconditionally prints done and the script exits 0. Verified with a stub systemctl whose start fails: output 'migrate-owner: done', exit=0, log shows stop then failed start.",
+      "corrected_claim": "migrate-owner.sh masks a failed rustfs restart (exit 0, 'done') and leaves rustfs stopped when aborting on the time budget.",
+      "evidence": "deploy/rustfs/migrate-owner.sh:26,46-49,62-64",
+      "notes": "Ran script with PATH-stub systemctl (start exits 1) on a temp disk: exit=0 and 'done' printed."
+    }
+  },
+  {
+    "title": "bucket-init silently skips durability/etag configuration on non-JSON HTTP 200",
+    "severity": "low",
+    "category": "rustfs-compat/false-green",
+    "area": "B5a (Deploy/CI)",
+    "claim": "bucket-init.sh treats HTTP 200 non-JSON durability response as unsupported RustFS, warns, skips durability/etag config for all buckets, and exits 0 despite 1.1.0 requiring admin steps succeed.",
+    "evidence": "deploy/rustfs/bucket-init.sh:165-173 json_valid_file fallback, :207-212 skip configure; deploy/README.md:40; docs/migration-r3.md:51-55.",
+    "source_findings": [
+      "R16-F14"
+    ],
+    "source_claim_ids": [
+      "B5a-C13"
+    ],
+    "merge_reason": "singleton",
+    "impact": "A proxy/HTML response or broken admin route silently leaves buckets on default durability/etag while the script reports success.",
+    "recommended_fix": "Only skip on explicit 404/405/501 or 1.0.x detection; fail on 200 non-JSON unless compat env set; add curl-stub test.",
+    "verification": "Stub curl returning 200 text/html for durability route; bucket-init exits 0 with WARN and no admin PUT/GET.",
+    "id": "C221",
+    "verdict": {
+      "claim_id": "C221",
+      "verdict": "PARTIAL",
+      "severity_assessment": "low",
+      "fact_check": "detect_admin_capability treats HTTP 200 with non-JSON body as 'unsupported' with a WARN (:165-173); the bucket loop then skips durability/etag for every bucket (:207-212) and the script exits 0 (:217). However this exact behavior (404/405/501 or non-JSON -> WARN, skip, exit 0) is documented as intended RustFS 1.0.7 compatibility in docs/migration-r3.md:53-55; deploy/README.md:40 states 1.1.0 requires the admin steps to succeed. Residual issue: auto-detection cannot distinguish old RustFS from a proxy/HTML 200, so on 1.1.0 it can false-green.",
+      "corrected_claim": "bucket-init.sh intentionally (per migration-r3.md) skips durability/etag with exit 0 when the admin durability GET returns non-JSON 200; the auto-detect cannot distinguish a 1.0.x server from a misrouted 200 response on 1.1.0, which conflicts with README's '1.1.0 requires admin steps'.",
+      "evidence": "deploy/rustfs/bucket-init.sh:158-184,207-212,217; docs/migration-r3.md:49-55; deploy/README.md:40",
+      "notes": "Behavior is documented as intentional compat; not an undocumented defect. Downgraded to low."
+    }
+  },
+  {
+    "title": "check_claims whole-file exemption hides design-cited performance claims in docs/config-reference.md",
+    "severity": "medium",
+    "category": "claims-coverage",
+    "area": "B5a (Deploy/CI)",
+    "claim": "check_claims.py exempts entire docs/config-reference.md path, skipping cited performance claims at :148 and :394 that design EN-10 flags as unregistered. ALSO: check_claims.py exempts all of docs/config-reference.md and accepts any >=2-char no-claim reason, letting measured statements and the blanket handoff completion statement pass.",
+    "evidence": "ci/check_claims.py:24-27 EXEMPT_PATHS, :232-233 skip; docs/config-reference.md:148,394; design verification.md:978; proof/claims.toml lacks entries. | ci/check_claims.py:24-27,65-67,232-233,250-255; docs/config-reference.md:148; docs/handoff-r5.md:3,13; tests/contract/test_claims.py:152-156 lacks duplicate-id check; verification.md:996-998.",
+    "source_findings": [
+      "R17-F9",
+      "R19-F12"
+    ],
+    "source_claim_ids": [
+      "B5a-C21",
+      "B5b-C29"
+    ],
+    "merge_reason": "Same check_claims path/no-claim exemptions hide unregistered claims.",
+    "impact": "check_claims reports ok while user-facing performance numbers remain unregistered and untraceable, defeating KPI-63/GP-11 for that page. | KPI-63 no-unregistered-numbers bypassed by an exempt path and boilerplate markers; an overclaiming handoff passes GP-11.",
+    "recommended_fix": "Narrow exemption to generated blocks, register claims/markers or remove numbers, and verify check_claims detects the cited lines. | Narrow exemption to generated rows, restrict no-claim reasons, deny on completion claims, add duplicate-id test.",
+    "verification": "Inspect check_claims.py exemption and run check_claims.py; docs/config-reference.md:148,394 are skipped and unregistered. | Run check_claims.py passes with config-reference.md:148; inspect handoff line 3.",
+    "id": "C229",
+    "verdict": {
+      "claim_id": "C229",
+      "verdict": "PARTIAL",
+      "severity_assessment": "low",
+      "fact_check": "EXEMPT_PATHS skips all of docs/config-reference.md (L25-27,232-233), so :148 ('实测…15–24 GB/s') and :394 are unscanned. But the design itself mandates path exemption of the config table (verification.md:1005). proof/claims.toml does have a target claim 'h2d-large-block' (≥15 GB/s) referenced from model-adaptation.md:146, not from config-reference.md:148; no-claim reason needs ≥2 chars (L254); duplicate-id check exists in validate_claims (L141) but no test asserts it.",
+      "corrected_claim": "Config-reference.md is exempt by design, leaving its 实测 line :148 unregistered; the h2d claim is a target registered elsewhere. no-claim reasons are only length-checked and the duplicate-id path is untested.",
+      "evidence": "ci/check_claims.py:25-27,141-143,232-233,253-256; docs/config-reference.md:148,394; proof/claims.toml:87-95; docs/model-adaptation.md:146; tests/contract/test_claims.py:152-156; design verification.md:978,1005",
+      "notes": "python3 ci/check_claims.py → ok. Handoff-r5.md:3 passes even without its marker (no number/claim-word hit: 'checked' is not in CLAIM_WORD_RE). Not a checker bug per design :1005."
+    }
+  },
+  {
+    "title": "Nightly-contract main-lane never fetches artifacts and ignores wheel install failure",
+    "severity": "medium",
+    "category": "gate-coverage",
+    "area": "B5a (Deploy/CI)",
+    "claim": "nightly-contract.yml main-lane job has no fetch_artifacts step, mounts repo only, ignores pip install failure with `|| true`, sets no KVS3_BIN_DIR/KVS3_ARTIFACTS_DIR, while tests/vllm_contract need built extension/binaries.",
+    "evidence": ".github/workflows/nightly-contract.yml:117-143 (pip install ... || true :142, no fetch/env); compare contract job :24-46; tests/vllm_contract/conftest.py:65-75.",
+    "source_findings": [
+      "R17-F12"
+    ],
+    "source_claim_ids": [
+      "B5a-C24"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Main-lane tests run without required wheel/binaries/dist and may silently use wrong environment or fail; vLLM 0.35.0 contract unvalidated.",
+    "recommended_fix": "Fetch artifacts and set KVS3_BIN_DIR/KVS3_ARTIFACTS_DIR in main-lane, remove `|| true`, and assert wheel install succeeds.",
+    "verification": "Inspect nightly-contract main-lane steps; no fetch/env and pip failure masked.",
+    "id": "C231",
+    "verdict": {
+      "claim_id": "C231",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "main-lane job (L117-183) only checks out and runs docker with -v $PWD:/workspace; no fetch_artifacts.sh step, no KVS3_BIN_DIR/KVS3_ARTIFACTS_DIR, no dist/wheel, and pip install of the wheel is masked with '|| true' (L142). tests/vllm_contract requires kvs3 (conftest imports kvs3.vllm_tier) and kvcat/mocks3 binaries.",
+      "corrected_claim": "Advisory main-lane never fetches artifacts and masks wheel-install failure, so it runs without the built extension/binaries.",
+      "evidence": ".github/workflows/nightly-contract.yml:117-143 (L142 '|| true'); contract job L24-46 for comparison; tests/vllm_contract/conftest.py:65-75; tests/support/harness.py:21-23",
+      "notes": "Job is continue-on-error advisory lane; it will report drift or use whatever kvs3 the image contains. Not a required-gate false green, hence low."
+    }
+  },
+  {
+    "title": "Version/dependency pinning parity and pip-audit coverage gaps",
+    "severity": "medium",
+    "category": "build-reproducibility",
+    "area": "B5a (Deploy/CI)",
+    "claim": "gate.py --check-config parity omits KVS3_NIGHTLY_VERSION and KVS3_CARGO_FUZZ_VERSION; dependency-gate hardcodes tool versions and pip-audit audits only contract/bench requirements, while ci.yml installs versions.env tools without hashes; pytest versions disagree.",
+    "evidence": "ci/gate.py:405-421 mapping; ci/versions.env:15-16; ci/tool-versions.toml:16-17; .github/workflows/dependency-gate.yml:43,58,62-65; ci.yml:42,225,233; ci/requirements-contract.txt pins pytest 9.1.1 vs versions.env 9.2.0.",
+    "source_findings": [
+      "R17-F15"
+    ],
+    "source_claim_ids": [
+      "B5a-C26"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Version drift and unaudited/hashless CI tools go undetected, weakening pinning parity and dependency-gate coverage.",
+    "recommended_fix": "Include all versions in parity check, reference tool-versions from dependency-gate, audit all installed requirement sets, and align pytest versions.",
+    "verification": "Compare gate.py mapping to versions files; inspect dependency-gate pip-audit scope and pytest pins; mismatches present.",
+    "id": "C233",
+    "verdict": {
+      "claim_id": "C233",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "gate.py --check-config mapping (15 keys) omits KVS3_NIGHTLY_VERSION/nightly and KVS3_CARGO_FUZZ_VERSION/cargo_fuzz. dependency-gate.yml hardcodes cargo-deny 0.19.4 and pip-audit 2.9.0 and audits only requirements-contract/bench. ci.yml pip-installs ruff/mypy/pytest/pytest-cov/numpy by version without hashes. pytest is 9.1.1 in requirements-contract.txt vs 9.2.0 in versions.env.",
+      "corrected_claim": "Parity check skips two version keys; pip-audit covers only two requirement files; CI tools installed without hashes; contract-image pytest pin differs from versions.env.",
+      "evidence": "ci/gate.py:405-420; ci/versions.env:12,15-16; ci/tool-versions.toml:13,16-17; .github/workflows/dependency-gate.yml:43,58,62-65; ci.yml:42,225,233; ci/requirements-contract.txt:3",
+      "notes": "All versions currently consistent between versions.env and tool-versions.toml; the pytest difference is in the vLLM image env. Hygiene-level impact."
+    }
+  },
+  {
+    "title": "fuzz/Cargo.lock is stale; fuzz builds and --locked metadata checks fail or run unlocked",
+    "severity": "medium",
+    "category": "build-reproducibility",
+    "area": "B5a (Deploy/CI)",
+    "claim": "fuzz/Cargo.lock is stale: cargo metadata --locked --manifest-path fuzz/Cargo.toml exits 101, and lock lists omit current kvs3-common/kvs3-kvcat root dependencies; fuzz CI/nightly commands run without --locked.",
+    "evidence": "cargo metadata --locked fuzz/Cargo.toml exit 101; fuzz/Cargo.lock:487-536 missing futures/crc32fast/hmac/http-body-util/sha2/tower; fuzz/Cargo.toml:10-15; ci.yml:396-397 and nightly-robust.yml:94-95 no --locked.",
+    "source_findings": [
+      "R17-F16"
+    ],
+    "source_claim_ids": [
+      "B5a-C27"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Locked fuzz builds fail or use an uncommitted/outdated lockfile, making fuzz builds non-reproducible.",
+    "recommended_fix": "Regenerate and commit fuzz/Cargo.lock, add --locked to fuzz builds in CI/nightly, and verify metadata --locked.",
+    "verification": "Run cargo metadata --locked --manifest-path fuzz/Cargo.toml; currently exits 101.",
+    "id": "C234",
+    "verdict": {
+      "claim_id": "C234",
+      "verdict": "PARTIAL",
+      "severity_assessment": "low",
+      "fact_check": "cargo metadata --locked --manifest-path fuzz/Cargo.toml exits 101 (lock needs update). Lock's root-dependency lists are stale: kvs3-common lacks futures; kvs3-kvcat lacks crc32fast, hmac, sha2. However futures, crc32fast, hmac, sha2, http-body-util and tower all exist as packages in the lock (transitively); http-body-util/tower are not root deps of either crate. fuzz builds in ci.yml and nightly-robust.yml use cargo fuzz run without --locked.",
+      "corrected_claim": "fuzz/Cargo.lock is stale (metadata --locked exit 101; root-dep lists miss futures for kvs3-common and crc32fast/hmac/sha2 for kvs3-kvcat) and CI/nightly fuzz builds run unlocked.",
+      "evidence": "fuzz/Cargo.lock:487-536; fuzz/Cargo.toml:10-15; .github/workflows/ci.yml:396-397; nightly-robust.yml:94-95; crates/kvs3-common/Cargo.toml, crates/kvs3-kvcat/Cargo.toml",
+      "notes": "cargo metadata --locked --offline → exit 101. Compared manifest deps to lock dep lists with a script. Fuzz smoke only, hence low."
+    }
+  },
+  {
+    "title": "Self-test checks are vacuous/false-green (perf_guard --test, loom planted defect)",
+    "severity": "low",
+    "category": "test-quality/false-green",
+    "area": "B5a (Deploy/CI)",
+    "claim": "perf_guard.py --test prints check result but unconditionally returns 0, so its CI validation cannot fail; nightly-robust planted-defect accepts any nonzero cargo test exit and normal loom has no test-count assertion.",
+    "evidence": "ci/perf_guard.py:119-121; ci.yml:84; .github/workflows/nightly-robust.yml:17-25 (only rc nonzero), compare :42/:64 test result grep; design verification.md:965-966.",
+    "source_findings": [
+      "R17-F17"
+    ],
+    "source_claim_ids": [
+      "B5a-C28"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Self-tests are vacuous/false-green; perf_guard regressions, compile errors, or zero-test runs pass as successful validation.",
+    "recommended_fix": "Return nonzero when perf_guard checks fail; assert expected planted-defect output/test count and nonzero actual test count in loom/miri style.",
+    "verification": "Run perf_guard.py --test with failing check; exits 0; inspect planted-defect check only tests rc.",
+    "id": "C235",
+    "verdict": {
+      "claim_id": "C235",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "perf_guard.py --test prints check(...)[0] and returns 0 unconditionally (L119-121); the sample call yields False, so CI 'validation' passes regardless. nightly-robust planted-defect step only tests rc != 0 (compile errors also pass); normal loom step has no test-count assertion, unlike miri/asan steps that grep 'test result: ok. [1-9]'.",
+      "corrected_claim": "perf_guard --test, the loom planted-defect check and the normal loom run are vacuous/false-green self-tests.",
+      "evidence": "ci/perf_guard.py:119-121; ci.yml:84; .github/workflows/nightly-robust.yml:17-25 vs :42,:64; tests/contract/test_claims.py:208 (check() itself is unit-tested)",
+      "notes": "check() logic is covered by test_en10_6_7_perf_guard in py-unit, so only the CLI self-test and loom assertions are vacuous."
+    }
+  },
+  {
+    "title": "check_prebuilt does not validate MANIFEST files map and accepts empty SHA256SUMS",
+    "severity": "low",
+    "category": "release-verification",
+    "area": "B5a (Deploy/CI)",
+    "claim": "check_prebuilt.py verifies SHA256SUMS and manifest build_id/version but never checks MANIFEST files map; empty SHA256SUMS skips required-file membership and missing version is allowed.",
+    "evidence": "ci/check_prebuilt.py:27-34 manifest fields; :35-51 hashes only SHA256SUMS entries; :59-61 `if entries and rel not in entries`; deploy/docker/build-image.sh:149; design delivery.md EN-30 §7.",
+    "source_findings": [
+      "R17-F18"
+    ],
+    "source_claim_ids": [
+      "B5a-C29"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Prebuilt image builds can accept bundles with missing required files or empty SHA256SUMS and missing manifest version, contrary to EN-30 rejection requirements.",
+    "recommended_fix": "Validate MANIFEST files map and require non-empty SHA256SUMS covering all required files and an explicit version; add negative tests.",
+    "verification": "Run check_prebuilt.py on prebuilt dir with empty SHA256SUMS or missing manifest version; current code passes.",
+    "id": "C236",
+    "verdict": {
+      "claim_id": "C236",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "check_prebuilt.py reads MANIFEST only for build_id and version; never uses a files map. With empty SHA256SUMS, entries={} so the 'not listed' check (L59-61) is skipped and no hash is verified. Missing manifest version is accepted (L33 allows None). Required binaries/wheel must still exist.",
+      "corrected_claim": "Empty SHA256SUMS disables integrity verification entirely; MANIFEST files map is ignored and missing version accepted.",
+      "evidence": "ci/check_prebuilt.py:30-34,35-51,52-61; deploy/docker/build-image.sh:149; .github/workflows/release.yml:134",
+      "notes": "Ran on a dir with empty SHA256SUMS, MANIFEST {build_id,files:{bin/kvcat:deadbeef}} and no version → exit 0. With a garbage hash line → sha256 mismatch + not-listed errors, exit 1."
+    }
+  }
+]

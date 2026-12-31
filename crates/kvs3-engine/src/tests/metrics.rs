@@ -45,6 +45,11 @@ fn counters() {
     m.add_report_access_dropped(2);
     m.add_report_access_dropped(5);
     assert_eq!(m.report_access_dropped.load(Ordering::Relaxed), 7);
+    m.add_rx_wakeups(4);
+    m.add_rx_wakeups(6);
+    m.add_lowat_leak(1);
+    assert_eq!(m.rx_wakeups.load(Ordering::Relaxed), 10);
+    assert_eq!(m.lowat_leak.load(Ordering::Relaxed), 1);
     m.add_rdma_get(13);
     m.add_rdma_get(0);
     assert_eq!(m.rdma_get_objects.load(Ordering::Relaxed), 2);
@@ -74,15 +79,6 @@ fn counters() {
     assert_eq!(m.rdma_degraded.load(Ordering::Relaxed), 1);
     m.set_rdma_degraded(false);
     assert_eq!(m.rdma_degraded.load(Ordering::Relaxed), 0);
-    m.inc_prefetch_request();
-    m.inc_prefetch_request();
-    m.inc_prefetch_hit();
-    m.inc_prefetch_drop();
-    m.inc_prefetch_drop();
-    m.inc_prefetch_drop();
-    assert_eq!(m.prefetch_requests.load(Ordering::Relaxed), 2);
-    assert_eq!(m.prefetch_hits.load(Ordering::Relaxed), 1);
-    assert_eq!(m.prefetch_drops.load(Ordering::Relaxed), 3);
     m.add_put_segment(3);
     m.add_put_segment(2);
     m.inc_put_seg_fallback();

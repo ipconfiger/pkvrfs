@@ -2,23 +2,15 @@
 from __future__ import annotations
 
 import datetime as dt
-import importlib.util
 import json
 import os
-import sys
 import threading
 import time
-from pathlib import Path
 from types import SimpleNamespace
 
 
 def _load_doctor():
-    root = Path(__file__).resolve().parents[2]
-    spec = importlib.util.spec_from_file_location(
-        "kvs3_doctor_pass2_unit", root / "scripts" / "kvs3_doctor.py")
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = mod
-    spec.loader.exec_module(mod)
+    from kvs3.tools import doctor as mod
     return mod
 
 

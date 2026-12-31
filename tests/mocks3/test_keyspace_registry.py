@@ -61,6 +61,8 @@ def test_expected_r50_cells_include_previously_hidden_policy_allows():
         ("kvcat", "Delete", "meta-v2-state"),
         ("kvcat", "Get", "meta-v2-snap"),
         ("engine", "Get", "meta-v2-snap"),
+        ("engine", "Abort", "row"),
     ]:
         assert want in cells, want
+    assert ("engine", "Abort", "probe") not in cells
     assert not any(fam == "seg2" for _, _, fam in cells)

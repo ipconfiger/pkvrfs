@@ -1,0 +1,566 @@
+[
+  {
+    "title": "first_get_ms misused as no-GET-sent proxy; pre-GET Abort classified Stopped and no submit-time feasibility check",
+    "severity": "medium",
+    "category": "stop rule/feasibility (DP-04)",
+    "area": "v2 feasibility and stop classification",
+    "claim": "Ticker treats first_get_ms==0 as no GET issued, but first_get is set before endpoint pick/get_row and after key/presence/lock prep, so it can be set without a request and still be zero after issue. Undispatched jobs aborted by decide end as Stopped, and feasibility runs only in ticker, not at submit as DP-04 requires.",
+    "evidence": "read_exec.rs:1134-1137,1171-1184,1583-1608,1610-1634; data-plane.md:623,625.",
+    "source_findings": [
+      "R01-F8"
+    ],
+    "source_claim_ids": [
+      "B1a-C08"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Queued undispatched jobs can report stopped instead of infeasible; a just-issued row can be halted as infeasible below min_rows, and no-GET jobs can map Deadline to transfer_timeout instead of queue_expired.",
+    "recommended_fix": "Record first_get at actual socket write and use JobState next/inflight for issue state; classify pre-first-GET Abort as Infeasible; check feasibility at submit too.",
+    "verification": "Submit infeasible job with lanes busy: assert End=Infeasible and no GET (currently Stopped). Add slow-prepare race test below min_rows.",
+    "id": "C008",
+    "verdict": {
+      "claim_id": "C008",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "first_get_ms is set in get_object before pick/get_row (read_exec.rs:1134-1138 vs 1167-1184), not at socket write as DP-04 §5 says; ticker uses it as the no-GET proxy (1583-1608). Stop-rule Halt/Abort before any GET ends as Stopped (1625-1633), not Infeasible; feasibility trim only checks rows_fit (1610-1620). submit (654-707) has no feasibility check. Impact overstated: the pre-store race is microseconds, and pick->None yields RowFailed, not Deadline.",
+      "corrected_claim": "first_get_ms is recorded before endpoint pick; undispatched jobs Halt/Abort-ed by decide end Stopped instead of Infeasible; no submit-time feasibility check. Practical impact is mostly outcome mislabeling.",
+      "evidence": "read_exec.rs:1134-1138, 1167-1184, 1583-1608, 1610-1634, 654-707; data-plane.md:621-627",
+      "notes": "Race-dependent impacts are narrow; ticker trims infeasible jobs within one tick anyway."
+    }
+  },
+  {
+    "title": "Lane drops PermitGate guard before RowLease settles, reversing documented order",
+    "severity": "low",
+    "category": "concurrency/lifecycle (DP-03)",
+    "area": "v2 lane permit/lease ordering",
+    "claim": "The lane explicitly drops the PermitGate guard before the RowLease, which is declared after permit and destroyed at loop end. RowLease::drop stores row code, sets bad/halt, settles JobState, and calls finish, so the permit is released before settlement, violating DP-03's settle-first then release-permit ordering.",
+    "evidence": "read_exec.rs:1413-1429; data-plane.md:414.",
+    "source_findings": [
+      "R01-F14"
+    ],
+    "source_claim_ids": [
+      "B1a-C14"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Another lane can acquire the freed permit and issue a row before the failed row's halt/settle is visible, temporarily exceeding gate concurrency and issuing after a failure. No memory-safety issue because slots stay held.",
+    "recommended_fix": "Ensure RowLease drops before GateGuard, for example by scoping the lease before permit or explicitly dropping lease first; remove the premature drop(permit).",
+    "verification": "Instrumented multi-thread test with lanes=1/2: pause between lease.out and drop; assert next_row cannot observe un-halted job or exceed limit.",
+    "id": "C014",
+    "verdict": {
+      "claim_id": "C014",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "lane acquires permit, builds RowLease, then explicitly `drop(permit)` (read_exec.rs:1428) before the lease is dropped at loop end; RowLease::drop (1028-1047) stores the row code, sets bad/halt, settles JobState and may finish. Design declares permit before lease so reverse drop order settles first ('先结算，后还许可', data-plane.md:409-415). Window is microseconds; no memory-safety issue.",
+      "corrected_claim": "Permit is released before RowLease settles, reversing the documented order; a woken lane can briefly issue a row before the failed row's halt is visible.",
+      "evidence": "read_exec.rs:1396-1429 (1428), 1028-1047; data-plane.md:409-415",
+      "notes": "Static reading; impact is a tiny ordering race."
+    }
+  },
+  {
+    "title": "finish acquires control lock per successful key instead of one batch",
+    "severity": "low",
+    "category": "performance/locking (DP-03)",
+    "area": "v2 completion access reporting",
+    "claim": "finish loops over FAIL_OK rows and calls queue_access_raw per key, acquiring EngineInner.control for each key. DP-03 specifies one batch report_access(j.ok_keys()) lock for the whole job, so large jobs contend heavily with heartbeat/control before completion publication.",
+    "evidence": "read_exec.rs:779-786; lib.rs:1866-1890; data-plane.md:387.",
+    "source_findings": [
+      "R01-F16"
+    ],
+    "source_claim_ids": [
+      "B1a-C16"
+    ],
+    "merge_reason": "singleton",
+    "impact": "A 2048-row job performs about 2047 control-lock acquisitions immediately before push_completion, contending with control operations and delaying completion publication, inflating tail latency.",
+    "recommended_fix": "Collect successful PresKeys in a reusable vector and enqueue them under one control lock, respecting REPORT_ACCESS_CAP with one dropped count update.",
+    "verification": "Instrument control-lock acquisitions in a 2048-row test: current is O(rows); expected one plus completion push.",
+    "id": "C016",
+    "verdict": {
+      "claim_id": "C016",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "ReadExec::finish loops every row and calls inner.queue_access_raw per FAIL_OK key; queue_access_raw takes self.control.lock() on each call. No batched report_access/ok_keys exists in the crate. Design data-plane.md:387 specifies inner.report_access(j.ok_keys()) as one lock per job.",
+      "corrected_claim": "finish acquires EngineInner.control once per successful row (N acquisitions for an N-row all-OK job, not N-1) immediately before push_completion; design calls for a single batched lock.",
+      "evidence": "crates/kvs3-engine/src/read_exec.rs:771-786 (finish loop at 780-785); crates/kvs3-engine/src/lib.rs:1866-1887 (queue_access_raw locks control at 1872); dev-docs/review_r5/design/data-plane.md:387",
+      "notes": "Verified via sed -n 771,820p read_exec.rs and grep queue_access_raw; grep 'fn report_access' returns no hits. Uncontended lock is ~20ns so cost is microseconds; impact only under control-lock contention. Impact text's '2047' is off by one."
+    }
+  },
+  {
+    "title": "Heartbeat get_permits_cap reports local max_inflight_reads, ignoring congestion window",
+    "severity": "low",
+    "category": "fleet permit interaction (DP-07/DP-06)",
+    "area": "engine heartbeat extension",
+    "claim": "heartbeat_ext reports get_permits_cap as local max_inflight_reads, but fleet design requires min(local cap, DP-06 congestion window w) so kvcat knows the maximum the instance can currently use. ReadWindow is internal to ReadExec and not exposed to the heartbeat.",
+    "evidence": "lib.rs:4257-4271; fleet.md:253,1624; read_exec.rs:522-551.",
+    "source_findings": [
+      "R01-F17"
+    ],
+    "source_claim_ids": [
+      "B1a-C17"
+    ],
+    "merge_reason": "singleton",
+    "impact": "When ReadWindow shrinks after 503/429 overload, kvcat still allocates full local permits that the engine gate will not use, reducing permits for other readers and delaying permit rebalancing.",
+    "recommended_fix": "Expose the current ReadWindow floor and report get_permits_cap=min(local_get,cwnd_floor), keeping get_permits_held as in_use; do not report fleet-grant-limited gate.limit.",
+    "verification": "Shrink window to 5 with max_inflight_reads=32: assert heartbeat ext get_permits_cap==5; current is 32.",
+    "id": "C017",
+    "verdict": {
+      "claim_id": "C017",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "heartbeat_ext sets get_permits_cap=Some(inner.cfg.io.max_inflight_reads) (line 4269). ReadWindow is a private Mutex<ReadWindow> field in ReadExec; only tick_window consumes w.w to set gate.set_limit(min(w, lanes, fleet_limit)); no accessor exposes it. fleet.md:253/1624 and data-plane.md:108 define cap=min(local, floor(cwnd)); permits_cap() named there does not exist.",
+      "corrected_claim": "Heartbeat reports get_permits_cap as the fixed local max_inflight_reads; the DP-06 congestion window floor is not reported, so kvcat's need=min(backlog,cap) can over-allocate to a congested instance.",
+      "evidence": "crates/kvs3-engine/src/lib.rs:4257,4268-4269; crates/kvs3-engine/src/read_exec.rs:509,522-551,972-985 (tick_window); dev-docs/review_r5/design/fleet.md:253,1624; data-plane.md:108",
+      "notes": "Verified via sed/grep. Caveat: lib.rs:2147-2150 permit_report doc deliberately avoids advertising gate.limit (fleet grant could be 0 and deadlock); this concerns fleet_limit not cwnd (cwnd floor is >=2), so the recommended min(local, cwnd_floor) fix remains compatible. Efficiency-only impact."
+    }
+  },
+  {
+    "title": "Recovery GET probe accepts HTTP 200 with any body length despite requiring 16 bytes",
+    "severity": "medium",
+    "category": "endpoint-recovery",
+    "area": "common http1 probe_endpoint / endpoints recovery",
+    "claim": "Both probe_endpoint recovery-GET 200 return paths accept status 200 even when body length is not 16, and recovery_code_ok treats any 200 as recovered. A proxy error page or endpoint returning empty 200s is therefore marked healthy despite the documented 16-byte probe body requirement. ALSO: probe_endpoint returns Ok(r.status) when status==200 regardless of body length, and after PUT-then-GET returns Ok(r2.status) even when r2 body length !=16; recovery_code_ok(get=true,code) accepts any 200, so the documented 16-byte probe-body requirement is not enforced.",
+    "evidence": "http1.rs:1803-1806,1813-1816,1737-1738; endpoints.rs:480-495,726-732 recovery_code_ok. | crates/kvs3-common/src/s3/http1.rs:1737-1738 doc requires 200 with 16-byte body, 1803-1806, 1813-1816; crates/kvs3-common/src/s3/endpoints.rs:726-733 GET checks only code==200; design data-plane.md:904.",
+    "source_findings": [
+      "R02-F5",
+      "R06-F10"
+    ],
+    "source_claim_ids": [
+      "B1a-C22",
+      "B2-C24"
+    ],
+    "merge_reason": "Same recovery probe accepts any 200 body length instead of 16 bytes.",
+    "impact": "An endpoint that does not actually serve the probe object can be re-enabled, only to fail real reads; explicit 16-byte verification is ineffective and endpoints may flap. | Probe object with stale/empty/wrong-length content (e.g. interrupted PUT) can mark an endpoint Healthy and return it to service without data-path validation; 16-byte check ineffective for recovery decisions.",
+    "recommended_fix": "Return NoReply or a distinct failure for status 200 with body length!=16 in both branches, or make recovery_code_ok distinguish probe success from status; only verified 200 means alive. | Return Err(ProbeErr::NoReply) or non-200 result when status==200 and body.len()!=16; apply same length check after PUT-then-GET path.",
+    "verification": "Probe GET 404, PUT 200, GET 200 with empty body: assert probe_endpoint Err and endpoint remains Ejected; current returns Ok(200). | Stub returns HTTP 200 with Content-Length 0 or 5 for probe GET: current probe returns Ok(200) and recovers; after fix error/non-recovery and backs off.",
+    "id": "C022",
+    "verdict": {
+      "claim_id": "C022",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "Both GET paths return Ok(r.status) when status==200 even if body.len()!=16, so the 16-byte check is a no-op; recovery_code_ok(get=true) accepts any 200. Bodies >64B fail as TooLarge/NoReply by accident; bodies 0-15 or 17-64B with 200 recover the endpoint.",
+      "corrected_claim": "probe_endpoint's 16-byte body check is ineffective: any HTTP 200 with body <=64B (not just 16B) is returned as Ok(200) and recovery_code_ok marks the endpoint recovered.",
+      "evidence": "crates/kvs3-common/src/s3/http1.rs:1803-1806 (if r2.status==200 && len==16 {Ok(200)} else Ok(r2.status)), :1813-1816 (same for r); crates/kvs3-common/src/s3/endpoints.rs:726-732 recovery_code_ok; design data-plane.md:904.",
+      "notes": "Verified by code reading at HEAD. Severity lowered from low-medium to low: requires a misbehaving endpoint/proxy returning 200 with a short non-16B body; real S3 returns the 16B object. Still a clear logic bug (else branch should not yield Ok(200)). No test covers this case."
+    }
+  },
+  {
+    "title": "Segment GET path never clears destination slots on validation failure, timeout, cancellation, or deadline",
+    "severity": "medium",
+    "category": "data-integrity/slot-lifecycle",
+    "area": "engine legacy segment read slots",
+    "claim": "fetch_segment_span passes slot_mut slices directly into RangeRowTarget and perform_range writes them before per-row xxh3/MAC/length verification. Failure, cancellation, or deadline paths leave those bytes in the slot; only legacy fetch_one_inner and v2 fetch_row use SlotClearOnFailure. ALSO: fetch_segment_span streams into raw slot slices via get_range_into and on timeout/error/non-200 or per-row length/xxh3/mac failure returns failure without zeroing target slots; SlotClearOnFailure was added only to fetch_one and fetch_row.",
+    "evidence": "get.rs:1011-1018,1175-1259,1261-1310,579-583,892-903; read_exec.rs:1394; no SlotClearOnFailure in segment code. | get.rs:1012-1021 slot_mut targets; 1164-1168 get_range_into; 1184-1191 deadline return; 1194-1249 per-row verification continues without clearing; 1261-1290 non-OK/timeout/404; SlotClearOnFailure get.rs:892-903 only used 579 and read_exec.rs:1394.",
+    "source_findings": [
+      "R02-F6",
+      "R04-F9"
+    ],
+    "source_claim_ids": [
+      "B1a-C23",
+      "B1b-C22"
+    ],
+    "merge_reason": "Same segment GET failure paths leave unvalidated bytes in destination slots.",
+    "impact": "Segment reads violate the failed-GET slot-zeroing invariant: partially written, corrupt, or even validated-but-cancelled rows remain in vLLM primary slots while completion reports failure/cancellation. | A failed/corrupt GET can leave attacker-controlled/partial bytes in the vLLM primary slot even when the row is not reported OK, violating the zeroed-on-failure invariant and risking stale data on reuse/inspection.",
+    "recommended_fix": "Guard every segment target with SlotClearOnFailure or explicit zeroing on all non-OK outcomes including drop/cancellation, keeping only FAIL_OK rows intact. | Clear every target row's slot unless verified OK, using per-row clear guards or zeroing all targets on every failure/timeout/cancellation; add partial-body/timeout and xxh3/mac mismatch tests.",
+    "verification": "Sentinel-filled slots with segment responses that mismatch xxh3 or time out: assert failed rows are zero; current leaves response bytes. | With segment_max_chunks>=2 inject a timeout after partial range body and a bad xxh3 row; assert failures returned and all target slot buffers are zero.",
+    "id": "C023",
+    "verdict": {
+      "claim_id": "C023",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "fetch_segment_span passes raw slot_mut slices into RangeRowTarget; perform_range streams directly into row.dst before engine-side xxh3/MAC checks. No SlotClearOnFailure guard exists in the segment path; FAIL_CORRUPT/FAIL_TRANSIENT/FAIL_CANCELLED rows and dropped (cancelled) futures leave bytes in slots.",
+      "corrected_claim": "Segment GET (fetch_segment_span) never zeroes destination slots after bytes were written, on xxh3/MAC mismatch, non-200/206, timeout, deadline or cancellation; SlotClearOnFailure is used only in legacy fetch_one_inner and v2 fetch_row.",
+      "evidence": "crates/kvs3-engine/src/get.rs:1012-1017 (slot_mut->RangeRowTarget), :1165-1167 (get_range_into), :1184-1191 (post-OK deadline), :1194-1222 (per-row FAIL_CORRUPT, no clear), :1256-1310 (non-OK/timeout); crates/kvs3-common/src/s3/http1.rs:1228-1233 (read_into row.dst); SlotClearOnFailure only at get.rs:579 and read_exec.rs:1394.",
+      "notes": "Verified by grep for SlotClearOnFailure/fill(0)/slot_mut at HEAD. Scope note: segment reads are opt-in; segment_reads_enabled requires io.segment_max_chunks>=2 (get.rs:905-907), default is 0 (config.rs:68). Pre-write failure paths write nothing; only post-write paths are affected."
+    }
+  },
+  {
+    "title": "Exact-overdraft job can skip all uploads because write_ready uses strict >",
+    "severity": "medium",
+    "category": "correctness/edge",
+    "area": "B1b/write-budget",
+    "claim": "try_take_write accepts jobs leaving write_tokens exactly -overdraft, while write_ready requires strict > -overdraft; upload_one/upload_segment_group recheck readiness, so an admitted job can skip all PUTs and return FAIL_SKIPPED.",
+    "evidence": "budget.rs:433-447 try_take_write accepts >= -overdraft without take_rows epsilon clamp (budget.rs:363-371); budget.rs:450-458 strict >; put.rs:1431 take, put.rs:815-821,328-330 FAIL_SKIPPED; refill_write same-ms no advance budget.rs:415-421.",
+    "source_findings": [
+      "R03-F6"
+    ],
+    "source_claim_ids": [
+      "B1b-C06"
+    ],
+    "merge_reason": "singleton",
+    "impact": "A job explicitly admitted at the overdraft boundary performs no S3 PUT, returns all rows FAIL_SKIPPED and refunds tokens; timing-dependent with allow_unclaimed/fast claim, silently dropping writes.",
+    "recommended_fix": "Apply the same sub-row epsilon clamp in try_take_write as take_rows, or mark admitted jobs prepaid so upload rechecks cannot fail write_ready.",
+    "verification": "Unit test burst=8, static_rate=1, job_bytes=16, allow_unclaimed_writes=true, no kvcat, 2 rows; assert PUTs attempted and succeed, not FAIL_SKIPPED.",
+    "id": "C032",
+    "verdict": {
+      "claim_id": "C032",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "try_take_write accepts when write_tokens-b >= -overdraft (budget.rs:440) leaving tokens == -overdraft; write_ready requires strict > (budget.rs:456) and write_ok_at also strict > (:468), so hot_ready path waits >=1ms too. upload_one/upload_segment_group recheck is_write_ready and return FAIL_SKIPPED; budget guard then refunds. Existing unit test already shows an admitted job at the boundary leaves write_ready false.",
+      "corrected_claim": "A job admitted exactly at the overdraft boundary (float equality) performs no PUTs and returns FAIL_SKIPPED if the per-upload recheck runs within the same millisecond (no kvcat / fast claim); any elapsed ms refills tokens and hides it.",
+      "evidence": "budget.rs:433-447 try_take_write (>=), :450-458 write_ready (>), :463-476 write_ok_at; put.rs:1431 take, :815-821 and :328-330 FAIL_SKIPPED; tests/budget.rs:102-105 `try_take_write(1000)` ok then `!write_ready(0)`.",
+      "notes": "Verified by reading; premise proven by existing test write_bucket_limits_and_allows_job_overdraft. Reachable only with write_partial_grant=false (default) and exact boundary; severity low."
+    }
+  },
+  {
+    "title": "Prepaid partial-grant tokens leak when inner job exits early on closed/draining",
+    "severity": "low",
+    "category": "resource/lifecycle",
+    "area": "B1b/write-budget",
+    "claim": "In write_partial_grant, take_rows prepays k*row bytes, but run_put_job_inner checks closed/draining and returns before constructing WriteBudgetGuard, leaking prepaid tokens when drain/close races in or panic precedes guard creation.",
+    "evidence": "put.rs:1280-1293 outer check then take_rows; put.rs:1337-1342 truncates and calls inner Some(k*row); put.rs:1387-1420 early closed/draining return before WriteBudgetGuard creation put.rs:1427-1430; Drop refund put.rs:73-87.",
+    "source_findings": [
+      "R03-F7"
+    ],
+    "source_claim_ids": [
+      "B1b-C07"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Routine drain weight-switch racing a partial-grant job permanently loses prepaid tokens, leaving a smaller write budget until refill and violating DP14-E5 zero accounting after drain/close.",
+    "recommended_fix": "Create WriteBudgetGuard or explicit refund around take_rows before calling run_put_job_inner, or move the closed/draining check after guard creation so early exit settles prepaid tokens.",
+    "verification": "Inject drain after take_rows before inner early check; assert available_write returns to pre-job level and write_budget_refunded_bytes equals k*row.",
+    "id": "C033",
+    "verdict": {
+      "claim_id": "C033",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "run_put_job checks closed/draining/is_write_ready, then take_rows prepays k*row tokens (put.rs:1293) and calls run_put_job_inner with Some(k*row). The inner early-return for closed/draining (put.rs:1388-1424) runs before WriteBudgetGuard::new (put.rs:1429-1431); only the WriteBytesGuard drops, so the prepaid tokens are never refunded. Nothing resets write_tokens on drain/close.",
+      "corrected_claim": "If drain/close flips between the outer readiness check and the inner early check, k*row prepaid tokens taken by take_rows are never refunded (recovered only by time-based refill); no EXEC/accounting path returns them.",
+      "evidence": "put.rs:1279-1293 outer check + take_rows; :1337-1343 truncation and Some(k*row); :1388-1424 early FAIL_CANCELLED return; :1427-1431 guard creation; WriteBudgetGuard Drop put.rs:73-87.",
+      "notes": "Code inspection; window is microseconds. Impact is temporary (refill restores) but accounting gap is real."
+    }
+  },
+  {
+    "title": "DP-14 shrinkable deadline double-counts current job's bytes",
+    "severity": "low",
+    "category": "correctness/implementation-vs-design",
+    "area": "B1b/deadline",
+    "claim": "submit_put_items increments inflight_write_bytes by job_bytes before computing the deadline, then computes 3*(inflight_write_bytes+job_bytes)/rate, double-counting current job bytes relative to design ahead+job_bytes.",
+    "evidence": "lib.rs:5565 increments inflight_write_bytes; lib.rs:5572-5583 reads it as ahead and adds job_bytes; data-plane.md:1524 defines D from ahead plus job bytes; a single 128x20MiB job at 125MB/s yields ~120s cap vs ~61-64s.",
+    "source_findings": [
+      "R03-F8"
+    ],
+    "source_claim_ids": [
+      "B1b-C08"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Deadlines are up to ~2x designed for single large jobs, holding inflight/pending slots and pooled connections longer, weakening DP-14 bound and increasing vLLM primary slot memory pressure.",
+    "recommended_fix": "Compute ahead as inflight_write_bytes minus this job's bytes, or compute the deadline before incrementing, then use ahead+job_bytes.",
+    "verification": "Unit test with single known job/rate asserts deadline-now equals clamp(3*job_bytes/rate,20,120), not 6*job_bytes/rate.",
+    "id": "C034",
+    "verdict": {
+      "claim_id": "C034",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "submit_put_items adds job_bytes to inflight_write_bytes (lib.rs:5565) and then reads inflight_write_bytes as `ahead` and adds job_bytes again (lib.rs:5574-5583), so a lone job gets 3*(2*job)/rate: 128x20MiB at 125MB/s -> ~129s clamped to 120s instead of ~64s. Rate is the grant/write_rate floor 50MB/s (no PutMeter), as the claim implies.",
+      "corrected_claim": "DP-14 deadline double-counts the submitting job's bytes (ahead already includes this job), yielding up to 2x the designed D for single large jobs.",
+      "evidence": "lib.rs:5565 inflight_write_bytes.saturating_add(job_bytes); lib.rs:5572-5583 `(b.inflight_write_bytes, rate)` and `3.0*(ahead+job_bytes)/rate` clamp(20,120); design data-plane.md:1524-1532.",
+      "notes": "Only active when feat.write_partial_grant=true (default false). Arithmetic verified."
+    }
+  },
+  {
+    "title": "note_put_congestion can increase PUT permit limit from 1 to 2",
+    "severity": "low",
+    "category": "concurrency/flow-control",
+    "area": "B1b/congestion",
+    "claim": "On 503/429, note_put_congestion computes next=max(floor(cur*0.7), min(2,local)); with current permit limit 1 and local>=2 this rises to 2 instead of shrinking.",
+    "evidence": "lib.rs:1448-1465 cur=put_gate.limit().min(local); next=floor(cur*0.7).max(min(2,local)); put_gate.set_limit(next); called put.rs:1022,480 on 503/429.",
+    "source_findings": [
+      "R03-F9"
+    ],
+    "source_claim_ids": [
+      "B1b-C09"
+    ],
+    "merge_reason": "singleton",
+    "impact": "An instance throttled to one PUT permit doubles permits on the 503/429 that should back off, potentially exceeding fleet PUT cap and worsening overload; violates AV-11 shrink behavior.",
+    "recommended_fix": "Cap result at cur, e.g. ((cur*7)/10).max(2.min(local)).min(cur); add unit test limit=1/local=2.",
+    "verification": "Test put_gate limit 1/local=2: note_put_congestion leaves limit 1; limit 4 yields >=2 and <4.",
+    "id": "C035",
+    "verdict": {
+      "claim_id": "C035",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "note_put_congestion computes cur=put_gate.limit().min(local) and next=floor(cur*0.7).max(min(2,local)); with cur=1 and local>=2 next=2 and set_limit(2) raises the cap on a 503/429. The gate limit can legitimately be 1 because heartbeat sets it to server put_permits.min(local) (lib.rs:4332).",
+      "corrected_claim": "On 503/429 with a server-granted PUT permit of 1, note_put_congestion raises the permit limit to 2 instead of shrinking (floor of 2 is not clamped to cur).",
+      "evidence": "lib.rs:1448-1465 (cur at :1458, next :1459, set_limit :1464); put_gate.set_limit(p.min(local_put)) lib.rs:4331-4335; callers put.rs:480, :1022.",
+      "notes": "Pure arithmetic verification: floor(1*0.7)=0 -> max(2)=2."
+    }
+  },
+  {
+    "title": "Sync claim retry ignores Retry-After and retries non-retryable errors with fixed backoff",
+    "severity": "low",
+    "category": "protocol/implementation-vs-design",
+    "area": "B1b/claim-retry",
+    "claim": "The sync claim retry loop sleeps fixed 200ms and retries any error including 4xx/connect; kvcat_client still returns String errors, so DP-14/CP-07 error classification and 503 Retry-After waits are not implemented.",
+    "evidence": "put.rs:1691-1729 loops [(1000ms,Some(200)),(2000,None)] matching Ok(Err)|Err uniformly; kvcat_client.rs:862-894 returns Result<_,String> discarding status; data-plane.md:1531-1557 KvcatError/Retry-After 200-2000ms; DP14-E2.",
+    "source_findings": [
+      "R03-F11"
+    ],
+    "source_claim_ids": [
+      "B1b-C11"
+    ],
+    "merge_reason": "singleton",
+    "impact": "400/403 misconfiguration wastes a duplicate claim and 200ms per job; 503 overload retries too early instead of honoring Retry-After, adding load; no DP14-E2 test.",
+    "recommended_fix": "Introduce typed KvcatError or surface status/Retry-After; break immediately on connect/4xx; clamp/jitter 503 Retry-After 200-2000ms; add DP14-E2 test.",
+    "verification": "Claim server returns 503 Retry-After:1 then granted: assert ~0.8-1.2s spacing between attempts; 400 returns after one attempt with no retry.",
+    "id": "C037",
+    "verdict": {
+      "claim_id": "C037",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "Sync claim loop iterates [(1000ms,Some(200ms)),(2000ms,None)] and handles Ok(Err(_))|Err(_) identically: sleep fixed 200ms and retry, so 4xx/connect errors are retried and 503 Retry-After is ignored. kvcat_client::claim_with_trace returns Result<_, String> (status folded into a string), so classification is impossible.",
+      "corrected_claim": "Sync claim retry uses a fixed 200ms backoff for every error type (including 4xx/connect) and ignores Retry-After; KvcatError from DP-14 is not implemented.",
+      "evidence": "put.rs:1692-1730 loop (:1721 Ok(Err(_))|Err(_) arm); kvcat_client.rs:862-894 -> Result<Vec<ClaimStatus>,String>, `claim status {status}` string; design data-plane.md:1531-1557 claim_retry, DP14-E2 :1614.",
+      "notes": "Code inspection."
+    }
+  },
+  {
+    "title": "Partial-grant suffix reports invalid keys as FAIL_SKIPPED instead of FAIL_LOCAL",
+    "severity": "low",
+    "category": "protocol/API",
+    "area": "B1b/partial-grant",
+    "claim": "When write_partial_grant truncates k>0 rows, suffix rows are all emitted as FAIL_SKIPPED even if their offload key is unparseable, unlike k==0 and non-partial budget-denied paths mapping invalid keys to FAIL_LOCAL.",
+    "evidence": "put.rs:1343-1345 extend failures with FAIL_SKIPPED for n-k without key check; compare put.rs:1312-1319 and 1432-1437 map invalid to FAIL_LOCAL; lib.rs:809-811 submit_put_typed contract.",
+    "source_findings": [
+      "R03-F12"
+    ],
+    "source_claim_ids": [
+      "B1b-C12"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Callers/metrics see invalid keys as budget skips not local/protocol errors; suffix FAIL_LOCAL rows never counted in write_rows_error; completion semantics depend on grant size.",
+    "recommended_fix": "Inspect job.keys[k..] and map key_id_string None to FAIL_LOCAL before extending failures, matching k==0/non-partial paths; add invalid-key suffix test.",
+    "verification": "Partial grant k=2 of 4 keys where index 3 is invalid; assert failures include FAIL_LOCAL and write_rows_error incremented.",
+    "id": "C038",
+    "verdict": {
+      "claim_id": "C038",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "In the k>0 partial-grant path the suffix is extended with FAIL_SKIPPED unconditionally (put.rs:1344-1345) with no key validity check, whereas the k==0 path (put.rs:1313-1318) and the non-partial budget-denied/early paths (put.rs:1432-1436, :1397-1401) map unparseable keys to FAIL_LOCAL.",
+      "corrected_claim": "Partial-grant suffix rows (k..n) are always reported FAIL_SKIPPED even when their offload key is invalid; other budget-denied paths report FAIL_LOCAL for such keys.",
+      "evidence": "put.rs:1343-1346 repeat_n(FAIL_SKIPPED, n-k); put.rs:1312-1319 key_id_string None => FAIL_LOCAL; put.rs:1431-1437; lib.rs:809-811 typed_put_meta_item contract.",
+      "notes": "Code inspection; requires write_partial_grant=true plus a job mixing valid and invalid keys."
+    }
+  },
+  {
+    "title": "DP-14 test coverage is happy-path only, letting defects pass CI green",
+    "severity": "low",
+    "category": "test-quality",
+    "area": "B1b/tests",
+    "claim": "The only DP-14 engine test covers a happy-path 100-row prefix; there are no engine tests for DP14-E1/E2/E4/E5 (retry/Retry-After, hole stop, refund, drain/close accounting) or busy/unclaimed/claim TTL assertions.",
+    "evidence": "read_exec.rs:1082-1140 only checks OK prefix, SKIPPED suffix, bytes=800, PUT count=100; ci/test-manifest/rust-test.txt:287 lists only that test; data-plane.md:1617-1623 DP14-E1..E5; no busy/unclaimed/claim_retries tests.",
+    "source_findings": [
+      "R03-F13"
+    ],
+    "source_claim_ids": [
+      "B1b-C13"
+    ],
+    "merge_reason": "singleton",
+    "impact": "CI cannot detect token leak, advisory+partial discard, hole continuation, deadline preflight, congested permit increase or missing metrics; handoff coverage claim overstated.",
+    "recommended_fix": "Add deterministic tests for DP14-E1 partial grant/refund/suffix cleanup, E2 claim timeout/503 Retry-After, E4 hole stop, E5 drain/close zero accounting, advisory+partial and metric assertions.",
+    "verification": "Run cargo test -p kvs3-engine with added tests; each should fail on current HEAD per corresponding findings.",
+    "id": "C039",
+    "verdict": {
+      "claim_id": "C039",
+      "verdict": "PARTIAL",
+      "severity_assessment": "low",
+      "fact_check": "Only one engine test enables write_partial_grant (read_exec.rs:1112): 128 rows, 100 written as a prefix, rest SKIPPED. That is the DP14-E1 scenario despite being named dp14_u2. No tests cover E2 (claim retry/Retry-After), E4 (hole stop), E5 (drain/close accounting) or sync-path busy. However busy/tombstoned/unclaimed behaviour is tested in advisory mode (mod.rs:990, 3877, 7090, 7171, 3970).",
+      "corrected_claim": "DP-14 coverage under write_partial_grant is happy-path only (E1 scenario, misnamed dp14_u2); E2/E4/E5 and sync-path busy/hole/refund are untested. Busy/unclaimed mapping is tested only for the advisory claim mode.",
+      "evidence": "tests/read_exec.rs:1082-1136 dp14_u2_partial_grant_writes_longest_prefix; ci/test-manifest/rust-test.txt:287; advisory tests tests/mod.rs:3871-3880, :7082-7100, :3966-3970.",
+      "notes": "grep write_partial_grant in tests -> single hit; grep '\"busy\"' in tests -> advisory-mode tests only."
+    }
+  },
+  {
+    "title": "engine_failed event fields passed in wrong argument order",
+    "severity": "low",
+    "category": "logging-correctness",
+    "area": "engine logging::log_event call",
+    "claim": "EngineInner::fail calls logging::log_event('engine_failed','error', reason, '', '', '', msg), but logging::log_event parameter 3 is msg and parameter 7 is status, so reason is logged as msg and the panic/error text as status (truncated to 32 chars).",
+    "evidence": "crates/kvs3-engine/src/lib.rs:1268-1272 fail(reason,msg) call; crates/kvs3-engine/src/logging.rs:6-15 signature (event,level,msg,req16,key16,ep,status); crates/kvs3-common/src/obs.rs:109-125 writes status esc 32 and msg esc 256; callers lib.rs:5384,5403 pass panic text and 3545 reason='loop_give_up'.",
+    "source_findings": [
+      "R05-F11"
+    ],
+    "source_claim_ids": [
+      "B2-C09"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Failure diagnostics lose panic text after 32 chars and mislabel it as status; msg only contains component name, degrading crash triage and violating structured schema.",
+    "recommended_fix": "Call logging::log_event('engine_failed','error', msg, '', '', '', reason) or add typed event with explicit reason/component kv fields.",
+    "verification": "Trigger Engine::guard panic or unit-call fail, parse emitted JSON, assert msg contains panic text and reason/status match schema.",
+    "id": "C059",
+    "verdict": {
+      "claim_id": "C059",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "logging::log_event signature is (event, level, msg, req16, key16, ep, status) (logging.rs:6-15). fail() calls log_event(\"engine_failed\",\"error\", reason, \"\", \"\", \"\", msg) (lib.rs:1272), so msg=reason ('ffi', 'loop_give_up') and status=panic text or loop name, escaped to 32 chars (obs.rs:120). Callers: guard/guard_checked (5384, 5403) pass what + panic text; give_up closure (3545) passes 'loop_give_up' + name.",
+      "corrected_claim": "Same as claim.",
+      "evidence": "crates/kvs3-engine/src/logging.rs:6-15; crates/kvs3-engine/src/lib.rs:1268-1272, 3545, 5384, 5403; crates/kvs3-common/src/obs.rs:120,125.",
+      "notes": "Direct code reading."
+    }
+  },
+  {
+    "title": "SO_RCVLOWAT reset result/state untracked; pool guard passed literal 1",
+    "severity": "low",
+    "category": "connection-pooling / SO_RCVLOWAT",
+    "area": "common/s3 row_get SocketHint + http1 pool",
+    "claim": "SocketHint ignores setsockopt(SO_RCVLOWAT) return values and callers always invoke return_pooled_lowat(authority,stream,1) with literal 1 rather than tracking actual lowat; DP-12 Conn lowat state, closing on failed reset and lowat_leak/rx_wakeups metrics are absent so failed reset still pools socket.",
+    "evidence": "crates/kvs3-common/src/s3/row_get.rs:217-238 setsockopt errors ignored, 391-393 reset call, 675,798 return_pooled_lowat(...,1); http1.rs:190-216 checks only passed argument; no lowat_leak/rx_wakeups metrics; design data-plane.md:1134-1260 DP-12.",
+    "source_findings": [
+      "R06-F14"
+    ],
+    "source_claim_ids": [
+      "B2-C28"
+    ],
+    "merge_reason": "singleton",
+    "impact": "If resetting SO_RCVLOWAT to 1 fails (or future caller forgets), connection with 512KiB low-water mark returns to pool; next small response may not become readable until timeout and lowat_leak metric cannot detect it; Linux setsockopt normally succeeds so trigger probability low.",
+    "recommended_fix": "Make set_rcv_lowat return Result, track actual lowat per connection, refuse pooling on reset failure, expose lowat_leak/rx_wakeups metrics.",
+    "verification": "Mock SocketHint failing reset-to-1 or inspect pool after recv_body error/cancellation: current return_pooled_lowat gets hardcoded 1 and pools; test invalid fd failure path asserts no pooling/metric increment.",
+    "id": "C071",
+    "verdict": {
+      "claim_id": "C071",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "SocketHint::set_rcv_lowat returns () and ignores the setsockopt result; recv_body resets with s.set_rcv_lowat(1) and callers pass literal 1 to return_pooled_lowat (675, 798), which only checks its argument. No lowat_leak or rx_wakeups metric exists although data-plane.md:1250 requires them.",
+      "corrected_claim": "SO_RCVLOWAT reset result is untracked, pooling is gated on a hardcoded 1, and lowat_leak/rx_wakeups metrics are absent.",
+      "evidence": "crates/kvs3-common/src/s3/row_get.rs:217-238,339-352,392,675,798; http1.rs:189-216; dev-docs/review_r5/design/data-plane.md:1250",
+      "notes": "grep lowat_leak|rx_wakeups in crates/python/deploy: none. Linux setsockopt(SO_RCVLOWAT) normally succeeds, so trigger probability is low."
+    }
+  },
+  {
+    "title": "describe_key misclassifies canonical epoch and v1-frozen keys",
+    "severity": "medium",
+    "category": "compatibility/EN-25",
+    "area": "common/key describe_key vs ci/keyspace.toml",
+    "claim": "describe_key never returns epoch for registry pattern _epoch/{bucket}.json and classifies kvcat-meta/{bucket}/v1-frozen/{ns}/state-latest.zst as meta-state-v1 because generic /state-latest.zst branch runs before v1-frozen.",
+    "evidence": "crates/kvs3-common/src/key.rs:167-219: _epoch checks only inside object.starts_with('kvcat-meta/') (211) and legacy ends_with('_epoch.json') (215), so '_epoch/kv-tier1.json' returns None; lines 193-195 match any '.../state-latest.zst' before 208 contains('/v1-frozen/'), and 190 matches '/snap-latest' before v1-frozen; ci/keyspace.toml defines epoch='_epoch/{bucket}.json' and v1-frozen='kvcat-meta/{bucket}/v1-frozen/{ns16}/state-latest.zst'; engine tests/read_exec.rs:1439-1464 omits epoch/v1-frozen.",
+    "source_findings": [
+      "R07-F8"
+    ],
+    "source_claim_ids": [
+      "B2-C33"
+    ],
+    "merge_reason": "singleton",
+    "impact": "EN-25 family classification/diagnostics disagree with registry: epoch objects unclassified and v1-frozen attributed to meta-state-v1, potentially misreporting key-family metrics/IAM audit results; matching test false-green.",
+    "recommended_fix": "Classify '_epoch/{bucket}.json' outside/before kvcat-meta block, restrict epoch-legacy to exact kvcat-meta/_epoch.json key, and test v1-frozen before generic state/snap suffixes (or anchor patterns to ns-level layout); add epoch/epoch-legacy/v1-frozen/meta-probe/wal/snap/state and negative cases to registry test.",
+    "verification": "Call describe_key('_epoch/kv-tier1.json') => None and describe_key('kvcat-meta/kv-x/abc/v1-frozen/ns/state-latest.zst') => Some('meta-state-v1') at HEAD; compare ci/keyspace.toml families.",
+    "id": "C076",
+    "verdict": {
+      "claim_id": "C076",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "describe_key: the '/_epoch/' arm sits inside the kvcat-meta block (key.rs:210-213) and the legacy check only matches *_epoch.json (215), so '_epoch/kv-tier1.json' returns None. Generic '/state-latest.zst' (193) and '/snap-latest' (190) precede '/v1-frozen/' (208), so v1-frozen keys are classified meta-state-v1/meta-snap-v1. The registry test (read_exec.rs:1438-1465) omits both families.",
+      "corrected_claim": "describe_key misclassifies registry epoch and v1-frozen keys, and the engine registry test does not cover them; however describe_key has no production caller (test-only), so impact is latent.",
+      "evidence": "crates/kvs3-common/src/key.rs:167-219 (arms 190,193,208,210-213,215); ci/keyspace.toml families epoch/v1-frozen; crates/kvs3-engine/src/tests/read_exec.rs:1438-1465",
+      "notes": "Extracted functions into a rustc harness: describe_key('_epoch/kv-tier1.json')=>None; 'kvcat-meta/kv-x/abc/v1-frozen/ns/state-latest.zst'=>Some(\"meta-state-v1\"). grep: describe_key only referenced from read_exec.rs test; no kvcat/engine production use."
+    }
+  },
+  {
+    "title": "deletable_seg_key approves non-canonical segment object keys",
+    "severity": "medium",
+    "category": "security/data-integrity",
+    "area": "common/key deletable_seg_key + parse_segment_object_key",
+    "claim": "deletable_seg_key only checks parse_segment_object_key succeeds and p.ns==ns; parse_segment_object_key accepts uppercase shard hex, short/non-hex inst16/job ids and leading-zero timestamps/counters with no canonical re-encoding equality check, so DeletableKey can be constructed for non-canonical seg keys.",
+    "evidence": "crates/kvs3-common/src/key.rs:406-415 deletable_seg_key checks ns nonempty/not '_' and p.ns==ns only; 488-532 parse_segment_object_key uses is_ascii_hexdigit (uppercase), ts_ms u64 parse, nonempty inst16/job_id, n u32 parse, no re-encode; compare deletable_row_key 365-372 re-encode check; doc says canonical packed segment key; tests/key.rs:254-283 no deletable_seg_key negative cases; CP-01.",
+    "source_findings": [
+      "R07-F9"
+    ],
+    "source_claim_ids": [
+      "B2-C34"
+    ],
+    "merge_reason": "singleton",
+    "impact": "CP-01 DeletableKey assertion intended to guarantee kvcat deletes only canonical namespace keys; malicious/buggy reported seg string like seg/ns/AA/BB/1-!-!-0.seg approved for deletion, allowing non-canonical objects under seg/{ns}/ to be removed and contradicting canonical-key invariant.",
+    "recommended_fix": "Re-encode parsed parts to canonical segment key (lowercase hex, exact inst16/job_id classes/lengths, canonical decimal ts/n) and require equality before constructing DeletableKey like deletable_row_key; add CP-01-T3 property tests for segment/meta/row/probe constructors.",
+    "verification": "Call deletable_seg_key('ns','seg/ns/AA/BB/1-inst-job-0.seg') and ...'seg/ns/aa/bb/1-!-!-0.seg' both currently Ok; assert canonical re-encoding equality rejects them.",
+    "id": "C077",
+    "verdict": {
+      "claim_id": "C077",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "deletable_seg_key (key.rs:406-415) only requires parse_segment_object_key success and ns match; no canonical re-encode (unlike deletable_row_key 361-373). parse accepts is_ascii_hexdigit shard dirs, u64/u32 parse with leading zeros/'+', arbitrary non-empty inst16/job_id. Live callers: gc.rs:838 and reconcile.rs:397 (segment_v1_unsafe only). No negative tests.",
+      "corrected_claim": "deletable_seg_key approves non-canonical segment keys (uppercase shard hex, leading-zero/'+' ts/n, '..'); the cited inst16/job examples are also accepted by the canonical constructor, so they are not canonicality violations.",
+      "evidence": "crates/kvs3-common/src/key.rs:406-415, 488-532, 534-542; callers crates/kvs3-kvcat/src/gc.rs:838, crates/kvs3-kvcat/src/reconcile.rs:397",
+      "notes": "rustc harness on extracted functions: seg/ns/AA/BB/1-inst-job-0.seg, seg/ns/aa/bb/1-!-!-0.seg, 0001-inst-job-00, +1-inst-job-0 all => Ok. tests/key.rs:255-283 tests only parse_segment_object_key/segment_object_key. Blast radius limited to seg/{ns}/ prefix and requires segment_v1_unsafe."
+    }
+  },
+  {
+    "title": "SlotLease safe API with unsafe Sync allows data races and aliased &mut references from safe code",
+    "severity": "high",
+    "category": "unsafe/soundness",
+    "area": "kvs3-sync SlotLease",
+    "claim": "SlotLease wraps cells in UnsafeCell and declares unsafe impl<T: Send> Sync/Send, while write_row/with_row/with_row_mut are safe &self methods dereferencing raw pointers, so safe callers can share Arc<SlotLease<T>> across threads, concurrently mutate same index, or nest callbacks to create conflicting &mut T and &T aliases (UB without unsafe).",
+    "evidence": "crates/kvs3-sync/src/slot_lease.rs:11-15 unsafe impl<T: Send> Sync for SlotLease<T>; 46-67 safe &self write_row/with_row/with_row_mut UnsafeCell derefs; reexported at crates/kvs3-sync/src/lib.rs:20; nested lease.with_row_mut(0,|a| lease.with_row(0,|b|...)) accepted safe Rust; planted_early_release cfg 72-75 is intentional loom defect not this finding.",
+    "source_findings": [
+      "R07-F10"
+    ],
+    "source_claim_ids": [
+      "B2-C35"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Though repository callers are tests, crate publicly exports SlotLease; any safe cross-thread or nested access can trigger data races/UB; unsafe impl must not be violable by safe code.",
+    "recommended_fix": "Gate SlotLease to cfg(test)/private if only a model, or redesign API so ownership encoded (per-row &mut guard/token, &mut self methods, internal Mutex); never expose safe &self mutation/aliasing on Sync UnsafeCell container; add Miri/TSAN tests including concurrent same-row mutation.",
+    "verification": "Safe test spawning two threads calling Arc<SlotLease>::with_row_mut(0,|v|*v+=1) or nested with_row_mut/with_row under Miri/TSAN observes race/alias UB; static inspection slot_lease.rs:14,46-67.",
+    "id": "C078",
+    "verdict": {
+      "claim_id": "C078",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "SlotLease stores rows in UnsafeCell, declares unsafe impl<T: Send> Sync/Send (slot_lease.rs:14-15) and exposes safe &self write_row/with_row/with_row_mut that deref raw pointers (46-67). Nested with_row_mut+with_row aliasing compiles, and cross-thread same-row mutation via Arc loses updates. No callers outside kvs3-sync tests.",
+      "corrected_claim": "SlotLease's safe &self mutators plus unsafe Sync are unsound (safe-code data races/aliasing); impact is contained because the type is only exercised by kvs3-sync unit/loom tests.",
+      "evidence": "crates/kvs3-sync/src/slot_lease.rs:14-15,46-67; reexport crates/kvs3-sync/src/lib.rs:20; callers only crates/kvs3-sync/src/tests/slot_lease.rs",
+      "notes": "Compiled the real shim.rs+slot_lease.rs via #[path] harness: nested aliasing ran; 4 threads x100k with_row_mut(0,|v|*v+=1) yielded 239201/259707/261615 of 400000. Miri not installed on this toolchain, so no Miri run. planted_early_release cfg (72-75) is intentional."
+    }
+  },
+  {
+    "title": "xxh3 dispatch fails non-x86 build and safe with_kernel(Avx2) executes AVX2 without CPU check",
+    "severity": "medium",
+    "category": "compatibility/safety",
+    "area": "common/xxh3 kernel dispatch",
+    "claim": "Kernel::Avx2 is an unconditional enum variant but its match arms in do_accumulate/do_scramble are cfg-gated to x86/x86_64, so non-x86 targets (aarch64 Portable=NEON in DP-13 design) fail with non-exhaustive match; on x86_64 safe RowXxh3::with_kernel(len,Kernel::Avx2) calls #[target_feature(enable='avx2')] functions without is_x86_feature_detected!, and dp13_u1 unconditionally tests Avx2 causing SIGILL/UB on SSE2-only hosts.",
+    "evidence": "crates/kvs3-common/src/xxh3.rs:53-57 enum Kernel { Avx2, Portable } no cfg; 186-200 Kernel::Avx2 arm cfg-gated only x86/x86_64 leaving non-exhaustive elsewhere (reproduces E0004); 244-262 safe pub with_kernel accepts Avx2 dispatching unsafe target_feature at 188-189/196-197; tests/dp_common.rs:186-193 iterates both kernels for every length incl >240 without skipping; design R5_DEV_PLAN DP-13 SSE2-only bit-identical acceptance; data-plane.md ~1320 aarch64 Portable NEON; is_x86_feature_detected only in select_kernel line 78.",
+    "source_findings": [
+      "R07-F11"
+    ],
+    "source_claim_ids": [
+      "B2-C36"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Crate cannot build for aarch64 despite design's Portable path; safe API allows UB/illegal instruction on SSE2-only x86_64 and dp13 tests crash/fail; DP-13 SSE2 acceptance unmet and tests host-dependent.",
+    "recommended_fix": "Cfg-gate Avx2 variant or add Portable/wildcard arm non-x86; make with_kernel reject/fallback when avx2 unavailable via is_x86_feature_detected! or make forced-kernel construction unsafe; skip/assert portable in dp13 when !avx2; verify aarch64 cargo check and SSE2-forced test.",
+    "verification": "Cfg out x86-only match arm reproduces E0004; run dp13_u1 without AVX2 or with_kernel(1024,Avx2) on non-AVX2 hardware observes SIGILL; grep shows is_x86_feature_detected only in select_kernel.",
+    "id": "C079",
+    "verdict": {
+      "claim_id": "C079",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "Kernel::Avx2 is unconditional (xxh3.rs:53-57) while its match arms (188-189,196-197) are cfg-gated to x86/x86_64, so non-x86 builds hit E0004. with_kernel (244) is safe/pub and, for len>240, dispatches to #[target_feature(avx2)] fns without is_x86_feature_detected! (only in select_kernel:78). dp_common.rs:186-193 tests both kernels unconditionally.",
+      "corrected_claim": "All assertions hold; however no aarch64 target is built in CI/Docker and with_kernel/Avx2 is only reached from tests (production uses runtime-detected select_kernel), so the defect is latent/build- and test-portability only.",
+      "evidence": "crates/kvs3-common/src/xxh3.rs:53-57,76-82,186-200,244-262; crates/kvs3-common/src/tests/dp_common.rs:186-193",
+      "notes": "Simulated non-x86 cfg on a minimal match => error[E0004] non-exhaustive patterns. grep: is_x86_feature_detected only at xxh3.rs:78; no aarch64/arm64 in Dockerfile/CI; only x86_64 target installed locally."
+    }
+  },
+  {
+    "title": "Real _native.Completion lacks merged field required by §3.3/CS-08",
+    "severity": "medium",
+    "category": "protocol/API",
+    "area": "engine FFI/Python tier",
+    "claim": "CompletionData/Completion in Rust has no merged field or getter and Python never reads c.merged; §3.3 requires merged: bool default false and 0 bytes reported for merged segment writes, while tests only construct mock Completion with merged=True.",
+    "evidence": "crates/kvs3-engine/src/lib.rs:472-485,5297-5318; python/kvs3/vllm_tier.py:939-985,1170-1197; tests/mock_vllm/vllm/v1/kv_offload/tiering/base.py:83,104.",
+    "source_findings": [
+      "R20-F14"
+    ],
+    "source_claim_ids": [
+      "B5c-C14"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Segment/merged store completions report nonzero transfer bytes/time to vLLM backpressure (double counting); FFI contract test is false-green, never inspecting real native Completion.",
+    "recommended_fix": "Add merged to CompletionData/Completion with PyO3 getter, set for merged/segment jobs, use in _record_store_result to report 0 bytes, test real _native object.",
+    "verification": "Instantiate real _native.Completion and assert hasattr(c,'merged'); submit coalesced store and assert JobResult transfer bytes/backpressure behavior.",
+    "id": "C266",
+    "verdict": {
+      "claim_id": "C266",
+      "verdict": "PARTIAL",
+      "severity_assessment": "low",
+      "fact_check": "Confirmed: CompletionData (lib.rs:472-485) and #[pyclass] Completion (5297-5318) have no `merged` field/getter; 'merged' appears nowhere else in engine source. python/kvs3 never reads `.merged`. The mock Completion (tests/mock_vllm .../tiering/base.py:75-104) carries merged and test_r50_dp01.py:15-29 asserts it on the mock only; no test inspects the real _native.Completion. However CS-08 (P5, W17-W18) is not claimed in the handoff, the engine performs no merged jobs at HEAD, and Python's store_parts coalescing reports per-part bytes (full-job service time only).",
+      "corrected_claim": "Real _native.Completion lacks the §3.3 `merged` field and the mock/real contract has drifted (tests only check the mock), but this is unimplemented CS-08 (P5) scope: the engine merges no jobs today and per-part bytes are not amplified.",
+      "evidence": "crates/kvs3-engine/src/lib.rs:472-485,5297-5318; tests/mock_vllm/vllm/v1/kv_offload/tiering/base.py:75-104; tests/unit/test_r50_dp01.py:15-29; python/kvs3/vllm_tier.py:939-955,1198-1210; design/data-plane.md:1978,2374",
+      "notes": "grep merged in crates/kvs3-engine/src and python/kvs3 -> none. Mock docstring claims to mirror _native.Completion, so the false-green contract test is real."
+    }
+  }
+]

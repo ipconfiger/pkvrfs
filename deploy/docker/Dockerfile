@@ -94,6 +94,8 @@ ENV PATH="/opt/kvs3/bin:${PATH}" \
     PYTHONUNBUFFERED=1
 EXPOSE 8000
 USER 2000:0
+HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
+  CMD ["/bin/sh", "-c", "kvs3 probe live; [ $? -ne 10 ]"]
 ENTRYPOINT ["/usr/local/bin/kvs3-entrypoint"]
 CMD ["serve"]
 

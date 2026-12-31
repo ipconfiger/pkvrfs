@@ -82,3 +82,57 @@ fn record_payload_limits() {
     assert_eq!(tom.len(), 41);
     assert_eq!(tom[40], 3);
 }
+
+#[test]
+fn c104_min_reader_and_unknown_record_kinds_are_rejected() {
+    let mut hdr = WalHeader {
+        format: 1,
+        min_reader: 1,
+        features: 0,
+        writer_epoch: 1,
+        wal_id: 1,
+        first_seq: 1,
+        last_seq: 1,
+        nonce: 1,
+        prev_crc: 0,
+        records: 0,
+    };
+    let (body, _) = encode_wal_body(&hdr, &[]).unwrap();
+    assert!(decode_wal_body(&body).is_ok());
+    hdr.min_reader = 2;
+    let (future, _) = encode_wal_body(&hdr, &[]).unwrap();
+    assert!(decode_wal_body(&future).unwrap_err().contains("min_reader"));
+
+    let ch = CkptHeader {
+        format: 1,
+        min_reader: 2,
+        features: 0,
+        writer_epoch: 1,
+        base_seq: 0,
+        count: 0,
+        shard: 0,
+        rec_size: 0,
+        ext_len: 0,
+    };
+    let (cb, _) = encode_checkpoint(&ch, &[], &[]).unwrap();
+    assert!(decode_checkpoint(&cb).unwrap_err().contains("min_reader"));
+
+    // Reserved/unknown record kind 8 fails record and WAL body decode.
+    let bad = WalRecord {
+        kind: 8,
+        flags: 0,
+        seq: 1,
+        at_ms: 1,
+        payload: vec![],
+    };
+    assert!(WalRecord::decode(&bad.encode().unwrap()).is_err());
+    let h1 = WalHeader {
+        min_reader: 1,
+        records: 1,
+        ..hdr
+    };
+    let (bad_body, _) = encode_wal_body(&h1, std::slice::from_ref(&bad)).unwrap();
+    assert!(decode_wal_body(&bad_body)
+        .unwrap_err()
+        .contains("unknown WAL record kind"));
+}

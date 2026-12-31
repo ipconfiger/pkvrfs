@@ -56,7 +56,7 @@ def _key_family(fid: str, bucket_kind: str, key: str, engine=(), kvcat=(),
 KEY_FAMILIES = [
     _key_family("row", "data",
                 f"kv/{NS16}/00/00/{HASH64}-g0.kv",
-                engine=("Get", "Put"), kvcat=("Get", "Delete")),
+                engine=("Get", "Put", "Abort"), kvcat=("Get", "Delete")),
     _key_family("probe", "data",
                 f"kv/_kvs3_probe/{INST16}",
                 engine=("Get", "Put"), kvcat=("Get", "Delete")),

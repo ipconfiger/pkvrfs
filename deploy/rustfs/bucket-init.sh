@@ -168,8 +168,8 @@ detect_admin_capability() {
       if json_valid_file; then
         ADMIN_CAPABILITY="supported"
       else
-        echo "WARN: RustFS admin durability GET returned non-JSON (HTTP 200); treating as unsupported/old RustFS version and skipping durability/etag configuration (buckets and lifecycle are still configured)" >&2
-        ADMIN_CAPABILITY="unsupported"
+        echo "admin capability probe GET /rustfs/admin/v3/bucket-durability/$bucket returned HTTP 200 with non-JSON body: refusing to skip RustFS 1.1.0 durability/etag checks (misrouted/proxy response?); only set KVS3_RUSTFS_COMPAT_1_0=1 explicitly for RustFS 1.0.7" >&2
+        return 1
       fi
       ;;
     404|405|501)

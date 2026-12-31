@@ -1,4 +1,14 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
+
+fn redact_optional_secret<S>(v: &Option<String>, s: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    match v {
+        Some(_) => s.serialize_str("<redacted>"),
+        None => s.serialize_none(),
+    }
+}
 
 fn d_listen() -> String {
     "127.0.0.1:7070".into()
@@ -163,10 +173,12 @@ pub struct Config {
     pub ew: f64,
     pub grace_s: u64,
     pub link_bytes_per_s: u64,
+    #[serde(serialize_with = "redact_optional_secret")]
     pub auth_token: Option<String>,
     pub auth_token_file: Option<String>,
     #[serde(skip)]
     pub auth_token_prev: Option<String>,
+    #[serde(serialize_with = "redact_optional_secret")]
     pub admin_token: Option<String>,
     pub admin_token_file: Option<String>,
     #[serde(skip)]
@@ -178,7 +190,9 @@ pub struct Config {
     #[serde(default)]
     pub insecure: bool,
     pub region: String,
+    #[serde(serialize_with = "redact_optional_secret")]
     pub access_key: Option<String>,
+    #[serde(serialize_with = "redact_optional_secret")]
     pub secret_key: Option<String>,
     pub w_avg_bytes_per_s: Option<f64>,
     pub write_burst_bytes: u64,
@@ -264,14 +278,30 @@ impl std::fmt::Debug for Config {
                 &self.auth_token.as_ref().map(|_| "<redacted>"),
             )
             .field(
+                "auth_token_prev",
+                &self.auth_token_prev.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
                 "admin_token",
                 &self.admin_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "admin_token_prev",
+                &self.admin_token_prev.as_ref().map(|_| "<redacted>"),
+            )
+            .field("fleet_key", &self.fleet_key.as_ref().map(|_| "<redacted>"))
+            .field(
+                "fleet_key_prev",
+                &self.fleet_key_prev.as_ref().map(|_| "<redacted>"),
             )
             .field(
                 "secret_key",
                 &self.secret_key.as_ref().map(|_| "<redacted>"),
             )
-            .field("access_key", &self.access_key)
+            .field(
+                "access_key",
+                &self.access_key.as_ref().map(|_| "<redacted>"),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -401,9 +431,14 @@ impl Config {
     }
 
     pub fn w_avg(&self) -> f64 {
+        self.w_avg_for_capacity(self.total_capacity_bytes())
+    }
+
+    /// Write budget derived from an effective (possibly statvfs-measured)
+    /// capacity unless explicitly configured.
+    pub fn w_avg_for_capacity(&self, effective_capacity_bytes: u64) -> f64 {
         self.w_avg_bytes_per_s.unwrap_or_else(|| {
-            // 20 x 7.68 TB x 1 DWPD x 0.7 / (1.25 x 86400) ~= 1.0 GB/s
-            20.0 * 7.68e12 * self.dwpd_budget * 0.7 / (1.25 * 86400.0)
+            effective_capacity_bytes as f64 * self.dwpd_budget * 0.7 / (1.25 * 86400.0)
         })
     }
 
@@ -573,6 +608,12 @@ impl Config {
         }
         if min_sum > 1.0 + 1e-9 {
             return Err("sum of bucket min_share must be <= 1".into());
+        }
+        if self.temp_grace_s < 60 {
+            return Err("temp_grace_s must be >= 60 (CS-04 lower bound)".into());
+        }
+        if self.parsed_features.max_objects < 10_000 {
+            return Err("features.max_objects must be >= 10000".into());
         }
         if self.delta_log_capacity == 0 {
             return Err("delta_log_capacity must be > 0".into());

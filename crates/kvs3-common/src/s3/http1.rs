@@ -1921,8 +1921,12 @@ impl S3Store {
                         Err(StoreError::Http(m)) => return Err(probe_err(&m)),
                         Err(_) => return Err(ProbeErr::NoReply),
                     };
-                    if r2.status == 200 && r2.body.len() == 16 {
-                        return Ok(200);
+                    if r2.status == 200 {
+                        return if r2.body.len() == 16 {
+                            Ok(200)
+                        } else {
+                            Err(ProbeErr::NoReply)
+                        };
                     }
                     return Ok(r2.status);
                 }
@@ -1931,8 +1935,12 @@ impl S3Store {
                 Err(_) => return Err(ProbeErr::NoReply),
             }
         }
-        if r.status == 200 && r.body.len() == 16 {
-            Ok(200)
+        if r.status == 200 {
+            if r.body.len() == 16 {
+                Ok(200)
+            } else {
+                Err(ProbeErr::NoReply)
+            }
         } else {
             Ok(r.status)
         }

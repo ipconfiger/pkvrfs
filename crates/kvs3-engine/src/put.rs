@@ -8,7 +8,7 @@ use kvs3_common::proto::ObjMeta;
 use kvs3_common::s3::{CreateMultipartResult, ObjectStore, RdmaHeaders, UploadPartRdmaResult};
 use kvs3_common::xxh3::{kv_mac_hex_with_key, kv_mac_key_from_secret, xxh3_hex};
 
-use crate::kvcat_client::ClaimStatus;
+use crate::kvcat_client::{ClaimStatus, KvcatError};
 use crate::{
     classify, complete, get_kvcat, get_s3, key_id_string, mono_now_ms, note_put,
     refresh_s3_credentials, CompletionData, EngineInner, JobKind, PutJob, CLAIM_TTL_S,
@@ -1384,10 +1384,12 @@ pub(crate) async fn run_put_job(inner: Arc<EngineInner>, job: PutJob) -> Complet
                             codes[i] = FAIL_LOCAL;
                         }
                     }
-                    inner.metrics.write_rows(
-                        "budget",
-                        codes.iter().filter(|&&c| c == FAIL_SKIPPED).count() as u64,
-                    );
+                    let skipped = codes.iter().filter(|&&c| c == FAIL_SKIPPED).count() as u64;
+                    let invalid = codes.iter().filter(|&&c| c == FAIL_LOCAL).count() as u64;
+                    inner.metrics.write_rows("budget", skipped);
+                    if invalid > 0 {
+                        inner.metrics.write_rows("error", invalid);
+                    }
                     log_store_truncated(job.job_id, n, 0, "budget");
                     return complete(
                         JobKind::Store,
@@ -1403,17 +1405,31 @@ pub(crate) async fn run_put_job(inner: Arc<EngineInner>, job: PutJob) -> Complet
                     );
                 }
                 let job_id_for_log = job.job_id;
+                let suffix_codes: Vec<u8> = job.keys[k..]
+                    .iter()
+                    .map(|key| {
+                        if key_id_string(key).is_none() {
+                            FAIL_LOCAL
+                        } else {
+                            FAIL_SKIPPED
+                        }
+                    })
+                    .collect();
                 let mut trunc = job;
                 trunc.keys.truncate(k);
                 trunc.slots.truncate(k);
                 trunc.meta.truncate(k);
                 let mut comp =
                     run_put_job_inner(inner.clone(), trunc, Some(k as u64 * row as u64)).await;
+                let skipped = suffix_codes.iter().filter(|&&c| c == FAIL_SKIPPED).count() as u64;
+                let invalid = suffix_codes.iter().filter(|&&c| c == FAIL_LOCAL).count() as u64;
                 comp.ok.extend(std::iter::repeat_n(false, n - k));
-                comp.failures
-                    .extend(std::iter::repeat_n(FAIL_SKIPPED, n - k));
+                comp.failures.extend(suffix_codes);
                 comp.outcome = classify(JobKind::Store, &comp.failures, false, None);
-                inner.metrics.write_rows("budget", (n - k) as u64);
+                inner.metrics.write_rows("budget", skipped);
+                if invalid > 0 {
+                    inner.metrics.write_rows("error", invalid);
+                }
                 log_store_truncated(
                     job_id_for_log,
                     n,
@@ -1428,7 +1444,7 @@ pub(crate) async fn run_put_job(inner: Arc<EngineInner>, job: PutJob) -> Complet
     run_put_job_inner(inner, job, None).await
 }
 
-async fn run_put_job_inner(
+pub(crate) async fn run_put_job_inner(
     inner: Arc<EngineInner>,
     job: PutJob,
     prepaid_budget: Option<u64>,
@@ -1445,6 +1461,14 @@ async fn run_put_job_inner(
         inner: inner.clone(),
         bytes: job_bytes,
     });
+    // C033: tokens prepaid by take_rows must already be owned by a Drop-safe
+    // guard before the early closed/draining return below.
+    let mut budget_guard: Option<WriteBudgetGuard> = if inner.cfg.write_policy.enforce_write_budget
+    {
+        prepaid_budget.map(|prepaid| WriteBudgetGuard::new(inner.clone(), prepaid.min(job_bytes)))
+    } else {
+        None
+    };
     let kids: Vec<Option<String>> = job.keys.iter().map(|k| key_id_string(k)).collect();
     let ns_id = job.ns_id.clone();
     let claim_ttl_s = claim_ttl_for(job_deadline, Instant::now());
@@ -1499,11 +1523,8 @@ async fn run_put_job_inner(
     // enabled. A denied job skips (FAIL_SKIPPED; invalid keys stay FAIL_LOCAL)
     // without touching the write breaker. The guard refunds every reserved
     // token not consumed by successfully written objects on any exit path.
-    let mut budget_guard: Option<WriteBudgetGuard> = None;
-    if inner.cfg.write_policy.enforce_write_budget {
-        if let Some(prepaid) = prepaid_budget {
-            budget_guard = Some(WriteBudgetGuard::new(inner.clone(), prepaid.min(job_bytes)));
-        } else if !inner.try_take_write_bytes(job_bytes) {
+    if inner.cfg.write_policy.enforce_write_budget && budget_guard.is_none() {
+        if !inner.try_take_write_bytes(job_bytes) {
             let mut out = vec![FAIL_SKIPPED; n];
             for (i, kid) in kids.iter().enumerate() {
                 if kid.is_none() {
@@ -1777,14 +1798,17 @@ async fn run_put_job_inner(
     let mut claim_failed = false;
     let est_ms = claim_est_ms(&inner, job_bytes, claim_ttl_s);
     if let Ok(kvcat) = get_kvcat(&inner) {
-        // Claim retry once after timeout/5xx per DP-14 (1 s then 2 s cap).
-        for (limit_ms, backoff) in [(1_000u64, Some(200u64)), (2_000, None)] {
+        // Claim retry once per DP-14 (1 s then 2 s cap). Connect/4xx are fatal;
+        // 503 Overloaded honors Retry-After (clamped 200..2000 ms, jittered).
+        let mut pause_ms = 200u64;
+        for (limit_ms, can_retry) in [(1_000u64, true), (2_000u64, false)] {
             let now = Instant::now();
             let left = job_deadline.saturating_duration_since(now);
             if left.is_zero() {
                 break;
             }
             let wait = left.min(Duration::from_millis(limit_ms));
+            let mut fatal = false;
             match tokio::time::timeout(
                 wait,
                 kvcat.claim_with_trace(
@@ -1807,14 +1831,33 @@ async fn run_put_job_inner(
                     claim_failed = false;
                     break;
                 }
-                Ok(Err(_)) | Err(_) => {
+                Ok(Err(e)) => {
                     claim_failed = true;
-                    if let Some(p) = backoff {
-                        inner.metrics.inc_claim_retries();
-                        tokio::time::sleep(Duration::from_millis(p)).await;
+                    match &e {
+                        KvcatError::Overloaded { after_ms } => {
+                            if can_retry {
+                                if let Some(ms) = after_ms {
+                                    pause_ms = (*ms).clamp(200, 2_000);
+                                }
+                            }
+                        }
+                        e if e.is_fatal() => fatal = true,
+                        _ => {}
                     }
                 }
                 Ok(Ok(_)) => claim_failed = true,
+                Err(_) => claim_failed = true,
+            }
+            if fatal {
+                break;
+            }
+            if can_retry {
+                inner.metrics.inc_claim_retries();
+                let jitter = (mono_now_ms() % 41) as i64 - 20;
+                let ms = ((pause_ms as i64) * (100 + jitter) / 100).max(1) as u64;
+                let left2 = job_deadline.saturating_duration_since(Instant::now());
+                let sleep_ms = ms.min(left2.as_millis() as u64).max(1);
+                tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
             }
         }
         if let Some(res) = claimed.as_ref() {

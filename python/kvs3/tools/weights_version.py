@@ -52,7 +52,8 @@ def _read_acks(file_path: str) -> list[dict[str, Any]]:
     except OSError:
         return out
     for name in names:
-        if name.startswith("."):
+        # Dotfiles and internal files such as _begin.json are not instance acks.
+        if name.startswith((".", "_")):
             continue
         try:
             with open(os.path.join(adir, name), "r", encoding="utf-8") as fh:

@@ -17,7 +17,7 @@ rollback.
 
 | Key family (key inside bucket) | Bucket | Instance account | kvcat account |
 |---|---|---|---|
-| `kv/{ns16}/{h0h1}/{h2h3}/{hash64}-g{group}.kv` | data / temp | Get, Put | Get, Delete |
+| `kv/{ns16}/{h0h1}/{h2h3}/{hash64}-g{group}.kv` | data / temp | Get, Put, Abort | Get, Delete |
 | `kv/_kvs3_probe/{inst16}` | data | Get, Put | Get, Delete |
 | `_ns/{ns16}.json` | data | Get, Put | Get |
 | `_epoch/{bucket}.json` | meta | — (engine uses kvcat `GET /v1/epoch`) | Get, Put |

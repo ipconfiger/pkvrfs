@@ -26,18 +26,6 @@ owner = "Python"
 work_item = "EN-04"
 
 [[feature]]
-name = "prefetch_unsafe"
-side = "tier"
-kind = "bool"
-default = false
-introduced = "R5.0"
-flip = ""
-flip_gate = ""
-remove_in = "never"
-owner = "Python"
-work_item = "EN-04"
-
-[[feature]]
 name = "fenced_unversioned_unsafe"
 side = "tier"
 kind = "bool"

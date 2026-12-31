@@ -9,7 +9,23 @@ from typing import Any, Optional
 
 from ..config import ConfigError, TierConfig
 
-_CRED_KEYS = {"access_key_id", "secret_access_key", "session_token", "aws_access_key_id", "aws_secret_access_key"}
+_CRED_KEYS = {
+    "access_key", "access_key_id", "access_key_secret",
+    "secret_key", "secret_access_key", "secret_key_id",
+    "session_token",
+    "aws_access_key", "aws_access_key_id",
+    "aws_secret_key", "aws_secret_access_key", "aws_session_token",
+}
+_CRED_SUFFIXES = ("_access_key", "_access_key_id", "_secret_key", "_session_token")
+
+
+def _is_credential_key(key: Any) -> bool:
+    k = str(key).strip().lower().replace("-", "_")
+    if k in _CRED_KEYS or k.endswith(_CRED_SUFFIXES):
+        return True
+    # Documented promise: reject plaintext aws_* credential names as well.
+    return k.startswith("aws_") and any(
+        tok in k for tok in ("key", "secret", "token", "credential"))
 
 
 def _find_credential_keys(obj: Any, path: str = "") -> list[str]:
@@ -17,7 +33,7 @@ def _find_credential_keys(obj: Any, path: str = "") -> list[str]:
     if isinstance(obj, dict):
         for k, v in obj.items():
             p = f"{path}.{k}" if path else str(k)
-            if k in _CRED_KEYS:
+            if _is_credential_key(k):
                 out.append(p)
             out.extend(_find_credential_keys(v, p))
     elif isinstance(obj, list):

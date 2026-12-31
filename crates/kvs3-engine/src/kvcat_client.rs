@@ -59,6 +59,81 @@ struct ClaimWire {
     results: Vec<ClaimStatus>,
 }
 
+/// Typed control-plane error for claim retry classification (DP-14).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KvcatError {
+    Connect(String),
+    Timeout(String),
+    Overloaded { after_ms: Option<u64> },
+    Status(u16),
+    Decode(String),
+    Io(String),
+}
+
+impl KvcatError {
+    /// Connect failures and 4xx statuses are not worth retrying (DP-14-E2).
+    pub fn is_fatal(&self) -> bool {
+        match self {
+            KvcatError::Connect(_) => true,
+            KvcatError::Status(code) => (400..500).contains(code),
+            _ => false,
+        }
+    }
+}
+
+impl std::fmt::Display for KvcatError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            KvcatError::Connect(m) => write!(f, "connect: {m}"),
+            KvcatError::Timeout(m) => write!(f, "timeout: {m}"),
+            KvcatError::Overloaded { after_ms } => {
+                write!(f, "overloaded (retry_after={after_ms:?})")
+            }
+            KvcatError::Status(c) => write!(f, "status {c}"),
+            KvcatError::Decode(m) => write!(f, "decode: {m}"),
+            KvcatError::Io(m) => write!(f, "io: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for KvcatError {}
+
+enum WireError {
+    Connect(String),
+    Timeout(String),
+    Other(String),
+}
+
+impl WireError {
+    fn message(&self) -> String {
+        match self {
+            WireError::Connect(m) | WireError::Timeout(m) | WireError::Other(m) => m.clone(),
+        }
+    }
+    fn into_kvcat(self) -> KvcatError {
+        match self {
+            WireError::Connect(m) => KvcatError::Connect(m),
+            WireError::Timeout(m) => KvcatError::Timeout(m),
+            WireError::Other(m) => KvcatError::Io(m),
+        }
+    }
+}
+
+struct RawReply {
+    status: u16,
+    body: Vec<u8>,
+    retry_after_ms: Option<u64>,
+}
+
+fn parse_retry_after_ms(v: &str) -> Option<u64> {
+    let secs: f64 = v.trim().parse().ok()?;
+    if secs.is_finite() && secs >= 0.0 {
+        Some((secs * 1000.0).round() as u64)
+    } else {
+        None
+    }
+}
+
 #[derive(Serialize)]
 struct ClaimBody<'a> {
     owner: &'a str,
@@ -459,16 +534,16 @@ impl KvcatClient {
         path: &str,
         headers: &BTreeMap<String, String>,
         body: Option<&[u8]>,
-    ) -> Result<(u16, Vec<u8>), String> {
+    ) -> Result<RawReply, WireError> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let authority = base
             .strip_prefix("https://")
-            .ok_or_else(|| "not an https endpoint".to_string())?;
+            .ok_or_else(|| WireError::Other("not an https endpoint".to_string()))?;
         let host_port = authority.split('/').next().unwrap_or(authority);
         let (host, port) = if let Some(rest) = host_port.strip_prefix('[') {
             let (h, p) = rest
                 .split_once(']')
-                .ok_or_else(|| "invalid IPv6 endpoint".to_string())?;
+                .ok_or_else(|| WireError::Other("invalid IPv6 endpoint".to_string()))?;
             let port = p
                 .strip_prefix(':')
                 .and_then(|x| x.parse::<u16>().ok())
@@ -482,24 +557,24 @@ impl KvcatClient {
         let connector = self
             .tls
             .as_ref()
-            .ok_or_else(|| "TLS connector not initialized".to_string())?;
+            .ok_or_else(|| WireError::Other("TLS connector not initialized".to_string()))?;
         let tcp = tokio::time::timeout(
             Duration::from_millis(300),
             tokio::net::TcpStream::connect((host.as_str(), port)),
         )
         .await
-        .map_err(|_| "TLS connect timeout".to_string())?
-        .map_err(|e| format!("TLS connect: {e}"))?;
+        .map_err(|_| WireError::Timeout("TLS connect timeout".to_string()))?
+        .map_err(|e| WireError::Connect(format!("TLS connect: {e}")))?;
         let _ = tcp.set_nodelay(true);
         let server_name = rustls::pki_types::ServerName::try_from(host.clone())
-            .map_err(|_| format!("invalid TLS server name {host}"))?;
+            .map_err(|_| WireError::Other(format!("invalid TLS server name {host}")))?;
         let mut stream = tokio::time::timeout(
             Duration::from_millis(1000),
             connector.connect(server_name, tcp),
         )
         .await
-        .map_err(|_| "TLS handshake timeout".to_string())?
-        .map_err(|e| format!("TLS handshake: {e}"))?;
+        .map_err(|_| WireError::Timeout("TLS handshake timeout".to_string()))?
+        .map_err(|e| WireError::Connect(format!("TLS handshake: {e}")))?;
         let mut req =
             format!("{method} {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n");
         for (k, v) in headers {
@@ -512,24 +587,28 @@ impl KvcatClient {
         stream
             .write_all(req.as_bytes())
             .await
-            .map_err(|e| format!("TLS write: {e}"))?;
+            .map_err(|e| WireError::Other(format!("TLS write: {e}")))?;
         if let Some(b) = body {
             stream
                 .write_all(b)
                 .await
-                .map_err(|e| format!("TLS write body: {e}"))?;
+                .map_err(|e| WireError::Other(format!("TLS write body: {e}")))?;
         }
-        stream.flush().await.map_err(|e| e.to_string())?;
+        stream
+            .flush()
+            .await
+            .map_err(|e| WireError::Other(e.to_string()))?;
         let mut buf = Vec::with_capacity(8192);
         let mut tmp = [0u8; 8192];
         let max = 64 * 1024 * 1024;
         let mut expected: Option<usize> = None;
         let mut header_end: Option<usize> = None;
+        let mut retry_after_ms: Option<u64> = None;
         loop {
             let n = stream
                 .read(&mut tmp)
                 .await
-                .map_err(|e| format!("TLS read: {e}"))?;
+                .map_err(|e| WireError::Other(format!("TLS read: {e}")))?;
             if n == 0 {
                 break;
             }
@@ -542,6 +621,8 @@ impl KvcatClient {
                         if let Some((k, v)) = l.split_once(':') {
                             if k.trim().eq_ignore_ascii_case("content-length") {
                                 expected = v.trim().parse::<usize>().ok();
+                            } else if k.trim().eq_ignore_ascii_case("retry-after") {
+                                retry_after_ms = parse_retry_after_ms(v.trim());
                             }
                         }
                     }
@@ -553,22 +634,27 @@ impl KvcatClient {
                 }
             }
             if buf.len() > max {
-                return Err("TLS response too large".to_string());
+                return Err(WireError::Other("TLS response too large".to_string()));
             }
         }
-        let he = header_end.ok_or_else(|| "TLS response missing headers".to_string())?;
+        let he = header_end
+            .ok_or_else(|| WireError::Other("TLS response missing headers".to_string()))?;
         let head = String::from_utf8_lossy(&buf[..he]);
         let status = head
             .lines()
             .next()
             .and_then(|l| l.split_whitespace().nth(1))
             .and_then(|c| c.parse::<u16>().ok())
-            .ok_or_else(|| "TLS response bad status".to_string())?;
+            .ok_or_else(|| WireError::Other("TLS response bad status".to_string()))?;
         let mut body = buf[he..].to_vec();
         if let Some(cl) = expected {
             body.truncate(cl);
         }
-        Ok((status, body))
+        Ok(RawReply {
+            status,
+            body,
+            retry_after_ms,
+        })
     }
 
     async fn request_one(
@@ -578,17 +664,30 @@ impl KvcatClient {
         path: &str,
         headers: &BTreeMap<String, String>,
         body: Option<&[u8]>,
-    ) -> Result<(u16, Vec<u8>), String> {
+    ) -> Result<RawReply, WireError> {
         if base.starts_with("https://") {
             self.tls_request(base, method, path, headers, body).await
         } else {
             let url = format!("{base}{path}");
-            let resp = self
-                .client
-                .request(method, &url, headers, body)
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok((resp.status, resp.body))
+            let resp = match self.client.request(method, &url, headers, body).await {
+                Ok(r) => r,
+                Err(kvs3_common::s3::http1::HttpError::Connect(m)) => {
+                    return Err(WireError::Connect(m))
+                }
+                Err(kvs3_common::s3::http1::HttpError::Timeout(m)) => {
+                    return Err(WireError::Timeout(m))
+                }
+                Err(e) => return Err(WireError::Other(e.to_string())),
+            };
+            let retry_after_ms = resp
+                .headers
+                .get("retry-after")
+                .and_then(|v| parse_retry_after_ms(v));
+            Ok(RawReply {
+                status: resp.status,
+                body: resp.body,
+                retry_after_ms,
+            })
         }
     }
 
@@ -648,9 +747,9 @@ impl KvcatClient {
         path: &str,
         headers: &mut BTreeMap<String, String>,
         body: Option<&[u8]>,
-    ) -> Result<(u16, Vec<u8>), String> {
+    ) -> Result<RawReply, WireError> {
         let r = self.request_one(base, method, path, headers, body).await?;
-        if r.0 == 401 && self.reload_token() {
+        if r.status == 401 && self.reload_token() {
             if let Some(tok) = self.token_header_value() {
                 headers.insert("authorization".into(), format!("Bearer {tok}"));
             }
@@ -659,14 +758,14 @@ impl KvcatClient {
         Ok(r)
     }
 
-    async fn raw_bytes_timeout_extra(
+    async fn raw_bytes_timeout_extra_inner(
         &self,
         method: &str,
         path: &str,
         body: Option<&[u8]>,
         extra_headers: &[(&str, &str)],
         timeout_ms: u64,
-    ) -> Result<(u16, Vec<u8>), String> {
+    ) -> Result<RawReply, WireError> {
         let mut headers: BTreeMap<String, String> = BTreeMap::new();
         if let Some(tok) = self.token_header_value() {
             headers.insert("authorization".into(), format!("Bearer {tok}"));
@@ -692,14 +791,14 @@ impl KvcatClient {
                 self.request_one_auth_reload(&self.bases[0], method, path, &mut headers, body);
             let r = tokio::time::timeout(Duration::from_millis(total_ms), fut)
                 .await
-                .map_err(|_| "timeout".to_string())??;
+                .map_err(|_| WireError::Timeout("timeout".to_string()))??;
             self.last_ok_ms.store(mono_ms(), Ordering::Release);
             return Ok(r);
         }
         let deadline = tokio::time::Instant::now() + Duration::from_millis(total_ms);
         let n = self.bases.len();
         let mut next = self.cur.load(Ordering::Acquire) % n;
-        let mut last_err = String::from("timeout");
+        let mut last_err = WireError::Timeout("timeout".to_string());
         let mut attempts = 0usize;
         let mut leader_hint: Option<usize> = None;
         loop {
@@ -719,14 +818,15 @@ impl KvcatClient {
             let res = tokio::time::timeout(attempt_timeout, fut).await;
             attempts += 1;
             match res {
-                Ok(Ok((status, body))) => {
-                    let rotate = status == 421 || (status == 503 && retryable_503_body(&body));
+                Ok(Ok(reply)) => {
+                    let rotate = reply.status == 421
+                        || (reply.status == 503 && retryable_503_body(&reply.body));
                     if !rotate {
-                        if let Some(tl) = body_timeline(&body) {
+                        if let Some(tl) = body_timeline(&reply.body) {
                             if tl > 0 {
                                 let max = self.max_tl.load(Ordering::Acquire);
                                 if tl < max {
-                                    last_err = "stale timeline".to_string();
+                                    last_err = WireError::Other("stale timeline".to_string());
                                     continue;
                                 }
                                 self.max_tl.fetch_max(tl, Ordering::AcqRel);
@@ -734,13 +834,13 @@ impl KvcatClient {
                         }
                         self.cur.store(idx, Ordering::Release);
                         self.last_ok_ms.store(mono_ms(), Ordering::Release);
-                        return Ok((status, body));
+                        return Ok(reply);
                     }
                     self.cur.store(idx, Ordering::Release);
-                    if status == 421 {
-                        leader_hint = body_leader(&body).and_then(|l| self.index_of(&l));
+                    if reply.status == 421 {
+                        leader_hint = body_leader(&reply.body).and_then(|l| self.index_of(&l));
                     }
-                    last_err = format!("status {}", status);
+                    last_err = WireError::Other(format!("status {}", reply.status));
                     if let Some(l) = leader_hint.take() {
                         next = l;
                     }
@@ -749,7 +849,7 @@ impl KvcatClient {
                     last_err = e;
                 }
                 Err(_) => {
-                    last_err = format!("endpoint {idx} timeout");
+                    last_err = WireError::Timeout(format!("endpoint {idx} timeout"));
                 }
             }
             if attempts.is_multiple_of(n) {
@@ -766,6 +866,23 @@ impl KvcatClient {
                 let pause = if silent_long { 1000 } else { 20 };
                 tokio::time::sleep(Duration::from_millis(pause).min(rem)).await;
             }
+        }
+    }
+
+    async fn raw_bytes_timeout_extra(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+        extra_headers: &[(&str, &str)],
+        timeout_ms: u64,
+    ) -> Result<(u16, Vec<u8>), String> {
+        match self
+            .raw_bytes_timeout_extra_inner(method, path, body, extra_headers, timeout_ms)
+            .await
+        {
+            Ok(reply) => Ok((reply.status, reply.body)),
+            Err(e) => Err(e.message()),
         }
     }
 
@@ -933,7 +1050,7 @@ impl KvcatClient {
         owner: &str,
         ttl_s: u64,
         keys: &[String],
-    ) -> Result<Vec<ClaimStatus>, String> {
+    ) -> Result<Vec<ClaimStatus>, KvcatError> {
         self.claim_with(ns, owner, "", 0, ttl_s, keys).await
     }
 
@@ -945,7 +1062,7 @@ impl KvcatClient {
         est_ms: u64,
         ttl_s: u64,
         keys: &[String],
-    ) -> Result<Vec<ClaimStatus>, String> {
+    ) -> Result<Vec<ClaimStatus>, KvcatError> {
         self.claim_with_trace(ns, owner, boot_id, est_ms, ttl_s, keys, None)
             .await
     }
@@ -960,7 +1077,7 @@ impl KvcatClient {
         ttl_s: u64,
         keys: &[String],
         trace: Option<&str>,
-    ) -> Result<Vec<ClaimStatus>, String> {
+    ) -> Result<Vec<ClaimStatus>, KvcatError> {
         let body = serde_json::to_vec(&ClaimBody {
             owner,
             ttl_s,
@@ -968,21 +1085,29 @@ impl KvcatClient {
             boot_id,
             est_ms,
         })
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| KvcatError::Decode(e.to_string()))?;
         let extra: Vec<(&str, &str)> = trace.map(|t| vec![("x-kvs3-trace", t)]).unwrap_or_default();
-        let (status, bytes) = self
-            .raw_bytes_timeout_extra(
+        let reply = self
+            .raw_bytes_timeout_extra_inner(
                 "POST",
                 &format!("/v1/ns/{ns}/claim"),
                 Some(&body),
                 &extra,
                 self.timeout_ms,
             )
-            .await?;
-        let resp: ClaimWire = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-        if status != 200 {
-            return Err(format!("claim status {status}"));
+            .await
+            .map_err(WireError::into_kvcat)?;
+        if reply.status != 200 {
+            return Err(if reply.status == 503 {
+                KvcatError::Overloaded {
+                    after_ms: reply.retry_after_ms,
+                }
+            } else {
+                KvcatError::Status(reply.status)
+            });
         }
+        let resp: ClaimWire =
+            serde_json::from_slice(&reply.body).map_err(|e| KvcatError::Decode(e.to_string()))?;
         Ok(resp.results)
     }
 

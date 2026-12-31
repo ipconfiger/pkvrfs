@@ -215,6 +215,8 @@ def _walk(node, raw, path, present, check_required):
     typ = entry.get("type") if entry else "object"
     if typ == "object":
         if raw is None:
+            if present and entry and not entry.get("nullable"):
+                raise ConfigError(f"{path or 'config'}: null is not allowed")
             raw = {}
         if not isinstance(raw, dict):
             raise ConfigError(f"{path or 'config'}: expected object (got {raw!r})")

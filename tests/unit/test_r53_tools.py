@@ -5,8 +5,6 @@ import json
 import logging
 import os
 import sys
-import threading
-import time
 from pathlib import Path
 
 import pytest
@@ -315,7 +313,7 @@ def test_en25_describe_outputs_keyspace_and_metadata(capsys):
     out = json.loads(capsys.readouterr().out)
     assert out["schema"] == 1
     missing = describe.main(["--keyspace", "/nonexistent/keyspace.toml"])
-    assert missing == 2
+    assert missing == 78
 
 
 # ---------------------------------------------------------------------------

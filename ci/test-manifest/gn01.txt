@@ -67,3 +67,5 @@ test_submit_store::test_submit_store_readonly_instance_receives_no_jobs[fake]
 test_submit_store::test_submit_store_readonly_instance_receives_no_jobs[native]
 test_submit_store::test_submit_store_success[fake]
 test_submit_store::test_submit_store_success[native]
+test_symbol_snapshot::test_dynamic_stats_symbol_is_in_used_registry
+test_symbol_snapshot::test_symbol_snapshot_matches_used_registry_exactly

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import fcntl
 import os
 import re
@@ -210,6 +211,7 @@ def write_serve_state(state_dir: str, *, pid: int, port: int, engine_id: str,
         "freed": int(freed), "started_at": float(time.monotonic() if now is None else now),
         "draining": False, "deep_ok": False, "deep_first_timeout_at": None,
         "last_probe_at": None, "last_probe_result": "", "tier_ready": False,
+        "probe_in_flight": False, "probe_token": None,
     })
 
 
@@ -227,8 +229,12 @@ def _config_path_from_env(envd: Any) -> Optional[str]:
 def prepare_serve(argv: list[str], *, env: Any = None,
                   shm: str = DEFAULT_SHM, state_dir: Optional[str] = None,
                   hold_marker: str = "/run/kvs3-serve/hold",
-                  now: Optional[float] = None) -> tuple[int, Optional[list[str]]]:
-    """Validate/prepare and return (exit_code, vllm argv); code 0 means exec."""
+                  now: Optional[float] = None,
+                  dry_run: bool = False) -> tuple[int, Optional[list[str]]]:
+    """Validate/prepare and return (exit_code, vllm argv); code 0 means exec.
+
+    In dry_run mode no lock file, stale-shm sweep or state write is performed.
+    """
     envd = os.environ if env is None else env
     if state_dir is None:
         state_dir = default_state_dir(envd)
@@ -256,23 +262,37 @@ def prepare_serve(argv: list[str], *, env: Any = None,
         else:
             return 78, None
     lock_fd: Optional[int] = None
-    try:
-        lock_fd = acquire_engine_lock(eid, shm)
-        if skip_cleanup:
-            freed = 0
-        else:
-            freed = sweep_stale_shm(eid, shm)
-    except BlockingIOError as exc:
-        print(f"kvs3 serve: previous instance still running: {exc}", file=sys.stderr)
-        return 75, None
-    except Busy as exc:
-        print(f"kvs3 serve: previous instance still running: {exc}", file=sys.stderr)
-        return 75, None
-    except PermissionError as exc:
-        if lock_fd is not None:
-            os.close(lock_fd)
-        print(f"kvs3 serve: stale shm files owned by another user: {exc}", file=sys.stderr)
-        return 78, None
+    freed = 0
+    if not dry_run:
+        try:
+            lock_fd = acquire_engine_lock(eid, shm)
+            if skip_cleanup:
+                freed = 0
+            else:
+                freed = sweep_stale_shm(eid, shm)
+        except BlockingIOError as exc:
+            if lock_fd is not None:
+                os.close(lock_fd)
+            print(f"kvs3 serve: previous instance still running: {exc}", file=sys.stderr)
+            return 75, None
+        except Busy as exc:
+            if lock_fd is not None:
+                os.close(lock_fd)
+            print(f"kvs3 serve: previous instance still running: {exc}", file=sys.stderr)
+            return 75, None
+        except PermissionError as exc:
+            if lock_fd is not None:
+                os.close(lock_fd)
+            print(f"kvs3 serve: stale shm files owned by another user: {exc}", file=sys.stderr)
+            return 78, None
+        except OSError as exc:
+            if lock_fd is not None:
+                os.close(lock_fd)
+            if exc.errno == errno.ELOOP:
+                print(f"kvs3 serve: engine lock path is a symlink: {exc}", file=sys.stderr)
+                return 78, None
+            print(f"kvs3 serve: cannot prepare engine lock/shm: {exc}", file=sys.stderr)
+            return 75, None
     cfg_path = _config_path_from_env(envd)
     try:
         cfg = load_and_lint(cfg_path) if cfg_path else None
@@ -284,16 +304,19 @@ def prepare_serve(argv: list[str], *, env: Any = None,
     raw_cfg: Optional[dict[str, Any]] = None
     if cfg is not None:
         raw_cfg = inject_engine_identity(dict(cfg.get("raw") or {}), eid)
-    os.set_inheritable(lock_fd, True)
-    if "VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS" not in envd:
-        os.environ.setdefault("VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS",
-                              DEFAULT_SHUTDOWN_TIMEOUT)
+    if not dry_run:
+        if lock_fd is not None:
+            os.set_inheritable(lock_fd, True)
+        if "VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS" not in envd:
+            os.environ.setdefault("VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS",
+                                  DEFAULT_SHUTDOWN_TIMEOUT)
     port = parse_port(argv)
-    try:
-        write_serve_state(state_dir, pid=os.getpid(), port=port, engine_id=eid,
-                          freed=freed, now=now)
-    except OSError:
-        pass
+    if not dry_run:
+        try:
+            write_serve_state(state_dir, pid=os.getpid(), port=port, engine_id=eid,
+                              freed=freed, now=now)
+        except OSError:
+            pass
     vllm_bin = envd.get("KVS3_VLLM_BIN") or "vllm"
     vllm_argv = [vllm_bin, "serve", *with_defaults(argv, raw_cfg)]
     return 0, vllm_argv
@@ -386,7 +409,9 @@ def main(argv: Optional[list[str]] = None, **kwargs: Any) -> int:
     if "--dry-run" in args:
         dry = True
         args.remove("--dry-run")
-    code, vllm_argv = prepare_serve(args, **kwargs)
+    prepare_kwargs = dict(kwargs)
+    prepare_kwargs["dry_run"] = dry
+    code, vllm_argv = prepare_serve(args, **prepare_kwargs)
     if code != 0 or vllm_argv is None:
         return code
     if dry:

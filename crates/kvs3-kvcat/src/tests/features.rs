@@ -57,4 +57,16 @@ fn c263_lease_default_warn_with_rollback_override() {
     let (f_bad, w_bad) = parse(&bad_lv).unwrap();
     assert_eq!(f_bad.log_level, "info");
     assert!(!w_bad.is_empty());
+    // DP-06 endpoint_health feature registry: introduced default observe.
+    assert_eq!(Features::default().endpoint_health, "observe");
+    let ep_spec = SPECS.iter().find(|s| s.name == "endpoint_health").unwrap();
+    assert_eq!(ep_spec.default, "observe");
+    let mut ep = toml::Table::new();
+    ep.insert("endpoint_health".into(), toml::Value::String("on".into()));
+    let (f_ep, _) = parse(&ep).unwrap();
+    assert_eq!(f_ep.endpoint_health, "on");
+    let mut ep_off = toml::Table::new();
+    ep_off.insert("endpoint_health".into(), toml::Value::String("off".into()));
+    let (f_ep_off, _) = parse(&ep_off).unwrap();
+    assert_eq!(f_ep_off.endpoint_health, "off");
 }

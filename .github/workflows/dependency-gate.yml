@@ -39,8 +39,10 @@ jobs:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
         with:
           persist-credentials: false
+      - name: Load tool versions
+        run: grep -E '^KVS3_[A-Z0-9_]+=' ci/versions.env >> "$GITHUB_ENV"
       - name: Install pinned cargo-deny
-        run: cargo install cargo-deny --locked --version 0.19.4
+        run: cargo install cargo-deny --locked --version "$KVS3_CARGO_DENY_VERSION"
       - name: cargo deny check
         run: cargo deny --locked check advisories licenses bans sources
 
@@ -54,12 +56,16 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.14"
+      - name: Load tool versions
+        run: grep -E '^KVS3_[A-Z0-9_]+=' ci/versions.env >> "$GITHUB_ENV"
       - name: Install pip-audit
-        run: python -m pip install "pip-audit==2.9.0"
-      - name: Audit contract and bench requirements
+        run: python -m pip install "pip-audit==$KVS3_PIP_AUDIT_VERSION"
+      - name: Audit all pinned requirement sets
         run: |
           set -euo pipefail
-          for f in ci/requirements-contract.txt ci/requirements-bench.txt; do
-            [ -f "$f" ] || continue
+          shopt -s nullglob
+          files=(ci/requirements-*.txt)
+          [ "${#files[@]}" -gt 0 ] || { echo "no ci/requirements-*.txt files found" >&2; exit 1; }
+          for f in "${files[@]}"; do
             python -m pip_audit -r "$f"
           done

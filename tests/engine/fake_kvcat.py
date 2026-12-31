@@ -1,10 +1,24 @@
 from __future__ import annotations
 
 import json
+import struct
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
+
+SNAPSHOT_MAGIC = b"KVS3SNP2"
+
+
+def encode_binary_snapshot(ns: str, seq: int, keys: int, built_at_ms: int = 0) -> bytes:
+    """Minimal valid KVS3SNP2 snapshot (flags=0, no filter)."""
+    ns_b = ns.encode("utf-8")
+    return (
+        SNAPSHOT_MAGIC
+        + bytes([0])
+        + struct.pack("<QQQI", seq, keys, built_at_ms, len(ns_b))
+        + ns_b
+    )
 
 
 class _FakeKvcatServer(ThreadingHTTPServer):
@@ -19,6 +33,9 @@ class FakeKvcat:
 
     def __init__(self):
         self.snapshot_seq = 0
+        self.snapshot_keys = 0
+        # Optional raw bytes override (e.g. corrupt snapshot regression tests).
+        self.snapshot_body = None
         self.snapshot_calls = 0
         self.delta_calls = 0
         self.delta_410_remaining = 0
@@ -51,10 +68,10 @@ class FakeKvcat:
             def log_message(self, *args):
                 return
 
-            def _send(self, status, obj):
-                body = json.dumps(obj).encode()
+            def _send(self, status, obj, content_type="application/json"):
+                body = obj if isinstance(obj, (bytes, bytearray)) else json.dumps(obj).encode()
                 self.send_response(status)
-                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Connection", "close")
                 self.end_headers()
@@ -73,9 +90,12 @@ class FakeKvcat:
                 with fake.lock:
                     if path.endswith("/snapshot"):
                         fake.snapshot_calls += 1
-                        res = {"ns": path.split("/")[3], "seq": fake.snapshot_seq, "keys": 0,
-                               "filter": None, "built_at_ms": 0}
-                        self._send(200, res)
+                        ns = path.split("/")[3]
+                        if fake.snapshot_body is not None:
+                            self._send(200, fake.snapshot_body, "application/octet-stream")
+                            return
+                        body = encode_binary_snapshot(ns, fake.snapshot_seq, fake.snapshot_keys)
+                        self._send(200, body, "application/octet-stream")
                         return
                     if path == "/v1/epoch":
                         self._send(200, {"epoch": fake.epoch, "generation": fake.generation})

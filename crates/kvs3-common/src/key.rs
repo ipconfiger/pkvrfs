@@ -265,7 +265,22 @@ pub fn describe_key(object: &str) -> Option<&'static str> {
     if object.starts_with("kv/") {
         return Some("row");
     }
+    // Registry family `_epoch/{bucket}.json` lives at the meta bucket root,
+    // not under the kvcat-meta/ key prefix (C076).
+    if let Some(rest) = object.strip_prefix("_epoch/") {
+        if rest.ends_with(".json") && rest.len() > 5 && !rest.contains('/') {
+            return Some("epoch");
+        }
+    }
+    if object == "kvcat-meta/_epoch.json" {
+        return Some("epoch-legacy");
+    }
     if object.starts_with("kvcat-meta/") {
+        // v1-frozen keys carry a state-latest.zst suffix too, so classify the
+        // family before the generic state/snap suffix arms (C076).
+        if object.contains("/v1-frozen/") {
+            return Some("v1-frozen");
+        }
         if object.ends_with("/v2/snap-latest") {
             return Some("meta-v2-snap");
         }
@@ -290,15 +305,6 @@ pub fn describe_key(object: &str) -> Option<&'static str> {
         if object.contains("/_probe/") {
             return Some("meta-probe");
         }
-        if object.contains("/v1-frozen/") {
-            return Some("v1-frozen");
-        }
-        if object.contains("/_epoch/") {
-            return Some("epoch");
-        }
-    }
-    if object.ends_with("_epoch.json") || object == "kvcat-meta/_epoch.json" {
-        return Some("epoch-legacy");
     }
     None
 }
@@ -496,7 +502,18 @@ pub fn deletable_seg_key(ns: &str, key: &str) -> Result<DeletableKey, KeyError> 
     if p.ns != ns {
         return Err(KeyError::InvalidObjectKey(key.to_string()));
     }
-    Ok(DeletableKey(key.to_string()))
+    // Canonical re-encode equality (CP-01): rejects uppercase shard hex,
+    // leading-zero/'+' timestamps or counters and other non-canonical forms.
+    let shards = format!("{}{}", p.h01, p.h23);
+    let hash = hex::decode(&shards).map_err(|_| KeyError::InvalidObjectKey(key.to_string()))?;
+    if hash.len() < 2 {
+        return Err(KeyError::InvalidObjectKey(key.to_string()));
+    }
+    let canon = segment_object_key(&p.ns, &hash, p.ts_ms, &p.inst16, &p.job_id, p.n)?;
+    if canon != key {
+        return Err(KeyError::InvalidObjectKey(key.to_string()));
+    }
+    Ok(DeletableKey(canon))
 }
 
 /// Self-check probe object: kvcat-meta/{bucket}/_probe/{nonce:016x}.

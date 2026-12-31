@@ -16,7 +16,7 @@ HINT_MAX_AGE_S = 60
 HINT_VERSION = 2
 _REQUIRED_TYPES = ("v", "class", "tenant", "persist", "max_offload_tokens", "ts",
                    "nonce", "digest", "rid", "sig")
-_RID_RE = re.compile(r"^[0-9a-f]{32}$")
+_RID_RE = re.compile(r"^[0-9a-f]{32}\Z")
 _TAIL = re.compile(r"-[0-9a-f]{8}\Z")
 _CHILD = re.compile(r"(\d+)_")
 

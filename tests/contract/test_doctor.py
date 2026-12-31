@@ -2,20 +2,14 @@
 from __future__ import annotations
 
 import datetime as dt
-import importlib.util
 import json
 import os
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+from kvs3.tools import doctor
+
 ROOT = Path(__file__).resolve().parents[2]
-SPEC = importlib.util.spec_from_file_location("kvs3_doctor", ROOT / "scripts" / "kvs3_doctor.py")
-doctor = importlib.util.module_from_spec(SPEC)
-assert SPEC.loader is not None
-# Python 3.14 dataclasses resolve ANSI annotations through sys.modules.
-sys.modules[SPEC.name] = doctor
-SPEC.loader.exec_module(doctor)
 
 
 def base_ctx():
@@ -268,7 +262,6 @@ def test_real_context_populates_probes_from_config_http_s3(tmp_path, monkeypatch
 
 
 def _recording_real(monkeypatch, tmp_path, extra_args=None, kvcat_urls=None):
-    from conftest import tier_cfg_dict
     credsf = tmp_path / "creds.json"
     credsf.write_text(json.dumps({"access_key_id": "ak", "secret_access_key": "sk"}),
                       encoding="utf-8")

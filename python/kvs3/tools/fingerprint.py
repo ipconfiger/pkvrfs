@@ -222,8 +222,8 @@ def _content_digest(model_dir: str, workers: int = 16,
     index_path = os.path.join(model_dir, "model.safetensors.index.json")
     index_digest = hashlib.sha256(b"").digest()
     if os.path.isfile(index_path):
-        index_digest = _file_sha(index_path)
         try:
+            index_digest = _file_sha(index_path)
             with open(index_path, "r", encoding="utf-8") as fh:
                 idx = json.load(fh)
         except (OSError, json.JSONDecodeError) as exc:
@@ -236,7 +236,10 @@ def _content_digest(model_dir: str, workers: int = 16,
                         f"{index_path}: missing shard {shard!r} referenced by index"
                     )
     config_path = os.path.join(model_dir, "config.json")
-    config_digest = _file_sha(config_path) if os.path.isfile(config_path) else bytes(32)
+    try:
+        config_digest = _file_sha(config_path) if os.path.isfile(config_path) else bytes(32)
+    except OSError as exc:
+        raise FingerprintError(f"{config_path}: {exc}") from exc
 
     fallback = False
     shards = safetensors
@@ -248,9 +251,14 @@ def _content_digest(model_dir: str, workers: int = 16,
 
     def build(name: str) -> bytes:
         path = os.path.join(model_dir, name)
-        if fallback:
-            return _fallback_record(path, name, full_hashes)
-        return _shard_record(path, name, full_hashes)
+        try:
+            if fallback:
+                return _fallback_record(path, name, full_hashes)
+            return _shard_record(path, name, full_hashes)
+        except FingerprintError:
+            raise
+        except OSError as exc:
+            raise FingerprintError(f"{path}: {exc}") from exc
 
     if shards:
         max_workers = max(1, min(int(workers or 1), len(shards)))

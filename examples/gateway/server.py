@@ -146,9 +146,11 @@ def create_app(tenants_path: str, upstreams: list[str], upstream_key: str = ""):
             return web.json_response({"error": "unauthorized"}, status=401)
         if request.method == "GET":
             target = upstreams[0].rstrip("/") + request.path
+            headers = {str(k): str(v) for k, v in request.headers.items()}
+            out_headers = sanitize_headers(headers, upstream_key)
             if state["session"] is None:
                 state["session"] = ClientSession()
-            async with state["session"].get(target) as resp:
+            async with state["session"].get(target, headers=out_headers) as resp:
                 return web.Response(body=await resp.read(), status=resp.status,
                                     content_type=resp.headers.get("Content-Type",
                                                                   "application/json"))

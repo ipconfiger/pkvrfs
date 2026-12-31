@@ -17,7 +17,7 @@ pub use gate::{GateGuard, PermitGate};
 pub use job_state::{Edge, JobState, Word};
 pub use lock::{lock_or_recover, Lock, RwLk};
 pub use publish::PublishQueue;
-pub use slot_lease::SlotLease;
+pub use slot_lease::{FinishedLease, RowSlot, SlotLease};
 
 #[cfg(test)]
 #[path = "tests/slot_lease.rs"]

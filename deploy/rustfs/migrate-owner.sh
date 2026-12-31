@@ -22,6 +22,16 @@ if [ -z "$DISKS" ]; then
   DISKS="$(printf '/mnt/nvme%s/rustfs ' $(seq 0 19))"
 fi
 id "$USER_NAME" >/dev/null 2>&1 || { echo "migrate-owner: user $USER_NAME not found (install sysusers.d/kvs3.conf)" >&2; exit 78; }
+
+restart_rustfs() {
+  if systemctl start rustfs.service; then
+    return 0
+  fi
+  echo "migrate-owner: ERROR: failed to start rustfs.service after migration; storage is stopped" >&2
+  echo "migrate-owner: inspect with: systemctl status rustfs.service; journalctl -u rustfs.service -n 50" >&2
+  return 1
+}
+
 if [ "$DRY_RUN" = "0" ]; then
   systemctl stop rustfs.service || true
 fi
@@ -45,7 +55,8 @@ estimate=$(( elapsed * count ))
 echo "migrate-owner: first disk ${elapsed}s, disks=${count}, estimate=${estimate}s, budget=${MAX_SECONDS}s" >&2
 if [ "$DRY_RUN" = "0" ] && [ "$estimate" -gt "$MAX_SECONDS" ]; then
   echo "migrate-owner: estimated migration exceeds maintenance window; continuing would exceed window" >&2
-  echo "migrate-owner: first disk already migrated; start rustfs or rerun with a larger window" >&2
+  echo "migrate-owner: first disk already migrated; restarting rustfs before aborting (rerun with a larger window to continue)" >&2
+  restart_rustfs || true
   exit 1
 fi
 if [ "$DRY_RUN" = "0" ]; then
@@ -58,7 +69,11 @@ if [ "$DRY_RUN" = "0" ]; then
   done
   rc=0
   for pid in "${pids[@]}"; do wait "$pid" || rc=1; done
-  [ "$rc" -eq 0 ] || { echo "migrate-owner: one or more chown jobs failed" >&2; exit 1; }
-  systemctl start rustfs.service || true
+  if [ "$rc" -ne 0 ]; then
+    echo "migrate-owner: one or more chown jobs failed" >&2
+    restart_rustfs || true
+    exit 1
+  fi
+  restart_rustfs || exit 1
 fi
 echo "migrate-owner: done (owner=$USER_NAME)"

@@ -86,8 +86,43 @@ def test_en21_nixl_symbols_match_engine_readonly_and_rules():
     assert "cdylib" in cargo and "kvs3-nixl-stub" in cargo
 
 
+def test_c260_symbol_snapshot_workflow_and_parity(tmp_path):
+    import subprocess
+    wf = (ROOT / ".github" / "workflows" / "nightly-contract.yml").read_text(encoding="utf-8")
+    contract_job = wf.split("  contract:", 1)[1].split("  report:", 1)[0]
+    for cmd in (
+        "python3 ci/vllm_symbols.py --check-used",
+        "python3 ci/vllm_symbols.py --export /out/vllm-035.json",
+        "python3 ci/vllm_symbols.py --compare tests/vllm_contract/symbols/vllm-0.35.0.json /out/vllm-035.json",
+    ):
+        assert cmd in contract_job, cmd
+    main = wf.split("  main-lane:", 1)[1]
+    assert "|| echo SYMBOL_DIFF" not in main
+    assert "--export /out/vllm-main.json" in main
+    assert "--compare tests/vllm_contract/symbols/vllm-0.35.0.json /out/vllm-main.json" in main
+    assert "main-diff.txt" in main
+    assert "MAIN_DIFF" in main
+    assert "result-main-lane" in main
+    assert "exit \"$rc\"" in main
+    # Snapshot is regenerable from used.toml (21 symbols including dynamic stats).
+    used = {e["name"] for e in tomllib.loads(
+        (ROOT / "tests" / "vllm_contract" / "symbols" / "used.toml").read_text(encoding="utf-8"))["symbol"]}
+    snap = json.loads(
+        (ROOT / "tests" / "vllm_contract" / "symbols" / "vllm-0.35.0.json").read_text(encoding="utf-8"))
+    assert set(snap["symbols"]) == used and len(used) == 21
+    a = tmp_path / "a.json"
+    b = tmp_path / "b.json"
+    a.write_text(json.dumps({"vllm": "0.35.0", "symbols": {"x": {"kind": "class"}}}), encoding="utf-8")
+    b.write_text(json.dumps({"vllm": "0.35.0", "symbols": {}}), encoding="utf-8")
+    res = subprocess.run([sys.executable, str(ROOT / "ci" / "vllm_symbols.py"),
+                          "--compare", str(a), str(b)], capture_output=True, text=True)
+    assert res.returncode != 0 and "removed symbol x" in res.stdout
+
+
 def test_handoff_notes_match_artifacts_and_evidence_validates_when_present():
     import datetime as dt
+    if str(ROOT / "ci") not in sys.path:
+        sys.path.insert(0, str(ROOT / "ci"))
     import check_claims
 
     handoff = (ROOT / "docs" / "handoff-r5.md").read_text(encoding="utf-8")

@@ -439,6 +439,12 @@ impl Budget {
         let b = bytes as f64;
         let ok = if self.write_tokens - b >= -self.write_overdraft {
             self.write_tokens -= b;
+            // Match take_rows: leave a sub-row epsilon above the overdraft
+            // floor so the admitted job's upload rechecks still observe
+            // write_ready=true (C032).
+            if self.write_tokens <= -self.write_overdraft {
+                self.write_tokens = -self.write_overdraft + 1e-3;
+            }
             true
         } else {
             false

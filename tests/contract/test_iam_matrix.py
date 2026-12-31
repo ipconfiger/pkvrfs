@@ -108,6 +108,18 @@ def test_no_extra_kvcat_or_instance_writes_and_no_segments(policies):
                 assert not policy_allows(policy, ACTIONS[name], arn(DATA_BUCKET, key))
 
 
+def test_c027_engine_abort_multipart_on_row_keys_only(policies):
+    engine = policies["engine"]
+    kvcat = policies["kvcat"]
+    row = arn(DATA_BUCKET, "kv/0123456789abcdef/00/00/" + "0" * 64 + "-g0.kv")
+    assert policy_allows(engine, "s3:PutObject", row)
+    assert policy_allows(engine, "s3:AbortMultipartUpload", row)
+    assert not policy_allows(kvcat, "s3:AbortMultipartUpload", row)
+    # Abort is not granted on metadata/snapshot keys.
+    assert not policy_allows(engine, "s3:AbortMultipartUpload",
+                             arn(META_BUCKET, "kvcat-meta/kv-tier1/LEASE"))
+
+
 def test_lease_and_rules_delete_explicitly_denied(policies):
     kvcat = policies["kvcat"]
     for name in ("LEASE", "RULES"):

@@ -1,0 +1,398 @@
+[
+  {
+    "title": "identity.py emits unregistered secret_reload_failed_total swallowed by broad except and with unbounded file label",
+    "severity": "low",
+    "category": "metrics-correctness",
+    "area": "Python identity secret loaders + metrics registry",
+    "claim": "HMAC/gateway secret loaders call metrics.inc('secret_reload_failed_total',{'file': absolute_path}) but the name is not in _METRIC_DEFS; the KeyError is swallowed by try/except so the event is never exported, and the per-path label would create unbounded cardinality. ALSO: SecretFile.reload and TokenFile.reload increment secret_reload_failed_total with file label, but metrics.py defines no such MetricDef; with a production metrics object _fill_real_stats does defs[name]/assert and raises. AV-12's secret_generation{file} gauge is also unimplemented.",
+    "evidence": "python/kvs3/identity.py:184-191 and 288-295 inside try/except Exception; python/kvs3/metrics.py _METRIC_DEFS lacks secret_reload_failed_total; metrics.py:280-282 looks up defs[name]. | python/kvs3/identity.py:189,293; python/kvs3/metrics.py:34-166,280-282,329-330.",
+    "source_findings": [
+      "R05-F14",
+      "R14-F17"
+    ],
+    "source_claim_ids": [
+      "B2-C13",
+      "B4b-C17"
+    ],
+    "merge_reason": "Same unregistered secret_reload_failed_total metric swallowed and never exported.",
+    "impact": "Identity/secret reload failures have no metric and the bug is hidden; naive registration of file label would violate cardinality discipline. | Latent today (loaders mostly tools/tests), but wiring identity loaders to tier metrics raises on reload failure/scrape and rotation visibility gauge is unavailable.",
+    "recommended_fix": "Register bounded metric (or reuse config/secret error counter with fixed reason label), remove per-path label, and test all metrics.inc/set_gauge/observe names exist in _METRIC_DEFS. | Add MetricDef for secret_reload_failed_total and implement secret_generation{file}; consider bounded labels; add test all emitted Python metric names exist.",
+    "verification": "Force secret reload failure and assert metric increments; scan metric names against _METRIC_DEFS. | Call _fill_real_stats with secret_reload_failed_total key and Metrics(): name lookup fails currently.",
+    "id": "C063",
+    "verdict": {
+      "claim_id": "C063",
+      "verdict": "PARTIAL",
+      "severity_assessment": "low",
+      "fact_check": "secret_reload_failed_total is absent from _METRIC_DEFS and is emitted with a per-path `file` label at identity.py:189/293. However Metrics.inc() does not validate names, so no KeyError occurs inside the try/except; with a production Metrics object the KeyError surfaces later in _fill_real_stats (defs[name]) at scrape time, breaking all stats emission. Only tests construct TokenFile/SecretFile and pass no metrics, so this is latent. Paths come from config, so cardinality is small, not unbounded. secret_generation{file} is unimplemented anywhere.",
+      "corrected_claim": "identity.py emits unregistered secret_reload_failed_total{file}; the inc succeeds silently and the failure surfaces as a KeyError at the next scrape in _fill_real_stats. Latent (loaders used only in tests without metrics); label cardinality is bounded by configured files; AV-12 secret_generation{file} gauge is unimplemented.",
+      "evidence": "python/kvs3/identity.py:177-193,274-296; python/kvs3/metrics.py:34-166 (no secret_* defs),278-285,329-330; python/kvs3/vllm_tier.py:450-457,1395-1406",
+      "notes": "grep secret_reload_failed_total|secret_generation across repo: only identity.py. tests/unit/test_r52_tier.py:179 constructs TokenFile without metrics. The two merged sub-claims contradict each other on mechanism; the _fill_real_stats version is the accurate one."
+    }
+  },
+  {
+    "title": "VMain job.positions never used; load/store/cut rely on ctx getter",
+    "severity": "medium",
+    "category": "compatibility/API/EN-27",
+    "area": "python/kvs3/compat.py",
+    "claim": "compat.VMain.job_position reads job.positions but has no callers; _submit_load, _submit_store fallback planning and _on_load_failed use ctx.get_offload_key_position, so main jobs carrying positions only on job lose them or default 0.",
+    "evidence": "compat.py:294-300 job_position unused; vllm_tier.py:832,838-848 ctx getter for first_pos/positions; :1254,:1264 cut/invalidating; policies.py:303-304 generic plan; EN-27 says main jobs carry positions. Missing getter yields pos 0.",
+    "source_findings": [
+      "R12-F6"
+    ],
+    "source_claim_ids": [
+      "B4a-C06"
+    ],
+    "merge_reason": "singleton",
+    "impact": "On main jobs without private ctx getter, load/store positions and parents are wrong; first failed load sets cut=0, disabling later cold reads.",
+    "recommended_fix": "Route lookup through compat job_position with ctx fallback in submit_load/_submit_store/_on_load_failed; build parents from job.positions/chain.",
+    "verification": "MainReqContext without getter and job positions {k1:64,k2:128}: submit_load sends [64,128]/parent [b'',k1]; failed k1 yields cut 64.",
+    "id": "C152",
+    "verdict": {
+      "claim_id": "C152",
+      "verdict": "PARTIAL",
+      "severity_assessment": "low",
+      "fact_check": "job_position (compat.py:281,295) has zero callers; load/store/cut paths read ctx.get_offload_key_position (vllm_tier.py:832,838-848,1254; policies.py:301-306) and ignore job.positions. Verified: job.positions {64,128} with ctx {4,8} sends [4,8]; getter returning None gives positions [0,0], parents [b'',b''], failed load sets cut_pos=0. A ctx lacking the getter raises AttributeError at :832 rather than defaulting to 0.",
+      "corrected_claim": "VMain.job_position is dead code; load/store/cut derive positions from the ctx getter and ignore job.positions. A None-returning getter yields pos 0/empty parents/cut 0; a ctx without the getter crashes submit_load/_on_load_failed with AttributeError.",
+      "evidence": "python/kvs3/compat.py:281-300; python/kvs3/vllm_tier.py:832,838-848,1254-1264; python/kvs3/policies.py:301-306",
+      "notes": "grep job_position: definitions only. Ad-hoc pytest reproduced all three outcomes. Low because mock MainReqContext exposes the getter (positions normally agree); real vLLM main ctx shape not verifiable here."
+    }
+  },
+  {
+    "title": "WritePolicy.plan emits duplicate keys/slots; test hides via set assertion",
+    "severity": "medium",
+    "category": "write-admission/data-integrity/test-quality",
+    "area": "python/kvs3/policies.py",
+    "claim": "L4 dedup checks only present.get(key,False), not keys already added to out/reserved, so duplicate job keys append duplicate Plan keys/chunk_ids/pos. The intended duplicate-key test asserts only set(plan.keys).",
+    "evidence": "policies.py:331-362 L4 lacks reserved-key dedup; test_packed_hints_security.py:74-80 asserts set(plan.keys)=={k2,extra}. Verified job [k2,extra,k2] yields keys [9,2,2].",
+    "source_findings": [
+      "R12-F10"
+    ],
+    "source_claim_ids": [
+      "B4a-C10"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Duplicate keys in a job reach engine PUT twice, risking duplicate claims/writes/bytes accounting and confusing completion mapping; tests miss it.",
+    "recommended_fix": "Skip keys already in out_key/reserved set; replace set assertion with exact length/order; add plan_fast/generic duplicate equivalence test.",
+    "verification": "make_job([k2,extra,k2]) should yield len(plan.keys)==2; verify engine duplicate handling.",
+    "id": "C156",
+    "verdict": {
+      "claim_id": "C156",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "L4 (policies.py:352-360) checks only present.get(key); keys already appended to out/reserved are not skipped, so job [k2,extra,k2] yields plan keys [k2,k2,extra] with duplicate chunk ids/pos. Verified directly. test_packed_hints_security.py:74-80 intends to exercise duplicate dedupe but asserts only set(plan.keys).",
+      "corrected_claim": "WritePolicy.plan does not dedupe keys already admitted within the same job, so duplicate job keys produce duplicate Plan entries; the intended test hides this with a set assertion.",
+      "evidence": "python/kvs3/policies.py:331-363; tests/unit/test_packed_hints_security.py:74-80",
+      "notes": "Ad-hoc pytest reproduced [2,2,7]. Low: vLLM rarely submits duplicate keys in one job; effect is redundant PUT/bytes accounting."
+    }
+  },
+  {
+    "title": "lookup_decisions_total hit suppressed by admission decision dedup",
+    "severity": "low",
+    "category": "metrics",
+    "area": "python/kvs3/vllm_tier.py",
+    "claim": "_count_admission returns early when last_admit/last_reason unchanged, before incrementing both read_admission_total and lookup_decisions_total hit; design only specifies dedup for read_admission_total. Multi-step admissions with same reason only record the first interval.",
+    "evidence": "vllm_tier.py:466-477 early return precedes hit increment; design tier-policy.md:1005; :613-615 admitted-interval branch never calls _count_admission.",
+    "source_findings": [
+      "R12-F11"
+    ],
+    "source_claim_ids": [
+      "B4a-C11"
+    ],
+    "merge_reason": "singleton",
+    "impact": "lookup hit metrics underreport cold-tier hits admitted across multiple intervals, skewing hit-rate KPIs.",
+    "recommended_fix": "Deduplicate only read_admission_total; increment lookup hit by newly admitted rows per admission; test two admissions with same reason.",
+    "verification": "max_load_tokens=8, 3 keys, v2: admit 2 then next rows; assert hit total equals admitted rows.",
+    "id": "C157",
+    "verdict": {
+      "claim_id": "C157",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "_count_admission (vllm_tier.py:466-477) returns early when (decision,reason) is unchanged, before incrementing lookup_decisions_total{hit}; design (tier-policy.md:1005) dedups only read_admission_total and accumulates hit by admitted rows. Verified (max_load_tokens=8, 3 present rows): two admissions with reason 'hit' give read_admission=1 but lookup hit=2 instead of 3.",
+      "corrected_claim": "lookup_decisions_total{hit} is suppressed by the read_admission_total dedup, under-counting multi-interval admissions with the same reason.",
+      "evidence": "python/kvs3/vllm_tier.py:466-477,613-637; dev-docs/review_r5/design/tier-policy.md:1005",
+      "notes": "Ad-hoc pytest (admission v2, probe run=3) reproduced. Metrics-only impact."
+    }
+  },
+  {
+    "title": "PrefixChain.single_group never returns True after clear/rebuild",
+    "severity": "low",
+    "category": "lifecycle/performance",
+    "area": "python/kvs3/request_state.py",
+    "claim": "single_group is set False on any group mismatch but only __init__ sets it True; _clear() and successful _rebuild/extend never restore it, so fallback/discover mode persists after transient multi-group state.",
+    "evidence": "request_state.py:97 initializes True; :126-128,:198-200 set False; _clear :99-103 and _rebuild success :206-215 do not reset; consumers :289 and compat.py:291.",
+    "source_findings": [
+      "R12-F12"
+    ],
+    "source_claim_ids": [
+      "B4a-C12"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Requests returning to single chain permanently lose chain fast path/index_of and stay on VMain discover path.",
+    "recommended_fix": "Reset single_group=True in _clear and when _rebuild validates a single group; add multi->single test.",
+    "verification": "sync({g0:4,g1:4}) then sync({g0:4}); assert single_group True and index_of 0.",
+    "id": "C158",
+    "verdict": {
+      "claim_id": "C158",
+      "verdict": "PARTIAL",
+      "severity_assessment": "low",
+      "fact_check": "single_group is set True only in __init__ (request_state.py:97) and False in extend/_rebuild (:127,:199); _clear/_rebuild never restore it. Verified it stays False after multi-group then single-group sync/rebuild, so index_of (:289) ignores the chain and VMain.sync_chain (compat.py:292) returns False. But on_request_keys sets chain_synced=True after any successful extend (vllm_tier.py:807-811), so requests do not remain on the discover path.",
+      "corrected_claim": "PrefixChain.single_group is never restored after a multi-group mismatch, permanently disabling the chain fast path (index_of falls back to prefix_info; VMain.sync_chain returns False), but the next successful on_request_keys re-sets chain_synced so the request leaves the discover path.",
+      "evidence": "python/kvs3/request_state.py:97,99-103,126-128,198-200,206-215,289; python/kvs3/compat.py:291-292; python/kvs3/vllm_tier.py:574-575,807-811",
+      "notes": "Ad-hoc pytest confirmed single_group stays False while extend returns True."
+    }
+  },
+  {
+    "title": "DP-17 prefetch removal incomplete and its test is vacuous",
+    "severity": "low",
+    "category": "implementation-vs-design/test-quality",
+    "area": "python/kvs3/features.py",
+    "claim": "handoff claims DP-17 done, but Python still registers/docs prefetch_unsafe while engine retains PrefetchCache/submit_prefetch/clear_prefetch/prefetch_fail; test_w8_python uses `or True` on FakeEngine so cannot fail. ALSO: The match scrutinee holds the global prefetch MutexGuard through the Ready arm's dst.copy_from_slice of a full row, blocking all GETs that consult prefetch. submit_prefetch and cache also remain despite DP-17 removal and Python rejecting nonzero prefetch_window, leaving a latent budget-bypassing path.",
+    "evidence": "handoff-r5.md:11; features.py:98 registers prefetch_unsafe, :180-188; config-reference.md:213; ci/features.toml:29; Rust lib.rs:1053,5648,6385,6420 and get.rs:140; test_w8_python.py:29 tautology on FakeEngine. | get.rs:439-456; lib.rs:5644-5701,6383-6425; python/kvs3/config.py:522-526; tier-policy.md:1703-1706; R5_ISSUES.md:277-281 RC-21.",
+    "source_findings": [
+      "R12-F13",
+      "R02-F11"
+    ],
+    "source_claim_ids": [
+      "B4a-C13",
+      "B1a-C28"
+    ],
+    "merge_reason": "Same unfinished DP-17 prefetch removal retains dead prefetch path and tests.",
+    "impact": "Claimed deletion false: dead prefetch paths remain in engine registry/docs and test cannot detect presence/regressions. | A prefetch hit can block every engine GET on the prefetch mutex during a full-row copy, serializing throughput; dead FFI prefetch path can still be invoked directly.",
+    "recommended_fix": "Complete DP-17 deletion or correct status; make test assert absence on real _native.Engine without `or True`. | Drop the MutexGuard before copying by extracting the Arc<Vec<u8>>, or delete the scratch prefetch path and FFI submit_prefetch per DP-17.",
+    "verification": "grep symbols in engine/features; real _native.Engine hasattr assertions in test_w8. | Inspect temporary lifetime or add explicit drop before copy; add timing/concurrency test asserting lock release before memcpy.",
+    "id": "C159",
+    "verdict": {
+      "claim_id": "C159",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "handoff-r5.md:11 lists DP-17 as implemented, yet features.py:98 still registers prefetch_unsafe (ignored with note :180-185), config-reference.md:213 and ci/features.toml:29 document it, and the engine retains PrefetchCache (lib.rs:1053), submit_prefetch_batch (:5648), submit_prefetch (:6385), clear_prefetch (:6420), prefetch_fail (get.rs:140) and the GET-path consultation (get.rs:439-497) whose MutexGuard temporary lives through dst.copy_from_slice (:456). test_w8_python.py:29 asserts `... or True`.",
+      "corrected_claim": "DP-17 prefetch removal is incomplete (engine PrefetchCache/FFI submit_prefetch/clear_prefetch, prefetch_unsafe registration and docs remain), handoff claims it done, and the removal test is tautological; the dead prefetch-hit path holds the prefetch lock during a full-row copy.",
+      "evidence": "docs/handoff-r5.md:11; python/kvs3/features.py:98,180-185; python/kvs3/config.py:522-527; crates/kvs3-engine/src/lib.rs:1053,5648,6385,6420; crates/kvs3-engine/src/get.rs:140,439-456; tests/unit/test_w8_python.py:29; dev-docs/review_r5/design/tier-policy.md:1685-1706",
+      "notes": "grep confirmed all symbols. Python no longer calls submit_prefetch and rejects prefetch_window!=0, so Ready entries (lock-held copy) are reachable only via direct FFI; low."
+    }
+  },
+  {
+    "title": "Vacuous assertions and reduced coverage in tier unit tests",
+    "severity": "low",
+    "category": "test-quality/false-green",
+    "area": "tests/unit/test_vllm_tier.py",
+    "claim": "Focus tests contain tautological assertions hiding defects: metric checks `or True`, `lookup==HIT or hi==0` passing on RETRY, `frontier is not None or cut==1<<30`, set-only key test; DP16-4 runs 500 not 100000 iterations and lacks multi-group/frontier-missing cases.",
+    "evidence": "test_vllm_tier.py:243,:344 `or True`; test_r51_tier.py:198 lookup/hi fallback, :209 frontier/cut fallback, :354-405 500 iterations; test_scan.py:114-121 RETRY-after-HIT has no unit test.",
+    "source_findings": [
+      "R12-F14"
+    ],
+    "source_claim_ids": [
+      "B4a-C14"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Regressions in metrics, tentative/frontier semantics, duplicate keys and DP16 equivalence can pass green; contract and unit expectations diverge.",
+    "recommended_fix": "Replace fallbacks/tautologies with exact assertions, add HIT->tentative and RETRY->present cases, exact key lists, expand random coverage or align design.",
+    "verification": "Run focused tests; break each corresponding code path and confirm test failure.",
+    "id": "C160",
+    "verdict": {
+      "claim_id": "C160",
+      "verdict": "PARTIAL",
+      "severity_assessment": "low",
+      "fact_check": "Verified tautologies: test_vllm_tier.py:243,:344 (`in counters or True`), test_r51_tier.py:198 (`== HIT or plan.hi == 0`), :209 (`frontier_key is not None or cut == 1<<30`), set-only assertion test_packed_hints_security.py:80. DP16-4 runs 500 iterations (test_r51_tier.py:367) vs design 100,000 (tier-policy.md:1666), single group only, frontier_key always set for auto/second_hit. RETRY-after-HIT exists only as a contract test (tests/vllm_contract/test_scan.py:14-21).",
+      "corrected_claim": "Same claim, except the RETRY-after-HIT case is at tests/vllm_contract/test_scan.py:14-21 (file is 53 lines), not :114-121; it is contract-level, with no unit test.",
+      "evidence": "tests/unit/test_vllm_tier.py:243,344; tests/unit/test_r51_tier.py:198,209,354-405; tests/unit/test_packed_hints_security.py:80; tests/vllm_contract/test_scan.py:14-21",
+      "notes": "grep/sed only. One evidence line ref was wrong; substantive assertions hold."
+    }
+  },
+  {
+    "title": "Generated schema validator accepts configs TierConfig.parse rejects",
+    "severity": "high",
+    "category": "schema/validation-parity",
+    "area": "python/kvs3/_schema_gen.py",
+    "claim": "_schema_gen.validate accepts null object sections (io/write_policy/breaker/prefill_cost), partial/empty prefill_cost, and zero for fields parser requires >0, so schema validation is not a faithful gate for TierConfig.parse.",
+    "evidence": "_schema_gen.py:155-196 null->{} and absent children default; schema/config.json:568-595 prefill_cost lacks required, :217-220,447-460,503-506,531-534 min:0; config.py:391-399,494-495,504-519,528-536 enforce >0/both keys.",
+    "source_findings": [
+      "R13-F1"
+    ],
+    "source_claim_ids": [
+      "B4a-C15"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Validation can accept configs that fail parse (prefill_cost={}, io=null, high_water_s=0), breaking EN-26 parity and misleading lint/doctor callers.",
+    "recommended_fix": "Reject null unless nullable, require prefill_cost subkeys/remove default, encode strict bounds in schema, have parse consume validated object, add differential tests.",
+    "verification": "Mutate base config for prefill_cost={}, io=None, write_policy=None, breaker=None, high_water_s=0 etc.; validate succeeds while parse raises.",
+    "id": "C161",
+    "verdict": {
+      "claim_id": "C161",
+      "verdict": "PARTIAL",
+      "severity_assessment": "low",
+      "fact_check": "Verified: _schema_gen.validate accepts prefill_cost=None/{}/partial, io/write_policy/breaker=null, high_water_s=0, breaker.p99_s=0, ttft_budget_s=0, deadline_beta=0, all rejected by TierConfig.parse (_walk maps None→{} at :159-160; schema min:0). But validate() is only invoked as step one of TierConfig.parse (config.py:356); lint (tools/lint.py:86) and configure (tools/configure.py:1312) call TierConfig.parse, so they are not misled.",
+      "corrected_claim": "The generated schema validator is laxer than TierConfig.parse (null sections, partial prefill_cost, zeros for >0 fields) and so is not a faithful gate, but every lint/doctor path runs TierConfig.parse afterwards; the gap affects EN-26 parity goals, not current lint results.",
+      "evidence": "python/kvs3/_schema_gen.py:155-196; python/kvs3/config.py:356,391-393,494-495,504-519,528-536; schema/config.json:217-220,447-450,503-506,531-534,568-595; python/kvs3/tools/lint.py:86",
+      "notes": "Ad-hoc pytest differential (validate vs parse) reproduced 10 accepted-by-validate cases."
+    }
+  },
+  {
+    "title": "Regex validation accepts trailing newline in bucket/model_fp/catalog_url",
+    "severity": "low",
+    "category": "config-acceptance-edge",
+    "area": "python/kvs3/config.py",
+    "claim": "Patterns use ^...$ with re.match, so Python $ matches before a final newline; schema validator and TierConfig.parse accept bucket, model_fp, and catalog_url with trailing newline, and engine has no equivalent regex re-check.",
+    "evidence": "config.py:16-20 patterns use $, re.match at 411,419,440; _schema_gen.py:121-133 re.match; config.rs:548-568 has no bucket/model_fp regex validation.",
+    "source_findings": [
+      "R13-F13"
+    ],
+    "source_claim_ids": [
+      "B4a-C27"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Malformed values pass validation into namespace identity/S3 paths/HTTP URLs, creating inconsistent acceptance and potential request-line/log injection.",
+    "recommended_fix": "Use re.fullmatch/\\Z and reject control chars in schema generator and config.py; add newline/control tests for bucket/model_fp/catalog_url/temp_bucket.",
+    "verification": "bucket='kv-tier1\\n', model_fp='a1b2...18\\n', catalog_url='http://127.0.0.1:7070\\n' both validate and parse successfully.",
+    "id": "C172",
+    "verdict": {
+      "claim_id": "C172",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "_BUCKET_RE/_CATALOG_RE/_HEX16_RE use ^...$ with re.match; Python's $ matches before a trailing newline, so 'kv-tier1\\n', 'http://127.0.0.1:7070\\n' and '<16hex>\\n' all pass TierConfig.parse. _schema_gen.py applies the same patterns via re.match. Engine config.rs only checks catalog_url scheme/emptiness; no bucket/model_fp regex exists.",
+      "corrected_claim": "Regex validation in config.py and the schema generator accepts a trailing newline in bucket, catalog_url and model_fp; the engine has no equivalent re-check.",
+      "evidence": "python/kvs3/config.py:16-20,410,419,432,440; python/kvs3/_schema_gen.py:92,121; crates/kvs3-engine/src/config.rs:545-568",
+      "notes": "Ran TierConfig.parse with each value + '\\n' -> all ACCEPTED. Line refs in _schema_gen.py are 92/121 not 121-133."
+    }
+  },
+  {
+    "title": "Gateway accepts captured signed client hints without rid/replay check and re-signs",
+    "severity": "high",
+    "category": "security/protocol",
+    "area": "B4b Python gateway/weights/obs",
+    "claim": "plugin._accept_client_hints verifies client kvs3 via hints.verify_hint(raw,hmac_key,now=now) without req_id/replay, then rewrite re-signs a fresh v2 hint with new rid/nonce/ts. A captured signed hint for the tenant can be replayed on new requests within 60s, bypassing rid binding and ReplayTable.",
+    "evidence": "python/kvs3/gateway/plugin.py:34-50,63-64,78-103; hints.py:191-199; tests/unit/test_packed_hints_security.py:220-228.",
+    "source_findings": [
+      "R14-F5"
+    ],
+    "source_claim_ids": [
+      "B4b-C05"
+    ],
+    "merge_reason": "singleton",
+    "impact": "SE-05 goal that a captured hint cannot be reused is violated: attacker can force class/persist/max_offload_tokens on new requests for 60s.",
+    "recommended_fix": "Do not honor client kvs3 unless explicitly trusted; verify incoming rid against request, run gateway ReplayTable by nonce, reject rather than re-sign captured hints; add replay-through-rewrite test.",
+    "verification": "Replay a gateway-signed hint through plugin.rewrite with a new prompt; current code accepts and emits new rid; expected rejection.",
+    "id": "C173",
+    "verdict": {
+      "claim_id": "C173",
+      "verdict": "PARTIAL",
+      "severity_assessment": "low",
+      "fact_check": "plugin._accept_client_hints (plugin.py:34-50) does verify_hint(raw, key, now=now) without req_id/replay and rewrite (78-103) honors class/persist/max_offload_tokens and re-signs with a fresh rid/nonce/ts; a replayed signed hint is honored when calling plugin.rewrite directly (repro: class never, persist True). However the only production caller, examples/gateway/server.py, calls sanitize_body() first (server.py:56-61,74), which removes kv_transfer_params before plugin.rewrite, so the shipped gateway path ignores client hints (repro: class auto). test_packed_hints_security.py:219-227 asserts the plugin-level acceptance as intended.",
+      "corrected_claim": "plugin.rewrite itself accepts any validly signed hint for the tenant without rid/replay/digest binding and re-signs it, but the example gateway strips kv_transfer_params before calling it, so the shipped server is not exploitable; the gap only affects integrators calling plugin.rewrite on unsanitized bodies.",
+      "evidence": "python/kvs3/gateway/plugin.py:34-50,63-64,78-103; examples/gateway/server.py:56-61,71-82; python/kvs3/hints.py:160-200; tests/unit/test_packed_hints_security.py:219-227",
+      "notes": "Repro: plugin.rewrite(body with captured signed hint) -> class never/persist True; srv.rewrite_request(same body) -> class auto. No other caller of plugin.rewrite outside tests."
+    }
+  },
+  {
+    "title": "Gateway GET /v1/models forwards without upstream Authorization",
+    "severity": "low",
+    "category": "gateway/API",
+    "area": "B4b Python gateway/weights/obs",
+    "claim": "POST branch builds sanitized headers and upstream Bearer key, but GET branch calls session.get(target) with no headers, so --upstream-key is never sent for /v1/models.",
+    "evidence": "examples/gateway/server.py:119-126 vs server.py:64-68,131-141.",
+    "source_findings": [
+      "R14-F15"
+    ],
+    "source_claim_ids": [
+      "B4b-C15"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Authenticated clients' GET /v1/models receives 401 when upstream requires the configured key, inconsistent with sanitized header contract.",
+    "recommended_fix": "Build sanitized headers including upstream Authorization (stripping client Authorization) for GET; add fake-upstream test.",
+    "verification": "Run gateway with --upstream-key k against stub requiring Bearer k; GET /v1/models currently sends no Authorization.",
+    "id": "C182",
+    "verdict": {
+      "claim_id": "C182",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "GET branch (lines 119-126) builds target and calls state['session'].get(target) with no headers argument; sanitize_headers/upstream_key are only applied in the POST branch (line 133). So --upstream-key is never attached for GET /v1/models (or any whitelisted GET).",
+      "corrected_claim": "Gateway GET /v1/models forwards to upstream without any headers, including the configured --upstream-key Bearer token; only POST requests get sanitized headers with upstream Authorization.",
+      "evidence": "examples/gateway/server.py:119-126 (GET, no headers), :64-68 (sanitize_headers), :133 (POST applies it).",
+      "notes": "Code read; grep confirms single .get(target) call site at line 123 with no headers kwarg."
+    }
+  },
+  {
+    "title": "obslog filter_kv drops designed weights_verdict fields content and dir",
+    "severity": "low",
+    "category": "observability",
+    "area": "B4b Python gateway/weights/obs",
+    "claim": "_EVENT_KV['weights_verdict'] allows only verdict/expected/actual/latency_ms, and _ALL_KV_ALLOWED lacks content and dir, so filter_kv('weights_verdict', {...}) drops content/dir despite EN-22 and weights._publish defining them.",
+    "evidence": "python/kvs3/obslog.py:45,54-64,78-101; python/kvs3/weights.py:237-248; design delivery.md EN-22 field list.",
+    "source_findings": [
+      "R14-F18"
+    ],
+    "source_claim_ids": [
+      "B4b-C18"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Structured weights_verdict logs lose content digest and model directory needed to diagnose mismatches; text logger only avoids filter because native bridge is dead.",
+    "recommended_fix": "Add content and dir to weights_verdict allowed set with escaping/length limits (consider redacting/truncating dir); add filter_kv test for all designed fields.",
+    "verification": "filter_kv('weights_verdict', {...,'content':'c','dir':'/m',...}) currently omits both fields.",
+    "id": "C184",
+    "verdict": {
+      "claim_id": "C184",
+      "verdict": "PARTIAL",
+      "severity_assessment": "low",
+      "fact_check": "filter_kv('weights_verdict', {...}) does drop content and dir (verified by running: only verdict/expected/actual/latency_ms survive). But weights._publish never passes kv through filter_kv: it formats all six fields into the text message and logs via logger.error/warning/info without record.kv, so emitted lines carry content and dir in msg. Design field list is tier-policy.md:710 (not delivery.md EN-22), and EN-22 design says directory paths belong in msg.",
+      "corrected_claim": "obslog._EVENT_KV['weights_verdict'] omits content/dir (inconsistent with tier-policy.md:710), but weights._publish writes all fields into the text msg, so no data is lost in emitted logs today; the whitelist gap is latent, not an active data loss.",
+      "evidence": "python/kvs3/obslog.py:45,54-64,78-101; python/kvs3/weights.py:237-258 (_publish uses logger.*('%s ...') with no kv); dev-docs/review_r5/design/tier-policy.md:710; delivery.md:697-702 (dir paths go to msg).",
+      "notes": "Ran filter_kv('weights_verdict', {...,'content':'c','dir':'/m'}) -> {'verdict','expected','actual','latency_ms'}; ObsLogHandler.emit on a _publish-style record outputs full msg with content/dir, kv absent."
+    }
+  },
+  {
+    "title": "identity.parse_registration_error mismatches actual kvcat 409 body",
+    "severity": "low",
+    "category": "protocol/identity",
+    "area": "B4b Python gateway/weights/obs",
+    "claim": "parse_registration_error substring-matches duplicate/descriptor/bucket/row_bytes/seg2_read else returns 'conflict'; actual kvcat 409 bodies are {\"status\":\"mismatch\",\"fields\":[...]} matching none, so Python returns 'conflict' while Rust register_field_reason maps ns_id/unknown fields to 'descriptor'. Tests use fabricated duplicate_instance body.",
+    "evidence": "python/kvs3/identity.py:91-105; crates/kvs3-kvcat/src/state.rs:3160-3202; crates/kvs3-engine/src/lib.rs:2984-2993; tests/unit/test_r52_tier.py:141-144.",
+    "source_findings": [
+      "R14-F20"
+    ],
+    "source_claim_ids": [
+      "B4b-C20"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Python registration helpers misclassify 409 reasons, producing wrong register_rejected labels and obscuring failures; disagrees with Rust engine.",
+    "recommended_fix": "Parse JSON status/fields and mirror register_field_reason mapping; add tests with real kvcat response shapes.",
+    "verification": "parse_registration_error(409,'{\"status\":\"mismatch\",\"fields\":[\"ns_id\"]}') returns 'conflict'; expected 'descriptor'.",
+    "id": "C186",
+    "verdict": {
+      "claim_id": "C186",
+      "verdict": "PARTIAL",
+      "severity_assessment": "low",
+      "fact_check": "True that kvcat 409 bodies are {\"status\":\"mismatch\",\"fields\":[...]} and parse_registration_error substring-matches text; verified ns_id and ns_limit fields return 'conflict'. But 'bucket' and descriptor field names like row_bytes DO match by substring (claim 'matching none' overstated); Rust maps ns_id -> 'ns_id' not 'descriptor' (lib.rs:2987); and parse_registration_error has no production callers — register_rejected labels come from Rust, so no mislabeled metrics at HEAD.",
+      "corrected_claim": "identity.parse_registration_error (test-only, no production callers) does not parse kvcat's JSON 409 body; ns_id/ns_limit and non-whitelisted descriptor fields fall to 'conflict' instead of 'ns_id'/'descriptor', while bucket/row_bytes match by substring. Rust register_field_reason maps ns_id to 'ns_id'.",
+      "evidence": "python/kvs3/identity.py:91-105; tests/unit/test_r52_tier.py:141-144 (only callers); crates/kvs3-kvcat/src/api.rs:705-707; crates/kvs3-common/src/proto.rs:229-241; crates/kvs3-engine/src/lib.rs:2985-2992,3046-3051.",
+      "notes": "Ran parse_registration_error(409, fields=[ns_id|ns_limit]) -> 'conflict'; [bucket] -> 'bucket'; [row_bytes] -> 'row_bytes'. grep shows no production use of parse_registration_error."
+    }
+  },
+  {
+    "title": "weights_version _read_acks exposes _begin.json as instance ack",
+    "severity": "low",
+    "category": "weights/tooling",
+    "area": "B4b Python gateway/weights/obs",
+    "claim": "_read_acks lists all non-dot entries under <file>.ack, but begin writes _begin.json there; leading underscore is not filtered, so show reports it as an instance ack and begin/commit iterate it (harmless only because keys differ).",
+    "evidence": "python/kvs3/tools/weights_version.py:47-65,103-105,156-160.",
+    "source_findings": [
+      "R14-F21"
+    ],
+    "source_claim_ids": [
+      "B4b-C21"
+    ],
+    "merge_reason": "singleton",
+    "impact": "Operators see a bogus instance ack and may miscount/parse show output or future code counting _read_acks entries.",
+    "recommended_fix": "Store _begin.json outside ack dir or filter names starting with '_' in _read_acks; add test asserting show lists only real acks.",
+    "verification": "Run weights_version begin then show; output includes an ack with inst16 '_begin.json'.",
+    "id": "C187",
+    "verdict": {
+      "claim_id": "C187",
+      "verdict": "CONFIRMED",
+      "severity_assessment": "low",
+      "fact_check": "_read_acks skips only names starting with '.', so '<file>.ack/_begin.json' (written by begin at lines 103-105) is parsed as a dict and returned with inst16='_begin.json'. show() prints it as an ack. begin ignores it because its nonce differs from the fresh nonce; commit skips it because '_begin.json' is not in recorded instances.",
+      "corrected_claim": "weights_version show lists _begin.json as a bogus instance ack; begin/commit are unaffected only because nonce/instance keys differ.",
+      "evidence": "python/kvs3/tools/weights_version.py:47-65 (filter line 55), :103-105, :99-101, :134-136, :163.",
+      "notes": "Ran begin (timeout) then wrote _begin.json as begin does; _read_acks returned [{'inst16': '_begin.json', 'nonce': ..., 'instances': {}}, ...]."
+    }
+  }
+]

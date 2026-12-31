@@ -9,7 +9,7 @@ import struct
 import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, ClassVar, Optional
 
 from vllm.v1.kv_offload.base import (
@@ -32,7 +32,7 @@ from .metrics import (
     Emitter, Metrics, delta_engine_stats, make_connector_stats,
     vllm_metric_definitions,
 )
-from .namespace import Namespace, key_to_kid
+from .namespace import Namespace, group_parent_map, key_to_kid
 from .policies import Plan, ReadPolicy, WritePolicy
 from .request_state import ReqState
 from .weights import WeightsVerifier, model_name_from_spec
@@ -79,6 +79,7 @@ class _Job:
     pred_s: float = 0.0
     load_idx: int = -1
     load_len: int = 0
+    positions: list[int] = field(default_factory=list)
 
 
 @dataclass
@@ -476,13 +477,14 @@ class RustFSKVTier(SecondaryTierManager):
     def _count_admission(self, st: ReqState, decision: str, reason: str,
                          flags: int, rows: int) -> None:
         p = st.plan
-        if p.last_admit == decision and p.last_reason == reason:
-            return
-        p.last_admit, p.last_reason = decision, reason
-        self._metrics.inc(
-            "read_admission_total",
-            {"decision": decision, "reason": reason},
-        )
+        # read_admission_total is deduplicated per (decision, reason); the hit
+        # lookup counter accumulates every newly admitted row interval.
+        if not (p.last_admit == decision and p.last_reason == reason):
+            p.last_admit, p.last_reason = decision, reason
+            self._metrics.inc(
+                "read_admission_total",
+                {"decision": decision, "reason": reason},
+            )
         if decision == "admit":
             self._metrics.inc("lookup_decisions_total", {"decision": "hit"}, float(max(1, rows)))
 
@@ -729,7 +731,7 @@ class RustFSKVTier(SecondaryTierManager):
             # A RETRY already ended this request's scan step: remaining keys
             # return MISS without caching or further FFI probes.
             return LookupResult.MISS
-        pos = ctx.get_offload_key_position(key) or 0
+        pos = compat.job_position(None, ctx, key)
         d = st.decided.get(key)
         rechecked_absent = False
         probe = getattr(self._eng, "lookup_probe", None)
@@ -895,6 +897,33 @@ class RustFSKVTier(SecondaryTierManager):
     def submit_load(self, job):
         return self._timed(1, self._submit_load, job)
 
+    @staticmethod
+    def _job_ordered_keys(job) -> list[bytes]:
+        posd = getattr(job, "positions", None)
+        if not isinstance(posd, dict):
+            return []
+        pairs: list[tuple[int, bytes]] = []
+        for k, raw in posd.items():
+            if not isinstance(k, (bytes, bytearray, memoryview)) or isinstance(raw, bool):
+                continue
+            try:
+                pos = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if pos <= 0:
+                continue
+            kb = bytes(k)
+            if len(kb) == 36:
+                pairs.append((pos, kb))
+        pairs.sort(key=lambda item: item[0])
+        out: list[bytes] = []
+        seen: set[bytes] = set()
+        for _pos, kb in pairs:
+            if kb not in seen:
+                seen.add(kb)
+                out.append(kb)
+        return out
+
     def _submit_load(self, job):
         if not compat.materialize(job):
             self._done.append(compat.job_result(job_id=job.job_id, success=True))
@@ -902,8 +931,12 @@ class RustFSKVTier(SecondaryTierManager):
         ctx = job.req_context
         st = self._req.get(ctx.req_id)
         keys = job.keys if type(job.keys) is list else list(job.keys)
-        first_pos = (ctx.get_offload_key_position(keys[0]) or 0) if keys else 0
+        first_pos = compat.job_position(job, ctx, keys[0]) if keys else 0
         deadline = self._read.deadline_s(len(keys), first_pos) if st is not None else self._cfg.deadline_cap_s
+        job_prev: dict[bytes, bytes] = {}
+        ordered_job = self._job_ordered_keys(job)
+        if ordered_job:
+            job_prev = group_parent_map(ordered_job, self._cfg.sliding_groups)
         if st is not None:
             st.deadline_s = deadline
             st.remaining_bytes = len(keys) * self._cfg.row_bytes
@@ -911,16 +944,22 @@ class RustFSKVTier(SecondaryTierManager):
             _ordered, pos_map, prev_map, _index = st.prefix_info(ctx, self._cfg)
             positions = []
             for k in keys:
-                p = pos_map.get(k)
+                p = compat.job_position_or_none(job, ctx, k)
                 if p is None:
-                    p = ctx.get_offload_key_position(k) or 0
+                    p = pos_map.get(k)
+                if p is None:
+                    p = 0
                 positions.append(p)
-            parents = [prev_map.get(k, b"") for k in keys]
+            parents = [prev_map.get(k) or job_prev.get(k, b"") for k in keys]
         else:
-            positions = [ctx.get_offload_key_position(k) or 0 for k in keys]
-            parents = self._ns.parents(ctx, keys)
+            positions = [compat.job_position(job, ctx, k) for k in keys]
+            if job_prev:
+                parents = [job_prev.get(k, b"") for k in keys]
+            else:
+                parents = self._ns.parents(ctx, keys)
         prio = st.remaining_bytes if st is not None else len(keys) * self._cfg.row_bytes
-        jrec = _Job(load=True, keys=keys, ctx=ctx, first_pos=first_pos)
+        jrec = _Job(load=True, keys=keys, ctx=ctx, first_pos=first_pos,
+                    positions=list(positions))
         if st is not None:
             p = st.plan
             if p.bw > 0.0:
@@ -1013,7 +1052,8 @@ class RustFSKVTier(SecondaryTierManager):
         return raw
 
     def _record_store_result(self, out, job_id, ok, codes, ctx, outcome, total_s,
-                             service_s, queue_s, finished_at, transfer_bytes) -> None:
+                             service_s, queue_s, finished_at, transfer_bytes,
+                             merged: bool = False) -> None:
         success = _store_success(outcome, codes)
         skipped = (any(code in (FAIL_SKIPPED, FAIL_CANCELLED) for code in codes)
                    or outcome in ("skipped", "cancelled", "queue_expired"))
@@ -1021,11 +1061,14 @@ class RustFSKVTier(SecondaryTierManager):
         self._metrics.inc("store_jobs_total", {"result": result})
         if ok and self._events is not None:
             self._events.append(compat.stored_event(ok, self.medium, self.locality, ctx))
+        # CS-08: merged segment completions report zero transfer bytes to vLLM
+        # (avoiding multiple backpressure samples); real bytes stay in metrics.
+        reported_bytes = 0 if merged else transfer_bytes
         out.append(compat.job_result(
             job_id=job_id,
             success=success,
             transfer_time=service_s,
-            transfer_bytes=transfer_bytes,
+            transfer_bytes=reported_bytes,
             finished_at=finished_at,
         ))
         self._metrics.inc("bytes_total", {"op": "put"}, transfer_bytes)
@@ -1191,6 +1234,7 @@ class RustFSKVTier(SecondaryTierManager):
             else:
                 self._inflight_put = max(0, self._inflight_put - 1)
             c_ok = c.ok
+            merged = bool(getattr(c, "merged", False))
             outcome = str(getattr(c, "outcome", "") or "").strip().lower()
             if not outcome:
                 outcome = "ok" if all(c_ok) else ("partial" if any(c_ok) else "error")
@@ -1218,7 +1262,7 @@ class RustFSKVTier(SecondaryTierManager):
                     bad = [k for k, x in zip(j.keys, codes) if x != FAIL_OK]
                     if bad:
                         if outcome != "cancelled":
-                            self._on_load_failed(j.ctx, bad, j.keys)
+                            self._on_load_failed(j.ctx, bad, j.keys, positions=j.positions)
                         if good:
                             self._metrics.inc("partial_keys_total")
                     rel = self._release_event(c) if bad else None
@@ -1288,7 +1332,7 @@ class RustFSKVTier(SecondaryTierManager):
                     self._record_store_result(
                         out, part.job_id, part_ok, part_codes, part.ctx,
                         outcome, total_s, service_s, queue_s, finished_at,
-                        written * self._cfg.row_bytes,
+                        written * self._cfg.row_bytes, merged=merged,
                     )
                     off = end
             else:
@@ -1302,7 +1346,7 @@ class RustFSKVTier(SecondaryTierManager):
                     ok = [k for k, x in zip(j.keys, codes) if x == FAIL_OK]
                 self._record_store_result(
                     out, c.job_id, ok, codes, j.ctx, outcome, total_s, service_s,
-                    queue_s, finished_at, c.bytes,
+                    queue_s, finished_at, c.bytes, merged=merged,
                 )
             del op
         for t in self._eng.released_tokens():
@@ -1331,12 +1375,32 @@ class RustFSKVTier(SecondaryTierManager):
         self._read.observe(now, ratio)
         self._metrics.observe("load_pred_over_actual", None, ratio)
 
-    def _on_load_failed(self, ctx, bad, job_keys=None):
+    def _on_load_failed(self, ctx, bad, job_keys=None, positions=None):
         # Rust classifies failures and only reports confirmed absent/corrupt keys.
         st = self._req.get(ctx.req_id)
         if st is None:
             return
-        cut = min(ctx.get_offload_key_position(k) or 0 for k in bad)
+        pos_by_key: dict[bytes, int] = {}
+        if job_keys and positions and len(job_keys) == len(positions):
+            pos_by_key = {bytes(k): int(p) for k, p in zip(job_keys, positions)}
+        getter = getattr(ctx, "get_offload_key_position", None)
+
+        def _pos(key: bytes) -> int:
+            if key in pos_by_key:
+                return pos_by_key[key]
+            if callable(getter):
+                try:
+                    raw = getter(key)
+                except Exception:  # noqa: BLE001
+                    raw = None
+                if raw is not None and not isinstance(raw, bool):
+                    try:
+                        return int(raw)
+                    except (TypeError, ValueError):
+                        pass
+            return 0
+
+        cut = min(_pos(k) for k in bad) if bad else 0
         st.cut_pos = cut if st.cut_pos is None else min(st.cut_pos, cut)
         idxs = []
         for k in bad:
@@ -1346,7 +1410,7 @@ class RustFSKVTier(SecondaryTierManager):
         if idxs:
             st.plan.cut = min(st.plan.cut, min(idxs))
         for k, v in st.decided.items():
-            if v and (ctx.get_offload_key_position(k) or 0) >= st.cut_pos:
+            if v and _pos(k) >= st.cut_pos:
                 st.decided[k] = False
 
     def has_pending_work(self) -> bool:

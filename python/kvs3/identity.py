@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import json
 import os
 import secrets
 import stat
@@ -88,10 +89,42 @@ def duplicate_retry_delay(attempt: int) -> float:
     return DUPLICATE_RETRY_S if attempt < DUPLICATE_RETRIES else DUPLICATE_SLOW_S
 
 
+def _registration_field_reason(field: str) -> str:
+    """Mirror Rust register_field_reason for kvcat 409 field lists."""
+    if field == "bucket":
+        return "bucket"
+    if field == "ns_id":
+        return "ns_id"
+    if field in ("duplicate_instance", "duplicate", "instance"):
+        return "duplicate_instance"
+    return "descriptor"
+
+
 def parse_registration_error(status: int, body: Any = None) -> Optional[str]:
     """Map a kvcat registration rejection to register_rejected_total reason."""
     if status == 409:
-        text = str(body or "")
+        payload: Any = body
+        if isinstance(body, (str, bytes, bytearray)):
+            text = body.decode("utf-8", errors="replace") if not isinstance(body, str) else body
+            try:
+                payload = json.loads(text)
+            except ValueError:
+                payload = None
+        else:
+            text = str(body or "")
+        if isinstance(payload, dict):
+            fields = payload.get("fields")
+            if isinstance(fields, list) and fields:
+                reasons = [_registration_field_reason(str(f)) for f in fields]
+                for preferred in ("duplicate_instance", "bucket", "ns_id", "descriptor"):
+                    if preferred in reasons:
+                        return preferred
+                return reasons[0]
+            err = payload.get("error")
+            if isinstance(err, str) and err:
+                text = err
+            elif payload.get("status") == "mismatch":
+                return "descriptor"
         if "duplicate_instance" in text or "duplicate" in text:
             return "duplicate_instance"
         for reason in ("descriptor", "bucket", "row_bytes", "seg2_read"):
@@ -105,10 +138,16 @@ def parse_registration_error(status: int, body: Any = None) -> Optional[str]:
     return None
 
 
+def _secret_generation(keys: tuple[bytes, ...]) -> float:
+    digest = hashlib.sha256(b"\n".join(keys)).hexdigest()[:8]
+    return float(int(digest, 16))
+
+
 class SecretFile:
     """At most two-line secret file with mtime/inode/size polling (current, previous)."""
 
     MAX_LINES = 2
+    metric_kind = "secret"
 
     def __init__(self, path: Optional[str], *, min_len: int = 1,
                  hex_only: bool = False, metrics: Any = None,
@@ -185,14 +224,15 @@ class SecretFile:
         if keys is None:
             self._last_reload_fail = time.monotonic()
             if self.metrics is not None:
-                try:
-                    self.metrics.inc("secret_reload_failed_total", {"file": str(path)})
-                except Exception:  # noqa: BLE001
-                    pass
+                # The file label is bounded by the configured secret files.
+                self.metrics.inc("secret_reload_failed_total", {"file": str(path)})
             return False
         with self._mu:
             self._keys = keys
             self._stamp = stamp
+        if self.metrics is not None:
+            self.metrics.set_gauge(
+                "secret_generation", {"file": str(path)}, _secret_generation(keys))
         if self._on_reload is not None:
             self._on_reload()
         return True
@@ -289,14 +329,18 @@ class TokenFile:
             parsed = None
         if parsed is None:
             if self.metrics is not None:
-                try:
-                    self.metrics.inc("secret_reload_failed_total", {"file": str(self.path)})
-                except Exception:  # noqa: BLE001
-                    pass
+                # The file label is bounded by the configured secret files.
+                self.metrics.inc("secret_reload_failed_total", {"file": str(self.path)})
             return False
         with self._mu:
             self._shared, self._by_instance = parsed
             self._stamp = stamp
+        if self.metrics is not None:
+            shared, by_inst = parsed
+            lines = list(shared) or [f"{k} {by_inst[k]}" for k in sorted(by_inst)]
+            self.metrics.set_gauge(
+                "secret_generation", {"file": str(self.path)},
+                _secret_generation(tuple(ln.encode("utf-8") for ln in lines)))
         return True
 
     def _run(self) -> None:
@@ -334,6 +378,8 @@ class TokenFile:
 
 
 class FleetKeyFile(SecretFile):
+    metric_kind = "fleet"
+
     def __init__(self, path: Optional[str] = None, metrics: Any = None):
         super().__init__(path, min_len=64, hex_only=True, metrics=metrics)
 

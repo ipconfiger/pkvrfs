@@ -43,20 +43,26 @@ spec:
           ports:
             - name: http
               containerPort: 8000
+          # Exec probes budget up to 3s for /health (rootfs probe) and up to
+          # ~21s for package deep probes; kubelet's default 1s timeout would
+          # kill healthy slow responses, so set timeoutSeconds above worst case.
           startupProbe:
             exec:
               command: ["/bin/sh", "-c", "kvs3 probe live; [ $? -ne 10 ]"]
             failureThreshold: 30
             periodSeconds: 60
+            timeoutSeconds: 25
           livenessProbe:
             exec:
               command: ["/bin/sh", "-c", "kvs3 probe live; [ $? -ne 10 ]"]
             periodSeconds: 60
             failureThreshold: 3
+            timeoutSeconds: 25
           readinessProbe:
             exec:
               command: ["kvs3", "probe", "ready"]
             periodSeconds: 10
+            timeoutSeconds: 25
           lifecycle:
             preStop:
               exec:

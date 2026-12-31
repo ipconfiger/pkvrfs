@@ -1,7 +1,8 @@
-//! Extracted background runtime loops (EN-20).
+//! Extracted background runtime loop for deterministic simulation (EN-20).
 //!
-//! Production tasks are spawned by `main`; simulation/tests can call `run`
-//! with a deterministic `Env` and a shutdown channel.
+//! Production loops (claim reaper, verify, journal flush, GC/persist/reconcile)
+//! are spawned by `main` with their configured intervals; `run` below is the
+//! deterministic simulation driver and is a no-op for `Env::production()`.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,11 +25,13 @@ pub async fn run(
     env: Env,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
-    let mut ticker = tokio::time::interval(Duration::from_millis(if env.is_deterministic() {
-        1
-    } else {
-        500
-    }));
+    // Production main owns claim-reaper/verify/flush loops with configured
+    // intervals; runtime::run is the deterministic simulation driver only.
+    if !env.is_deterministic() {
+        let _ = shutdown.changed().await;
+        return;
+    }
+    let mut ticker = tokio::time::interval(Duration::from_millis(1));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {

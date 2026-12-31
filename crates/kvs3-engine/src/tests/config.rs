@@ -985,3 +985,16 @@ fn c165_validate_config_delegates_strict_parse() {
     bad2["endpoints"] = json!([]);
     assert!(crate::validate_config(&bad2.to_string()).is_err());
 }
+
+#[test]
+fn c159_prefetch_unsafe_legacy_field_ignored_and_prefetch_window_must_be_zero() {
+    let mut v = valid_c165_value();
+    v["features"] = json!({"prefetch_unsafe": true});
+    assert!(EngineConfig::parse(&v.to_string(), 4096).is_ok());
+    let mut z = valid_c165_value();
+    z["read_policy"]["prefetch_window"] = json!(0);
+    assert!(EngineConfig::parse(&z.to_string(), 4096).is_ok());
+    let mut nz = valid_c165_value();
+    nz["read_policy"]["prefetch_window"] = json!(1);
+    assert!(EngineConfig::parse(&nz.to_string(), 4096).is_err());
+}

@@ -386,7 +386,6 @@ pub struct FeaturesCfg {
     pub mac_key_prev_file: Option<String>,
     pub segment_v1_unsafe: Option<bool>,
     pub rdma_unsafe: Option<bool>,
-    pub prefetch_unsafe: Option<bool>,
     pub fenced_unversioned_unsafe: Option<bool>,
     pub fp_verify: Option<String>,
     pub catalog_urls: Option<Vec<String>>,

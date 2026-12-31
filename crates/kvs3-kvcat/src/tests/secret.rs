@@ -114,3 +114,50 @@ fn state_hot_reloads_secret_files_and_keeps_last_good() {
     assert!(toks2.iter().any(|t| t == tok1));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn c126_config_and_secret_file_redact_secret_values() {
+    use crate::config::Config;
+    let cfg = Config {
+        auth_token: Some("super-secret-data-token".into()),
+        auth_token_prev: Some("previous-secret-token".into()),
+        admin_token: Some("super-secret-admin-token".into()),
+        admin_token_prev: Some("previous-admin-token".into()),
+        fleet_key: Some("f".repeat(64)),
+        fleet_key_prev: Some("e".repeat(64)),
+        access_key: Some("AKIAEXAMPLEACCESS".into()),
+        secret_key: Some("very-secret-access-key".into()),
+        ..Default::default()
+    };
+    let dbg = format!("{cfg:?}");
+    for secret in [
+        "super-secret-data-token",
+        "previous-secret-token",
+        "super-secret-admin-token",
+        "previous-admin-token",
+        "AKIAEXAMPLEACCESS",
+        "very-secret-access-key",
+    ] {
+        assert!(!dbg.contains(secret), "Debug leaked {secret}: {dbg}");
+    }
+    let json = serde_json::to_string(&cfg).unwrap();
+    for secret in [
+        "super-secret-data-token",
+        "super-secret-admin-token",
+        &"f".repeat(64),
+        "AKIAEXAMPLEACCESS",
+        "very-secret-access-key",
+    ] {
+        assert!(!json.contains(secret), "Serialize leaked {secret}: {json}");
+    }
+    let sf = SecretFile {
+        path: "/tmp/token".into(),
+        current: Some("current-secret-token-value".into()),
+        previous: Some("previous-secret-token-value".into()),
+        ..Default::default()
+    };
+    let sdbg = format!("{sf:?}");
+    assert!(!sdbg.contains("current-secret-token-value"), "{sdbg}");
+    assert!(!sdbg.contains("previous-secret-token-value"), "{sdbg}");
+    assert!(sdbg.contains("<redacted>"));
+}

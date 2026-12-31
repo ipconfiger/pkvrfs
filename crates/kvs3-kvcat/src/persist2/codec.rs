@@ -50,6 +50,12 @@ pub fn decode_wal_body(body: &[u8]) -> Result<(WalHeader, Vec<WalRecord>, u32), 
     if hdr.format != 1 {
         return Err(format!("unsupported WAL format {}", hdr.format));
     }
+    if hdr.min_reader > 1 {
+        return Err(format!(
+            "WAL min_reader {} is newer than supported 1",
+            hdr.min_reader
+        ));
+    }
     if hdr.features != 0 {
         return Err(format!("unknown WAL features {}", hdr.features));
     }
@@ -158,6 +164,12 @@ pub fn decode_checkpoint(body: &[u8]) -> Result<(CkptHeader, Vec<ObjRec>, Vec<u8
     let hdr = CkptHeader::decode(&body[..64])?;
     if hdr.format != 1 || hdr.rec_size as usize != OBJREC_SIZE {
         return Err("unsupported checkpoint header".into());
+    }
+    if hdr.min_reader > 1 {
+        return Err(format!(
+            "checkpoint min_reader {} is newer than supported 1",
+            hdr.min_reader
+        ));
     }
     if hdr.features != 0 {
         return Err(format!("unknown checkpoint features {}", hdr.features));

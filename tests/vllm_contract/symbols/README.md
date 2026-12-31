@@ -10,6 +10,15 @@
 
       python3 ci/vllm_symbols.py --export tests/vllm_contract/symbols/vllm-0.35.0.json
 
-  Then commit the JSON. The nightly-contract job and main-lane job compare
-  exports against this file when present; missing snapshot is reported as
-  pending rather than silently passing a fabricated result.
+  Then commit the JSON. `tests/vllm_contract/test_symbol_snapshot.py` verifies
+  offline that the snapshot symbol set exactly equals `used.toml` (including
+  the dynamically-imported `OffloadingConnectorStats` class made visible via
+  the static import in `tests/vllm_contract/conftest.py`).
+
+  Drift enforcement required from the workflow (deploy-ci scope): the
+  nightly-contract GN-01 job must also run
+  `python3 ci/vllm_symbols.py --check-used` plus
+  `python3 ci/vllm_symbols.py --export /out/vllm-035.json` and
+  `python3 ci/vllm_symbols.py --compare tests/vllm_contract/symbols/vllm-0.35.0.json /out/vllm-035.json`;
+  the main-lane job must fail its status and consume `main-diff.txt` when
+  `--compare` reports a mismatch instead of swallowing it with `|| echo`.

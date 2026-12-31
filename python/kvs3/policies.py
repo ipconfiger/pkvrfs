@@ -8,9 +8,9 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
-from . import packed
+from . import compat, packed
 from .config import TierConfig
-from .namespace import key_to_kid
+from .namespace import group_parent_map, key_to_kid
 from .request_state import PrefixChain, ReqState
 
 
@@ -271,7 +271,7 @@ class WritePolicy:
         ordered = st.prefix_info(ctx, self.cfg)[0]
         if 0 <= idx < len(ordered):
             key = ordered[idx]
-            pos = int(ctx.get_offload_key_position(key) or 0)
+            pos = compat.job_position(None, ctx, key)
             self.note_frontier(st, key, pos)
 
     def _empty(self, level: str) -> Plan:
@@ -299,16 +299,23 @@ class WritePolicy:
         ctx = job.req_context
         st.ctx = ctx
         ordered, pos_map, prev_map, _index = st.prefix_info(ctx, cfg)
+        ordered_job = compat.job_ordered_keys(job)
+        if ordered_job:
+            job_prev = group_parent_map(ordered_job, cfg.sliding_groups)
+            for key, parent in job_prev.items():
+                prev_map.setdefault(key, parent)
         frontier_pos = None
         if st.cls == "auto" and st.frontier_key is not None:
-            frontier_pos = ctx.get_offload_key_position(st.frontier_key)
+            frontier_pos = compat.job_position(job, ctx, st.frontier_key)
             st.frontier_admitted = self.engine.frontier_count(st.frontier_key) >= 2
 
         items: list[tuple[int, bytes, int]] = []
         for idx, key in enumerate(job.keys):
-            pos = pos_map.get(key)
+            pos = compat.job_position_or_none(job, ctx, key)
             if pos is None:
-                pos = ctx.get_offload_key_position(key) or 0
+                pos = pos_map.get(key)
+            if pos is None:
+                pos = 0
             chunk_id = int(job.chunk_ids[idx])
             items.append((pos, key, chunk_id))
         for i in range(1, len(items)):
@@ -356,8 +363,9 @@ class WritePolicy:
                         return out
                     _record_many(self.metrics, counts)
                     return self._empty("L3")
-            # L4: local dedup pre-check.
-            if present.get(key, False):
+            # L4: local dedup pre-check (engine presence and keys already
+            # admitted earlier in this same job).
+            if present.get(key, False) or key in reserved:
                 counts[("L4", "drop")] = counts.get(("L4", "drop"), 0) + 1
                 continue
             out.keys.append(key)
@@ -385,11 +393,7 @@ class WritePolicy:
             if st.frontier_key is None or not st.frontier_admitted:
                 return lo, lo
             c = ctx if ctx is not None else st.ctx
-            pf: Optional[int] = None
-            if c is not None and hasattr(c, "get_offload_key_position"):
-                pf_raw = c.get_offload_key_position(st.frontier_key)
-                if pf_raw is not None:
-                    pf = int(pf_raw)
+            pf = compat.job_position_or_none(None, c, st.frontier_key) if c is not None else None
             if pf is not None:
                 wa = (pf + tpc - 1) // tpc - 1
                 wb = (pf + wp.frontier_window_tokens + tpc - 1) // tpc - 1

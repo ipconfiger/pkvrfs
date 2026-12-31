@@ -42,6 +42,10 @@ Commands:
                                       liveness/readiness/tier probe (0 yes, 10 no, 3 unknown)
   drain [--port P] [--timeout S]      mark draining, wait until requests reach zero
   lint|fingerprint|warmup ...         run kvs3 tools
+  logs [--req ID] [--event NAME]      filter structured JSON logs (EN-22)
+  describe [--pretty]                 print self-describing JSON (EN-25)
+  issue_token --key-file F --instance A
+                                      issue per-instance HMAC tokens
   hold                                PID1 idle loop for docker exec workflows
   doctor [args...]                    run read-only deployment self-check
   kvcat ...                           run bundled kvcat binary
@@ -271,7 +275,9 @@ def main(argv):
                 os.execvpe(sys.executable, [sys.executable, script, *rest], os.environ.copy())
             print("kvs3 doctor: not available in this image", file=sys.stderr)
             return 2
-        _module("kvs3.tools.doctor", rest)
+        _module("kvs3.tools.cli", ["doctor", *rest])
+    if cmd in ("logs", "describe", "issue_token", "issue-token"):
+        _module("kvs3.tools.cli", [cmd, *rest])
     if cmd == "serve":
         return _cmd_serve(rest)
     if cmd in ("hold", "idle"):

@@ -120,7 +120,7 @@ pub const SPECS: &[FeatureSpec] = &[
     FeatureSpec {
         name: "max_objects",
         kind: Kind::U64 {
-            min: 0,
+            min: 10_000,
             max: 1_000_000_000,
         },
         default: "10000000",
@@ -270,6 +270,14 @@ pub const SPECS: &[FeatureSpec] = &[
         flip_gate: "-",
         remove_by: "-",
     },
+    FeatureSpec {
+        name: "endpoint_health",
+        kind: Kind::Enum(&["off", "observe", "on"]),
+        default: "observe",
+        item: "DP-06",
+        flip_gate: "KPI-43..45",
+        remove_by: "R5.3",
+    },
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -304,6 +312,7 @@ pub struct Features {
     pub fleet_key_file: String,
     pub admin_listen_set: bool,
     pub log_level: String,
+    pub endpoint_health: String,
 }
 
 impl Default for Features {
@@ -339,6 +348,7 @@ impl Default for Features {
             fleet_key_file: String::new(),
             admin_listen_set: false,
             log_level: "info".into(),
+            endpoint_health: "observe".into(),
         }
     }
 }
@@ -429,7 +439,7 @@ pub fn parse(t: &toml::Table) -> Result<(Features, Vec<String>), String> {
                 )?;
             }
             "max_objects" => {
-                out.max_objects = parse_u32_range(key, value, 0, 1_000_000_000)? as u64;
+                out.max_objects = parse_u32_range(key, value, 10_000, 1_000_000_000)? as u64;
             }
             "delta_log_max_changes" => {
                 out.delta_log_max_changes = parse_u32_range(key, value, 1, 1_000_000_000)? as u64;
@@ -504,6 +514,15 @@ pub fn parse(t: &toml::Table) -> Result<(Features, Vec<String>), String> {
                     value,
                     &["debug", "info", "warn", "error"],
                     "info",
+                    &mut warnings,
+                )?;
+            }
+            "endpoint_health" => {
+                out.endpoint_health = parse_enum(
+                    key,
+                    value,
+                    &["off", "observe", "on"],
+                    "observe",
                     &mut warnings,
                 )?;
             }

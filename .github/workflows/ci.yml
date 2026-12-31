@@ -477,7 +477,14 @@ jobs:
           set -euo pipefail
           rustup toolchain install "$KVS3_NIGHTLY_VERSION" --profile minimal
           cargo +"$KVS3_NIGHTLY_VERSION" install cargo-fuzz --version "$KVS3_CARGO_FUZZ_VERSION" --locked
+      - name: Verify locked fuzz dependencies
+        run: |
+          set -euo pipefail
+          cargo +"$KVS3_NIGHTLY_VERSION" fetch --locked --manifest-path fuzz/Cargo.toml
+          cargo +"$KVS3_NIGHTLY_VERSION" metadata --locked --manifest-path fuzz/Cargo.toml --format-version 1 >/dev/null
       - name: Fuzz smoke
+        env:
+          CARGO_NET_OFFLINE: "true"
         run: cargo +"$KVS3_NIGHTLY_VERSION" fuzz run "$KVS3_FUZZ_TARGET" -- -max_total_time=60 -timeout=10
 
   gate:

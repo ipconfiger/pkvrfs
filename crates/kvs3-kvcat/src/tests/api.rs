@@ -1248,3 +1248,72 @@ async fn c074_canonical_key_and_meta_validation_both_modes() {
         "metric only counts non-strict would-reject requests"
     );
 }
+
+#[tokio::test]
+async fn c129_report_requires_write_gate() {
+    let (app, state) = app(None);
+    state.ensure_ns("ns1");
+    let key = k("k1");
+    let meta = kvs3_common::proto::ObjMeta {
+        key: key.clone(),
+        len: 4,
+        pos: 0,
+        parent: "-".into(),
+        class: "auto".into(),
+        xxh3: "aa".into(),
+        durability: String::new(),
+        seg: String::new(),
+        seg_off: 0,
+        mac: String::new(),
+    };
+    state.publish("ns1", "i", std::slice::from_ref(&meta), 100);
+    state.boot.put_ns(
+        "ns1",
+        crate::boot::NsLoad {
+            gate: crate::boot::Gate::ReadOnly("truncated"),
+            truncated: Some("truncated".into()),
+            attempts: 1,
+            next_at_ms: 0,
+            first_at_ms: 0,
+        },
+        None,
+    );
+    let rep = json!({
+        "instance":"i",
+        "corrupt":[{"key":key,"reason":"xxh3"}]
+    });
+    let (s, v) = send(&app, "POST", "/v1/ns/ns1/report", None, Some(rep)).await;
+    assert_eq!(s, 503, "{v}");
+    assert_eq!(v["error"], "read_only");
+    assert!(matches!(
+        state.namespaces.read().unwrap()["ns1"].objs[&key].state,
+        crate::state::ObjState::Present
+    ));
+}
+
+#[tokio::test]
+async fn c130_role_middleware_authenticates_before_leader_details() {
+    let (app, state) = app(Some("tok-0123456789abcdef"));
+    state.lease_state.set_role(crate::lease::Role::Standby);
+    state
+        .lease_state
+        .set_holder("other-holder", "http://leader:7070");
+    let (s, v) = send(&app, "GET", "/v1/ns/ns1/snapshot?format=json", None, None).await;
+    assert_eq!(
+        s, 401,
+        "unauthenticated standby probe must not leak leader: {v}"
+    );
+    assert!(v.get("leader").is_none());
+    assert!(v.get("holder").is_none());
+    let (s, v) = send(
+        &app,
+        "GET",
+        "/v1/ns/ns1/snapshot?format=json",
+        Some("tok-0123456789abcdef"),
+        None,
+    )
+    .await;
+    assert_eq!(s, 421, "{v}");
+    assert_eq!(v["error"], "not_leader");
+    assert_eq!(v["leader"], "http://leader:7070");
+}

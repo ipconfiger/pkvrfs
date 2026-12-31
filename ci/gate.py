@@ -568,6 +568,10 @@ def check_config(root: Path, today: dt.date) -> list[str]:
             "KVS3_MANYLINUX_DIGEST": "manylinux_digest",
             "KVS3_RUSTUP_INIT_SHA256": "rustup_init_sha256",
             "KVS3_LLVM_COV_VERSION": "llvm_cov",
+            "KVS3_NIGHTLY_VERSION": "nightly",
+            "KVS3_CARGO_FUZZ_VERSION": "cargo_fuzz",
+            "KVS3_CARGO_DENY_VERSION": "cargo_deny",
+            "KVS3_PIP_AUDIT_VERSION": "pip_audit",
         }
         for key, field in mapping.items():
             if str(tv.get(field, "")) != str(env.get(key, "")):

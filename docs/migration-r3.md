@@ -38,7 +38,7 @@ IAM 模板已覆盖 `arn:aws:s3:::kvcat-meta/_epoch/*`、`kvcat-meta/kvcat-meta/
    参数化，见 `deploy/iam/README.md`），确保 meta 桶 `ListBucket` 与 `_epoch/*`、`kvcat-meta/*`、
    `kv-*/*` 读写权限就绪，然后升级 kvcat 并在最小权限账号下验证启动、bump、缺失对象返回 404。
 3. **再升级 vLLM/引擎**：更新实例账号 IAM 为 `deploy/iam/instance-policy.json`
-   （`kv-*/kv/*`、`kv-*/_ns/*` GET/PUT，`kv-*` 无条件 ListBucket，meta 下 epoch/snap-latest
+   （`kv-*/kv/*` Get/Put/Abort、`kv-*/_ns/*` Get/Put，`kv-*` 无条件 ListBucket，meta 下 epoch/snap-latest
    只读），每个 vLLM 配置配置 `catalog_token_file = "/etc/kvs3/kvcat.token"`（0600）与
    `catalog_meta_bucket`（与 kvcat 的 `kvcat_meta_bucket` 相同），并确保 token 文件已
    安装到 GPU 主机（0600）。
@@ -52,16 +52,19 @@ IAM 模板已覆盖 `arn:aws:s3:::kvcat-meta/_epoch/*`、`kvcat-meta/kvcat-meta/
   - RustFS 1.1.0：PUT/GET durability（默认 `{"mode":"file-sync"}`，可用
     `KVS3_DURABILITY_MODE` 覆盖）与 etag（`{"algorithm":"xxh3"}`）必须成功并通过 JSON 回读
     断言（mode/algorithm 非空且等于目标）；缺少任一步骤即失败。
-  - RustFS 1.0.7：探测到 admin 路由返回 404/405/501 或非 JSON，或显式设置
+  - RustFS 1.0.7：探测到 admin 路由返回 404/405/501，或显式设置
     `KVS3_RUSTFS_COMPAT_1_0=1` 时，打印明确 WARN 并跳过 durability/etag 设置，但仍完成
-    建桶与生命周期配置，脚本正常退出（0）。
+    建桶与生命周期配置，脚本正常退出（0）。HTTP 200 但响应非 JSON 一律视为错误并失败退出
+    （防止 1.1.0 上代理/HTML 误路由伪装成旧版本）；1.0.7 如确需兼容请显式设置兼容变量。
 - lockless 名单等 RustFS 1.1.0 专属配置在 1.0.7 上不启用；升级到 1.1.0 后再按 vLLM-KV
   P0 基准门禁逐项启用并验证。
 
 ## 5. 单租户直连与 hybrid 模型配置
 
-- `trust_client_hints` 默认 `signed`：没有网关签名（`kv_transfer_params.kvs3.gateway_sig`）
-  的 `kv_transfer_params` 会被忽略并计入 `hints_rejected_total`，请求按 auto 类策略处理。
+- `trust_client_hints` 默认 `signed`：`kv_transfer_params.kvs3` 必须是签名 v2 提示
+  （字段 `v/class/tenant/persist/max_offload_tokens/ts/nonce/digest/rid/sig`；签名键名称是 `sig`，
+  不存在 `gateway_sig`），缺失或验签/时效/重放/rid 绑定失败的提示会被忽略并计入
+  `hints_rejected_total`，请求按 auto 类策略处理；`gateway_hmac_key_file` 可配两行密钥用于轮换。
   单租户/可信网络直连部署如依赖请求级 class（如 `"class": "shared"`），需在 tier 配置中显式
   设置 `"trust_client_hints": "all"`；多租户部署保持 `signed` 并配置
   `gateway_hmac_key_file`（0600）。

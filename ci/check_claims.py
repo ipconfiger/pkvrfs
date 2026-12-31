@@ -21,10 +21,36 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 
-# Paths exempt from the numeric/claim-word scan (configuration reference table).
-EXEMPT_PATHS = {
-    "docs/config-reference.md",
+# Whole-file exemptions are intentionally empty: configuration-reference tables
+# are exempt only inside generated marker blocks (see GENERATED_BLOCKS), so
+# hand-written numbers/claims in the same file are still scanned.
+EXEMPT_PATHS: set[str] = set()
+
+# Generated blocks skipped by the docs scanner: file -> list of (begin, end).
+GENERATED_BLOCKS: dict[str, tuple[tuple[str, str], ...]] = {
+    "docs/config-reference.md": (
+        ("<!-- BEGIN CONFIG SCHEMA -->", "<!-- END CONFIG SCHEMA -->"),
+        ("<!-- BEGIN FEATURES -->", "<!-- END FEATURES -->"),
+    ),
 }
+
+# Minimum meaningful no-claim reason length and generic boilerplate denylist.
+MIN_NOCLAIM_REASON = 6
+GENERIC_NOCLAIM_REASONS = {
+    "非性能结论",
+    "非性能/证明声明",
+    "非证明声明",
+    "配置说明",
+    "历史说明",
+    "ok",
+    "n/a",
+    "tbd",
+}
+# Blanket completion/verification statements are not excused by no-claim.
+COMPLETION_CLAIM_RE = re.compile(
+    r"(implemented and checked|checked by local gates|all .*implemented|已完成|全部完成|全部实现|验收通过|verified complete)",
+    re.IGNORECASE,
+)
 
 ALLOWED_GATES = {
     *[f"GP-{i:02d}" for i in range(1, 12)],
@@ -236,9 +262,20 @@ def check_docs(
         except OSError as exc:
             errors.append(f"{rel}: 无法读取: {exc}")
             continue
+        blocks = GENERATED_BLOCKS.get(rel, ())
+        in_generated = False
         in_fence = False
         for lineno, line in enumerate(lines, 1):
-            if line.strip().startswith("```"):
+            stripped_line = line.strip()
+            if any(stripped_line == begin for begin, _ in blocks):
+                in_generated = True
+                continue
+            if any(stripped_line == end for _, end in blocks):
+                in_generated = False
+                continue
+            if in_generated:
+                continue
+            if stripped_line.startswith("```"):
                 in_fence = not in_fence
                 continue
             if in_fence:
@@ -251,8 +288,19 @@ def check_docs(
             no_claim = NOCLAIM_MARK_RE.search(line)
             if not claim_ids:
                 if no_claim:
-                    if len(no_claim.group(1).strip()) < 2:
-                        errors.append(f"{rel}:{lineno}: no-claim 理由为空")
+                    reason = no_claim.group(1).strip()
+                    if len(reason) < MIN_NOCLAIM_REASON:
+                        errors.append(
+                            f"{rel}:{lineno}: no-claim 理由过短（至少 {MIN_NOCLAIM_REASON} 字符）: {reason!r}"
+                        )
+                    elif reason in GENERIC_NOCLAIM_REASONS:
+                        errors.append(
+                            f"{rel}:{lineno}: no-claim 理由过于笼统，请说明具体依据: {reason!r}"
+                        )
+                    elif COMPLETION_CLAIM_RE.search(line):
+                        errors.append(
+                            f"{rel}:{lineno}: 完成/验收类陈述不能用 no-claim 豁免: {line.strip()[:100]}"
+                        )
                     continue
                 errors.append(
                     f"{rel}:{lineno}: 未登记的性能数字/验证陈述（需 claim 或 no-claim）: "

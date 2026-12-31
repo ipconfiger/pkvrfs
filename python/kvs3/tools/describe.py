@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import tomllib
 from pathlib import Path
@@ -12,12 +13,29 @@ from .. import _schema_gen, metrics, obslog
 from .._paths import find_repo_root
 
 ROOT = find_repo_root("ci/keyspace.toml")
-DEFAULT_KEYSPACE = ROOT / "ci" / "keyspace.toml"
+PACKAGE_KEYSPACE = Path(__file__).resolve().parent.parent / "data" / "keyspace.toml"
+
+
+def _resolve_default_keyspace() -> Path:
+    explicit = os.environ.get("KVS3_KEYSPACE_TOML")
+    if explicit:
+        return Path(explicit)
+    candidate = ROOT / "ci" / "keyspace.toml"
+    if candidate.is_file():
+        return candidate
+    if PACKAGE_KEYSPACE.is_file():
+        return PACKAGE_KEYSPACE
+    return candidate
+
+
+DEFAULT_KEYSPACE = _resolve_default_keyspace()
 
 EXIT_CODES = {
     "ok": 0,
     "error": 1,
     "usage": 2,
+    "writer_identity_lost": 3,
+    "write_gate_degraded": 4,
     "internal_error": 70,
     "temporary_failure": 75,
     "bad_config": 78,
@@ -97,7 +115,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         data = describe(Path(args.keyspace))
     except (OSError, ValueError, tomllib.TOMLDecodeError) as exc:
         print(f"describe: {exc}", file=sys.stderr)
-        return 2
+        return EXIT_CODES["bad_config"]
     if args.pretty:
         print(json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False))
     else:

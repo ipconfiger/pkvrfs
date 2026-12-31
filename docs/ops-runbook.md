@@ -111,14 +111,11 @@ Four-level switches: request-level, instance-level (read_enabled/write_enabled o
   bucket IAM/write errors (`wal put status`, `persist error:`) and S3 timeouts; a later full
   persist rewrites state-latest and clears the WAL. Do not manually delete state-latest to "fix"
   a WAL warning.
-- Prefetch metrics/tuning: `vllm:kv_offload_rustfs_prefetch_requests` (submitted items),
-  `prefetch_hits` (GETs served from scratch cache), `prefetch_drops` (expired/evicted/cleared/
-  failed validation, and stale-ns discards). The cache is scratch-only (not a vLLM primary slot):
-  TTL 10s, max 64 entries / 256 MiB, plain-HTTP prefetch. High drops with low hits can mean the <!-- no-claim: 配置默认值/机制说明，非性能结论 -->
-  cache is too small/slow for the workload or requests switch namespace/close before GET; check
-  GET latency/engine logs. `prefetch_window=0` disables it; older engines without
-  `submit_prefetch` safely skip hints. Prefetch hits copy once into the slot and do not increment
-  `zero_copy_*`.
+- Scratch prefetch removed (DP-17): no `prefetch_requests`/`prefetch_hits`/`prefetch_drops`
+  metrics or scratch-cache tuning exist. Legacy `read_policy.prefetch_window` must be `0`
+  (nonzero is rejected with a compatibility error); legacy `features.prefetch_unsafe` is
+  ignored with an unknown-feature warning. If alerts/dashboards reference removed prefetch
+  series, delete those panels rather than expecting series.
 - RDMA degraded/adaptive fallback: when `rdma_degraded`=1 (stats/log
   `RDMA adaptive fallback degraded after N consecutive failures for Xms; using HTTP`), both RDMA
   GET and multipart RDMA PUT are temporarily routed over HTTP after repeated real declines/

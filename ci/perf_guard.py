@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import sys
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -110,6 +111,44 @@ def check(
     )
 
 
+def _self_test() -> int:
+    errors: list[str] = []
+    patterns = ["crates/kvs3-engine/src/"]
+    read_path = ["crates/kvs3-engine/src/get.rs"]
+    status = [{
+        "context": "perf/abba",
+        "state": "success",
+        "creator": {"login": BOT_LOGIN},
+        "description": "patch-id abc123",
+    }]
+    ok, msg = check(read_path, patterns, [], "abc123")
+    if ok:
+        errors.append(f"perf path without status unexpectedly passed: {msg}")
+    ok, msg = check(read_path, patterns, status, "abc123")
+    if not ok:
+        errors.append(f"matching perf/abba status unexpectedly failed: {msg}")
+    ok, msg = check(["docs/install-deploy.md"], patterns, [], "abc123")
+    if not ok:
+        errors.append(f"non-perf path unexpectedly failed: {msg}")
+    ok, msg = check(read_path, patterns, status, "def456")
+    if ok:
+        errors.append(f"mismatched patch-id unexpectedly passed: {msg}")
+    forged = [dict(status[0], creator={"login": "someone"})]
+    ok, msg = check(read_path, patterns, forged, "abc123")
+    if ok:
+        errors.append(f"forged status creator unexpectedly passed: {msg}")
+    ok, msg = check(read_path, patterns, status, "abc123",
+                    freshness_stale=["GN-03: stale 100h > 48h"])
+    if ok:
+        errors.append(f"stale nightly freshness unexpectedly passed: {msg}")
+    if errors:
+        for e in errors:
+            print(f"perf_guard self-test: {e}", file=sys.stderr)
+        return 1
+    print("perf_guard self-test: ok")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="perf_guard")
     p.add_argument("--paths", default=str(ROOT / "ci" / "perf-paths.txt"))
@@ -126,8 +165,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--test", action="store_true")
     args = p.parse_args(argv)
     if args.test:
-        print(check(["crates/kvs3-engine/src/get.rs"], ["crates/kvs3-engine/src/"], [], "abc")[0])
-        return 0
+        return _self_test()
     if args.not_pr:
         meta = {"schema": "kvs3-perf-gate/1", "applicable": False,
                 "ok": True, "message": "not a pull_request", "hits": []}

@@ -82,6 +82,10 @@ def test_release_filter_and_allowed_cells():
     assert ("engine", "Put", "seg-v1") in cells
     assert ("engine", "Delete", "seg-v1") in cells
     assert ("engine", "Get", "seg-v1") not in cells
+    # C027: row grant includes AbortMultipartUpload for the RDMA PUT abort
+    # path; probe keeps no Abort grant (explicit Deny in the engine policy).
+    assert ("engine", "Abort", "row") in cells
+    assert ("engine", "Abort", "probe") not in cells
     assert not any(fam == "seg2" for _, _, fam in cells)
     assert ("engine", "Get", "epoch") not in cells
     # No allowed cell is classified as UNKNOWN by its own sample key.

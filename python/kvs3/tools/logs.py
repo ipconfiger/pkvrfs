@@ -1,4 +1,8 @@
-"""kvs3 logs: filter structured JSON log lines by request id/event (EN-22)."""
+"""kvs3 logs: filter structured JSON log lines by request id/event (EN-22).
+
+Exit codes: 0 = matches found (or no filter was requested), 1 = a filter was
+given but no line matched, 2 = input file error.
+"""
 from __future__ import annotations
 
 import argparse
@@ -52,7 +56,7 @@ def main(argv: Optional[list[str]] = None, stdin: Optional[TextIO] = None,
     finally:
         if args.file and inp is not sys.stdin:
             inp.close()
-    return 0 if count or (args.req is None and args.event is None) else 0
+    return 0 if count or (args.req is None and args.event is None) else 1
 
 
 if __name__ == "__main__":

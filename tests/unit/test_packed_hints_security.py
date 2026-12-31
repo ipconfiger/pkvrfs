@@ -76,8 +76,10 @@ def test_policies_packed_paths_and_fallback_coverage(monkeypatch, creds_file):
     ctx2 = make_req_ctx("r2", positions={k1: 4, k2: 8}, kv_transfer_params={"kvs3": {"class": "shared"}})
     job = make_job(1, [k2, extra, k2], ctx=ctx2)
     plan = wp.plan(job, ReqState("r2", cls="shared", store_enabled=True))
-    # k2 parent k1 is present; extra has no parent.
-    assert set(plan.keys) == {k2, extra}
+    # k2 parent k1 is present; extra has no parent; duplicate k2 is dropped.
+    assert plan.keys == [extra, k2]
+    assert plan.chunk_ids == [101, 100]
+    assert len(plan.pos) == 2 and len(plan.parents) == 2
     assert any(c[0] == "present_write" for c in peng.packed_calls)
     # ReadPolicy contiguous present packed path.
     peng.contiguous_map = {k1: True, k2: True}
@@ -272,17 +274,29 @@ def test_gateway_rewrite_trusted_signed_and_defaults(creds_file):
         assert st.cls == "auto" and st.persist is False
     finally:
         os.environ.pop("KVS3_GATEWAY_HMAC_KEY", None)
-    # Signed client hint accepted by gateway when valid; invalid ignored.
+    # Signed client hint accepted only when bound to the current rid; replay
+    # or captured rid is ignored rather than re-signed.
     signed_hint = hints.sign_hint(
         {"v": 2, "class": "never", "tenant": "t1", "persist": False,
          "max_offload_tokens": None, "ts": int(now), "nonce": "nonce-8x",
          "digest": "d", "rid": rid}, key)
-    out_acc = plugin.rewrite({"prompt": "x", "kv_transfer_params": {"kvs3": signed_hint}},
-                             "t1", tenant_keys=keys, hmac_key=key, now=now)
+    replay = hints.ReplayTable()
+    out_acc = plugin.rewrite(
+        {"prompt": "x", "kv_transfer_params": {"kvs3": signed_hint}},
+        "t1", tenant_keys=keys, hmac_key=key, now=now, rid=rid, replay=replay)
     assert out_acc["kv_transfer_params"]["kvs3"]["class"] == "never"
+    out_replay = plugin.rewrite(
+        {"prompt": "y", "kv_transfer_params": {"kvs3": signed_hint}},
+        "t1", tenant_keys=keys, hmac_key=key, now=now, rid=rid, replay=replay)
+    assert out_replay["kv_transfer_params"]["kvs3"]["class"] == "auto"
+    out_captured = plugin.rewrite(
+        {"prompt": "z", "kv_transfer_params": {"kvs3": signed_hint}},
+        "t1", tenant_keys=keys, hmac_key=key, now=now,
+        rid="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    assert out_captured["kv_transfer_params"]["kvs3"]["class"] == "auto"
     bad = dict(signed_hint, sig="bad")
     out_bad = plugin.rewrite({"prompt": "x", "kv_transfer_params": {"kvs3": bad}},
-                             "t1", tenant_keys=keys, hmac_key=key, now=now)
+                             "t1", tenant_keys=keys, hmac_key=key, now=now, rid=rid)
     assert out_bad["kv_transfer_params"]["kvs3"]["class"] == "auto"
     # Trusted hint with invalid max_offload_tokens leaves it unset.
     out_bad_off = plugin.rewrite(

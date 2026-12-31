@@ -65,6 +65,18 @@ impl Kernel {
     }
 }
 
+/// True when the AVX2 kernel can execute on this CPU (x86/x86_64 only).
+pub(crate) fn avx2_available() -> bool {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        std::arch::is_x86_feature_detected!("avx2")
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        false
+    }
+}
+
 /// Select the hash kernel: AVX2 when the CPU supports it, portable otherwise.
 /// `KVS3_XXH3=portable` forces the portable kernel for tests.
 pub fn select_kernel() -> Kernel {
@@ -73,13 +85,11 @@ pub fn select_kernel() -> Kernel {
             return Kernel::Portable;
         }
     }
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    {
-        if std::arch::is_x86_feature_detected!("avx2") {
-            return Kernel::Avx2;
-        }
+    if avx2_available() {
+        Kernel::Avx2
+    } else {
+        Kernel::Portable
     }
-    Kernel::Portable
 }
 
 #[inline(always)]
@@ -183,20 +193,30 @@ unsafe fn scramble_avx2_wrap(acc: &mut [u64; 8], secret: &[u8]) {
     scramble_avx2(acc, secret);
 }
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 fn do_accumulate(k: Kernel, acc: &mut [u64; 8], data: &[u8], secret: &[u8]) {
     match k {
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         Kernel::Avx2 => unsafe { accumulate_avx2(acc, data, secret) },
         Kernel::Portable => accumulate_portable(acc, data, secret),
     }
 }
 
+#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+fn do_accumulate(_k: Kernel, acc: &mut [u64; 8], data: &[u8], secret: &[u8]) {
+    accumulate_portable(acc, data, secret);
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 fn do_scramble(k: Kernel, acc: &mut [u64; 8], secret: &[u8]) {
     match k {
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         Kernel::Avx2 => unsafe { scramble_avx2_wrap(acc, secret) },
         Kernel::Portable => scramble_scalar(acc, secret),
     }
+}
+
+#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+fn do_scramble(_k: Kernel, acc: &mut [u64; 8], secret: &[u8]) {
+    scramble_scalar(acc, secret);
 }
 
 fn blocks_avx2(acc: &mut [u64; 8], data: &[u8], k: Kernel) {
@@ -241,7 +261,13 @@ impl RowXxh3 {
     }
 
     /// Construct with an explicit kernel (tests / forced portable runs).
+    /// C079: an unavailable AVX2 request falls back to the portable kernel
+    /// instead of executing unsupported instructions.
     pub fn with_kernel(len: usize, k: Kernel) -> Self {
+        let k = match k {
+            Kernel::Avx2 if !avx2_available() => Kernel::Portable,
+            other => other,
+        };
         if len <= MID_SIZE_MAX || k == Kernel::Portable {
             Self {
                 acc: INITIAL_ACC,

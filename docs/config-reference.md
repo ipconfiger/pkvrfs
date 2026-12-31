@@ -130,7 +130,7 @@ Segment 相关 `stats_map` 指标（Python metrics 均定义为 gauge）：`put_
 | 字段 | 默认 | 约束/说明 |
 |---|---|---|
 | error_rate | 0.05 | [0.0, 1.0] |
-| p99_s | 2.0 | > 0；延迟阈值（慢测试链路会误开，测试覆盖值 120 仅用于 benchmark） |
+| p99_s | 2.0 | > 0；延迟阈值（慢测试链路会误开，测试覆盖值 120 仅用于 benchmark） <!-- no-claim: 配置默认值与测试覆盖值说明 --> |
 | open_s | 30.0 | > 0；熔断打开时间 |
 
 ### 2.6 read_policy
@@ -145,7 +145,7 @@ Segment 相关 `stats_map` 指标（Python metrics 均定义为 gauge）：`put_
 | deadline_cap_ms | 20000 | [1, 50000]；floor <= cap |
 | ttft_budget_s | 10.0 | > 0；throughput 模式预算 |
 | t_fixed_s | 0.05 | >= 0；ETA 固定开销 |
-| h2d_bytes_per_s_per_gpu | 25000000000 | >= 1；CPU→GPU 每卡带宽假设（实测大块约 15–24 GB/s） |
+| h2d_bytes_per_s_per_gpu | 25000000000 | >= 1；CPU→GPU 每卡带宽假设（目标下限 15 GB/s；大块测得约 24 GB/s） <!-- claim:h2d-large-block --> |
 | prefill_cost | 对象 / 必填 | 必须包含 a_s_per_tok >= 0 与 b_s_per_tok2 >= 0（T_rec(L,c)=a*L+b*((c+L)^2-c^2)） |
 | prefetch_window | 0 | 已移除（DP-17）；兼容字段必须为 0，非 0 校验报错；不再有 scratch prefetch 或 `prefetch_requests`/`prefetch_hits`/`prefetch_drops` 指标 |
 
@@ -179,7 +179,7 @@ Segment 相关 `stats_map` 指标（Python metrics 均定义为 gauge）：`put_
 | enabled | false | 兼容字段；未显式设置 mode 时：enabled=false→http，enabled=true→rdma（put_enabled=true）或 get（put_enabled=false） |
 | put_enabled | true | 兼容字段；mode=rdma 时生效，控制是否尝试安全 RDMA PUT（仅 Multipart UploadPart 暂存，失败/拒绝回退 HTTP PutObject） |
 | agent_name | null | NIXL agent 名；缺省 `kvs3-<instance_id>`；非空可打印 ASCII、≤128 字节 |
-| transfer_timeout_ms | 60000 | 不确定 RDMA 的等待基准（对应 RustFS `RUSTFS_NIXL_TRANSFER_TIMEOUT_SECS`，默认 60s）；≥1；GET 用于 deferred_release，PUT uncertain 在任务内等待该窗口+余量关闭源缓冲读取后才 abort/回退 |
+| transfer_timeout_ms | 60000 | 不确定 RDMA 的等待基准（对应 RustFS `RUSTFS_NIXL_TRANSFER_TIMEOUT_SECS`，默认 60s）；≥1；GET 用于 deferred_release，PUT uncertain 在任务内等待该窗 <!-- no-claim: RDMA 默认超时说明 -->口+余量关闭源缓冲读取后才 abort/回退 |
 | release_margin_ms | 5000 | 额外安全余量；≥0 |
 | require | false | false 时 NIXL 库/UCX 不可用会告警并回退 HTTP；true 时 Engine.start 返回错误（mode=http 时忽略） |
 | adaptive_fallback | true | bool；自适应降级开关。连续实际 RDMA 失败（decline/HTTP fallback/uncertain/本地 RDMA 头生成失败）达到 decline_threshold 后进入降级：GET/PUT 均暂时回退 HTTP 并置 `rdma_degraded`=1；fallback_cooldown_ms 后转 half-open（首个 RDMA 请求作探测，成功恢复、失败重新计时）；false 关闭 |
@@ -208,7 +208,6 @@ CreateMultipartUpload(HTTP) → UploadPart(RDMA，空体，校验 `x-amz-rdma-re
 |---|---|---|---|---|
 | `segment_v1_unsafe` | bool | `false` |  | tier |
 | `rdma_unsafe` | bool | `false` |  | tier |
-| `prefetch_unsafe` | bool | `false` |  | tier |
 | `fenced_unversioned_unsafe` | bool | `false` |  | tier |
 | `weights_dir` | str | `""` | string | tier |
 | `fp_extras` | object | `{}` | object | tier |
@@ -432,7 +431,7 @@ CreateMultipartUpload(HTTP) → UploadPart(RDMA，空体，校验 `x-amz-rdma-re
 
 真实 1.5B 测试环境的差异（仅测试用）：cpu_bytes_to_use=536870912、block_size=64、write_policy.admission="always"、
 min_store_prompt_tokens=16、min_load_tokens=16、read_policy.mode="throughput"、fleet_size=2、
-io.threads=4；benchmark 期间另有 deadline_floor_ms=30000、deadline_cap_ms=50000、ttft_budget_s=60、breaker.p99_s=120。
+io.threads=4；benchmark 期间另有 deadline_floor_ms=30000、deadline_cap_ms=50000、ttft_budget_s=60、breaker.p99_s=120。 <!-- no-claim: 测试环境覆盖值说明 -->
 
 ## 4. kvcat 配置（/etc/kvs3/kvcat.toml）
 
@@ -444,8 +443,8 @@ io.threads=4；benchmark 期间另有 deadline_floor_ms=30000、deadline_cap_ms=
 | s3_endpoint | 无（必填） | 数据桶与 meta 桶共用的 RustFS endpoint |
 | s3_bucket | 无（必填） | KV 数据桶（kv/ 前缀存放对象） |
 | temp_bucket | null | 可选独立 temp 桶（空串/空白归一为 null）；Temp durability 对象的 GC 删除、verify HEAD/GET、启动/周期 reconcile LIST 与发现均按对象 durability 选择该桶；未配置时与 s3_bucket 相同（仅 TTL/grace 生效）。RustFS 侧单副本/无 file-sync/短生命周期需运维配置 bucket 策略 |
-| temp_ttl_s | 300 | Temp durability 对象 TTL（秒，按 t_store 过期；0 禁用 TTL 过期）；每轮 GC 从 temp_index 有界取过期对象墓碑化并合并进同轮 delta |
-| temp_grace_s | 5 | Temp tombstone 的 purge grace（秒；0 立即）；durable 仍使用 grace_s |
+| temp_ttl_s | 3600 | Temp durability 对象 TTL（秒，按 t_store 过期；0 禁用 TTL 过期）；每轮 GC 从 temp_index 有界取过期对象墓碑化并合并进同轮 delta |
+| temp_grace_s | 60 | Temp tombstone 的 purge grace（秒；validate 要求 >=60，CS-04 下限；durable 仍使用 grace_s） |
 | kvcat_meta_bucket | 无（必填） | 持久化状态/快照桶 |
 | usage_source | statvfs | 容量使用率来源；Tier-1 为 mock；Tier-2 为 statvfs（按 volumes） |
 | write_meter_source | smart_log | 写量/DWPD 计量来源；Tier-1 为 mock；Tier-2 为 smart_log |
@@ -469,10 +468,10 @@ io.threads=4；benchmark 期间另有 deadline_floor_ms=30000、deadline_cap_ms=
 | delta_resync_max_keys | 100000 | delta 合并后唯一键数上限；超限直接返回 410 TooFarBehind（引擎走二进制快照重载），避免百万级 retire 单条 delta 超过引擎 64MiB 响应上限；0 关闭 |
 | s3_max_idle_conns / s3_keepalive / s3_max_conn_age_s | 16 / true / 55 | kvcat S3 连接池空闲上限、TCP keepalive 与连接最大空闲年龄（秒） |
 | snapshot_build_interval_ms | 500 | 后台二进制快照构建的节流/防抖间隔（毫秒）；单飞行构建，缓存命中返回共享 Bytes 零拷贝 |
-| persist_interval_s | 30 | 增量 WAL 持久化间隔（秒）；0 回退默认 30；写 `kvcat-meta/{s3_bucket}/{ns}/wal-latest.zst`（base_seq 之后 deltas，zstd JSON），默认 RPO 约 30s；日志被裁剪/元数据变化/超过 200k ops 或 32MiB 时该命名空间回退全量持久化 |
+| persist_interval_s | 30 | 增量 WAL 持久化间隔（秒）；0 回退默认 30；写 `kvcat-meta/{s3_bucket}/{ns}/wal-latest.zst`（base_seq 之后 deltas，zstd JSON），默认 RPO 约 30s；日志被裁剪/元数据变化/超过 200k ops 或 32MiB 时该命名空间回退全量持久化 <!-- no-claim: 持久化间隔默认值说明 --> |
 | persist_full_interval_s | 300 | 全量 state+snapshot 持久化间隔（秒）；写 `state-latest.zst` 并以空 WAL 锚定新 state seq；0 禁用周期全量（仅增量 WAL，进程关闭时仍全量落盘） |
 | gc_max_tombstones_per_tick | 2000 | 每轮 GC 最多新墓碑数（同轮合并为单条 delta）；validate 1..=1_000_000 |
-| gc_max_purges_per_tick | 2000 | 每轮 GC 最多物理清除的到期墓碑数（S3 删除在锁外分批）；validate 1..=1_000_000；失败键指数退避（5s起至300s，10次后隔离计数） |
+| gc_max_purges_per_tick | 2000 | 每轮 GC 最多物理清除的到期墓碑数（S3 删除在锁外分批）；validate 1..=1_000_000；失败键指数退避（5s起至300s，10次后隔离计数） <!-- no-claim: GC 退避默认值说明 --> |
 | gc_delete_concurrency | 4 | 每轮 GC 并发 DeleteObjects 批数（validate 1..=16；1=串行；S3 await 不持 namespaces 锁） |
 | gc_delete_batch_keys | 500 | 每个 DeleteObjects 请求的 key 数（validate 100..=1000）；与并发默认 4 配合默认 2000/tick 为 4 路并发 |
 | trash_grace_s / ns_reclaim_idle_s | 300 / 3600 | purge 后 trash 回收滞后的保守窗口（秒）与空闲命名空间回收阈值（秒） |
@@ -482,13 +481,13 @@ Temp durability 说明：engine 在 PUT 时先按 `write_policy.durability_by_cl
 | region | us-east-1 | SigV4 region |
 | access_key | null | 可选；缺省读取环境变量 AWS_ACCESS_KEY_ID |
 | secret_key | null | 可选；缺省读取环境变量 AWS_SECRET_ACCESS_KEY |
-| w_avg_bytes_per_s | null | 可选；缺省按容量、dwpd_budget 与 86400s 估算（默认约 1.0 GB/s） |
+| w_avg_bytes_per_s | null | 可选；缺省按容量、dwpd_budget 与 86400s 估算（默认约 1.0 GB/s） <!-- no-claim: 写预算默认估算说明 --> |
 | write_burst_bytes | 2000000000000 | 写突发上限（2 TB） |
 | total_bytes | null | 可选；缺省 20*7.68e12 字节（用于容量/usage 估算） |
 | write_static_rate_bytes_s | 125000000 | 静态写速率（字节/秒） |
 | dwpd_budget | 1.0 | 每日全盘写入预算 |
 
-校验：s3_endpoint/s3_bucket/kvcat_meta_bucket 非空；hw/lw/ew 在 [0,1] 且 lw <= hw <= ew；link_bytes_per_s > 0；非 insecure 时 auth_token/auth_token_file 必配，admin_token/admin_token_file 同样必配且不能回退复用数据 token（建议生成两个不同的 0600 文件，生成前 `umask 077`）。token 文件必须是普通文件、权限恰好 0600、内容非空。
+校验：s3_endpoint/s3_bucket/kvcat_meta_bucket 非空；hw/lw/ew 在 [0,1] 且 lw <= hw <= ew；link_bytes_per_s > 0；temp_grace_s >= 60；features.max_objects >= 10000（默认 10,000,000）；非 insecure 时 auth_token/auth_token_file 必配，admin_token/admin_token_file 同样必配且不能回退复用数据 token（建议生成两个不同的 0600 文件，生成前 `umask 077`）。token 文件必须是普通文件、权限恰好 0600、内容非空。
 session_token 通过环境变量 AWS_SESSION_TOKEN 传入（TOML 中无此字段）；access_key/secret_key 建议通过 AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY 环境变量提供。
 
 持久化加载语义：kvcat 启动时先加载 `state-latest.zst`（兼容旧布局），再读取 `wal-latest.zst` 并校验 replay：要求 WAL `base_seq` 等于 base state seq、`base_state_id` 匹配（旧 WAL 为 0 时不校验）、delta seq 严格连续。WAL 解压/解析/GET 失败或校验不通过时只打印 warning 并忽略 WAL，仅使用 base state（随后仍通过 LIST kv/ 对账收编有效对象）；关闭流程始终执行全量持久化。
@@ -515,11 +514,11 @@ kvcat HTTP 接口（实现参考 crates/kvs3-kvcat/src/api.rs；healthz/metrics 
 | kvcat access_key/secret_key | TOML 优先；否则用 AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY；AWS_SESSION_TOKEN 仅从环境读 |
 | PYTHONPATH | vLLM 实例设为 /opt/kvs3/site（或已安装 kvs3 的 Python 路径）；测试 mock 可设 tests/mock_vllm |
 | HF_HUB_OFFLINE=1 / VLLM_USE_MODELSCOPE=false | 离线模型测试环境常用 env |
-| /run/kvs3/disable | 实例级开关文件（引擎 1s 轮询；仅本地运维开关，不替代 kvcat flags） |
+| /run/kvs3/disable | 实例级开关文件（引擎 1s 轮询；仅本地运维开关，不替代 kvcat flags） <!-- no-claim: 本地开关轮询默认值说明 --> |
 | Tier-1 测试 env（tests/env/tier1.sh） | KVS3_MOCKS3、KVS3_KVCAT、KVS3_MOCKS3_LISTEN、KVS3_KVCAT_LISTEN |
 | Tier-2 测试 env（tests/env/tier2.sh） | KVS3_TIER2_ENDPOINT、KVS3_TIER2_BUCKET、KVS3_TIER2_CREDS_FILE、KVS3_TIER2_CATALOG_URL、KVS3_LOCKLESS_BUCKETS |
 | SSH 中继 env（测试环境 relay_client.py） | KVS3_RELAY_SSH、KVS3_RELAY_LISTEN、KVS3_RELAY_DEST_HOST、KVS3_RELAY_DEST_PORT |
-| KVS3_OFF_THREAD_POLLING | `1` / `true` / `on`（大小写不敏感）时开启 `RustFSKVTier.tolerates_off_thread_polling`（默认关闭）；用于实测/启用 vLLM off-thread polling，其它值视为关闭 |
+| KVS3_OFF_THREAD_POLLING | `1` / `true` / `on`（大小写不敏感）时开启 `RustFSKVTier.tolerates_off_thread_polling`（默认关闭）；用于启用 vLLM off-thread polling，其它值视为关闭 <!-- no-claim: 环境变量开关说明 --> |
 
 凭据安全要求：
 
@@ -534,7 +533,7 @@ vLLM 请求可通过 kv_transfer_params 控制单请求行为：
 | 字段 | 取值 | 说明 |
 |---|---|---|
 | kvs3.class | auto / session / shared / never / prefetch（默认 auto） | shared/session 允许写；never/prefetch 禁止写；auto 按 frontier/second_hit 规则；无效值记 requests_total{op="parse",result="invalid"} 并回落 auto |
-| kvs3.tenant | string/null | 写入 metadata/tenant 维度 |
+| kvs3.tenant | string/null | 仅解析入请求状态用于校验/选择（signed 模式下参与 HMAC 规范串）；不写入对象 metadata，也不导出 tenant 维度指标 |
 | kvs3.persist | bool | true 时策略为 REQUEST_LEVEL，否则 CHUNK_LEVEL |
 | max_offload_tokens | int >= 0（请求级或 vLLM 提供） | 超过该位置不卸载/不写 |
 | max_load_tokens | int（0 表示禁用加载） | 0 时 load_enabled=false，cold tier 不参与该请求 |
@@ -543,10 +542,13 @@ vLLM 请求可通过 kv_transfer_params 控制单请求行为：
 注意：只有完整（tokens_per_chunk 对齐的）chunk 会被写入/复用；余数 tokens 需重算。
 请求 prompt 低于 min_store_prompt_tokens 时不会写冷层；低于 min_load_tokens 时不会加载。
 
-提示安全：`trust_client_hints` 默认 `signed`，没有网关签名（`kvs3` 字段中的 `gateway_sig`）的客户端提示会被忽略并计入
-`vllm:kv_offload_rustfs_hints_rejected_total{reason="missing_key"}`，请求按默认 auto 类策略处理；这也意味着不带网关的
-单租户直连部署若需要在请求里指定 `kv_transfer_params.kvs3.class`，必须显式配置 `"trust_client_hints": "all"`
-（仅限单租户/可信网络）。多租户部署应保持 `signed` 并配置 `gateway_hmac_key_file`，由网关签发提示字段。
+提示安全：`trust_client_hints` 默认 `signed`，客户端提示须为签名 v2 对象，必填字段为 `v`（必须为 2）、
+`class`、`tenant`、`persist`、`max_offload_tokens`、`ts`（Unix 秒，允许偏差 ±60s）、`nonce`（8–64 字符，防重放）、 <!-- no-claim: 签名协议字段说明 -->
+`digest`、`rid`（32 位十六进制并绑定到请求 id）以及 HMAC-SHA256 签名 `sig`（64 位十六进制，不存在 `gateway_sig` 字段）。
+缺失或校验失败的提示会被忽略并计入 `vllm:kv_offload_rustfs_hints_rejected_total`（如 `missing_sig`/`bad_sig`/`expired`/`replay`），请求按默认 auto 类策略处理；
+`gateway_hmac_key_file`（0600）可放两行密钥以支持无中断轮换（验签尝试全部密钥，网关用当前密钥签发），环境变量
+`KVS3_GATEWAY_HMAC_KEY` 仅支持单个密钥。不带网关的单租户直连部署若需要在请求里指定 `kv_transfer_params.kvs3.class`，
+必须显式配置 `"trust_client_hints": "all"`（仅限单租户/可信网络）；多租户部署应保持 `signed` 并配置 `gateway_hmac_key_file`。
 
 ## 7. 快速静态校验
 
@@ -597,7 +599,7 @@ python -m kvs3.tools.smoke_keyname 'kv/ns/ab/cd/hash-g0.kv'
 - status：ok（calibration fit + 标定 h2d/write/t_fixed + 模板拓扑完整）；assumed（使用 CLI prefill-cost/H2D/写速率、低样本、缺标定控件、默认拓扑、runtime 未核对等）；draft（generate --allow-draft 且缺标定：prefill_cost={a_s_per_tok:0,b_s_per_tok2:0} 且 mode=ttft，冷读准入失败关闭）；invalid（校验错误）。
 - 退出码：plan 0 查看成功 / 2 输入错误；generate 0 成功 / 1 校验错误或 blockers（不写配置）/ 2 输入 IO 用法错误 / 3 draft 已写出但未就绪；check 0 通过（可有 warning）/ 1 校验错误 / 2 输入 IO 错误。
 - 风险报告 JSON 主要字段：schema_version、status、model{arch,b_tok_bytes,source,fields_used,kv_dtype,tp_size,mla_single_copy}、fingerprint{value,source}、layout{tokens_per_chunk,block_size,row_bytes,target_range,source,runtime_checked}、fit{a,b,r2,n_samples,n_lengths,source}、cost{b_share,tp_eff,points[{L,chunks,bytes,t_rec_s,eta_s,b_star_faster,b_star_admit,ttft_viable,budget_viable}],target_context,recommendation}、policy（派生字段）、warnings[{code,field,message}]、blockers、validation{lint_errors,structural_only,errors}。
-- 生成的配置不包含运行期注入键（row_bytes/tokens_per_chunk/tp_size/instance_id/mla_single_copy）、凭据、或报告元数据；检测到 benchmark 覆盖值（floor>=30000 且 budget>=60 或 breaker.p99_s>=120）时 generate 会重置并告警 BENCHMARK_VALUES_RESET。
+- 生成的配置不包含运行期注入键（row_bytes/tokens_per_chunk/tp_size/instance_id/mla_single_copy）、凭据、或报告元数据；检测到 benchmark 覆盖值（floor>=30000 且 budget>=60 或 breaker.p99_s>=120）时 generate 会重置并告警 BENCHMARK_VALUES_RESET。 <!-- no-claim: 配置生成器校验规则说明 -->
 
 ### 8.4 内部 API 兼容说明
 

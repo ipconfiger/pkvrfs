@@ -15,14 +15,26 @@ jobs:
       - name: Load tool versions
         run: grep -E '^KVS3_[A-Z0-9_]+=' ci/versions.env >> "$GITHUB_ENV"
       - name: SlotLease model (normal)
-        run: RUSTFLAGS="--cfg loom" cargo test -p kvs3-sync --release --lib --locked
-      - name: SlotLease planted defect must be reported
         run: |
+          set -euo pipefail
+          RUSTFLAGS="--cfg loom" cargo test -p kvs3-sync --release --lib --locked 2>&1 | tee /tmp/loom-normal.log
+          grep -Eq 'running [1-9][0-9]* test' /tmp/loom-normal.log
+          grep -Eq 'test result: ok\. [1-9]' /tmp/loom-normal.log
+          grep -q 'slot_lease_model' /tmp/loom-normal.log
+      - name: SlotLease planted defect must be reported by the model
+        run: |
+          set -uo pipefail
           set +e
-          RUSTFLAGS="--cfg loom --cfg planted_early_release" cargo test -p kvs3-sync --release --lib --locked
+          RUSTFLAGS="--cfg loom --cfg planted_early_release" cargo test -p kvs3-sync --release --lib --locked >/tmp/loom-planted.log 2>&1
           rc=$?
           set -e
+          cat /tmp/loom-planted.log
           if [ "$rc" -eq 0 ]; then echo "planted_early_release was not detected"; exit 1; fi
+          if grep -q 'error\[E[0-9]' /tmp/loom-planted.log; then
+            echo "planted defect run failed to compile instead of being detected by loom"; exit 1
+          fi
+          grep -Eq 'running [1-9][0-9]* test' /tmp/loom-planted.log
+          grep -Eq 'slot_lease_model.*FAILED|test result: FAILED' /tmp/loom-planted.log
 
   miri:
     runs-on: kvs3-cpu
@@ -91,7 +103,14 @@ jobs:
       - run: |
           rustup toolchain install "$KVS3_NIGHTLY_VERSION" --profile minimal
           cargo +"$KVS3_NIGHTLY_VERSION" install cargo-fuzz --version "$KVS3_CARGO_FUZZ_VERSION" --locked
+      - name: Verify locked fuzz dependencies
+        run: |
+          set -euo pipefail
+          cargo +"$KVS3_NIGHTLY_VERSION" fetch --locked --manifest-path fuzz/Cargo.toml
+          cargo +"$KVS3_NIGHTLY_VERSION" metadata --locked --manifest-path fuzz/Cargo.toml --format-version 1 >/dev/null
       - name: Fuzz target (10 CPU min)
+        env:
+          CARGO_NET_OFFLINE: "true"
         run: cargo +"$KVS3_NIGHTLY_VERSION" fuzz run "${{ matrix.target }}" -- -max_total_time=600 -timeout=10
       - if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

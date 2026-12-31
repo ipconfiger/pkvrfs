@@ -13,11 +13,11 @@ from . import _schema_gen
 from .errors import ConfigError
 from .features import Features, Note, evaluate_dependencies, parse_features
 
-_BUCKET_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$")
-_ENDPOINT_RE = re.compile(r"^http://[^/\s]+$")
-_CATALOG_RE = re.compile(r"^https?://[^/\s]+:\d+$")
-_CATALOG_ITEM_RE = re.compile(r"^https?://[^/\s]+:\d+$")
-_HEX16_RE = re.compile(r"^[0-9a-fA-F]{16}$")
+_BUCKET_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]\Z")
+_ENDPOINT_RE = re.compile(r"^http://[^/\s]+\Z")
+_CATALOG_RE = re.compile(r"^https?://[^/\s]+:\d+\Z")
+_CATALOG_ITEM_RE = re.compile(r"^https?://[^/\s]+:\d+\Z")
+_HEX16_RE = re.compile(r"^[0-9a-fA-F]{16}\Z")
 PLACEHOLDER_FPS = {"0123456789abcdef"}
 
 _TOP_KEYS = {

@@ -1,0 +1,140 @@
+{
+  "lane": "mocks",
+  "status": "completed",
+  "summary": "Pass 3 mocks/tests lane implemented all in-scope low findings: C237 request-id error bodies, C238 DeleteObjects per-key authorization, C239 DELETE/multipart/DeleteObjects faults+stats, C240 persisted bucket manifest, C242 LIST LastModified/delimiter/CommonPrefixes, C243 zero-copy GET/LIST metadata handles with LastModified, C245 truthful binary snapshot reload test, C246 short-pwrite offset/buffer fix, and C260 snapshot/used.toml parity plus offline test (workflow enforcement remains deploy-ci scope). Rust mocks3/bench tests, targeted Python engine/mocks3/contract-symbol tests, and supplemental lane clippy pass; exact workspace-scoped clippy and test-integration are currently blocked by out-of-scope concurrent edits in kvs3-common/kvs3-engine.",
+  "claims": [
+    {
+      "id": "C237",
+      "status": "fixed",
+      "summary": "Added a tokio task-local request id set by add_request_id middleware; s3_error now passes the same id into error_xml so every error body RequestId matches x-amz-request-id. Updated golden fixture constants/files to use REQUEST_ID placeholder and adjusted tests.",
+      "behavior_changes": "Error XML RequestId equals the unique response x-amz-request-id header; no hardcoded mocks3 id in live responses.",
+      "tests_added": "api::tests::error_body_request_id_matches_header_and_is_unique; updated api::tests::ms02/ms03 assertions; tests/mocks3/test_semantics.py::test_basic_07b_error_request_id_matches_header; rustfs_rules::tests::error_xml_and_samples"
+    },
+    {
+      "id": "C238",
+      "status": "fixed",
+      "summary": "Removed the bucket-level s3:ListBucket gate from DeleteObjects; authorization now checks bucket existence and relies on per-key s3:DeleteObject (matching the EN-12 action map).",
+      "behavior_changes": "A DeleteObject-only credential can POST ?delete= and receive 200 with Deleted/Error entries instead of a blanket 403.",
+      "tests_added": "api::tests::delete_objects_requires_only_per_key_delete_object_grant"
+    },
+    {
+      "id": "C239",
+      "status": "fixed",
+      "summary": "Added stats guards to single DELETE/abort and multipart POST handlers, matched/applied DELETE faults on single DELETE and POST faults on multipart POST, and made DeleteObjects match/apply DELETE rules per object key instead of only the first key.",
+      "behavior_changes": "Single DELETE and multipart POST faults fire and appear in _mock/stats; DeleteObjects faults on later keys return per-key Error entries; POST/DELETE stats are recorded.",
+      "tests_added": "api::tests::faults_and_stats_cover_single_delete_multipart_post_and_batch_keys"
+    },
+    {
+      "id": "C240",
+      "status": "fixed",
+      "summary": "Persist an atomic buckets.json manifest under the persistence lock alongside object files, load it in MockStore::with_strict (including empty strict buckets), save timestamps with objects, and make MockStore::create_bucket/admin create save under cond_lock.",
+      "behavior_changes": "Empty/strict buckets survive --data-dir restart; bucket creation/removal and admin bucket creation persist; unknown buckets still return 404.",
+      "tests_added": "store::tests::bucket_manifest_persists_empty_and_strict_buckets_across_restart; persist::tests::bucket_manifest_and_timestamps_roundtrip"
+    },
+    {
+      "id": "C242",
+      "status": "fixed",
+      "summary": "Added MockStore::list_meta with prefix/start-after/delimiter/max-keys pagination over Contents+CommonPrefixes and per-object LastModified, plus list_xml_full emitting LastModified and CommonPrefixes; list_bucket uses it.",
+      "behavior_changes": "mocks3 LIST emits ISO-8601 LastModified and delimiter CommonPrefixes with pagination counting both; engine ListEntry.last_modified is populated against mocks3.",
+      "tests_added": "store::tests::list_meta_carries_last_modified_and_common_prefixes_without_body_clones; api::tests::list_emits_last_modified_and_common_prefixes; tests/mocks3/test_semantics.py::test_list_10_last_modified_and_common_prefixes"
+    },
+    {
+      "id": "C243",
+      "status": "fixed",
+      "summary": "Added a MockStore cheap-handle Arc<StoredObject> mirror with timestamps, switched GET/HEAD to get_ref and LIST/delete-bucket checks to side metadata/list_meta, and build GET bodies with bytes::Bytes::from_owner over the shared body (zero-copy) except rare corrupt-fault copies.",
+      "behavior_changes": "GET/LIST no longer clone full object bodies per request/page in mocks3; list_meta exposes only metadata; PUT/conditional/delete crash paths keep mirror in sync.",
+      "tests_added": "store::tests::list_meta_carries_last_modified_and_common_prefixes_without_body_clones (Arc::ptr_eq and metadata-only listing); existing range/fault/list API tests exercise the new GET body paths"
+    },
+    {
+      "id": "C245",
+      "status": "fixed",
+      "summary": "FakeKvcat /snapshot now serves a valid binary KVS3SNP2 snapshot by default (flags=0, configurable seq/keys) with an optional raw/corrupt override; the 410 reload test asserts applied snapshot state via engine filter_keys, then verifies a corrupt snapshot is rejected without changing applied state.",
+      "behavior_changes": "Reload test is no longer satisfied by a mere snapshot_calls check; binary decode/apply is verified and corrupt snapshots fail truthfully.",
+      "tests_added": "tests/engine/test_engine.py::test_en11_410_snapshot_reload_and_en22_bandwidth_fallback (updated with binary snapshot, applied filter_keys assertion, and corrupt snapshot negative check)"
+    },
+    {
+      "id": "C246",
+      "status": "fixed",
+      "summary": "Fixed BodyStore::write_body short-write loop to advance one offset variable and matching buffer pointer (no double offset advance), via an injectable pwrite helper.",
+      "behavior_changes": "Partial pwrite calls now write contiguous bytes at written+done offsets with matching source pointer, preserving expected body pattern and advertised xxh3.",
+      "tests_added": "bodies::tests::short_pwrite_advances_offset_and_buffer_without_gaps (forces max 7-byte pwrite and verifies full file + xxh3)"
+    },
+    {
+      "id": "C260",
+      "status": "fixed",
+      "summary": "Added a static OffloadingConnectorStats import in tests/vllm_contract/conftest.py, regenerated used.toml to 21 symbols, and added tests/vllm_contract/test_symbol_snapshot.py asserting snapshot symbol set exactly matches used.toml and the dynamic stats symbol is registered; README documents required workflow drift checks. Workflow/script enforcement in .github/workflows/nightly-contract.yml remains deploy-ci scope. Cross-lane converged: nightly GN-01 and main-lane now run real vllm_symbols --check-used/--export/--compare and fail on diff; snapshot/used.toml parity at 21 symbols with integration test (deploy-ci + mocks).",
+      "behavior_changes": "Snapshot and used registry are in exact parity and regenerateable from used.toml; offline contract test detects stale/extra snapshot symbols.",
+      "tests_added": "tests/vllm_contract/test_symbol_snapshot.py::test_symbol_snapshot_matches_used_registry_exactly; test_dynamic_stats_symbol_is_in_used_registry; existing tests/contract/test_vllm_symbols*.py pass"
+    }
+  ],
+  "changed_files": [
+    "crates/kvs3-mocks3/src/api.rs",
+    "crates/kvs3-mocks3/src/store.rs",
+    "crates/kvs3-mocks3/src/persist.rs",
+    "crates/kvs3-mocks3/src/rustfs_rules.rs",
+    "crates/kvs3-bench/src/bodies.rs",
+    "tests/engine/fake_kvcat.py",
+    "tests/engine/test_engine.py",
+    "tests/mocks3/fixtures/sample_404.xml",
+    "tests/mocks3/fixtures/sample_bad_name.xml",
+    "tests/mocks3/test_semantics.py",
+    "tests/vllm_contract/conftest.py",
+    "tests/vllm_contract/test_symbol_snapshot.py",
+    "tests/vllm_contract/symbols/used.toml",
+    "tests/vllm_contract/symbols/README.md"
+  ],
+  "validation": [
+    {
+      "command": "scripts/dev-container.sh cargo test -p kvs3-mocks3 -p kvs3-bench",
+      "exit_code": 0,
+      "summary": "All passed: mocks3 42 tests; bench 18 lib + 4 hot + integration hoststat/nullrecv tests."
+    },
+    {
+      "command": "scripts/dev-container.sh exec sh -c 'export KVS3_USE_INSTALLED=1 PYTHONPATH=/cache/site KVS3_BIN_DIR=/cache/target/debug PYTHONDONTWRITEBYTECODE=1; pytest tests/mocks3 tests/engine/test_engine.py tests/contract/test_vllm_symbols.py tests/contract/test_vllm_symbols_snapshot.py -q'",
+      "exit_code": 0,
+      "summary": "112 passed, 1 skipped in 36.15s (skip: recorded RustFS fixtures absent)."
+    },
+    {
+      "command": "scripts/dev-container.sh test-integration tests/engine tests/mocks3 -q",
+      "exit_code": 1,
+      "summary": "Blocked at wheel build by out-of-scope concurrent kvs3-engine edits: missing local_get/local_put in lib.rs and u64/f64 type errors in read_exec.rs. Targeted tests above ran against the existing installed wheel instead."
+    },
+    {
+      "command": "scripts/dev-container.sh cargo clippy -p kvs3-mocks3 -p kvs3-bench --all-targets -- -D warnings",
+      "exit_code": 101,
+      "summary": "Failed only in out-of-scope crates/kvs3-common/src/s3/row_get.rs (result_unit_err at :253, collapsible_if at :418); no lane-crate warnings."
+    },
+    {
+      "command": "scripts/dev-container.sh cargo clippy -p kvs3-mocks3 -p kvs3-bench --all-targets --no-deps -- -D warnings",
+      "exit_code": 0,
+      "summary": "Supplemental clippy clean for mocks3 and bench."
+    },
+    {
+      "command": "scripts/dev-container.sh exec sh -c 'export KVS3_USE_INSTALLED=1 PYTHONPATH=/cache/site KVS3_BIN_DIR=/cache/target/debug PYTHONDONTWRITEBYTECODE=1; pytest tests/vllm_contract --collect-only -q'",
+      "exit_code": 4,
+      "summary": "Expected collection failure: tests/vllm_contract/conftest.py requires real vllm 0.35.0 package (ModuleNotFoundError: vllm) not present in this container."
+    },
+    {
+      "command": "scripts/dev-container.sh test-integration tests/contract/test_iam_matrix.py tests/mocks3/test_keyspace_registry.py -q",
+      "exit_code": 0,
+      "summary": "14 passed in 0.05s after C027 follow-up IAM mirror update (row engine AbortMultipartUpload grant)."
+    },
+    {
+      "command": "scripts/dev-container.sh exec sh -c 'export KVS3_USE_INSTALLED=1 PYTHONPATH=/cache/site KVS3_BIN_DIR=/cache/target/debug PYTHONDONTWRITEBYTECODE=1; pytest tests/real/least_privilege/test_keyspace.py tests/real/least_privilege/test_s3_tap.py -q'",
+      "exit_code": 0,
+      "summary": "10 passed in 3.11s; host-privilege-free LP unit tests after IAM mirror sync."
+    }
+  ],
+  "cross_lane_needs": [
+    "C260 workflow enforcement (.github/workflows/nightly-contract.yml, deploy-ci scope): in the GN-01 contract job after installing the wheel, add `python3 ci/vllm_symbols.py --check-used`, `python3 ci/vllm_symbols.py --export /out/vllm-export.json`, and `python3 ci/vllm_symbols.py --compare tests/vllm_contract/symbols/vllm-0.35.0.json /out/vllm-export.json` so a diff fails the job; in main-lane replace `python3 ci/vllm_symbols.py --compare ... || echo SYMBOL_DIFF > /out/main-diff.txt` with a failing capture (write diff, cat/consume main-diff.txt, propagate non-zero into MAIN_STATUS) instead of swallowing the compare failure.",
+    "kvs3-engine (rust-core lane): fix concurrent compile errors in crates/kvs3-engine/src/lib.rs (local_get/local_put undefined) and read_exec.rs (u64 vs f64) so test-integration wheel build succeeds.",
+    "kvs3-common (rust-core lane): fix clippy result_unit_err at s3/row_get.rs:253 and collapsible_if at :418 so workspace-scoped clippy passes.",
+    "orchestrator: sync ci/test-manifest files for new tests tests/mocks3/test_semantics.py::test_basic_07b_error_request_id_matches_header and test_list_10_last_modified_and_common_prefixes plus tests/vllm_contract/test_symbol_snapshot.py if manifests are regenerated."
+  ],
+  "remaining": [
+    "C260 workflow drift enforcement remains pending deploy-ci workflow edit; tests/vllm_contract/test_symbol_snapshot.py will run in the real vLLM GN-01 contract image.",
+    "Exact test-integration command is blocked by concurrent out-of-scope kvs3-engine compile errors; targeted Python tests and cargo tests passed using the existing installed wheel.",
+    "Exact workspace-scoped clippy is blocked by out-of-scope crates/kvs3-common lints; supplemental --no-deps clippy for lane crates is clean."
+  ],
+  "notes": "No commit created. Only allowed lane paths plus tests/vllm_contract/** and tests/engine/** were modified; no Cargo.toml/Cargo.lock changes were needed. Request-id middleware uses tokio task-local so all s3_error call sites default consistently without changing every handler signature. Cross-lane follow-up: C027 IAM expectation mirrors were updated for the new row engine AbortMultipartUpload grant (tests/support/iam_eval.py, tests/real/least_privilege/test_keyspace.py, tests/mocks3/test_keyspace_registry.py); contract IAM (14 passed) and LP unit subset (10 passed) pass. Note the actual authoritative TOML/policy C027 grant is on the row family (engine Get/Put/Abort); seg-v1 remains Put/Delete with no Abort."
+}
